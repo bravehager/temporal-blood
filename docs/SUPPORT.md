@@ -43,6 +43,14 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 
+## Workers
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks | same |
+| Worker versioning (tasks sent to a build ID) | no | every worker gets any task | `WorkflowExecutionInfo.versioning_info` |
+| `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
+
 ## Commands
 
 | Command | Status | Notes |

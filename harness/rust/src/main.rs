@@ -1,0 +1,258 @@
+//! Runs the conformance scenarios with Temporal's Rust SDK against a server
+//! and writes each run's final history as an encoded
+//! `temporal.api.history.v1.History`, with the RPCs that made it.
+//! tools/rust-harness.sh runs this; see docs/TESTING.md.
+//!
+//! usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...
+
+mod wire;
+mod workflows;
+
+use futures::{FutureExt, future::BoxFuture};
+use prost::Message;
+use std::{
+    error::Error,
+    fs::{self, File},
+    path::Path,
+    str::FromStr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+use temporalio_client::{
+    Client, ClientOptions, Connection, ConnectionOptions, NamespacedClient,
+    UntypedWorkflow, Url, WorkflowFetchHistoryOptions, WorkflowSignalOptions,
+    WorkflowStartOptions, grpc::WorkflowService,
+};
+use temporalio_common::{
+    data_converters::MultiArgs2,
+    protos::temporal::api::{
+        common::v1::WorkflowExecution,
+        history::v1::{History, HistoryEvent},
+        workflowservice::v1::TerminateWorkflowExecutionRequest,
+    },
+    worker::WorkerDeploymentOptions,
+};
+use temporalio_sdk::{
+    Runtime, Worker, WorkerOptions,
+    runtime::{PollerBehavior, RuntimeOptions, worker_tuner::{FixedSizeSlotSupplier, TunerHolder}},
+};
+use tonic::transport::Endpoint;
+use wire::{Observer, Progress, Wire};
+use workflows::*;
+
+type Failed = Box<dyn Error + Send + Sync>;
+
+/// The worker identity `conformance_identity` in
+/// pkg/testing/conformance.blood gives our SDK. Set explicitly, because the
+/// SDK's default names the machine.
+const IDENTITY: &str = "conformance-worker";
+
+/// How long one scenario may take.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The run under test, seen from outside the recorded connection.
+struct Outside {
+    client: Client,
+    recorded: OnceLock<Client>,
+    scenario: String,
+    workflow_id: String,
+}
+
+impl Observer for Outside {
+    fn history(&self) -> BoxFuture<'_, Vec<HistoryEvent>> {
+        async move {
+            let handle = self.client.get_workflow_handle::<UntypedWorkflow>(&self.workflow_id);
+            let history = handle.fetch_history(WorkflowFetchHistoryOptions::default());
+            history.into_events().await.expect("can't read the history")
+        }
+        .boxed()
+    }
+
+    fn while_task_held(&self) -> BoxFuture<'_, ()> {
+        async move {
+            if self.scenario == "terminated" {
+                let client = self.recorded.get().expect("the worker polled before it was started");
+                terminate(client, &self.scenario, &self.workflow_id)
+                    .await
+                    .expect("can't terminate the workflow");
+            }
+        }
+        .boxed()
+    }
+}
+
+/// Sends a signal, which the server buffers, and terminates the run.
+async fn terminate(client: &Client, scenario: &str, workflow_id: &str) -> Result<(), Failed> {
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(workflow_id);
+    let add = temporalio_client::UntypedSignal::new("add");
+    let value = temporalio_common::data_converters::RawValue::from_value(
+        &format!("{scenario}-1"),
+        &temporalio_common::data_converters::PayloadConverter::default(),
+    );
+    handle.signal(add, value, WorkflowSignalOptions::default()).await?;
+    let request = TerminateWorkflowExecutionRequest {
+        namespace: client.namespace(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: workflow_id.to_owned(),
+            run_id: String::new(),
+        }),
+        reason: "conformance".to_owned(),
+        identity: IDENTITY.to_owned(),
+        ..Default::default()
+    };
+    client.clone().terminate_workflow_execution(tonic::Request::new(request)).await?;
+    Ok(())
+}
+
+/// Starts `scenario` and sends the signals it waits for.
+async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) -> Result<(), Failed> {
+    let options = WorkflowStartOptions::new(queue, workflow_id).build();
+    let input = scenario.to_owned();
+    macro_rules! start {
+        ($workflow:ident, $input:expr) => {{
+            client.start_workflow($workflow::run, $input, options).await?;
+        }};
+    }
+    match scenario {
+        "hello" => start!(Hello, input),
+        "timer" => start!(Timer, input),
+        "parallel" => start!(Parallel, input),
+        "signals" => start!(Signals, input),
+        "retry" => start!(Retry, input),
+        "race" => start!(Race, input),
+        "repeat" => start!(Repeat, MultiArgs2(input, 2u64)),
+        "exhausted" => start!(Exhausted, input),
+        "terminated" => start!(Terminated, input),
+        "task_failure" => start!(TaskFailure, input),
+        "bad_command" => start!(BadCommand, input),
+        "long" => start!(Long, input),
+        "long_interval" => start!(LongInterval, input),
+        _ => return Err(format!("no scenario named {scenario}").into()),
+    }
+    match scenario {
+        "signals" => {
+            let handle = client.get_workflow_handle::<Signals>(workflow_id);
+            for i in 1..=3 {
+                handle.signal(Signals::add, format!("{scenario}-{i}"), Default::default()).await?;
+            }
+        }
+        "long" => {
+            let handle = client.get_workflow_handle::<Long>(workflow_id);
+            for i in 1..=LONG_SIGNALS {
+                handle.signal(Long::add, format!("{scenario}-{i}"), Default::default()).await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// One task of each kind at a time, no sticky queue, no eager activities.
+fn worker_options(queue: &str) -> Result<WorkerOptions, Failed> {
+    let one = || FixedSizeSlotSupplier::new(1);
+    Ok(WorkerOptions::new(queue)
+        .client_identity_override(IDENTITY)
+        .deployment_options(WorkerDeploymentOptions::from_build_id("conformance".to_owned()))
+        .max_cached_workflows(0usize)
+        .max_eager_activity_reservations_per_workflow_task(0usize)
+        .workflow_task_poller_behavior(PollerBehavior::SimpleMaximum(1))
+        .activity_task_poller_behavior(PollerBehavior::SimpleMaximum(1))
+        .tuner(
+            TunerHolder::builder()
+                .workflow_task_slot_supplier(one())
+                .activity_task_slot_supplier(one())
+                .local_activity_task_slot_supplier(one())
+                .nexus_task_slot_supplier(one())
+                .build(),
+        )
+        .register_activities(Demo)
+        .register_workflow::<Hello>()?
+        .register_workflow::<Timer>()?
+        .register_workflow::<Parallel>()?
+        .register_workflow::<Signals>()?
+        .register_workflow::<Retry>()?
+        .register_workflow::<Race>()?
+        .register_workflow::<Repeat>()?
+        .register_workflow::<Exhausted>()?
+        .register_workflow::<Terminated>()?
+        .register_workflow::<TaskFailure>()?
+        .register_workflow::<BadCommand>()?
+        .register_workflow::<Long>()?
+        .register_workflow::<LongInterval>()?
+        .build())
+}
+
+/// Runs `scenario` to its close and returns its history.
+async fn run(
+    runtime: &Runtime,
+    server: &str,
+    suffix: &str,
+    out: &Path,
+    scenario: &str,
+) -> Result<Vec<HistoryEvent>, Failed> {
+    let workflow_id = format!("{scenario}-{suffix}");
+    let queue = format!("conformance-{workflow_id}");
+    let url = Url::from_str(server)?;
+    let namespace = || ClientOptions::new("default").build();
+
+    let direct = Connection::connect(ConnectionOptions::new(url.clone()).build()).await?;
+    let outside = Arc::new(Outside {
+        client: Client::new(direct, namespace())?,
+        recorded: OnceLock::new(),
+        scenario: scenario.to_owned(),
+        workflow_id: workflow_id.clone(),
+    });
+    let channel = Endpoint::from_shared(server.to_owned())?.connect().await?;
+    let record = File::create(out.join(format!("{scenario}.rpcs")))?;
+    let wire = Wire::new(channel, record, outside.clone());
+    let options = ConnectionOptions::new(url)
+        .service_override(wire.clone().service())
+        .dns_load_balancing(None)
+        .build();
+    let client = Client::new(Connection::connect(options).await?, namespace())?;
+    let _ = outside.recorded.set(client.clone());
+
+    start(&client, scenario, &workflow_id, &queue).await?;
+    let mut worker = Worker::new(runtime, client, worker_options(&queue)?)?;
+    let shutdown = worker.shutdown_handle();
+    let closed = async {
+        while !Progress::of(&outside.history().await).closed {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let watch = async {
+        let closed = tokio::time::timeout(LIMIT, closed).await;
+        wire.stop();
+        shutdown();
+        closed
+    };
+    let (ran, closed) = tokio::join!(worker.run(), watch);
+    let history = outside.history().await;
+    fs::write(
+        out.join(format!("{scenario}.pb")),
+        History { events: history.clone() }.encode_to_vec(),
+    )?;
+    ran?;
+    if closed.is_err() {
+        let _ = terminate(&outside.client, scenario, &workflow_id).await;
+        return Err(format!("{workflow_id} is still open after {} seconds", LIMIT.as_secs()).into());
+    }
+    Ok(history)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failed> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [server, suffix, out, scenarios @ ..] = &args[..] else {
+        return Err("usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...".into());
+    };
+    let out = Path::new(out);
+    fs::create_dir_all(out)?;
+    let options = RuntimeOptions::builder().heartbeat_interval(None).build()?;
+    let runtime = Runtime::from_current_tokio(options)?;
+    for scenario in scenarios {
+        let history = run(&runtime, server, suffix, out, scenario).await?;
+        println!("{scenario}: {} events", history.len());
+    }
+    Ok(())
+}

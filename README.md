@@ -132,6 +132,7 @@ blood test --tag live --skip-tag record
 | [`pkg/testing`](pkg/testing) | The testing library, and the tests of the server and SDK together |
 | [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
 | [`cmd/server`](cmd/server) | The server as a program |
+| [`harness/rust`](harness/rust) | Temporal's Rust SDK, run against the server in Docker to check it |
 | [`samples`](samples) | Temporal's samples, ported |
 
 - [Design](docs/DESIGN.md): how the server and the replay engine work

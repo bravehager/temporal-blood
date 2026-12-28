@@ -102,10 +102,36 @@ To record again after changing the pinned server or a scenario, start the server
 
 ```sh
 tools/dev-server.sh &
-blood test pkg/testing --tag record
+blood test pkg/testing --tag record --skip-tag docker
 ```
 
-Our own SDK drives both servers in these tests, so they can't show a mistake our SDK makes with either one.
+When a run against a real server differs, the test also saves the RPCs of both runs as text in `build/transcripts` and prints the paths.
+
+### The Rust SDK
+
+Our own SDK drives both servers in the tests above, so they can't show a mistake it makes with either one. `harness/rust` runs the same scenarios with Temporal's Rust SDK, whose core the Python, TypeScript, .NET and Ruby SDKs share. That gives two more comparisons:
+
+- **The Rust SDK on both servers.** The histories must match in every field.
+- **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `pkg/testing/rust_sdk.blood` lists them, with reasons. So are two failure bodies, which `without_known_differences` explains.
+
+The Rust SDK's histories are recorded in `pkg/testing/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows.
+
+The harness builds and runs in Docker, so you don't need Rust. It uses the `docker` on your `PATH`, or the program that `DOCKER` names. The first build downloads the image and crates, and later runs reuse them.
+
+```sh
+tools/dev-server.sh &
+blood test pkg/testing --tag docker --skip-tag record   # compare the servers
+tools/rust-harness.sh 7233 "$(date +%s)" build/rust     # just run it, against any server on this machine
+```
+
+To make a run repeatable, the harness turns off sticky queues, eager activities and heartbeats, and holds each poll back until our own test driver would have made it. On Linux its container uses the host's network, because our servers listen only on 127.0.0.1. Docker Desktop for Linux needs host networking turned on in its settings.
+
+To record both sets of histories again, do ours first: the Rust SDK's follow the order ours ran activities in.
+
+```sh
+blood test pkg/testing --tag record --skip-tag docker
+blood test pkg/testing --tag docker -k 'record the Rust SDK'
+```
 
 ### Tags
 
@@ -113,5 +139,6 @@ Our own SDK drives both servers in these tests, so they can't show a mistake our
 |---|---|
 | none | Nothing. Time is simulated |
 | `live` | A Temporal server on port 7233; skipped without one |
+| `docker` | Docker, and a Temporal server; skipped without them |
 | `slow` | Nothing, but waits on the real clock |
 | `record` | A Temporal server; rewrites the fixtures |

@@ -59,6 +59,25 @@ priv fn decode_failure(b: [u8]) -> Option<temporal.api.failure.v1.Failure> {
     r
 }
 
+/// The version a worker's poll gives, as history records it. A worker that
+/// uses worker versioning isn't stamped, and we don't model its version.
+priv fn version_stamp(capabilities: Option<temporal.api.common.v1.WorkerVersionCapabilities>, deployment: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) -> Option<temporal.api.common.v1.WorkerVersionStamp> {
+    if deployment is .Some(d) && d.worker_versioning_mode is .Versioned && !d.deployment_name.is_empty() { return .None }
+    let .Some(c) = capabilities else { return .None }
+    if c.build_id.is_empty() || (c.use_versioning && !c.deployment_series_name.is_empty()) { return .None }
+    .Some(temporal.api.common.v1.WorkerVersionStamp { build_id: c.build_id.clone(), use_versioning: c.use_versioning })
+}
+
+priv fn encode_version(v: Option<temporal.api.common.v1.WorkerVersionStamp>) -> Vec<u8> {
+    if v is .Some(stamp) { stamp.encode() } else { [] }
+}
+
+priv fn decode_version(b: [u8]) -> Option<temporal.api.common.v1.WorkerVersionStamp> {
+    if b.is_empty() { return .None }
+    let r: Option<temporal.api.common.v1.WorkerVersionStamp> = try { .Some(temporal.api.common.v1.WorkerVersionStamp.decode(b, proto.Options {})?) } catch { proto.Error { .. } => .None }
+    r
+}
+
 priv fn execution(state: MutableState) -> Option<temporal.api.common.v1.WorkflowExecution> {
     .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone() })
 }
@@ -124,10 +143,10 @@ priv fn scheduled_attributes(state: MutableState, attempt: u64) -> temporal.api.
     })
 }
 
-priv fn started_attributes(state: MutableState, scheduled_id: u64, request_id: str, identity: str) -> temporal.api.history.v1.HistoryEvent_Attributes {
+priv fn started_attributes(state: MutableState, scheduled_id: u64, request_id: str, identity: str, worker_version: Option<temporal.api.common.v1.WorkerVersionStamp>) -> temporal.api.history.v1.HistoryEvent_Attributes {
     .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes {
         scheduled_event_id: scheduled_id.to_i64(), identity: identity.clone(), request_id: request_id.clone(),
-        history_size_bytes: state.history_size.to_i64(),
+        history_size_bytes: state.history_size.to_i64(), worker_version: worker_version.clone(),
     })
 }
 
@@ -192,12 +211,12 @@ priv fn Transaction.materialize(mut t: Transaction, b: Buffered) {
                 timer_id: timer_id.clone(), started_event_id: started_id.to_i64(),
             }))
         },
-        .ActivityClosed { scheduled_id, attempt, identity, request_id, last_failure, kind, exhausted, payload, .. } => {
+        .ActivityClosed { scheduled_id, attempt, identity, request_id, worker_version, last_failure, kind, exhausted, payload, .. } => {
             // As on the real server, ActivityTaskStarted is written only when the
             // activity closes, carrying the final attempt.
             let started = t.add(.ActivityTaskStarted, .ActivityTaskStartedEventAttributes(temporal.api.history.v1.ActivityTaskStartedEventAttributes {
                 scheduled_event_id: scheduled_id.to_i64(), identity: identity.clone(), request_id: request_id.clone(), attempt: attempt.to_i32(),
-                last_failure: decode_failure(last_failure.view_of()),
+                last_failure: decode_failure(last_failure.view_of()), worker_version: decode_version(worker_version.view_of()),
             }))
             let _ = match kind {
                 .Completed => t.add(.ActivityTaskCompleted, .ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
@@ -296,6 +315,8 @@ pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkfl
         attempt: 1,
         first_workflow_task_backoff: .Some(temporal.to_wire_duration(std.time.seconds(0))),
         workflow_id: req.workflow_id.clone(),
+        header: req.header.clone(),
+        priority: req.priority.clone(),
     }))
     t.schedule_workflow_task(1)
     let Transaction { state, events, .. } = t
@@ -354,8 +375,9 @@ priv fn PageToken.decode(b: [u8]) -> PageToken fails { temporal.Error } {
 }
 
 /// The scheduled and started events of a started retry, which history
-/// doesn't hold yet. Empty for any other workflow task.
-priv fn transient_events(state: MutableState, identity: str) -> Vec<temporal.api.history.v1.HistoryEvent> {
+/// doesn't hold yet. Empty for any other workflow task. The worker's version
+/// is known only once the retry completes.
+priv fn transient_events(state: MutableState, identity: str, worker_version: Option<temporal.api.common.v1.WorkerVersionStamp>) -> Vec<temporal.api.history.v1.HistoryEvent> {
     let .Started { scheduled_id, started_id, attempt, scheduled_at, started_at, .. } = state.workflow_task else { return [] }
     if attempt == 1 { return [] }
     [
@@ -365,7 +387,7 @@ priv fn transient_events(state: MutableState, identity: str) -> Vec<temporal.api
         },
         temporal.api.history.v1.HistoryEvent {
             event_id: started_id.to_i64(), event_time: .Some(temporal.to_wire_timestamp(started_at)), event_type: .WorkflowTaskStarted,
-            attributes: .Some(started_attributes(state, scheduled_id, dispatch_request_id(state.run_id, scheduled_id, attempt), identity)),
+            attributes: .Some(started_attributes(state, scheduled_id, dispatch_request_id(state.run_id, scheduled_id, attempt), identity, worker_version)),
         },
     ]
 }
@@ -385,7 +407,7 @@ priv fn history_page(at: PageToken, limit: u64) -> temporal.api.workflowservice.
     if at.task {
         let state = Store.load(at.run_id) catch { e => fail error_from_store(e) }
         // Only if the task is still the one the pages began with.
-        if state.next_event_id == end + 1 { for e in transient_events(state, "") { events.push(e.clone()) } }
+        if state.next_event_id == end + 1 { for e in transient_events(state, "", .None) { events.push(e.clone()) } }
     }
     temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }) }
 }
@@ -454,7 +476,7 @@ pub fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflo
     }
     let .Scheduled { scheduled_id, attempt, scheduled_at, .. } = t.state.workflow_task else { fail error(.Unavailable, "workflow task moved while polling") }
     let request_id = dispatch_request_id(t.state.run_id, scheduled_id, attempt)
-    let started = if attempt > 1 { scheduled_id + 1 } else { t.add(.WorkflowTaskStarted, started_attributes(t.state, scheduled_id, request_id, req.identity)) }
+    let started = if attempt > 1 { scheduled_id + 1 } else { t.add(.WorkflowTaskStarted, started_attributes(t.state, scheduled_id, request_id, req.identity, version_stamp(req.worker_version_capabilities, req.deployment_options))) }
     t.state.workflow_task = .Started { scheduled_id, started_id: started, attempt, scheduled_at, started_at: now, timeout_at: temporal.later(now, task_timeout(t.state, attempt)) }
     let written = t.state.next_event_id - 1
     let token = TaskToken { run_id: t.state.run_id.clone(), scheduled_id, attempt }
@@ -564,11 +586,12 @@ pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.Resp
     }
 
     // A retry's scheduled and started events are written now.
-    for e in transient_events(t.state, req.identity) {
+    for e in transient_events(t.state, req.identity, req.worker_version_stamp) {
         if e.attributes is .Some(attrs) { let _ = t.add_at(temporal.from_wire_timestamp(e.event_time) ?? now, e.event_type, attrs.clone()) }
     }
     let completed = t.add(.WorkflowTaskCompleted, .WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
         scheduled_event_id: task.scheduled_id.to_i64(), started_event_id: task.started_id.to_i64(), identity: req.identity.clone(),
+        worker_version: req.worker_version_stamp.clone(), sdk_metadata: req.sdk_metadata.clone(), metering_metadata: req.metering_metadata.clone(),
     }))
     t.state.workflow_task = .Idle
     for c in req.commands {
@@ -588,6 +611,9 @@ pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.Resp
                     workflow_task_completed_event_id: completed.to_i64(),
                     // As Temporal's server does, with the defaults filled in.
                     retry_policy: .Some(temporal.RetryPolicy.from_wire(a.retry_policy).filled().to_wire()),
+                    header: a.header.clone(),
+                    use_workflow_build_id: a.use_workflow_build_id,
+                    priority: a.priority.clone(),
                 }))
                 t.state.activities.push(PendingActivity {
                     activity_id: a.activity_id.clone(),
@@ -658,7 +684,7 @@ pub fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivit
     let t = begin(picked.key.run_id, now)?
     let .Some(i) = activity_index(t.state, picked.key.scheduled_id) else { fail error(.Unavailable, "activity moved while polling") }
     let request_id = dispatch_request_id(t.state.run_id, picked.key.scheduled_id, t.state.activities[i].attempt)
-    t.state.activities[i].phase = .Started { started_at: now, timeout_at: temporal.later(now, t.state.activities[i].start_to_close), identity: req.identity.clone(), request_id }
+    t.state.activities[i].phase = .Started { started_at: now, timeout_at: temporal.later(now, t.state.activities[i].start_to_close), identity: req.identity.clone(), request_id, worker_version: encode_version(version_stamp(req.worker_version_capabilities, req.deployment_options)) }
     let a = t.state.activities[i].clone()
     let resp = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
         task_token: TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt }.encode(),
@@ -697,7 +723,8 @@ pub fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.Resp
     let a = t.state.activities[i].clone()
     t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
     let request_id = if a.phase is .Started { request_id, .. } { request_id.clone() } else { "" }
-    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: req.identity.clone(), request_id, last_failure: a.last_failure.clone(), kind: .Completed, exhausted: false, payload: encode_payloads(req.result), time: now })
+    let worker_version: Vec<u8> = if a.phase is .Started { worker_version, .. } { worker_version.clone() } else { [] }
+    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: req.identity.clone(), request_id, worker_version, last_failure: a.last_failure.clone(), kind: .Completed, exhausted: false, payload: encode_payloads(req.result), time: now })
     t.commit()?
 }
 
@@ -719,8 +746,9 @@ priv fn Transaction.activity_attempt_failed(mut t: Transaction, i: u64, move fai
     }
     let identity = if a.phase is .Started { identity, .. } { identity.clone() } else { "" }
     let request_id = if a.phase is .Started { request_id, .. } { request_id.clone() } else { "" }
+    let worker_version: Vec<u8> = if a.phase is .Started { worker_version, .. } { worker_version.clone() } else { [] }
     t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
-    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity, request_id, last_failure: a.last_failure.clone(), kind, exhausted: retry == .Allowed, payload: encode_failure(failure), time: t.now })
+    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity, request_id, worker_version, last_failure: a.last_failure.clone(), kind, exhausted: retry == .Allowed, payload: encode_failure(failure), time: t.now })
 }
 
 pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
