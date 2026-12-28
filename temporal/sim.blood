@@ -1,0 +1,639 @@
+/// Deterministic simulation: workers, a client and an operator drive the
+/// server through a seeded schedule with injected faults, then invariants
+/// are checked. Everything is a pure function of the seed. See
+/// docs/DESIGN.md §6.
+namespace temporal.sim
+
+// ---------------------------------------------------------------------------
+// PRNG (splitmix64): the only source of randomness in a run.
+
+pub struct Rng { s: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { s: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s + 0x9E3779B97F4A7C15
+    let z = r.s
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// True with probability `per10k` / 10000.
+pub fn Rng.chance(mut r: Rng, per10k: u64) -> bool { r.below(10_000) < per10k }
+
+// ---------------------------------------------------------------------------
+// Faults
+
+@derive(Copy, Eq, Show) pub enum Fault {
+    /// An RPC fails before the server applies it (overload, shard movement).
+    RpcUnavailable
+    /// The server applies an RPC but the reply is lost; the caller retries.
+    RpcLostReply
+    /// A worker takes a workflow task and dies.
+    WorkerCrashWft
+    /// A worker answers a workflow task late, maybe after it timed out.
+    WorkerSlowWft
+    /// A worker takes an activity and dies, before or after running it.
+    WorkerCrashActivity
+    /// A worker answers an activity late, maybe after it timed out.
+    WorkerSlowActivity
+    /// Timers and timeouts fire late: time jumps past deadlines.
+    LateTimers
+    /// An operator terminates a random running workflow.
+    Terminate
+}
+
+pub fn all_faults() -> Vec<Fault> {
+    [.RpcUnavailable, .RpcLostReply, .WorkerCrashWft, .WorkerSlowWft, .WorkerCrashActivity, .WorkerSlowActivity, .LateTimers, .Terminate]
+}
+
+priv fn Fault.index(f: Fault) -> u64 {
+    match f {
+        .RpcUnavailable => 0, .RpcLostReply => 1, .WorkerCrashWft => 2, .WorkerSlowWft => 3,
+        .WorkerCrashActivity => 4, .WorkerSlowActivity => 5, .LateTimers => 6, .Terminate => 7,
+    }
+}
+
+/// Per-fault rates in 1/10000.
+pub struct Faults { pub rates: Vec<u64> }
+
+pub fn Faults.none() -> Faults { Faults { rates: Vec.filled(8, 0) } }
+
+/// Swarm testing: each fault is on with probability 1/2, at 1%, 5% or 20%.
+pub fn Faults.swarm(mut rng: Rng) -> Faults {
+    let levels: Vec<u64> = [100, 500, 2_000]
+    let rates: Vec<u64> = []
+    for _ in 0..8 {
+        if rng.below(2) == 0 { rates.push(0) } else { rates.push(levels[rng.below(3)]) }
+    }
+    Faults { rates }
+}
+
+pub fn Faults.rate(f: Faults, fault: Fault) -> u64 { f.rates[fault.index()] }
+
+pub fn Faults.describe(f: Faults) -> str {
+    let parts: Vec<str> = []
+    for fault in all_faults() {
+        let r = f.rate(fault)
+        if r > 0 { parts.push("$fault@${r / 100}%") }
+    }
+    if parts.is_empty() { "none" } else { std.text.join(parts, " ") }
+}
+
+// ---------------------------------------------------------------------------
+// The simulation
+
+pub enum Delivery {
+    Wft(temporal.WorkflowReply)
+    Act(temporal.ActivityReply)
+    Signal(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest)
+}
+
+pub struct Pending {
+    pub due: u64
+    pub what: Delivery
+}
+
+@derive(Eq, Show) pub struct Started {
+    pub workflow_id: str
+    pub workflow_type: str
+}
+
+pub struct Sim {
+    pub seed: u64
+    pub rng: Rng
+    pub faults: Faults
+    pub chaos: bool
+    pub now: u64
+    pub step: u64
+    pub pending: Vec<Pending>
+    pub started: Vec<Started>
+    /// Successful activity executions, keyed "run_id/activity_id".
+    pub effects: Map<str, u64>
+    /// Signals the server acknowledged: "workflow_id|value".
+    pub acked_signals: Vec<str>
+    /// The attempt whose completion the server accepted, keyed "run_id/activity_id".
+    pub accepted: Map<str, u64>
+    /// When the server accepted a retryable failure: "run_id/activity_id" -> (time, attempt).
+    pub failed_at: Map<str, (u64, u64)>
+    pub failures: Vec<str>
+    pub log: Vec<str>
+}
+
+pub struct Report {
+    /// Every workflow's mutable state (JSON) and encoded history, in start
+    /// order: what two `Store` backends must agree on byte for byte.
+    pub digest: Vec<u8>
+    pub seed: u64
+    pub faults: str
+    pub steps: u64
+    pub now: u64
+    pub failures: Vec<str>
+    pub log: Vec<str>
+}
+
+pub fn Report.ok(r: Report) -> bool { r.failures.is_empty() }
+
+pub fn Report.show(r: Report) -> str {
+    let s = "seed ${r.seed} faults [${r.faults}] steps ${r.steps} time ${r.now}ms\n"
+    for f in r.failures { s.push("  FAIL $f\n") }
+    if !r.failures.is_empty() {
+        s.push("  last events:\n")
+        let from = if r.log.len() > 40 { r.log.len() - 40 } else { 0 }
+        for i in from..r.log.len() { s.push("    ${r.log[i]}\n") }
+    }
+    s
+}
+
+priv fn Sim.note(mut s: Sim, msg: str) { s.log.push("[${s.step} @${s.now}] $msg") }
+
+priv fn Sim.fail(mut s: Sim, msg: str) {
+    s.note("FAIL $msg")
+    s.failures.push(msg.clone())
+}
+
+priv fn Sim.roll(mut s: Sim, f: Fault) -> bool {
+    if !s.chaos { return false }
+    let rate = s.faults.rate(f)
+    rate > 0 && s.rng.chance(rate)
+}
+
+@derive(Copy, Eq, Show) priv enum RpcFate { Ok, Unavailable, LostReply }
+
+/// How the next RPC goes.
+priv fn Sim.rpc_fate(mut s: Sim) -> RpcFate {
+    if s.roll(.RpcUnavailable) { return .Unavailable }
+    if s.roll(.RpcLostReply) { return .LostReply }
+    .Ok
+}
+
+priv fn queue() -> Option<temporal.api.taskqueue.v1.TaskQueue> { .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }) }
+
+priv fn Sim.retry_later(mut s: Sim, move what: Delivery) {
+    let due = s.now + 100 + s.rng.below(2_000)
+    s.pending.push(Pending { due, what })
+}
+
+/// An RPC failed with a status the caller can't just retry: an SDK or server bug.
+priv fn Sim.unexpected(mut s: Sim, what: str, e: temporal.RpcError) {
+    if e.code == .NotFound { s.note("$what: NotFound (stale), dropped") } else { s.fail("$what: unexpected ${e.code}: ${e.message}") }
+}
+
+priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Store } {
+    let types = ["hello", "timer", "parallel", "signals", "retry", "race"]
+    for i in 0..n {
+        let ty = types[i % types.len()]
+        let id = "wf-$i-$ty"
+        s.started.push(Started { workflow_id: id.clone(), workflow_type: ty.clone() })
+        let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            workflow_id: id.clone(),
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: ty.clone() }),
+            task_queue: queue(),
+            input: temporal.text(id).to_wire_list(),
+            request_id: "start-$id",
+        }
+        // Lost replies make the client retry with the same request ID; the server must dedupe.
+        loop (tries: u64 = 0) {
+            let fate = s.rpc_fate()
+            if fate == .Unavailable && tries < 5 { continue(tries + 1) }
+            let r = try temporal.start_workflow_execution(req, s.now)
+            match r {
+                .Ok(resp) => s.note("start $id -> ${resp.run_id}"),
+                .Err(e) => s.fail("start $id: ${e.code}: ${e.message}"),
+            }
+            if fate == .LostReply && tries < 5 { continue(tries + 1) }
+            break
+        }
+        // Every workflow also gets "ping" signals it ignores, at random times,
+        // so some arrive while its last workflow task is in flight.
+        for k in 1..=2 {
+            let due = s.rng.below(150_000)
+            s.pending.push(Pending { due, what: .Signal(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+                signal_name: "ping",
+                input: temporal.text("$id-ping-$k").to_wire_list(),
+                request_id: "ping-$id-$k",
+            }) })
+        }
+        if ty == "signals" {
+            let dues: Vec<u64> = [s.rng.below(120_000), s.rng.below(120_000), s.rng.below(120_000)]
+            dues.sort()
+            for k in 1..=3 {
+                s.pending.push(Pending { due: dues[k - 1], what: .Signal(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+                    workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+                    signal_name: "add",
+                    input: temporal.text("$id-$k").to_wire_list(),
+                    request_id: "sig-$id-$k",
+                }) })
+            }
+        }
+    }
+}
+
+/// A client sends a signal, retrying synchronously (with the same request ID)
+/// until the server answers, so its signals stay in order.
+priv fn Sim.send_signal(mut s: Sim, r: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) needs { temporal.Store } {
+    loop (tries: u64 = 0) {
+        let fate = s.rpc_fate()
+        if fate == .Unavailable && tries < 10 { continue(tries + 1) }
+        let res = try temporal.signal_workflow_execution(r, s.now)
+        match res {
+            .Ok(_) => {
+                s.note("signal ${r.request_id}")
+                let wid = if r.workflow_execution is .Some(ex) { ex.workflow_id.clone() } else { "" }
+                let v = temporal.Payload.from_wire_list(r.input).json
+                let entry = "$wid|$v"
+                if !s.acked_signals.contains(entry) { s.acked_signals.push(entry) }
+            },
+            .Err(e) => s.unexpected("SignalWorkflowExecution", e),
+        }
+        if fate == .LostReply && tries < 10 {
+            s.note("signal reply lost, client retries ${r.request_id}")
+            continue(tries + 1)
+        }
+        break
+    }
+}
+
+priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Store } {
+    if what is .Signal(r) {
+        s.send_signal(r)
+        return
+    }
+    let fate = s.rpc_fate()
+    if fate == .Unavailable {
+        s.note("rpc unavailable, will retry")
+        s.retry_later(move what)
+        return
+    }
+    let again: Option<Delivery> = if fate == .LostReply { .Some(what.clone_delivery()) } else { .None }
+    match what {
+        .Wft(.Completed(r)) => {
+            let n = r.commands.len()
+            let res = try temporal.respond_workflow_task_completed(r, s.now)
+            match res {
+                .Ok(_) => s.note("wft completed: $n commands"),
+                .Err(e) => s.unexpected("RespondWorkflowTaskCompleted", e),
+            }
+        },
+        .Wft(.Failed(r)) => {
+            s.note("wft failed: ${r.cause}")
+            if r.cause == .NonDeterministicError { s.fail("workflow task failed with nondeterminism (unchanged code)") }
+            let res = try temporal.respond_workflow_task_failed(r, s.now)
+            if res is .Err(e) { s.unexpected("RespondWorkflowTaskFailed", e) }
+        },
+        .Act(.Completed(r)) => {
+            let res = try temporal.respond_activity_task_completed(r, s.now)
+            match res {
+                .Ok(_) => {
+                    s.note("activity completed")
+                    // The token names run, scheduled event and attempt.
+                    let tok: Option<temporal.TaskToken> = (try temporal.TaskToken.decode(r.task_token.view_of())).ok()
+                    if tok is .Some(t) {
+                        let key = "${t.run_id}/${t.scheduled_id}"
+                        if s.accepted.contains(key) { s.fail("activity $key completed twice") }
+                        s.accepted.insert(key, t.attempt)
+                    }
+                },
+                .Err(e) => s.unexpected("RespondActivityTaskCompleted", e),
+            }
+        },
+        .Act(.Failed(r)) => {
+            let res = try temporal.respond_activity_task_failed(r, s.now)
+            match res {
+                .Ok(_) => {
+                    s.note("activity failed (retryable)")
+                    let tok: Option<temporal.TaskToken> = (try temporal.TaskToken.decode(r.task_token.view_of())).ok()
+                    if tok is .Some(t) { s.failed_at.insert("${t.run_id}/${t.scheduled_id}", (s.now, t.attempt)) }
+                },
+                .Err(e) => s.unexpected("RespondActivityTaskFailed", e),
+            }
+        },
+        .Signal(r) => {
+            let res = try temporal.signal_workflow_execution(r, s.now)
+            match res {
+                .Ok(_) => s.note("signal ${r.request_id}"),
+                .Err(e) => s.unexpected("SignalWorkflowExecution", e),
+            }
+        },
+    }
+    if again is .Some(w) {
+        s.note("reply lost, caller retries")
+        s.retry_later(move w)
+    }
+}
+
+pub fn Delivery.clone_delivery(d: Delivery) -> Delivery {
+    match d {
+        .Wft(.Completed(r)) => .Wft(.Completed(r.clone())),
+        .Wft(.Failed(r)) => .Wft(.Failed(r.clone())),
+        .Act(.Completed(r)) => .Act(.Completed(r.clone())),
+        .Act(.Failed(r)) => .Act(.Failed(r.clone())),
+        .Signal(r) => .Signal(r.clone()),
+    }
+}
+
+/// A worker polls for a workflow task. True if it got one.
+priv fn Sim.poll_wft(mut s: Sim, worker: u64) -> bool needs { temporal.Store } {
+    if s.roll(.RpcUnavailable) { return false }
+    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue(), identity: "worker-$worker" }
+    let r = try temporal.poll_workflow_task_queue(req, s.now)
+    let task = match r {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => {
+            s.unexpected("PollWorkflowTaskQueue", e)
+            return false
+        },
+    }
+    let run = if task.workflow_execution is .Some(ex) { ex.run_id.clone() } else { "" }
+    s.note("worker-$worker took wft for $run (started ${task.started_event_id})")
+    let reply = temporal.handle_workflow_task(temporal.demo.Workflows {}, task, "worker-$worker")
+    if s.roll(.WorkerCrashWft) {
+        s.note("worker-$worker crashed holding the wft")
+        return true
+    }
+    if s.roll(.WorkerSlowWft) {
+        let due = s.now + s.rng.below(25_000)
+        s.note("worker-$worker is slow, answers at $due")
+        s.pending.push(Pending { due, what: .Wft(reply) })
+        return true
+    }
+    s.deliver(.Wft(reply))
+    true
+}
+
+priv fn Sim.poll_act(mut s: Sim, worker: u64) -> bool needs { temporal.Store } {
+    if s.roll(.RpcUnavailable) { return false }
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "worker-$worker" }
+    let r = try temporal.poll_activity_task_queue(req, s.now)
+    let task = match r {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => {
+            s.unexpected("PollActivityTaskQueue", e)
+            return false
+        },
+    }
+    let run = if task.workflow_execution is .Some(ex) { ex.run_id.clone() } else { "" }
+    let key = "$run/${task.activity_id}"
+    s.note("worker-$worker took activity $key attempt ${task.attempt}")
+    // Retries wait out the backoff (all demo activities use the default policy).
+    let tok: Option<temporal.TaskToken> = (try temporal.TaskToken.decode(task.task_token.view_of())).ok()
+    if tok is .Some(t) {
+        if s.failed_at.lookup("$run/${t.scheduled_id}") is .Some(f) {
+            let (at, attempt) = f
+            let earliest = at + temporal.RetryPolicy {}.backoff(attempt)
+            if attempt + 1 == t.attempt && s.now < earliest { s.fail("$key: attempt ${t.attempt} dispatched at ${s.now}, before backoff ends at $earliest") }
+        }
+    }
+    if s.roll(.WorkerCrashActivity) && s.rng.below(2) == 0 {
+        s.note("worker-$worker crashed before running $key")
+        return true
+    }
+    let reply = temporal.handle_activity_task(temporal.demo.Activities {}, task, "worker-$worker")
+    if reply is .Completed(_) { s.effects.insert(key.clone(), (s.effects.lookup(key) ?? 0) + 1) }
+    if s.roll(.WorkerCrashActivity) {
+        s.note("worker-$worker crashed after running $key")
+        return true
+    }
+    if s.roll(.WorkerSlowActivity) {
+        let due = s.now + s.rng.below(20_000)
+        s.note("worker-$worker is slow on $key, answers at $due")
+        s.pending.push(Pending { due, what: .Act(reply) })
+        return true
+    }
+    s.deliver(.Act(reply))
+    true
+}
+
+/// Delivers one pending item that is due. True if there was one.
+priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Store } {
+    let idx = loop (i: u64 = 0) {
+        if i >= s.pending.len() { break std.u64.MAX }
+        if s.pending[i].due <= s.now { break i }
+        continue(i + 1)
+    }
+    if idx == std.u64.MAX { return false }
+    let .Some(p) = s.pending.try_remove(idx) else { return false }
+    s.deliver(move p.what)
+    true
+}
+
+priv fn Sim.terminate_one(mut s: Sim) needs { temporal.Store } {
+    let i = s.rng.below(s.started.len())
+    let id = s.started[i].workflow_id.clone()
+    let r = try temporal.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+        reason: "sim operator",
+    }, s.now)
+    match r {
+        .Ok(_) => s.note("operator terminated $id"),
+        .Err(e) => s.note("terminate $id: ${e.code}"),
+    }
+}
+
+/// Moves time to the next thing that can happen, maybe late.
+priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.Store } {
+    let wake = (try temporal.next_wakeup()).ok() ?? .None
+    let next_due = loop (i: u64 = 0, m: u64 = std.u64.MAX) {
+        if i >= s.pending.len() { break m }
+        continue(i + 1, std.num.min(m, s.pending[i].due))
+    }
+    let target = std.num.min(wake ?? std.u64.MAX, next_due)
+    if target == std.u64.MAX { return false }
+    let late = if s.roll(.LateTimers) { s.rng.below(30_000) } else { 0 }
+    s.now = std.num.max(s.now, target) + late
+    if late > 0 { s.note("time jumps late by ${late}ms") }
+    let r = try temporal.tick(s.now)
+    if r is .Err(e) { s.fail("tick: ${e.code}: ${e.message}") }
+    true
+}
+
+priv fn Sim.all_closed(s: Sim) -> bool needs { temporal.Store } {
+    for w in s.started {
+        let r = try temporal.describe_run(w.workflow_id, "")
+        match r {
+            .Ok(ms) => if ms.status == .Running { return false },
+            .Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Runs one simulation. `n` workflows; faults on for `chaos_steps` steps,
+/// then healed; fails liveness if work remains after `max_steps`.
+pub fn run(seed: u64, n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Store } {
+    let rng = Rng.new(seed)
+    let faults = if seed == 0 { Faults.none() } else { Faults.swarm(mut rng) }
+    let s = Sim {
+        seed, rng, faults, chaos: true, now: 0, step: 0, pending: [], started: [],
+        effects: Map.new(), acked_signals: [], accepted: Map.new(), failed_at: Map.new(), failures: [], log: [],
+    }
+    s.start_all(n)
+    loop (idle: u64 = 0) {
+        if s.step >= max_steps {
+            s.fail("liveness: work remains after $max_steps steps")
+            break
+        }
+        if s.step == chaos_steps && s.chaos {
+            s.chaos = false
+            s.note("faults healed")
+        }
+        s.step += 1
+        if s.chaos && s.roll(.Terminate) && s.rng.below(10) == 0 { s.terminate_one() }
+        // Try the actors in a random order; advance time when none can act.
+        let first = s.rng.below(3)
+        let acted = loop (k: u64 = 0) {
+            if k >= 3 { break false }
+            let which = (first + k) % 3
+            let did = match which {
+                0 => s.poll_wft(s.rng.below(3)),
+                1 => s.poll_act(s.rng.below(3)),
+                _ => s.deliver_due(),
+            }
+            if did { break true }
+            continue(k + 1)
+        }
+        if acted { continue(0) }
+        if !s.pending.is_empty() || !s.all_closed() {
+            if s.advance() { continue(0) }
+            // Nothing timed is pending, but a poll may have hit an injected
+            // fault: poll again, and only call it stuck after many idle rounds.
+            if idle > 200 {
+                s.fail("stuck: open workflows but nothing scheduled")
+                break
+            }
+            continue(idle + 1)
+        }
+        break
+    }
+    s.check()
+    Report { digest: s.digest(), seed, faults: s.faults.describe(), steps: s.step, now: s.now, failures: s.failures.clone(), log: s.log.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Invariants (DESIGN.md §6.3)
+
+priv fn Sim.check(mut s: Sim) needs { temporal.Store } {
+    for w in s.started.clone() {
+        let id = w.workflow_id
+        let h = try temporal.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+        })
+        let events = match h {
+            .Ok(resp) => (resp.history ?? temporal.api.history.v1.History {}).events,
+            .Err(e) => {
+                s.fail("$id: no history: ${e.message}")
+                continue
+            },
+        }
+        s.check_history(w, events.view_of())
+    }
+}
+
+priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.v1.HistoryEvent]) {
+    let id = w.workflow_id
+    // 1. Event IDs are contiguous from 1.
+    for i in 0..events.len() {
+        if events[i].event_id.to_u64() != i + 1 { s.fail("$id: event ${i + 1} has id ${events[i].event_id}") }
+    }
+    // 2. Exactly one close event, and it's last.
+    let closes: u64 = 0
+    for e in events {
+        if e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) {
+            closes += 1
+        }
+    }
+    if closes != 1 { s.fail("$id: $closes close events") }
+    let last = events[events.len() - 1]
+    // 3. Timers never fire early. 4. Completed activities really ran.
+    let timer_start: Map<str, u64> = Map.new()
+    let timer_dur: Map<str, u64> = Map.new()
+    let activity_of: Map<i64, str> = Map.new()
+    let run = ""
+    for e in events {
+        match e.attributes {
+            .Some(.WorkflowExecutionStartedEventAttributes(a)) => run = a.original_execution_run_id.clone(),
+            .Some(.TimerStartedEventAttributes(a)) => {
+                timer_start.insert(a.timer_id.clone(), temporal.timestamp_ms(e.event_time))
+                timer_dur.insert(a.timer_id.clone(), temporal.duration_ms(a.start_to_fire_timeout))
+            },
+            .Some(.TimerFiredEventAttributes(a)) => {
+                let started = timer_start.lookup(a.timer_id) ?? 0
+                let due = started + (timer_dur.lookup(a.timer_id) ?? 0)
+                let fired = temporal.timestamp_ms(e.event_time)
+                if fired < due { s.fail("$id: timer ${a.timer_id} fired early at $fired, due $due") }
+            },
+            .Some(.ActivityTaskScheduledEventAttributes(a)) => activity_of.insert(e.event_id, a.activity_id.clone()),
+            .Some(.ActivityTaskCompletedEventAttributes(a)) => {
+                let aid = activity_of.lookup(a.scheduled_event_id) ?? "?"
+                if (s.effects.lookup("$run/$aid") ?? 0) == 0 { s.fail("$id: activity $aid completed but never ran") }
+            },
+            _ => {},
+        }
+    }
+    // 5. Results match the fault-free outcome; nothing fails.
+    match last.attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => {
+            let got = temporal.Payload.from_wire_list(a.result).json
+            let want = temporal.demo.expected(w.workflow_type, id)
+            let ok = loop (i: u64 = 0) {
+                if i >= want.len() { break false }
+                if temporal.text(want[i]).json == got { break true }
+                continue(i + 1)
+            }
+            if !ok { s.fail("$id: result $got, want one of $want") }
+        },
+        .Some(.WorkflowExecutionFailedEventAttributes(_)) => s.fail("$id: workflow failed"),
+        .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => {},
+        _ => s.fail("$id: not closed (last: ${temporal.describe_event(last)})"),
+    }
+    // 6. Signals arrive exactly once each: none twice, none acknowledged and lost.
+    let seen: Set<str> = Set.new()
+    for e in events {
+        if e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(a)) {
+            let v = temporal.Payload.from_wire_list(a.input).json
+            if !seen.insert(v.clone()) { s.fail("$id: signal $v delivered twice") }
+        }
+    }
+    for entry in s.acked_signals.clone() {
+        let parts = entry.split("|")
+        if parts[0] == id && !seen.contains(parts[1]) { s.fail("$id: signal ${parts[1]} was acknowledged but is not in history") }
+    }
+    // 8. The recorded attempt is the one whose result the server accepted.
+    for e in events {
+        if e.attributes is .Some(.ActivityTaskStartedEventAttributes(a)) {
+            let key = "$run/${a.scheduled_event_id}"
+            if s.accepted.lookup(key) is .Some(att) {
+                if att != a.attempt.to_u64() { s.fail("$id: activity ${a.scheduled_event_id} recorded attempt ${a.attempt}, but the accepted result came from attempt $att") }
+            }
+        }
+    }
+    // 7. Replay of the final history reproduces it exactly.
+    if temporal.replay(temporal.demo.Workflows {}, events) is .Some(msg) { s.fail("$id: replay diverged: $msg") }
+}
+
+priv fn Sim.digest(s: Sim) -> Vec<u8> needs { temporal.Store } {
+    let out = std.bytes.Bytes.new()
+    for w in s.started {
+        let ms = try temporal.describe_run(w.workflow_id, "")
+        match ms {
+            .Ok(m) => out.push_str(std.json.encode(m)),
+            .Err(e) => out.push_str("error ${e.message}"),
+        }
+        let h = try temporal.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: w.workflow_id.clone() }),
+        })
+        if h is .Ok(resp) {
+            for e in (resp.history ?? temporal.api.history.v1.History {}).events {
+                out.push_bytes(temporal.api.history.v1.HistoryEvent.encode(e).view_of())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

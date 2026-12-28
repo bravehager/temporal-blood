@@ -1,0 +1,185 @@
+/// Persistence for the server, modeled on Temporal's execution store: per
+/// run, a mutable-state record plus an append-only history branch. Every
+/// write is conditional (`db_version`, `next_event_id`), like the SQL and
+/// Cassandra backends. `Store` is a service so backends plug in with
+/// `provide`: `Store.Memory` here, `Store.Sqlite` in store_sqlite.blood.
+namespace temporal
+
+@derive(Copy, Eq, Show, std.Json) pub enum RunStatus { Running, Completed, Failed, Terminated, TimedOut }
+
+@derive(Copy, Eq, Show, std.Json) pub enum WftPhase { Idle, Scheduled, Started }
+
+@derive(Eq, Show, std.Json) pub struct WftInfo {
+    pub phase: WftPhase = .Idle
+    pub scheduled_id: u64 = 0
+    pub started_id: u64 = 0
+    pub attempt: u64 = 0
+    pub scheduled_time: u64 = 0
+    pub timeout_at: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum ActivityPhase { Scheduled, Started }
+
+@derive(Eq, Show, std.Json) pub struct ActivityInfo {
+    pub activity_id: str
+    pub activity_type: str
+    pub task_queue: str
+    /// Encoded `temporal.api.common.v1.Payloads`.
+    pub input: Vec<u8>
+    pub scheduled_id: u64
+    pub start_to_close: u64
+    pub retry: RetryPolicy
+    pub attempt: u64 = 1
+    pub phase: ActivityPhase = .Scheduled
+    /// Earliest dispatch time (retry backoff).
+    pub ready_at: u64 = 0
+    pub started_time: u64 = 0
+    pub timeout_at: u64 = 0
+    pub identity: str = ""
+}
+
+@derive(Eq, Show, std.Json) pub struct TimerInfo {
+    pub timer_id: str
+    pub started_id: u64
+    pub fire_at: u64
+}
+
+@derive(Copy, Eq, Show, std.Json) pub enum CloseKind { Completed, Failed, TimedOut }
+
+/// Events that arrived while a workflow task was in flight. The real history
+/// service buffers these and writes them after `WorkflowTaskCompleted`.
+@derive(Eq, Show, std.Json) pub enum Buffered {
+    Signal { name: str, input: Vec<u8>, identity: str, time: u64 }
+    ActivityClosed { scheduled_id: u64, attempt: u64, identity: str, kind: CloseKind, payload: Vec<u8>, time: u64 }
+    TimerFired { timer_id: str, started_id: u64, time: u64 }
+}
+
+@derive(Eq, Show, std.Json) pub struct MutableState {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub task_queue: str
+    pub status: RunStatus = .Running
+    pub next_event_id: u64 = 1
+    pub db_version: u64 = 0
+    pub wft_timeout: u64 = 10_000
+    pub start_request_id: str = ""
+    pub signal_request_ids: Vec<str> = []
+    pub wft: WftInfo = WftInfo {}
+    pub activities: Vec<ActivityInfo> = []
+    pub timers: Vec<TimerInfo> = []
+    pub buffered: Vec<Buffered> = []
+}
+
+@derive(Eq, Show) pub enum StoreError {
+    NotFound { run_id: str }
+    /// Another writer got there first: `db_version` or `next_event_id` didn't match.
+    ConditionFailed { message: str }
+    AlreadyExists { workflow_id: str, run_id: str }
+    /// The backend failed. The write may or may not have applied.
+    Unavailable { message: str }
+}
+
+pub service Store {
+    /// Creates a run and makes it the workflow ID's current run. Fails
+    /// `AlreadyExists` while the current run is still running.
+    fn create(move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError };
+    /// Replaces mutable state and appends `events`. `ms.db_version` must be
+    /// the stored version + 1, and `events` must start at the stored
+    /// `next_event_id`.
+    fn update(move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError };
+    fn load(run_id: str) -> MutableState fails { StoreError };
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { StoreError };
+    fn current_run(workflow_id: str) -> Option<str> fails { StoreError };
+    /// Every run ID, in creation order.
+    fn runs() -> Vec<str> fails { StoreError };
+    /// A fresh number, for run IDs.
+    fn next_seq() -> u64 fails { StoreError };
+}
+
+// ---------------------------------------------------------------------------
+// In-memory backend
+
+pub struct MemRun {
+    pub ms: MutableState
+    pub events: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+pub struct MemStore {
+    pub runs: Vec<MemRun>
+    pub current: Map<str, str>
+    pub seq: u64
+}
+
+pub fn MemStore.new() -> MemStore { MemStore { runs: [], current: Map.new(), seq: 0 } }
+
+priv fn MemStore.index_of(m: MemStore, run_id: str) -> u64 {
+    loop (i: u64 = 0) {
+        if i >= m.runs.len() { break std.u64.MAX }
+        if m.runs[i].ms.run_id == run_id { break i }
+        continue(i + 1)
+    }
+}
+
+/// The checks every backend makes before a conditional write.
+pub fn check_update(stored: MutableState, ms: MutableState, events: [temporal.api.history.v1.HistoryEvent]) fails { StoreError } {
+    if ms.db_version != stored.db_version + 1 {
+        fail .ConditionFailed { message: "db_version: have ${stored.db_version}, update wants ${ms.db_version - 1}" }
+    }
+    if events.len() > 0 && events[0].event_id.to_u64() != stored.next_event_id {
+        fail .ConditionFailed { message: "next_event_id: have ${stored.next_event_id}, append starts at ${events[0].event_id}" }
+    }
+}
+
+pub fn MemStore.create(mut m: MemStore, move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError } {
+    if m.current.lookup(ms.workflow_id) is .Some(cur) {
+        let i = m.index_of(cur)
+        if i != std.u64.MAX && m.runs[i].ms.status == .Running {
+            fail .AlreadyExists { workflow_id: ms.workflow_id.clone(), run_id: cur.clone() }
+        }
+    }
+    m.current.insert(ms.workflow_id.clone(), ms.run_id.clone())
+    m.runs.push(MemRun { ms, events })
+}
+
+pub fn MemStore.update(mut m: MemStore, move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError } {
+    let i = m.index_of(ms.run_id)
+    if i == std.u64.MAX { fail .NotFound { run_id: ms.run_id.clone() } }
+    check_update(m.runs[i].ms, ms, events.view_of())?
+    for e in move events { m.runs[i].events.push(move e) }
+    m.runs[i].ms = ms
+}
+
+pub fn MemStore.load(m: MemStore, run_id: str) -> MutableState fails { StoreError } {
+    let i = m.index_of(run_id)
+    if i == std.u64.MAX { fail .NotFound { run_id: run_id.clone() } }
+    m.runs[i].ms.clone()
+}
+
+pub fn MemStore.history(m: MemStore, run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { StoreError } {
+    let i = m.index_of(run_id)
+    if i == std.u64.MAX { fail .NotFound { run_id: run_id.clone() } }
+    m.runs[i].events.clone()
+}
+
+pub fn MemStore.run_ids(m: MemStore) -> Vec<str> { [r.ms.run_id.clone() for r in m.runs] }
+
+pub layer Store.Memory: Store {
+    let st: std.sync.Mutex<MemStore> = std.sync.Mutex.new(MemStore.new())
+    fn create(move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError } {
+        st.with { mut m => m.create(move ms, move events)? }
+    }
+    fn update(move ms: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { StoreError } {
+        st.with { mut m => m.update(move ms, move events)? }
+    }
+    fn load(run_id: str) -> MutableState fails { StoreError } { st.with { m => m.load(run_id)? } }
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { StoreError } { st.with { m => m.history(run_id)? } }
+    fn current_run(workflow_id: str) -> Option<str> fails { StoreError } { st.with { m => m.current.lookup(workflow_id) } }
+    fn runs() -> Vec<str> fails { StoreError } { st.with { m => m.run_ids() } }
+    fn next_seq() -> u64 fails { StoreError } {
+        st.with { mut m =>
+            m.seq += 1
+            m.seq
+        }
+    }
+}
