@@ -17,9 +17,10 @@ convention (docs saying "don't call `time.Now()`") plus runtime detection
   function without `needs { std.sys.Clock }` cannot read the clock
   (`service_wiring` is a compile error). Workflows are trait impls, so the
   compiler proves they do no I/O, read no clock, draw no randomness and touch
-  no network. The only side channel is the explicit `mut ctx: temporal.Context`
-  value the SDK hands in. (Verified with a probe: a workflow impl that calls a
-  `needs { std.sys.Clock }` helper is refused at `blood check`.)
+  no network. The only way out is the `temporal.Workflow` service, which
+  `run` provides around the workflow function, and through it workflow code
+  reaches only the engine. (A workflow that calls a `needs { std.sys.Clock }`
+  helper is refused at `blood check`.)
 - **Failures are typed rows.** Suspension is a normal failure
   (`fails { temporal.Suspend }`) rather than a hidden coroutine yield. User code
   cannot catch it by accident: a `catch` must name what it handles.
@@ -46,7 +47,7 @@ impls) bans `std.perf.*` reachable from workflow code.
 | Dev server binary | `temporalio/cli` **v1.11.0**, `temporal server start-dev` | embeds server v1.33.0 (`go.mod`) |
 | API protos | `temporalio/api` **v1.64.3** | what server v1.33.0 builds against (`go.mod`) |
 | Rust SDK (reference client) | `temporalio-sdk` **1.4.0** / `temporalio/sdk-rust` **v1.4.0** (2026-12-07) | latest stable; GA since Sept 2026 |
-| Blood | **0.0.25** | `toolchain:` pin in `workspace.blood` |
+| Blood | **0.0.26** | `toolchain:` pin in `workspace.blood` |
 
 The reference server is the CLI's dev server, run by `tools/dev-server.sh`:
 it downloads the v1.11.0 release binary into `build/temporal-cli/`, checks
@@ -80,30 +81,43 @@ Layout (one Blood workspace, `workspace.blood`):
 | `proto/` | — | Vendored `temporalio/api` v1.64.3 protos (`proto/VERSION` pins the commit) plus `google/protobuf`. |
 | `schema/` | — | Our own protos: `temporal/persistence/v1/mutable_state.proto`, the record `Store.Sqlite` persists (§5.1). |
 | `tools/` | — | `gen-protos.sh [check]`: strips proto2 annotations (`strip_proto_options.py`) into `build/proto`, then runs `bproto --grpc` over `proto/` and `schema/`. |
-| `api/` | `temporal.api` | **Generated**, never hand-edited: all of `temporal.api.*`, `temporal.persistence.*` and `google.protobuf.*` as Blood types with wire codecs, plus a typed `WorkflowServiceClient`. `tools/gen-protos.sh check` fails if `api/gen` is stale. |
-| `temporal/` | `temporal` | SDK, server and simulator (below). |
-| `server/` | `temporal.server` | `temporal-blood-server [port]`: `serve_grpc` on 127.0.0.1 (default 7243), in memory. Its own package so the library has no `main`. |
+| `pkg/api/` | `temporal.api` | **Generated**, never hand-edited: all of `temporal.api.*`, `temporal.persistence.*` and `google.protobuf.*` as Blood types with wire codecs, plus a typed `WorkflowServiceClient`. `tools/gen-protos.sh check` fails if `pkg/api/gen` is stale. |
+| `pkg/temporal/` | `temporal` | The SDK: workflows, activities, the worker and the client. Depends on nothing but `temporal.api`, `grpc` and `http`. |
+| `pkg/server/` | `temporal.server` | Our server: RPC handlers over a `Store`, the stores, `serve_grpc`, and `Frontend.InProcess`. |
+| `pkg/testing/` | `temporal.testing` | Testing: `execute_locally`, the simulator, fault injection, and the scenario workflows. Holds the tests that run the SDK against a server. |
+| `cmd/server/` | `temporal.server.cmd` | `temporal-blood-server [port]`: `serve_grpc` on 127.0.0.1 (default 7243), in memory. A binary of its own, so the library packages have no `main` and need no `.Env`. |
+| `samples/` | `temporal.samples` | Official Temporal samples ported, each with its tests ported one for one (samples/README.md). |
 
-`temporal/` by file:
+The split follows the other SDKs: Go has `workflow`, `activity`, `client`
+and `worker` beside `testsuite`; Rust has `temporalio-sdk` (with a `testing`
+module) and `temporalio-client`. The server is a separate package, as
+Temporal's server is a separate project. Dependencies run one way: `samples`
+and `temporal.testing` use `temporal.server`, which uses `temporal`.
+
+By file:
 
 | File | Holds |
 |---|---|
-| `types.blood` | `Payload`, `Failure`, `RetryPolicy`, `ActivityOptions`; argument and result wire conversions; `std.time` to proto time conversions |
-| `typed.blood` | Typed payloads (`Payload.encode`/`decode`) and `@derive(temporal.WorkflowInput)` (§4.2) |
-| `core.blood` | The replay engine: `WorkflowSet`, `Context`, `activate`, `replay` |
-| `worker.blood` | The `Activities` service and the sans-IO task handlers |
-| `frontend.blood` | The `Frontend` service and `Frontend.InProcess` |
-| `frontend_grpc.blood` | `Frontend.Grpc` over the generated `WorkflowServiceClient`, `Endpoint`, gRPC status to `Error` |
-| `run.blood` | Poll loops (`poll_workflow_tasks`, `poll_activity_tasks`), `run_worker`, `wait_closed` |
-| `server.blood` | RPC handlers as functions of (request, now, `Store`), plus the timer queue (`tick`, `next_wakeup`) |
-| `store.blood`, `store/` | `Store`, `MutableState`; `memory.blood`, `sqlite.blood`, `record.blood` (the persistence codec) |
-| `faults.blood` | `Fault`, `Chaos`, `Frontend.Faulty`, `Store.Faulty` (§6) |
-| `bugs.blood` | Planted server bugs for the mutation gate (§6.4) |
-| `sim.blood` | The simulator: actors, invariants, coverage (§6) |
-| `demo.blood` | The scenario workflows and activities |
-| `live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
-| `grpc_server.blood` | `serve_grpc`: our server over gRPC (§5.2) |
-| `grpc_server_tests.blood` | The scenarios through `Frontend.Grpc` against `serve_grpc` |
+| `pkg/temporal/types.blood` | `Payload`, `Failure`, `RetryPolicy`, `ActivityOptions`; argument, result and task queue wire conversions; `std.time` to proto time conversions |
+| `pkg/temporal/typed.blood` | Typed payloads (`Payload.encode`/`decode`) and `@derive(temporal.WorkflowInput)` (§4.2) |
+| `pkg/temporal/core.blood` | The replay engine: `WorkflowSet`, the `Workflow` service and its `Workflow.On` layer, `Context`, `activate`, `replay` |
+| `pkg/temporal/definitions.blood` | Typed definitions (`ActivityDef`, `WorkflowDef`, `External`, `named`), `execute_activity`, `ActivityDef.serve`, `start` and `WorkflowHandle.result` (DEFINITIONS.md) |
+| `pkg/temporal/derives.blood` | `@derive(temporal.WorkflowDefinition)` and `@derive(temporal.ActivityDefinitions)` |
+| `pkg/temporal/worker.blood` | The `Activities` service and the sans-IO task handlers |
+| `pkg/temporal/frontend.blood` | The `Frontend` service and `Error` |
+| `pkg/temporal/frontend_grpc.blood` | `Frontend.Grpc` over the generated `WorkflowServiceClient`, `Endpoint`, gRPC status to and from `Error` |
+| `pkg/temporal/run.blood` | Poll loops (`poll_workflow_tasks`, `poll_activity_tasks`), `run_worker`, `wait_closed` |
+| `pkg/server/handlers.blood` | RPC handlers as functions of (request, now, `Store`), plus the timer queue (`tick`, `next_wakeup`) |
+| `pkg/server/frontend.blood` | `Frontend.InProcess`: the handlers as a `Frontend` |
+| `pkg/server/store.blood`, `store/` | `Store`, `MutableState`; `memory.blood`, `sqlite.blood`, `record.blood` (the persistence codec) |
+| `pkg/server/grpc.blood` | `serve_grpc`: our server over gRPC (§5.2) |
+| `pkg/server/bugs.blood` | Planted server bugs for the mutation gate (§6.4) |
+| `pkg/testing/local.blood` | `execute_locally`: a workflow run to completion in process, time skipped to each timer |
+| `pkg/testing/faults.blood` | `Fault`, `Chaos`, `Frontend.Faulty`, `Store.Faulty` (§6) |
+| `pkg/testing/sim.blood` | The simulator: actors, invariants, coverage (§6) |
+| `pkg/testing/demo.blood` | The scenario workflows and activities |
+| `pkg/testing/live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
+| `pkg/testing/grpc_server_tests.blood` | The scenarios through `Frontend.Grpc` against `serve_grpc` |
 
 We generate rather than hand-write the API so the server and SDK speak the
 exact wire format of the pinned server, and so new RPCs and event types cost
@@ -116,7 +130,7 @@ a regeneration, not a port. Generated messages model oneofs as enums
 | Rust (`sdk-rust` v1.4.0) | temporal-blood |
 |---|---|
 | `temporalio-sdk-core`: workflow state machines, activations, polling | `temporal.activate` (replay engine), the task handlers, and `run_worker` (one poller per task kind) |
-| `temporalio-sdk`: `#[workflow]`, `#[run]`, `WorkflowContext`, `ctx.timer`, `ctx.start_activity` | `impl temporal.WorkflowSet`, `mut ctx: temporal.Context`, `ctx.sleep(d)?`, `ctx.activity(..)?` |
+| `temporalio-sdk`: `#[workflow]`, `#[activities]`, `WorkflowContext`, `ctx.timer`, `ctx.execute_activity` | `@derive(temporal.WorkflowDefinition)`, `@derive(temporal.ActivityDefinitions)`, `needs { temporal.Workflow }`, `temporal.Workflow.sleep(d)?`, `Greetings.execute_greet(input, options)?` |
 | `#[workflow]` macros' generated registry and typed inputs | `@derive(temporal.WorkflowInput)` (§4.2) |
 | `temporalio-client` | `temporal.Frontend` with `Frontend.Grpc`; `wait_closed` for a result |
 | `temporalio-common` / protos | `temporal.api` |
@@ -148,8 +162,8 @@ reports anything else in `PollerReport.errors`.
 
 ```
 tools/dev-server.sh &                       # pinned CLI, 127.0.0.1:7233
-blood test temporal --tag live              # the scenarios: about 7s, plus 60s for the timer
-blood test temporal --skip-tag live         # everything else
+blood test --tag live                       # the scenarios: about 7s, plus 60s for the timer
+blood test --skip-tag live                  # everything else
 ```
 
 The live tests skip when nothing answers on 7233. They check each
@@ -166,17 +180,17 @@ workflow task. That's deterministic by construction (§1):
 ```blood
 impl temporal.WorkflowSet for App {
     fn handles(w: App, workflow_type: str) -> bool { workflow_type == "Greet" }
-    fn run(w: App, mut ctx: temporal.Context, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
-        greet(mut ctx, temporal.arg(args, 0)?.text()?)?
+    fn run(w: App, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+        provide { temporal.Workflow.On(engine) } { greet(temporal.arg(args, 0)?.text()?)? }
     }
 }
 
-fn greet(mut ctx: temporal.Context, name: str) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
-    ctx.sleep(std.time.seconds(60))?
-    let a = ctx.start_activity("compose", [temporal.text(name)], temporal.ActivityOptions {})?
-    let b = ctx.start_activity("lookup", [temporal.text(name)], temporal.ActivityOptions {})?
-    let msg = ctx.wait(a)?          // suspends if not resolved yet
-    let _ = ctx.wait(b)?
+fn greet(name: str) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    let a = temporal.Workflow.start_activity("compose", [temporal.text(name)], temporal.ActivityOptions {})?
+    let b = temporal.Workflow.start_activity("lookup", [temporal.text(name)], temporal.ActivityOptions {})?
+    let msg = temporal.Workflow.wait(a)?     // suspends if not resolved yet
+    let _ = temporal.Workflow.wait(b)?
     msg
 }
 ```
@@ -195,20 +209,20 @@ Before each run, the engine builds a **resolution table** from history:
 - Per completed workflow task, the command events its completion wrote, in
   order.
 
-`temporal.Context` tracks a **horizon** `h`, the workflow task the original
+The engine (`temporal.Context`, behind the `Workflow.On` layer) tracks a **horizon** `h`, the workflow task the original
 execution was in at this point of the code. It starts at 1.
 
-- `ctx.start_*` emits a command at horizon `h` and never blocks.
-- `ctx.wait(x)` checks whether `x` resolved with visibility `≤ h`. If so, it
+- `Workflow.start_*` emits a command at horizon `h` and never blocks.
+- `Workflow.wait(x)` checks whether `x` resolved with visibility `≤ h`. If so, it
   returns the result. If `x` resolved later, the original run must have
   blocked here, so it sets `h` to that visibility task and returns. If `x`
   never resolved, the workflow is at the frontier and `wait` fails
   `temporal.Suspend`.
-- `ctx.wait_any([..])` advances `h` to the minimum visibility task among the
+- `Workflow.wait_any([..])` advances `h` to the minimum visibility task among the
   awaited items, then picks the first one in argument order among those
   visible. That's what a live coroutine would have seen.
-- `ctx.now()` returns the `WorkflowTaskStarted` time of task `h`.
-- Signals are channels (Go SDK style): `ctx.recv_signal("name")?` returns the
+- `Workflow.now()` returns the `WorkflowTaskStarted` time of task `h`.
+- Signals are channels (Go SDK style): `Workflow.recv_signal("name")?` returns the
   next signal's arguments and follows the same rule.
 
 **Nondeterminism detection** is exact: a command emitted at horizon `k < N`
@@ -268,7 +282,7 @@ Limits: a variant must have at least one field (no-argument workflows are
 refused at compile time), names can't be overridden, and activity calls are
 still untyped.
 
-## 5. In-process server (`temporal/server.blood`)
+## 5. In-process server (`pkg/server/`)
 
 It's a set of RPC handlers, each a function of (request, now, `Store`).
 Nothing in it reads a real clock: time is an argument. `Frontend.InProcess`
@@ -360,7 +374,7 @@ fails it. bsqlite acknowledges only after sync and rolls back on an I/O
 error, so a failed write is always lost there; "landed but reported failed"
 is what `Store.Faulty` covers in the DST.
 
-### 5.2 The gRPC front (`temporal/grpc_server.blood`)
+### 5.2 The gRPC front (`pkg/server/grpc.blood`)
 
 `serve_grpc(listener, stop)` serves the WorkflowService over the caller's
 `Store` and `Bugs`, so any Temporal client can use our server: the
@@ -381,7 +395,7 @@ and answered when there is something to return, or empty after 60s, as a
 real server's long poll is.
 
 ```
-blood build temporal.server.main -o build/temporal-blood-server
+blood build temporal.server.cmd.main -o build/temporal-blood-server
 build/temporal-blood-server 7243
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
@@ -446,7 +460,7 @@ execution timeouts, reset, history limits, and faults below the RPC layer.
 
 The sweep, `test "seeded runs under faults keep every invariant" (seed)`, runs
 a `verify.simulate` campaign of 8 runs per seed, 12 workflows each across the
-seven demo scenarios. `blood test temporal -k 'seeded runs' --seeds 0:250` is
+seven demo scenarios. `blood test pkg/testing -k 'seeded runs' --seeds 0:250` is
 2000 runs.
 
 ### 6.3 Invariants (oracles)

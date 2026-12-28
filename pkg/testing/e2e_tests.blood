@@ -1,0 +1,200 @@
+namespace temporal.testing
+
+priv fn start_run(id: str, ty: str, input: str, now: std.time.Timestamp) -> str needs { temporal.server.Store, temporal.server.Bugs } fails { temporal.Error } {
+    temporal.server.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: ty.clone() }),
+        task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }),
+        input: temporal.to_wire_args([temporal.text(input)]),
+        request_id: "start-$id",
+    }, now)?.run_id
+}
+
+/// Polls and answers one workflow task. False if none was ready.
+priv fn step_workflow_task(now: std.time.Timestamp) -> bool needs { temporal.server.Store, temporal.server.Bugs } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }), identity: "w1" }
+    let .Some(task) = temporal.server.poll_workflow_task_queue(req, now)? else { return false }
+    match temporal.handle_workflow_task(temporal.testing.demo.Workflows {}, task, "w1") {
+        .Completed(r) => { let _ = temporal.server.respond_workflow_task_completed(r, now)? },
+        .Failed(r) => temporal.server.respond_workflow_task_failed(r, now)?,
+    }
+    true
+}
+
+priv fn step_activity_task(now: std.time.Timestamp) -> bool needs { temporal.Activities, temporal.server.Store, temporal.server.Bugs } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }), identity: "w1" }
+    let .Some(task) = temporal.server.poll_activity_task_queue(req, now)? else { return false }
+    match temporal.handle_activity_task(task, "w1") {
+        .Completed(r) => temporal.server.respond_activity_task_completed(r, now)?,
+        .Failed(r) => temporal.server.respond_activity_task_failed(r, now)?,
+    }
+    true
+}
+
+/// Runs workers and time until nothing is left to do. Returns the final time.
+priv fn drain(start_at: std.time.Timestamp) -> std.time.Timestamp needs { temporal.Activities, temporal.server.Store, temporal.server.Bugs } fails { temporal.Error } {
+    loop (now: std.time.Timestamp = start_at, steps: u64 = 0) {
+        if steps > 10_000 { break now }
+        if step_workflow_task(now)? || step_activity_task(now)? { continue(now, steps + 1) }
+        let .Some(at) = temporal.server.next_wakeup()? else { break now }
+        let next = std.num.max(at, now)
+        temporal.server.tick(next)?
+        continue(next, steps + 1)
+    }
+}
+
+priv fn result_of(id: str) -> str needs { temporal.server.Store } fails { temporal.Error, temporal.Failure } {
+    let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+    })?
+    let events = (h.history ?? temporal.api.history.v1.History {}).events
+    let last = events[events.len() - 1]
+    match last.attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => temporal.Payload.from_wire_result(a.result).text()?,
+        _ => "not completed: ${temporal.describe_event(last)}",
+    }
+}
+
+test "hello runs end to end" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-1", "hello", "blood", at(0))?
+        let _ = drain(at(0))?
+        assert result_of("wf-1")? == "hello, blood"
+    }
+}
+
+test "every demo scenario completes with its expected result" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let types = ["hello", "timer", "parallel", "retry", "race"]
+        for ty in types { let _ = start_run("wf-$ty", ty, "x", at(0))? }
+        let _ = drain(at(0))?
+        for ty in types {
+            let got = result_of("wf-$ty")?
+            std.test.assert_eq("result of $ty", temporal.testing.demo.expected(ty, "x").contains(got), true)
+        }
+    }
+}
+
+test "signals are buffered and delivered in order" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-s", "signals", "x", at(0))?
+        for i in 1..=3 {
+            temporal.server.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-s" }),
+                signal_name: "add", input: temporal.to_wire_args([temporal.text("x-$i")]), request_id: "sig-$i",
+            }, at(i.to_i64() * 10))?
+            let _ = step_workflow_task(at(i.to_i64() * 10))?
+        }
+        let _ = drain(at(100))?
+        assert result_of("wf-s")? == "x-1,x-2,x-3"
+    }
+}
+
+test "replaying with changed code reports nondeterminism" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-nd", "hello", "x", at(0))?
+        let _ = drain(at(0))?
+        let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-nd" }),
+        })?
+        let events = (h.history ?? temporal.api.history.v1.History {}).events
+        assert temporal.replay(temporal.testing.demo.Workflows {}, events.view_of()).is_none()
+        assert temporal.replay(temporal.testing.demo.WorkflowsV2 {}, events.view_of()).is_some()
+    }
+}
+
+priv fn history_of(id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.Store } fails { temporal.Error } {
+    let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+    })?
+    (h.history ?? temporal.api.history.v1.History {}).events
+}
+
+test "every kind of code change is caught on replay" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-h", "hello", "x", at(0))?
+        let _ = start_run("wf-p", "parallel", "x", at(0))?
+        let _ = drain(at(0))?
+        let hello = history_of("wf-h")?
+        let par = history_of("wf-p")?
+        assert temporal.replay(temporal.testing.demo.Workflows {}, hello.view_of()).is_none()
+        assert temporal.replay(temporal.testing.demo.Workflows {}, par.view_of()).is_none()
+        // A timer inserted before the activity.
+        assert temporal.replay(temporal.testing.demo.WorkflowsV2 {}, hello.view_of()).is_some()
+        // Same position, different activity type.
+        assert temporal.replay(temporal.testing.demo.WorkflowsV3 {}, hello.view_of()).is_some()
+        // A command dropped from the middle of a task.
+        assert temporal.replay(temporal.testing.demo.WorkflowsV4 {}, par.view_of()).is_some()
+    }
+}
+
+test "terminate writes buffered signals before closing" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-t", "signals", "x", at(0))?
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }), identity: "w1" }
+        let task = temporal.server.poll_workflow_task_queue(req, at(1))?
+        assert task.is_some()
+        // The task is in flight, so this signal is buffered...
+        temporal.server.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-t" }),
+            signal_name: "add", input: temporal.to_wire_args([temporal.text("late")]), request_id: "late",
+        }, at(2))?
+        // ...and terminating must not lose it.
+        temporal.server.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-t" }), reason: "test",
+        }, at(3))?
+        let events = history_of("wf-t")?
+        let n = events.len()
+        assert events[n - 1].attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(_))
+        assert events[n - 2].attributes is .Some(.WorkflowExecutionSignaledEventAttributes(_))
+    }
+}
+
+/// `ms` milliseconds into the run.
+priv fn at(ms: i64) -> std.time.Timestamp { temporal.later(temporal.epoch(), std.time.millis(ms)) }
+
+test "a workflow and an activity take two arguments each" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = temporal.server.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            workflow_id: "wf-repeat",
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "repeat" }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }),
+            input: temporal.to_wire_args([temporal.text("blood"), temporal.Payload.encode(3u64)]),
+            request_id: "start-wf-repeat",
+        }, at(0))?
+        let _ = drain(at(0))?
+        assert result_of("wf-repeat")? == "hello, blood; hello, blood; hello, blood"
+    }
+}
+
+test "a workflow missing an argument fails rather than guessing" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-short", "repeat", "blood", at(0))?
+        let _ = drain(at(0))?
+        let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-short" }),
+        })?
+        let events = (h.history ?? temporal.api.history.v1.History {}).events
+        assert match events[events.len() - 1].attributes {
+            .Some(.WorkflowExecutionFailedEventAttributes(a)) => (a.failure ?? temporal.api.failure.v1.Failure {}).message.contains("position 1"),
+            _ => false,
+        }
+    }
+}
+
+test "an unknown workflow type fails the workflow task and leaves the run open" {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.Activities.Demo } {
+        let _ = start_run("wf-unknown", "refund", "x", at(0))?
+        assert step_workflow_task(at(0))?
+        let state = temporal.server.describe_run("wf-unknown")?
+        assert state.status == .Running
+        let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "wf-unknown" }),
+        })?
+        let events = (h.history ?? temporal.api.history.v1.History {}).events
+        assert events.any { e => match e.attributes {
+            .Some(.WorkflowTaskFailedEventAttributes(a)) => a.cause == .WorkflowWorkerUnhandledFailure,
+            _ => false,
+        } }
+    }
+}

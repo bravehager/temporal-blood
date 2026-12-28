@@ -4,9 +4,9 @@ A [Temporal](https://temporal.io) SDK in pure [Blood](https://github.com/anomaly
 modeled on Temporal's Rust SDK, plus an in-process Temporal server for
 deterministic simulation testing (DST).
 
-- **SDK.** Workflows are plain Blood functions over a `temporal.Context`:
-  timers, activities (with retries), signals, and waiting on any of several
-  handles. The replay engine re-executes the workflow from the start on every
+- **SDK.** Workflows are plain Blood functions that need `temporal.Workflow`:
+  timers, typed activity calls (with retries), signals, and waiting on any of
+  several handles. The replay engine re-executes the workflow from the start on every
   workflow task, so replay is the normal path, not a special one.
 - **Real server.** `Frontend.Grpc` talks to a Temporal server through a gRPC
   client generated from Temporal's own protos. `run_worker` polls for
@@ -28,41 +28,52 @@ Status: early. What the server models, feature by feature, is in
 
 ## Example
 
+Go's helloworld sample, ported (`samples/hello_world/`, beside the Go original):
+
 ```blood
-impl temporal.WorkflowSet for App {
-    fn handles(w: App, workflow_type: str) -> bool { workflow_type == "Greet" }
-    fn run(w: App, mut ctx: temporal.Context, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
-        greet(mut ctx, temporal.arg(args, 0)?.text()?)?
-    }
+@derive(temporal.ActivityDefinitions)
+pub service Greetings {
+    fn greet(name: str) -> str;
 }
 
-fn greet(mut ctx: temporal.Context, name: str) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
-    ctx.sleep(std.time.seconds(60))?
-    let a = ctx.start_activity("compose", [temporal.text(name)], temporal.ActivityOptions {})?
-    let b = ctx.start_activity("lookup", [temporal.text(name)], temporal.ActivityOptions {})?
-    let msg = ctx.wait(a)?          // suspends if not resolved yet
-    let _ = ctx.wait(b)?
-    msg
+pub layer Greetings.Live: Greetings {
+    fn greet(name: str) -> str { "Hello $name!" }
+}
+
+@derive(temporal.WorkflowDefinition)
+pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
 }
 ```
 
-Workflow inputs can also be a typed enum with `@derive(temporal.WorkflowInput)`;
-see DESIGN.md §4.2.
+The activity is a service implemented by a layer, so a test swaps in a fake
+by providing a different one, and runs the workflow in process:
+
+```blood
+test "the workflow returns its activity's result" {
+    provide { Greetings.Fake, Greetings.Worker } {
+        assert temporal.testing.execute_locally(hello_world_workflow, "Temporal")? == "Hello Temporal!"
+    }
+}
+```
+
+docs/DEFINITIONS.md is the plan for how workflows and activities are
+declared; each sample's README compares the port with the original.
 
 ## Running it
 
-Requires Blood 0.0.25 (pinned in `workspace.blood`).
+Requires Blood 0.0.26 (pinned in `workspace.blood`).
 
 ```sh
-blood check temporal
-blood test temporal --skip-tag live     # SDK, in-process server, simulation, stores
+blood check
+blood test --skip-tag live              # SDK, in-process server, simulation, stores, samples
 ```
 
 The DST sweep takes a seed range: `--seeds 0:250` is 2000 simulated runs,
 about 20 seconds.
 
 ```sh
-blood test temporal -k 'seeded runs' --seeds 0:250
+blood test pkg/testing -k 'seeded runs' --seeds 0:250
 ```
 
 The live tests run the demo workflows on a real server. `tools/dev-server.sh`
@@ -72,19 +83,22 @@ listening.
 
 ```sh
 tools/dev-server.sh &
-blood test temporal --tag live
+blood test --tag live
 ```
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `temporal/` | The SDK, the in-process server, the stores and the simulator |
-| `server/` | `temporal-blood-server`: the in-process server over gRPC, for any Temporal client |
-| `api/` | Generated Blood types and gRPC client for `temporalio/api` v1.64.3; never hand-edited |
+| `pkg/temporal/` | The SDK (`temporal`): workflows, activities, worker, client |
+| `pkg/server/` | Our server (`temporal.server`): RPC handlers over a pluggable `Store`, and the same over gRPC |
+| `pkg/testing/` | Testing (`temporal.testing`): `execute_locally`, the simulator, fault injection |
+| `pkg/api/` | Generated Blood types and gRPC client for `temporalio/api` v1.64.3; never hand-edited |
+| `cmd/server/` | `temporal-blood-server`: our server over gRPC, for any Temporal client |
+| `samples/` | Official Temporal samples ported, each with its tests |
 | `proto/`, `schema/` | Vendored Temporal protos, and our own persistence record |
-| `tools/` | `gen-protos.sh` (regenerates `api/`), `dev-server.sh` |
-| `docs/` | `DESIGN.md`, `SUPPORT.md` |
+| `tools/` | `gen-protos.sh` (regenerates `pkg/api/`), `dev-server.sh` |
+| `docs/` | `DESIGN.md`, `DEFINITIONS.md`, `SUPPORT.md`, and `survey/` (how the official SDKs define and test workflows) |
 
 ## License
 

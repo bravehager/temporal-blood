@@ -1,0 +1,503 @@
+/// The replay engine: turns a workflow task's history into commands by
+/// re-executing the (pure) workflow function with a visibility horizon.
+/// See docs/DESIGN.md §4. Works on the generated wire types.
+namespace temporal
+
+/// Raised by `Context` when the workflow can't make progress in this task, or
+/// when replay found nondeterminism. Workflow code just propagates it with `?`.
+@derive(Eq, Show) pub struct Suspend { pub reason: str }
+
+/// The workflows a worker can run. Trait methods are pure in Blood, so
+/// workflow code can't read clocks, randomness or the network. It reaches
+/// the engine only through the `Workflow` service, which `run` provides:
+///
+/// ```blood
+/// fn run(w: App, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+///     provide { temporal.Workflow.On(engine) } {
+///         temporal.Payload.encode(hello_world(temporal.arg(args, 0)?.decode<str>()?)?)
+///     }
+/// }
+/// ```
+pub trait WorkflowSet {
+    /// Whether this set has workflow type `workflow_type`. A worker asked to
+    /// run a type it lacks fails the workflow task, not the workflow, so the
+    /// run waits for a worker that has it (as every Temporal SDK does).
+    fn handles(w: Self, workflow_type: str) -> bool;
+    /// Runs workflow type `workflow_type` under `Workflow.On(engine)`.
+    /// `args` are the workflow's arguments, one payload each.
+    fn run(w: Self, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure };
+}
+
+/// The engine's state for one workflow task, handed to `WorkflowSet.run`.
+pub linear struct Engine {
+    priv ctx: std.sync.Mutex<Context>
+}
+
+priv fn Engine.new(move c: Context) -> Engine { Engine { ctx: std.sync.Mutex.new(move c) } }
+
+priv fn Engine.into_context(move e: Engine) -> Context {
+    let Engine { ctx } = move e
+    std.sync.Mutex.into_inner(move ctx)
+}
+
+/// What workflow code can ask of the engine. Every call is recorded in, or
+/// checked against, the workflow's history; see docs/DESIGN.md §4.
+pub service Workflow {
+    /// Workflow time: when the current workflow task started.
+    fn now() -> std.time.Timestamp;
+    /// Waits for `d` of workflow time, on a durable timer.
+    fn sleep(d: std.time.Duration) fails { Suspend };
+    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend };
+    /// Schedules activity `activity_type` without waiting for it.
+    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend };
+    /// Waits for a timer or activity. Activity failures raise `Failure`.
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure };
+    /// Waits until one of `hs` resolves and returns its index. Among handles
+    /// that resolved by then, the first in argument order wins, as in a live run.
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend };
+    /// Receives the next signal named `name`, in delivery order, and returns its arguments.
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend };
+}
+
+/// The `Workflow` the worker provides while it runs a workflow task.
+pub layer Workflow.On(engine: Engine): Workflow {
+    fn now() -> std.time.Timestamp { engine.ctx.with { c => c.now() } }
+    fn sleep(d: std.time.Duration) fails { Suspend } { engine.ctx.with { c => c.sleep(d)? } }
+    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend } { engine.ctx.with { c => c.start_timer(d)? } }
+    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend } {
+        engine.ctx.with { c => c.start_activity(activity_type, args.view_of(), options)? }
+    }
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure } { engine.ctx.with { c => c.wait(h)? } }
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend } { engine.ctx.with { c => c.wait_any(hs.view_of())? } }
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } { engine.ctx.with { c => c.recv_signal(name)? } }
+}
+
+@derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
+
+/// A started timer or activity. Its `seq` is also its timer or activity ID.
+@derive(Copy, Eq, Hash, Show) pub struct Handle {
+    pub kind: Handle.Kind
+    pub seq: u64
+}
+
+/// The handle a history event's timer or activity ID names, if this SDK issued it.
+priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
+    let seq: Option<u64> = try std.text.parse_u64(id)
+    if seq is .Some(n) { .Some(Handle { kind, seq: n }) } else { .None }
+}
+
+@derive(Eq, Show) pub enum Outcome {
+    Fired
+    Completed(Payload)
+    Failed(Failure)
+}
+
+@derive(Eq, Show) pub struct Resolution {
+    /// The first workflow task (1-based) that could see this.
+    pub visible_in: u64
+    pub outcome: Outcome
+}
+
+@derive(Eq, Show) pub struct Signal {
+    pub name: str
+    pub args: Vec<Payload>
+    /// The first workflow task (1-based) that could see this.
+    pub visible_in: u64
+    pub taken: bool
+}
+
+/// One effective workflow task: a completed one, or the trailing one in flight.
+priv struct Task {
+    priv started_time: std.time.Timestamp
+    /// The command events its completion wrote (none for the task in flight).
+    priv commands: Vec<temporal.api.history.v1.HistoryEvent>
+    /// How many of `commands` the code has re-issued so far.
+    priv consumed: u64 = 0
+}
+
+/// What a workflow sees while it runs one workflow task.
+pub struct Context {
+    pub workflow_type: str
+    pub task_queue: str
+    pub args: Vec<Payload>
+    /// The workflow task the original execution was in at this point of the code (1-based).
+    priv horizon: u64
+    /// Workflow tasks that completed, in history: the first `completed` of `tasks`.
+    priv completed: u64
+    priv tasks: Vec<Task>
+    priv resolutions: Map<Handle, Resolution>
+    priv signals: Vec<Signal>
+    priv seq: u64
+    priv new_commands: Vec<temporal.api.command.v1.Command>
+    priv error: Option<str>
+    priv suspended: bool
+}
+
+/// Builds the replay state for `history` (DESIGN.md §4: resolution table,
+/// visibility tasks, history commands per completed task).
+pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> Context {
+    let workflow_type = ""
+    let task_queue = ""
+    let args: Vec<Payload> = []
+    let tasks: Vec<Task> = []
+    // The started event of each effective task, for visibility.
+    let started_ids: Vec<u64> = []
+    let pending: Option<(u64, std.time.Timestamp)> = .None
+    let collecting = false
+    for e in history {
+        if collecting {
+            if is_command_event(e) {
+                let last = tasks.len() - 1
+                tasks[last].commands.push(e.clone())
+                continue
+            }
+            collecting = false
+        }
+        match e.attributes {
+            .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+                if a.workflow_type is .Some(t) { workflow_type = t.name.clone() }
+                if a.task_queue is .Some(q) { task_queue = q.name.clone() }
+                args = from_wire_args(a.input)
+            },
+            .Some(.WorkflowTaskStartedEventAttributes(_)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch())) },
+            .Some(.WorkflowTaskCompletedEventAttributes(_)) => {
+                if pending is .Some(p) {
+                    started_ids.push(p.0)
+                    tasks.push(Task { started_time: p.1, commands: [] })
+                }
+                pending = .None
+                collecting = true
+            },
+            .Some(.WorkflowTaskTimedOutEventAttributes(_)) | .Some(.WorkflowTaskFailedEventAttributes(_)) => { pending = .None },
+            _ => {},
+        }
+    }
+    let completed = tasks.len()
+    if pending is .Some(p) {
+        started_ids.push(p.0)
+        tasks.push(Task { started_time: p.1, commands: [] })
+    }
+
+    let resolutions: Map<Handle, Resolution> = Map.new()
+    let signals: Vec<Signal> = []
+    let activity_ids: Map<i64, str> = Map.new()
+    for e in history {
+        let visible = visibility(started_ids.view_of(), e.event_id.to_u64())
+        match e.attributes {
+            .Some(.ActivityTaskScheduledEventAttributes(a)) => activity_ids.insert(e.event_id, a.activity_id.clone()),
+            .Some(.TimerFiredEventAttributes(a)) => resolve_in(mut resolutions, visible, Handle.from_id(.Timer, a.timer_id), .Fired),
+            .Some(.ActivityTaskCompletedEventAttributes(a)) =>
+                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Completed(Payload.from_wire_result(a.result))),
+            .Some(.ActivityTaskFailedEventAttributes(a)) =>
+                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Failed(Failure.from_wire(a.failure))),
+            .Some(.ActivityTaskTimedOutEventAttributes(a)) =>
+                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Failed(Failure.from_wire(a.failure))),
+            .Some(.WorkflowExecutionSignaledEventAttributes(a)) => {
+                if visible is .Some(v) { signals.push(Signal { name: a.signal_name.clone(), args: from_wire_args(a.input), visible_in: v, taken: false }) }
+            },
+            _ => {},
+        }
+    }
+    Context {
+        workflow_type, task_queue, args,
+        horizon: 1, completed, tasks,
+        resolutions, signals, seq: 0, new_commands: [], error: .None, suspended: false,
+    }
+}
+
+priv fn activity_handle(activity_ids: Map<i64, str>, scheduled_event_id: i64) -> Option<Handle> {
+    if activity_ids.get_view(scheduled_event_id) is .Some(id) { Handle.from_id(.Activity, id) } else { .None }
+}
+
+/// Records `outcome` for `handle` if both are known: an outcome no task has
+/// seen yet, or for a command another SDK issued, is not a resolution.
+priv fn resolve_in(mut resolutions: Map<Handle, Resolution>, visible: Option<u64>, handle: Option<Handle>, move outcome: Outcome) {
+    if visible is .Some(v) {
+        if handle is .Some(h) { resolutions.insert(h, Resolution { visible_in: v, outcome: move outcome }) }
+    }
+}
+
+/// The first effective task (1-based) whose `WorkflowTaskStarted` comes after
+/// `event_id`, if one has started.
+priv fn visibility(started_ids: [u64], event_id: u64) -> Option<u64> {
+    loop (k: u64 = 0) {
+        if k >= started_ids.len() { break .None }
+        if started_ids[k] > event_id { break .Some(k + 1) }
+        continue(k + 1)
+    }
+}
+
+/// Events that `RespondWorkflowTaskCompleted` writes from commands.
+pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
+    e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_)) | .Some(.TimerStartedEventAttributes(_))
+        | .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
+}
+
+/// Whether `cmd` is what wrote `e`, judged like Core: command type plus key fields.
+pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.history.v1.HistoryEvent) -> bool {
+    match (cmd.attributes, e.attributes) {
+        (.Some(.StartTimerCommandAttributes(c)), .Some(.TimerStartedEventAttributes(a))) => c.timer_id == a.timer_id,
+        (.Some(.ScheduleActivityTaskCommandAttributes(c)), .Some(.ActivityTaskScheduledEventAttributes(a))) =>
+            c.activity_id == a.activity_id
+                && (c.activity_type ?? temporal.api.common.v1.ActivityType {}).name == (a.activity_type ?? temporal.api.common.v1.ActivityType {}).name,
+        (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
+        (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
+        _ => false,
+    }
+}
+
+pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
+    match cmd.attributes {
+        .Some(.StartTimerCommandAttributes(c)) => "StartTimer(${c.timer_id})",
+        .Some(.ScheduleActivityTaskCommandAttributes(c)) => "ScheduleActivityTask(${c.activity_id}, ${(c.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
+        .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "CompleteWorkflowExecution",
+        .Some(.FailWorkflowExecutionCommandAttributes(_)) => "FailWorkflowExecution",
+        _ => "Command",
+    }
+}
+
+pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
+    match e.attributes {
+        .Some(.TimerStartedEventAttributes(a)) => "TimerStarted(${a.timer_id})",
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => "ActivityTaskScheduled(${a.activity_id}, ${(a.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
+        .Some(.WorkflowExecutionCompletedEventAttributes(_)) => "WorkflowExecutionCompleted",
+        .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
+        _ => "event ${e.event_id}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workflow-facing API
+
+/// Workflow time: when the current workflow task started.
+priv fn Context.now(c: Context) -> std.time.Timestamp {
+    if c.tasks.is_empty() { epoch() } else { c.tasks[c.horizon - 1].started_time }
+}
+
+priv fn Context.start_timer(mut c: Context, d: std.time.Duration) -> Handle fails { Suspend } {
+    c.seq += 1
+    let seq = c.seq
+    c.emit(temporal.api.command.v1.Command {
+        command_type: .StartTimer,
+        attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes {
+            timer_id: "$seq",
+            start_to_fire_timeout: .Some(to_wire_duration(d)),
+        })),
+    })?
+    Handle { kind: .Timer, seq }
+}
+
+priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Handle fails { Suspend } {
+    c.seq += 1
+    let seq = c.seq
+    c.emit(temporal.api.command.v1.Command {
+        command_type: .ScheduleActivityTask,
+        attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+            activity_id: "$seq",
+            activity_type: .Some(temporal.api.common.v1.ActivityType { name: activity_type.clone() }),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: c.task_queue.clone(), kind: .Normal }),
+            input: to_wire_args(args),
+            start_to_close_timeout: .Some(to_wire_duration(options.start_to_close_timeout)),
+            retry_policy: .Some(options.retry.to_wire()),
+        })),
+    })?
+    Handle { kind: .Activity, seq }
+}
+
+priv fn Context.sleep(mut c: Context, d: std.time.Duration) fails { Suspend } {
+    let h = c.start_timer(d)?
+    let _ = c.resolve(h)?
+}
+
+/// Runs an activity and waits for it.
+priv fn Context.activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Payload fails { Suspend, Failure } {
+    let h = c.start_activity(activity_type, args, options)?
+    c.wait(h)?
+}
+
+/// Waits for a timer or activity. Activity failures raise `Failure`.
+priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Failure } {
+    match c.resolve(h)? {
+        .Fired => Payload.empty(),
+        .Completed(p) => p,
+        .Failed(f) => fail f,
+    }
+}
+
+priv fn Context.visible_in(c: Context, h: Handle) -> Option<u64> {
+    if c.resolutions.get_view(h) is .Some(r) { .Some(r.visible_in) } else { .None }
+}
+
+/// Waits until one of `hs` resolves and returns its index. Among handles that
+/// resolved by then, the first in argument order wins, as in a live run.
+priv fn Context.wait_any(mut c: Context, hs: [Handle]) -> u64 fails { Suspend } {
+    let earliest: Option<u64> = loop (i: u64 = 0, m: Option<u64> = .None) {
+        if i >= hs.len() { break m }
+        let v = c.visible_in(hs[i])
+        let sooner = match (v, m) {
+            (.Some(a), .Some(b)) => a < b,
+            (.Some(_), .None) => true,
+            _ => false,
+        }
+        continue(i + 1, if sooner { v } else { m })
+    }
+    let .Some(to) = earliest else {
+        c.block()?
+        return 0
+    }
+    c.advance(to)?
+    loop (i: u64 = 0) {
+        if i >= hs.len() { break 0 }
+        if c.visible_in(hs[i]) is .Some(v) {
+            if v <= c.horizon { break i }
+        }
+        continue(i + 1)
+    }
+}
+
+/// Receives the next signal named `name`, in arrival order, and returns its arguments.
+priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { Suspend } {
+    let .Some(found) = c.signals.find_index { s => !s.taken && s.name == name } else {
+        c.block()?
+        return []
+    }
+    let visible_in = c.signals[found].visible_in
+    c.advance(visible_in)?
+    c.signals[found].taken = true
+    c.signals[found].args.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Engine internals
+
+priv fn Context.resolve(mut c: Context, h: Handle) -> Outcome fails { Suspend } {
+    let .Some(r) = c.resolutions.get_cloned(h) else {
+        c.block()?
+        return .Fired
+    }
+    c.advance(r.visible_in)?
+    r.outcome
+}
+
+/// The original run blocked here and nothing resolved since: we're at the frontier.
+priv fn Context.block(mut c: Context) fails { Suspend } {
+    c.check_consumed(c.horizon, c.completed)?
+    // The in-flight task, if any, is where new commands go.
+    if c.tasks.len() > c.horizon { c.horizon = c.tasks.len() }
+    c.suspended = true
+    fail Suspend { reason: "blocked" }
+}
+
+/// Moves the horizon forward: the original run was blocked until task `to`.
+priv fn Context.advance(mut c: Context, to: u64) fails { Suspend } {
+    if to <= c.horizon { return }
+    c.check_consumed(c.horizon, to - 1)?
+    c.horizon = to
+}
+
+/// Every history command of tasks `from..=to` must have been re-issued.
+priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspend } {
+    for k in from..=std.num.min(to, c.completed) {
+        if k == 0 { continue }
+        let task = c.tasks[k - 1].clone()
+        if task.consumed < task.commands.len() {
+            let missing = describe_event(task.commands[task.consumed])
+            c.nondeterminism("history has $missing in workflow task $k, but the workflow code did not issue it")?
+        }
+    }
+}
+
+priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
+    let h = c.horizon
+    if h > c.completed {
+        c.new_commands.push(move cmd)
+        return
+    }
+    let idx = c.tasks[h - 1].consumed
+    if idx >= c.tasks[h - 1].commands.len() {
+        c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $h, which history does not have")?
+    }
+    if !command_matches(cmd, c.tasks[h - 1].commands[idx]) {
+        let want = describe_event(c.tasks[h - 1].commands[idx])
+        c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $h, but history has $want")?
+    }
+    c.tasks[h - 1].consumed = idx + 1
+}
+
+priv fn Context.nondeterminism(mut c: Context, msg: str) fails { Suspend } {
+    if c.error.is_none() { c.error = .Some(msg.clone()) }
+    fail Suspend { reason: "nondeterminism" }
+}
+
+/// Emits the closing command; history must have nothing after it.
+priv fn Context.finish(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
+    c.emit(move cmd)?
+    c.check_consumed(c.horizon, c.completed)?
+}
+
+@derive(Eq, Show) priv enum Exit {
+    Returned(Payload)
+    Raised(Failure)
+    Suspended
+}
+
+/// What a worker sends back for a workflow task.
+pub enum Completion {
+    Commands(Vec<temporal.api.command.v1.Command>)
+    Failed { cause: temporal.api.enums.v1.WorkflowTaskFailedCause, message: str }
+}
+
+/// Runs one workflow task: the commands to send back, or a task failure.
+pub fn activate<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent]) -> Completion {
+    let start = Context.from_history(history)
+    let ty = start.workflow_type.clone()
+    if !w.handles(ty) {
+        return .Failed { cause: .WorkflowWorkerUnhandledFailure, message: "workflow type $ty is not registered on this worker" }
+    }
+    let args = start.args.clone()
+    let engine = Engine.new(move start)
+    let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
+        Suspend { .. } => .Suspended,
+        Failure { message, kind, non_retryable } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable }),
+    }
+    let c = engine.into_context()
+    let swallowed = c.suspended && !(exit is .Suspended)
+    // A `Suspend` from `finish` means nondeterminism, which `c.error` holds.
+    let closed = try {
+        match exit {
+            .Returned(p) => c.finish(temporal.api.command.v1.Command {
+                command_type: .CompleteWorkflowExecution,
+                attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {
+                    result: p.to_wire_result(),
+                })),
+            })?,
+            .Raised(f) => c.finish(temporal.api.command.v1.Command {
+                command_type: .FailWorkflowExecution,
+                attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes {
+                    failure: .Some(f.to_wire()),
+                })),
+            })?,
+            .Suspended => {},
+        }
+    }
+    if closed is .Err(_) && c.error.is_none() { c.error = .Some("closing the workflow suspended it") }
+    if c.error is .Some(msg) {
+        return .Failed { cause: .NonDeterministicError, message: msg }
+    }
+    if swallowed {
+        return .Failed { cause: .NonDeterministicError, message: "workflow code caught a temporal.Suspend and kept going" }
+    }
+    .Commands(c.new_commands.clone())
+}
+
+/// Replays a whole history (no task in flight). `.None` means the workflow
+/// code reproduces every recorded command. A history the workflow closed
+/// itself must also produce nothing new; one that was cut short (terminated,
+/// timed out, still running) may, like Core's replayer.
+pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent]) -> Option<str> {
+    let closed_by_workflow = history.len() > 0 && (history[history.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)))
+    match activate(w, history) {
+        .Failed { message, .. } => .Some(message.clone()),
+        .Commands(cmds) => if cmds.is_empty() || !closed_by_workflow { .None } else { .Some("replay produced new commands: ${describe_command(cmds[0])}") },
+    }
+}

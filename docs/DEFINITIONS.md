@@ -1,7 +1,7 @@
 # Defining workflows and activities
 
-This is the planned API for declaring workflows, activities, signals and
-queries. It is v0: we expect to revise it as we port the official samples,
+This is the API for declaring workflows, activities, signals and queries:
+partly built, the rest planned. "Built so far" lists which is which. It is v0: we expect to revise it as we port the official samples,
 which TESTING.md (not yet written) will plan. Comparisons with other SDKs
 come from the [definitions survey](survey/definitions.md).
 
@@ -53,30 +53,38 @@ WorkerOptions::new("hello-world")
 client.start_workflow(HelloWorldWorkflow::run, "Temporal".to_string(), opts).await?
 ```
 
-The same program in Blood:
+The same program in Blood, as built (samples/hello_world):
 
 ```blood
-@derive(temporal.Activities)
+@derive(temporal.ActivityDefinitions)
 pub service Greetings {
     fn greet(name: str) -> str;
 }
 
 pub layer Greetings.Live: Greetings {
-    fn greet(name: str) -> str { "Hello, $name!" }
+    fn greet(name: str) -> str { "Hello $name!" }
 }
 
-@derive(temporal.Workflow)
-pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Failure } {
-    temporal.Workflow.execute_activity(greetings.greet, name,
-        temporal.ActivityOptions { start_to_close: std.time.seconds(10) })?
+@derive(temporal.WorkflowDefinition)
+pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
 }
 
 // worker
-provide { Greetings.Live } { temporal.run_worker("hello-world", [hello_world]) }
+provide { Greetings.Live, Greetings.Worker } { temporal.run_worker(at, hello_world_workflow, "hello-world", identity, stop)? }
 
 // client
-temporal.start(hello_world, "hello-world-workflow-id", "Temporal", opts)?
+temporal.start(hello_world_workflow, "hello-world-workflow-id", "hello-world", "Temporal")?.result()?
 ```
+
+The names follow from two things Blood fixes. A derive names what it
+writes after its target, so the workflow's definition is
+`hello_world_workflow`, not `hello_world`: a function can't be passed as a
+value carrying its name, and no other item can share it. And a trait can't
+share a name with a service, so the derives are
+`temporal.WorkflowDefinition` and `temporal.ActivityDefinitions` (Ruby's
+`Workflow::Definition` and `Activity::Definition`), leaving
+`temporal.Workflow` for the engine.
 
 ## Activities
 
@@ -85,12 +93,12 @@ This is Java's activity interface and implementing class, in Blood's terms:
 the compiler checks that a layer matches its service, and the layer can
 `needs` a database or an HTTP client. Tests swap in a different layer.
 
-`@derive(temporal.Activities)` on the service writes two things:
+`@derive(temporal.ActivityDefinitions)` on the service writes two things:
 
-- a typed handle per operation (`greetings.greet`), which workflows pass to
-  `execute_activity`;
-- the worker's dispatch, which routes an activity task named `greet` to
-  `Greetings.greet`, decoding the arguments and encoding the result.
+- per operation, a typed call for workflows, `Greetings.execute_greet(name, options)`;
+- `Greetings.Worker`, an `Activities` layer that routes an activity task
+  named `greet` to `Greetings.greet`, decoding the arguments and encoding
+  the result.
 
 Each parameter of an operation is one activity argument, as it is on the
 wire in every SDK. That lets us declare activities written in Go or Java,
@@ -99,7 +107,7 @@ which often take several arguments.
 Workflows call activities explicitly, as in Rust:
 
 ```blood
-temporal.Workflow.execute_activity(greetings.greet, input, options)
+Greetings.execute_greet(input, options)
 ```
 
 The call is visibly a durable step, which can wait for hours or time out.
@@ -107,8 +115,8 @@ Passing the wrong input, or reading the result as the wrong type, is a
 compile error. Options (timeouts, task queue, retry policy) go on each call,
 as in Rust, Python and .NET.
 
-An activity's name defaults to its operation's name, and an attribute on the
-operation overrides it. The SDKs default to the function or method name
+An activity's name defaults to its operation's name, and
+`@temporal.ActivityDefinitions(name: "...")` on the operation overrides it. The SDKs default to the function or method name
 (Java capitalizes it, .NET drops a trailing `Async`, Rust uses
 `Type::method`).
 
@@ -140,14 +148,14 @@ can't raise `ChargeError` directly. There are two ways to write the call:
 
 ```blood
 // Generic: declared failures come back as a value.
-match temporal.Workflow.execute_activity(billing.charge, inv, options)? {
+match temporal.execute_activity(charge, inv, options)? {
     .Ok(receipt) => ...,
     .Err(.CardDeclined { code }) => ...,
     .Err(.PaymentsDown) => ...,
 }
 
 // Per activity, written by the derive: failures are caught by name.
-let receipt = billing.execute_charge(inv, options) catch {
+let receipt = Billing.execute_charge(inv, options) catch {
     ChargeError.CardDeclined { code } => ...,
     _ => ?,
 }
@@ -155,8 +163,13 @@ let receipt = billing.execute_charge(inv, options) catch {
 
 ## Workflows
 
-`@derive(temporal.Workflow)` on a function makes it a workflow. Its name
-defaults to the function's name, as in Go and TypeScript.
+`@derive(temporal.WorkflowDefinition)` on a function makes it a workflow.
+Its name defaults to the function's name, as in Go and TypeScript. Blood
+allows no derive attributes on a function, so the override is on the
+definition, `hello_world_workflow.named("...")`, as Go's is at registration
+(`RegisterOptions.Name`). A definition carries its worker's dispatch, so a
+worker registers it by being handed it, and a test runs it with
+`temporal.testing.execute_locally`.
 
 A workflow takes one input. Rust requires this, and Python and .NET
 recommend it, because a struct can gain fields compatibly and positional
@@ -228,31 +241,50 @@ Which mistakes are caught at compile time:
 | Activity failure read as the wrong type | runtime | runtime | runtime | runtime | runtime | compile |
 | Workflow reads the clock, network or randomness | optional checker | Java: beta checker | bundle isolation | sandbox | runtime detector | compile |
 
-## What is proven
+## Built so far
 
-Three probes, each a test file that passes:
+- `needs { temporal.Workflow }`: the `Workflow` service (`core.blood`),
+  provided by the `Workflow.On(engine)` layer inside `WorkflowSet.run`.
+  Purity holds: a workflow that reads the clock doesn't compile.
+- `@derive(temporal.WorkflowDefinition)` and
+  `@derive(temporal.ActivityDefinitions)` (`derives.blood`), as described
+  above, with the name overrides.
+- `temporal.WorkflowDef<I, O, W>` (`definitions.blood`), which the workflow
+  derive writes and which can be written by hand with `temporal.External {}`
+  for a workflow another program implements. `ActivityDef<I, O>` with
+  `temporal.execute_activity` and `ActivityDef.serve`, for activities a
+  service doesn't declare, and `temporal.execute_untyped_activity` for the
+  string form.
+- `temporal.start(def, id, queue, input)` returning a typed
+  `WorkflowHandle<O>`, and `WorkflowHandle.result()`.
+- `temporal.testing.execute_locally(def, input)` (`pkg/testing/local.blood`),
+  which runs a workflow in process with time skipped to each timer, under
+  whatever `Activities` the test provides.
 
-- [`definitions_probe_tests.blood`](../temporal/definitions_probe_tests.blood):
-  typed definitions as constants with phantom type parameters, and an
-  activity implementation bound to its definition that does I/O.
-- [`services_probe_tests.blood`](../temporal/services_probe_tests.blood):
-  workflow code reaching the engine through a service provided inside a
-  pure trait method.
-- [`failures_probe_tests.blood`](../temporal/failures_probe_tests.blood):
+The first port, Go's helloworld, uses these; see
+[samples/hello_world/README.md](../samples/hello_world/README.md).
+`pkg/testing/definitions_tests.blood` covers the rest: renames,
+multi-argument activities, an activity type no worker serves.
+
+Not built: typed failures, activity info (the attempt number, heartbeats),
+typed signals and queries, and the signal-to-workflow binding in client
+handles. Two probes stand in for typed failures and signals:
+
+- [`definitions_probe_tests.blood`](../pkg/temporal/definitions_probe_tests.blood):
+  a signal definition tied to its workflow.
+- [`failures_probe_tests.blood`](../pkg/temporal/failures_probe_tests.blood):
   a failure raised on the worker, sent as a type name with details, and
   caught by name in the workflow; an undeclared failure arriving untyped.
 
-Written into the probes, the mistakes in the table above give:
+Written into code, the mistakes in the table above give:
 
 ```
 rejected type_mismatch: expected `Signal<Shipping, ?0>`, found `Signal<Billing, Receipt>`
 rejected type_mismatch: expected `Invoice`, found `Receipt`
 rejected type_mismatch: expected `Activity<?0, Invoice>`, found `Activity<Invoice, Receipt>`
+rejected service_wiring: this call needs `std.sys.Clock`, which the enclosing definition does not hold
 rejected non_exhaustive_match: this `catch` does not cover every case of `temporal.Failure`
 ```
-
-The two derives, the signal and query definitions, and the typed client
-handle are not built yet.
 
 ## Open questions
 
@@ -263,18 +295,13 @@ handle are not built yet.
    operations on a service the workflow derive reads, as Java puts them on
    the workflow interface, or constants the derive ties to the workflow.
 3. How to call a multi-argument workflow written in another SDK.
-4. What the derives name their output. Blood's derives on functions write
-   `X_for_name`; we want `greetings.greet` and `hello_world`.
 
-## Changes from the current code
+## What remains to change
 
 | Now | Planned |
 |---|---|
-| `ctx: temporal.Context` parameter | `needs { temporal.Workflow }` |
-| An `Activities` layer that matches activity-type strings | `@derive(temporal.Activities)` on a service, implemented by a layer |
-| `ctx.activity("greet", [payloads], options)` | `execute_activity(greetings.greet, input, options)`; the string form stays as an escape hatch, as in every SDK |
 | Every activity failure is `temporal.Failure` | Declared failures are typed |
-| `@derive(temporal.WorkflowInput)` enum | `@derive(temporal.Workflow)` on each function, with one input |
-| Workflow result is a raw `Payload` | Typed result |
-| `ctx.recv_signal("add")` returns payloads | `recv(def)` returns the signal's type |
+| `@derive(temporal.WorkflowInput)` enum, still used by the demo | Removed once the demo moves to `@derive(temporal.WorkflowDefinition)` |
+| Activities see no attempt number or heartbeat | Activity info, as the other SDKs give it |
+| `Workflow.recv_signal("add")` returns payloads | `recv(def)` returns the signal's type |
 | No queries | `set_query`, answered by re-running the workflow |

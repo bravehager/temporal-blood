@@ -1,0 +1,265 @@
+/// The in-process server over real gRPC (DESIGN.md §5.2), so any Temporal
+/// client can use it: our `Frontend.Grpc`, the Temporal CLI, or another SDK.
+///
+/// pkg/grpc's own server calls handlers through a pure trait, so a handler
+/// can't reach `Store` or the clock, or share state with another connection.
+/// So this is a pull-style loop instead, on `http.H2Socket`'s whole-message
+/// API: one task owns every connection and calls the server functions
+/// directly, under the caller's `Store` and `Bugs`. A poll with nothing ready
+/// is parked and answered when a task appears, or empty after a minute, as a
+/// real server's long poll is.
+namespace temporal.server
+
+priv const SERVICE: str = "/temporal.api.workflowservice.v1.WorkflowService/"
+
+/// How long a parked poll waits before an empty answer, as a real server does.
+priv const LONG_POLL_NS: u64 = 60_000_000_000
+
+/// How long one pass waits on a connection with nothing to read.
+priv const READ_WAIT_NS: u64 = 1_000_000
+
+/// The most requests one connection gets answered in a pass, so a busy
+/// client can't starve the others.
+priv const PER_PASS: u64 = 16
+
+/// How often to look for new connections and fire timers when idle.
+priv const IDLE_NS: u64 = 5_000_000
+
+/// A poll waiting for a task.
+priv enum Parked {
+    Workflow { stream: u32, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, until: u64 }
+    Activity { stream: u32, req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, until: u64 }
+    /// A wait for a run's close event (`wait_new_event` with `CloseEvent`).
+    History { stream: u32, req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, until: u64 }
+}
+
+priv fn Parked.stream(p: Parked) -> u32 {
+    match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .History { stream, .. } => stream }
+}
+
+/// One client connection and the polls parked on it.
+priv struct Conn {
+    socket: http.H2Socket
+    parked: Vec<Parked>
+}
+
+priv fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Conn { socket, parked } = move c
+    socket.close()
+}
+
+/// What a request comes to: a reply now, or a parked poll.
+priv enum Answer {
+    Reply(Vec<u8>)
+    Park(Parked)
+}
+
+priv fn decode_failed(e: proto.Error) -> grpc.Status { grpc.Status.invalid_argument("malformed request: $e") }
+
+priv fn respond(mut socket: http.H2Socket, stream: u32, status: grpc.Status, payload: [u8]) fails { http.H2Error } {
+    // A reply too large to frame goes out as that failure instead.
+    let (sent, body): (grpc.Status, Vec<u8>) = if status.code is .Ok {
+        match try grpc.frame_message(payload, .Identity, grpc.EnvelopeLimits.default()) {
+            .Ok(framed) => (status.clone(), framed),
+            .Err(too_large) => (too_large, []),
+        }
+    } else { (status.clone(), []) }
+    socket.respond(stream, http.H2Message {
+        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
+        body,
+        trailers: grpc.response_trailers(sent, grpc.Metadata.new()),
+    })?
+}
+
+/// Answers one request. Fails with the status to send back.
+priv fn answer(method: str, stream: u32, payload: [u8], mono_now: u64) -> Answer
+    needs { Store, Bugs, std.sys.Clock } fails { grpc.Status } {
+    let o = proto.Options.standard()
+    let now = std.sys.Clock.wall()
+    let out: Vec<u8> = match method {
+        "GetSystemInfo" => {
+            let _ = temporal.api.workflowservice.v1.GetSystemInfoRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            temporal.api.workflowservice.v1.GetSystemInfoResponse.encode(temporal.api.workflowservice.v1.GetSystemInfoResponse {
+                server_version: "temporal-blood",
+                capabilities: .Some(temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {}),
+            })
+        },
+        "DescribeNamespace" => {
+            let req = temporal.api.workflowservice.v1.DescribeNamespaceRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            temporal.api.workflowservice.v1.DescribeNamespaceResponse.encode(temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+                namespace_info: .Some(temporal.api.namespace.v1.NamespaceInfo { name: req.r#namespace.clone(), state: .Registered }),
+            })
+        },
+        "StartWorkflowExecution" => {
+            let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            let resp = start_workflow_execution(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(resp)
+        },
+        "SignalWorkflowExecution" => {
+            let req = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            signal_workflow_execution(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse {})
+        },
+        "TerminateWorkflowExecution" => {
+            let req = temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            terminate_workflow_execution(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse {})
+        },
+        "GetWorkflowExecutionHistory" => {
+            let req = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            let resp = get_workflow_execution_history(req) catch { e => fail e.to_status() }
+            let waits = req.wait_new_event && req.history_event_filter_type is .CloseEvent
+            if waits && (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() {
+                return .Park(.History { stream, req, until: mono_now + LONG_POLL_NS })
+            }
+            temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)
+        },
+        "PollWorkflowTaskQueue" => {
+            let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            match poll_workflow_task_queue(req, now) catch { e => fail e.to_status() } {
+                .Some(task) => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task),
+                .None => return .Park(.Workflow { stream, req, until: mono_now + LONG_POLL_NS }),
+            }
+        },
+        "RespondWorkflowTaskCompleted" => {
+            let req = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            let resp = respond_workflow_task_completed(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(resp)
+        },
+        "RespondWorkflowTaskFailed" => {
+            let req = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            respond_workflow_task_failed(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {})
+        },
+        "PollActivityTaskQueue" => {
+            let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            match poll_activity_task_queue(req, now) catch { e => fail e.to_status() } {
+                .Some(task) => temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task),
+                .None => return .Park(.Activity { stream, req, until: mono_now + LONG_POLL_NS }),
+            }
+        },
+        "RespondActivityTaskCompleted" => {
+            let req = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            respond_activity_task_completed(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {})
+        },
+        "RespondActivityTaskFailed" => {
+            let req = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            respond_activity_task_failed(req, now) catch { e => fail e.to_status() }
+            temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {})
+        },
+        _ => fail grpc.Status.unimplemented("$method is not implemented by the temporal-blood server"),
+    }
+    .Reply(out)
+}
+
+/// The method name of a WorkflowService path, or fails `Unimplemented`.
+priv fn method_of(path: str) -> str fails { grpc.Status } {
+    path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
+}
+
+/// Decodes and answers one request message; a parked poll goes on `parked`.
+priv fn handle(mut c: Conn, stream: u32, message: http.H2Message, mono_now: u64)
+    needs { Store, Bugs, std.sys.Clock } fails { http.H2Error } {
+    let outcome: Result<Answer, grpc.Status> = try {
+        let head = grpc.parse_request_headers(message.headers)?
+        let payloads: Vec<Vec<u8>> = []
+        let d = grpc.Deframer.new(head.encoding, grpc.EnvelopeLimits.default())
+        d.feed(message.body.view_of(), mut payloads)?
+        d.finish()?
+        if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
+        answer(method_of(head.path)?, stream, payloads[0].view_of(), mono_now)?
+    }
+    match outcome {
+        .Ok(.Reply(out)) => respond(mut c.socket, stream, grpc.Status.ok(), out.view_of())?,
+        .Ok(.Park(p)) => c.parked.push(p),
+        .Err(status) => respond(mut c.socket, stream, status, [])?,
+    }
+}
+
+/// Answers parked polls that now have a task, or whose minute is up.
+priv fn retry_parked(mut c: Conn, mono_now: u64) needs { Store, std.sys.Clock } fails { http.H2Error } {
+    let now = std.sys.Clock.wall()
+    let waiting: Vec<Parked> = []
+    for p in move std.mem.replace(mut c.parked, []) {
+        let reply: Option<Vec<u8>> = match p {
+            .Workflow { req, until, .. } => match try poll_workflow_task_queue(req, now) {
+                .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)),
+                _ => if mono_now >= until { .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})) } else { .None },
+            },
+            .Activity { req, until, .. } => match try poll_activity_task_queue(req, now) {
+                .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task)),
+                _ => if mono_now >= until { .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})) } else { .None },
+            },
+            .History { req, until, .. } => match try get_workflow_execution_history(req) {
+                .Ok(resp) => {
+                    let closed = !(resp.history ?? temporal.api.history.v1.History {}).events.is_empty()
+                    if closed || mono_now >= until { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)) } else { .None }
+                },
+                .Err(_) => if mono_now >= until { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {})) } else { .None },
+            },
+        }
+        match reply {
+            .Some(out) => respond(mut c.socket, p.stream(), grpc.Status.ok(), out.view_of())?,
+            .None => waiting.push(move p),
+        }
+    }
+    c.parked = waiting
+}
+
+/// Reads and answers up to `PER_PASS` requests `c` has ready. False once
+/// the connection is gone.
+priv fn serve_conn(mut c: Conn) -> bool needs { Store, Bugs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { http.FetchError } {
+    for _ in 0..PER_PASS {
+        let mono_now = std.sys.Clock.now()
+        // A read timeout just means nothing more is ready; transport and
+        // HTTP/2 failures end the connection, as a real server's would.
+        let event = c.socket.next(mono_now + READ_WAIT_NS) catch {
+            http.FetchError.Timeout {} => return true,
+            http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. }
+                | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return false,
+            http.H2Error { .. } => return false,
+            e => fail e,
+        }
+        let ok: bool = match event {
+            .Some(.Message { stream, message }) => (try handle(mut c, stream, message, mono_now)).is_ok(),
+            .Some(.Reset { stream, .. }) => {
+                c.parked.retain { p => p.stream() != stream }
+                true
+            },
+            .Some(.GoAway { .. }) | .None => false,
+            .Some(.Informational { .. }) => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Serves the WorkflowService on `listener` until `stop` is cancelled, over
+/// the caller's `Store` (`Store.Memory` or `Store.Sqlite`) and `Bugs`.
+pub fn serve_grpc(listener: std.os.Fd, stop: std.tasks.CancelToken)
+    needs { Store, Bugs, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    // One task serves every connection, so accepting must not wait.
+    std.sys.Net.set_nonblocking(listener, true)?
+    let conns: Vec<Conn> = []
+    while !stop.is_cancelled() {
+        loop {
+            let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
+            let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config {}) else { continue }
+            conns.push(Conn { socket, parked: [] })
+        }
+        // A timer that can't fire now (the store is down) fires on a later pass.
+        let _ = try tick(std.sys.Clock.wall())
+        let i: u64 = 0
+        while i < conns.len() {
+            // A connection that failed in a way a server can't answer is dropped.
+            let served = match try serve_conn(mut conns[i]) { .Ok(alive) => alive, .Err(_) => false }
+            let alive = served && (try retry_parked(mut conns[i], std.sys.Clock.now())).is_ok()
+            if alive { i += 1 } else {
+                match try conns.remove(i) { .Ok(gone) => gone.close(), .Err(_) => break }
+            }
+        }
+        if conns.is_empty() { std.sys.Clock.sleep(std.time.nanos(IDLE_NS)) }
+    }
+    for c in move conns { c.close() }
+}

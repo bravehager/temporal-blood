@@ -1,7 +1,7 @@
 # What we support
 
 This tracks how much of a Temporal run's state our server models
-(`MutableState` in `temporal/store.blood`, persisted by
+(`MutableState` in `pkg/server/store.blood`, persisted by
 `schema/temporal/persistence/v1/mutable_state.proto`). It is the checklist
 for growing toward Temporal's own persistence records. Update it in the same
 change that adds or removes a feature.

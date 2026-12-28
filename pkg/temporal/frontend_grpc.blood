@@ -1,0 +1,149 @@
+/// `Frontend` over gRPC: Temporal's WorkflowService through the generated
+/// `WorkflowServiceClient`, to a real server (DESIGN.md §3).
+/// Every request is sent in the endpoint's namespace. Long polls return `.None` when the
+/// server's poll times out with no task, as `Frontend.InProcess` does when
+/// nothing is ready.
+namespace temporal
+
+/// How long a long poll may wait. The server answers empty after about 60s.
+priv const POLL_TIMEOUT_MS: u64 = 70_000
+
+/// How long any other call may take.
+priv const CALL_TIMEOUT_MS: u64 = 10_000
+
+pub fn Error.from_status(s: grpc.Status) -> Error {
+    let kind: Error.Kind = match s.code {
+        .NotFound => .NotFound,
+        .AlreadyExists => .AlreadyExists,
+        .InvalidArgument | .FailedPrecondition | .OutOfRange => .InvalidArgument,
+        .Unavailable | .DeadlineExceeded | .ResourceExhausted | .Aborted | .Cancelled => .Unavailable,
+        _ => .Internal,
+    }
+    Error { kind, message: "${s.code}: ${s.message}" }
+}
+
+priv fn open_client(host: str, port: u16) -> temporal.api.workflowservice.v1.WorkflowServiceClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let config = grpc.ChannelConfig.cleartext(host, port) catch { s => fail Error.from_status(s) }
+    let channel = grpc.Channel.open(config.with_private_ips()) catch { s => fail Error.from_status(s) }
+    temporal.api.workflowservice.v1.WorkflowServiceClient.new(move channel)
+}
+
+priv fn client_mutex(host: str, port: u16) -> std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    std.sync.Mutex.new(open_client(host, port)?)
+}
+
+priv fn client_close(move m: std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    temporal.api.workflowservice.v1.WorkflowServiceClient.close(std.sync.Mutex.into_inner(move m))
+}
+
+priv fn timeout(ms: u64) -> grpc.CallOptions { grpc.CallOptions { deadline: .Timeout { ns: ms * 1_000_000 } } }
+
+priv fn call() -> grpc.CallOptions { timeout(CALL_TIMEOUT_MS) }
+
+priv fn poll() -> grpc.CallOptions { timeout(POLL_TIMEOUT_MS) }
+
+/// Where a Temporal server listens, and the namespace to work in.
+@derive(Eq, Show) pub struct Endpoint {
+    pub host: str
+    pub port: u16
+    pub temporal_namespace: str
+}
+
+/// `temporal server start-dev` with its defaults.
+pub fn Endpoint.dev() -> Endpoint { Endpoint { host: "127.0.0.1", port: 7233, temporal_namespace: "default" } }
+
+/// True if a Temporal server answers at `at`.
+pub fn Endpoint.reachable(at: Endpoint) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    let probe = try {
+        provide { Frontend.Grpc(host, at.port, ns) } {
+            let _ = Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+                execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "temporal-blood-probe" }),
+            })?
+        }
+    }
+    match probe {
+        .Ok(_) => true,
+        .Err(e) => e.kind == .NotFound,
+    }
+}
+
+/// A cleartext connection to `host:port`, sending every request in
+/// `temporal_namespace` (see `Endpoint`). One connection carries one call at
+/// a time, so give each poller its own (`run_worker` does).
+pub layer Frontend.Grpc(host: str, port: u16, temporal_namespace: str): Frontend
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let client: std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient> = client_mutex(host, port)?
+    defer client_close(move client)
+
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        client.with { mut c => c.start_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let _ = client.with { mut c => c.signal_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let _ = client.with { mut c => c.terminate_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        // `wait_new_event` is a long poll: the server holds it until an event.
+        let waits = r.wait_new_event
+        client.with { mut c => c.get_workflow_execution_history_with(r, if waits { poll() } else { call() }) catch { s => fail Error.from_status(s) } }
+    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let resp = client.with { mut c => c.poll_workflow_task_queue_with(r, poll()) catch { s => fail Error.from_status(s) } }
+        if resp.task_token.is_empty() { .None } else { .Some(resp) }
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        client.with { mut c => c.respond_workflow_task_completed_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let _ = client.with { mut c => c.respond_workflow_task_failed_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let resp = client.with { mut c => c.poll_activity_task_queue_with(r, poll()) catch { s => fail Error.from_status(s) } }
+        if resp.task_token.is_empty() { .None } else { .Some(resp) }
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let _ = client.with { mut c => c.respond_activity_task_completed_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = temporal_namespace.clone()
+        let _ = client.with { mut c => c.respond_activity_task_failed_with(r, call()) catch { s => fail Error.from_status(s) } }
+    }
+}
+
+/// The gRPC status our server answers `e` with: the inverse of reading a
+/// status as an `Error`.
+pub fn Error.to_status(e: Error) -> grpc.Status {
+    let code: grpc.Code = match e.kind {
+        .NotFound => .NotFound,
+        .AlreadyExists => .AlreadyExists,
+        .InvalidArgument => .InvalidArgument,
+        .Unavailable => .Unavailable,
+        .Internal => .Internal,
+    }
+    grpc.Status.new(code, e.message)
+}

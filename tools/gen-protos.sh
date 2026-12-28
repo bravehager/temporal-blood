@@ -1,5 +1,5 @@
 #!/bin/sh
-# Regenerates api/gen/ from the vendored protos in proto/ (see proto/VERSION)
+# Regenerates pkg/api/gen/ from the vendored protos in proto/ (see proto/VERSION)
 # plus our own schema/ (the persistence record for Store.Sqlite).
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
@@ -29,4 +29,4 @@ done
 files=$(cd "$stage" && find temporal/api temporal/persistence google/protobuf -name '*.proto' | sort)
 mode=${1:-generate}
 # shellcheck disable=SC2086
-"$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/api/gen}" $files
+"$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg/api/gen}" $files

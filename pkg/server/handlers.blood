@@ -1,0 +1,619 @@
+/// The server: Temporal's frontend RPCs implemented over `Store`, with the
+/// history and matching semantics of temporalio/temporal v1.33.0 that
+/// workers can observe. Time is a parameter (`now`): the server never
+/// reads a clock, so the simulation controls it. See docs/DESIGN.md §5.
+///
+/// Requests and responses are the generated `temporal.api.workflowservice.v1`
+/// messages, so a gRPC front is a thin adapter.
+namespace temporal.server
+
+priv fn error(kind: temporal.Error.Kind, message: str) -> temporal.Error { temporal.Error { kind, message: message.clone() } }
+
+/// The status a `Store` failure surfaces as.
+pub fn error_from_store(e: Store.Error) -> temporal.Error {
+    match e {
+        .NotFound { run_id } => error(.NotFound, "workflow execution not found: $run_id"),
+        .ConditionFailed { message } => error(.Unavailable, "persistence condition failed: $message"),
+        .AlreadyExists { workflow_id, run_id } => error(.AlreadyExists, "workflow execution already started: $workflow_id/$run_id"),
+        .Unavailable { message } => error(.Unavailable, "persistence unavailable: $message"),
+    }
+}
+
+@derive(Eq, Show, std.Json) pub struct TaskToken {
+    pub run_id: str
+    pub scheduled_id: u64
+    pub attempt: u64
+}
+
+pub fn TaskToken.encode(t: TaskToken) -> Vec<u8> { std.bytes.of_str(std.json.encode(t)) }
+
+pub fn TaskToken.decode(b: [u8]) -> TaskToken fails { temporal.Error } {
+    let s = std.text.from_utf8_slice(b) ?? ""
+    std.json.decode<TaskToken>(s) catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed task token") }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers for payloads kept in mutable state
+
+priv fn encode_payloads(p: Option<temporal.api.common.v1.Payloads>) -> Vec<u8> {
+    if p is .Some(v) { temporal.api.common.v1.Payloads.encode(v) } else { [] }
+}
+
+priv fn decode_payloads(b: [u8]) -> Option<temporal.api.common.v1.Payloads> {
+    if b.is_empty() { return .None }
+    let r: Option<temporal.api.common.v1.Payloads> = try { .Some(temporal.api.common.v1.Payloads.decode(b, proto.Options {})?) } catch { proto.Error { .. } => .None }
+    r
+}
+
+priv fn encode_failure(f: temporal.api.failure.v1.Failure) -> Vec<u8> { temporal.api.failure.v1.Failure.encode(f) }
+
+priv fn decode_failure(b: [u8]) -> Option<temporal.api.failure.v1.Failure> {
+    if b.is_empty() { return .None }
+    let r: Option<temporal.api.failure.v1.Failure> = try { .Some(temporal.api.failure.v1.Failure.decode(b, proto.Options {})?) } catch { proto.Error { .. } => .None }
+    r
+}
+
+priv fn execution(state: MutableState) -> Option<temporal.api.common.v1.WorkflowExecution> {
+    .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Transactions: load, mutate, append, conditional write
+
+priv struct Transaction {
+    priv state: MutableState
+    priv events: Vec<temporal.api.history.v1.HistoryEvent>
+    priv now: std.time.Timestamp
+}
+
+priv fn begin(run_id: str, now: std.time.Timestamp) -> Transaction needs { Store } fails { temporal.Error } {
+    let state = Store.load(run_id) catch { e => fail error_from_store(e) }
+    Transaction { state, events: [], now }
+}
+
+priv fn Transaction.commit(move t: Transaction) needs { Store } fails { temporal.Error } {
+    let Transaction { state, events, .. } = t
+    state.db_version += 1
+    Store.update(move state, move events) catch { e => fail error_from_store(e) }
+}
+
+priv fn Transaction.add(mut t: Transaction, ty: temporal.api.enums.v1.EventType, move attrs: temporal.api.history.v1.HistoryEvent_Attributes) -> u64 {
+    let id = t.state.next_event_id
+    t.events.push(temporal.api.history.v1.HistoryEvent {
+        event_id: id.to_i64(),
+        event_time: .Some(temporal.to_wire_timestamp(t.now)),
+        event_type: ty,
+        attributes: .Some(move attrs),
+    })
+    t.state.next_event_id = id + 1
+    id
+}
+
+priv fn Transaction.schedule_workflow_task(mut t: Transaction, attempt: u64) {
+    let id = t.add(.WorkflowTaskScheduled, .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {
+        task_queue: temporal.task_queue(t.state.task_queue),
+        start_to_close_timeout: .Some(temporal.to_wire_duration(t.state.workflow_task_timeout)),
+        attempt: attempt.to_i32(),
+    }))
+    t.state.workflow_task = .Scheduled { scheduled_id: id, attempt, scheduled_at: t.now }
+}
+
+/// Schedules a workflow task if the run is open and none is pending.
+priv fn Transaction.ensure_workflow_task(mut t: Transaction) {
+    if t.state.status == .Running && t.state.workflow_task == .Idle { t.schedule_workflow_task(1) }
+}
+
+/// An event from outside the workflow task: buffered while a task is in
+/// flight, otherwise written now with a workflow task to process it.
+priv fn Transaction.external(mut t: Transaction, move b: Buffered) needs { Bugs } {
+    if t.state.workflow_task is .Started { .. } && !Bugs.planted(.NoBuffering) {
+        t.state.buffered.push(move b)
+        return
+    }
+    t.materialize(b)
+    t.ensure_workflow_task()
+}
+
+/// Writes buffered events. True if there were any.
+priv fn Transaction.flush(mut t: Transaction) -> bool {
+    let pending = std.mem.take(mut t.state.buffered)
+    let any = !pending.is_empty()
+    for b in pending { t.materialize(b) }
+    any
+}
+
+priv fn Transaction.materialize(mut t: Transaction, b: Buffered) {
+    match b {
+        .Signal { name, input, identity, .. } => {
+            let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes {
+                signal_name: name.clone(), input: decode_payloads(input.view_of()), identity: identity.clone(),
+            }))
+        },
+        .TimerFired { timer_id, started_id, .. } => {
+            let _ = t.add(.TimerFired, .TimerFiredEventAttributes(temporal.api.history.v1.TimerFiredEventAttributes {
+                timer_id: timer_id.clone(), started_event_id: started_id.to_i64(),
+            }))
+        },
+        .ActivityClosed { scheduled_id, attempt, identity, kind, payload, .. } => {
+            // As on the real server, ActivityTaskStarted is written only when the
+            // activity closes, carrying the final attempt.
+            let started = t.add(.ActivityTaskStarted, .ActivityTaskStartedEventAttributes(temporal.api.history.v1.ActivityTaskStartedEventAttributes {
+                scheduled_event_id: scheduled_id.to_i64(), identity: identity.clone(), attempt: attempt.to_i32(),
+            }))
+            let _ = match kind {
+                .Completed => t.add(.ActivityTaskCompleted, .ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
+                    result: decode_payloads(payload.view_of()), scheduled_event_id: scheduled_id.to_i64(), started_event_id: started.to_i64(), identity: identity.clone(),
+                })),
+                .Failed => t.add(.ActivityTaskFailed, .ActivityTaskFailedEventAttributes(temporal.api.history.v1.ActivityTaskFailedEventAttributes {
+                    failure: decode_failure(payload.view_of()), scheduled_event_id: scheduled_id.to_i64(), started_event_id: started.to_i64(), identity: identity.clone(),
+                    retry_state: .NonRetryableFailure,
+                })),
+                .TimedOut => t.add(.ActivityTaskTimedOut, .ActivityTaskTimedOutEventAttributes(temporal.api.history.v1.ActivityTaskTimedOutEventAttributes {
+                    failure: decode_failure(payload.view_of()), scheduled_event_id: scheduled_id.to_i64(), started_event_id: started.to_i64(),
+                    retry_state: .MaximumAttemptsReached,
+                })),
+            }
+        },
+    }
+}
+
+/// Closes the run: no more tasks, timers or activities.
+priv fn Transaction.close(mut t: Transaction, status: RunStatus) {
+    t.state.status = status
+    t.state.workflow_task = .Idle
+    t.state.activities = []
+    t.state.timers = []
+    t.state.buffered = []
+}
+
+/// The started workflow task's event IDs.
+@derive(Copy, Eq, Show) priv struct StartedTask { scheduled_id: u64, started_id: u64, attempt: u64 }
+
+/// The started workflow task a token names, or `NotFound` (stale attempt, closed run, ...).
+priv fn Transaction.started_workflow_task(t: Transaction, token: TaskToken) -> StartedTask fails { temporal.Error } {
+    if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    match t.state.workflow_task {
+        .Started { scheduled_id, started_id, attempt, .. } if scheduled_id == token.scheduled_id && attempt == token.attempt =>
+            StartedTask { scheduled_id, started_id, attempt },
+        .Started { .. } | .Scheduled { .. } | .Idle => fail error(.NotFound, "workflow task not found"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client-facing RPCs
+
+/// The run an execution names: its run ID, or (when the proto leaves it
+/// empty) the workflow ID's current run.
+priv fn resolve_run(ex: temporal.api.common.v1.WorkflowExecution) -> str needs { Store } fails { temporal.Error } {
+    if !ex.run_id.is_empty() { return ex.run_id.clone() }
+    current_run(ex.workflow_id)?
+}
+
+priv fn current_run(workflow_id: str) -> str needs { Store } fails { temporal.Error } {
+    let current = Store.current_run(workflow_id) catch { e => fail error_from_store(e) }
+    current ?? fail error(.NotFound, "workflow not found: $workflow_id")
+}
+
+pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { Store, Bugs } fails { temporal.Error } {
+    if req.workflow_id.is_empty() { fail error(.InvalidArgument, "workflow_id is required") }
+    let cur = Store.current_run(req.workflow_id) catch { e => fail error_from_store(e) }
+    if cur is .Some(run_id) {
+        let state = Store.load(run_id) catch { e => fail error_from_store(e) }
+        if state.status == .Running {
+            // A retried start with the same request ID is the same start.
+            if !req.request_id.is_empty() && state.start_request_id == req.request_id && !Bugs.planted(.NoStartDedupe) {
+                return temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: run_id.clone(), started: true, status: .Running }
+            }
+            fail error(.AlreadyExists, "workflow execution already started: ${req.workflow_id}/$run_id")
+        }
+    }
+    let seq = Store.next_seq() catch { e => fail error_from_store(e) }
+    let run_id = "run-$seq"
+    let workflow_type = if req.workflow_type is .Some(w) { w.name.clone() } else { "" }
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    let requested_timeout = temporal.from_wire_duration(req.workflow_task_timeout) ?? std.time.seconds(0)
+    let t = Transaction {
+        state: MutableState {
+            workflow_id: req.workflow_id.clone(), run_id: run_id.clone(), workflow_type: workflow_type.clone(), task_queue: queue.clone(),
+            workflow_task_timeout: if requested_timeout > std.time.seconds(0) { requested_timeout } else { std.time.seconds(10) },
+            start_request_id: req.request_id.clone(),
+        },
+        events: [],
+        now,
+    }
+    let _ = t.add(.WorkflowExecutionStarted, .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type }),
+        task_queue: temporal.task_queue(queue),
+        input: req.input.clone(),
+        workflow_task_timeout: .Some(temporal.to_wire_duration(t.state.workflow_task_timeout)),
+        identity: req.identity.clone(),
+        original_execution_run_id: run_id.clone(),
+        first_execution_run_id: run_id.clone(),
+        attempt: 1,
+    }))
+    t.schedule_workflow_task(1)
+    let Transaction { state, events, .. } = t
+    state.db_version = 1
+    Store.create(move state, move events) catch { e => fail error_from_store(e) }
+    temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id, started: true, status: .Running }
+}
+
+pub fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest, now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
+    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
+    let t = begin(run_id, now)?
+    if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    if !req.request_id.is_empty() {
+        if t.state.signal_request_ids.contains(req.request_id) && !Bugs.planted(.NoSignalDedupe) { return }
+        t.state.signal_request_ids.push(req.request_id.clone())
+    }
+    t.external(.Signal { name: req.signal_name.clone(), input: encode_payloads(req.input), identity: req.identity.clone(), time: now })
+    t.commit()?
+}
+
+pub fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest, now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
+    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
+    let t = begin(run_id, now)?
+    if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    if Bugs.planted(.TerminateDropsBuffered) { t.state.buffered = [] }
+    let _ = t.flush()
+    let _ = t.add(.WorkflowExecutionTerminated, .WorkflowExecutionTerminatedEventAttributes(temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes {
+        reason: req.reason.clone(), identity: req.identity.clone(),
+    }))
+    t.close(.Terminated)
+    t.commit()?
+}
+
+pub fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { Store } fails { temporal.Error } {
+    let run_id = resolve_run(req.execution ?? temporal.api.common.v1.WorkflowExecution {})?
+    let all = Store.history(run_id) catch { e => fail error_from_store(e) }
+    // With the close-event filter, only the close event, or nothing while
+    // the run is open (what a real server's long poll returns on timeout).
+    let events: Vec<temporal.api.history.v1.HistoryEvent> = if req.history_event_filter_type is .CloseEvent {
+        let only: Vec<temporal.api.history.v1.HistoryEvent> = []
+        let n = all.len()
+        if n > 0 && is_close_event(all[n - 1]) { only.push(all[n - 1].clone()) }
+        only
+    } else { all }
+    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }) }
+}
+
+/// True for the events that close a run.
+pub fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
+    e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
+        | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionTimedOutEventAttributes(_))
+        | .Some(.WorkflowExecutionCanceledEventAttributes(_)) | .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_))
+}
+
+/// The current run's state, for clients waiting on a result.
+pub fn describe_run(workflow_id: str) -> MutableState needs { Store } fails { temporal.Error } {
+    let id = current_run(workflow_id)?
+    Store.load(id) catch { e => fail error_from_store(e) }
+}
+
+// ---------------------------------------------------------------------------
+// Worker-facing RPCs. Polls never block: `.None` is an empty long poll.
+
+priv fn open_runs() -> Vec<MutableState> needs { Store } fails { temporal.Error } {
+    let ids = Store.runs() catch { e => fail error_from_store(e) }
+    let out: Vec<MutableState> = []
+    for id in ids {
+        let state = Store.load(id) catch { e => fail error_from_store(e) }
+        if state.status == .Running { out.push(move state) }
+    }
+    out
+}
+
+pub fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Store } fails { temporal.Error } {
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    // FIFO by scheduled time, then run creation order.
+    let pick: Option<(str, std.time.Timestamp)> = .None
+    for state in open_runs()? {
+        if state.task_queue != queue { continue }
+        if state.workflow_task is .Scheduled { scheduled_at, .. } {
+            let earlier = if pick is .Some(p) { scheduled_at < p.1 } else { true }
+            if earlier { pick = .Some((state.run_id.clone(), scheduled_at)) }
+        }
+    }
+    let .Some(picked) = pick else { return .None }
+    let run_id = picked.0
+    let t = begin(run_id, now)?
+    let .Scheduled { scheduled_id, attempt, scheduled_at } = t.state.workflow_task else { fail error(.Unavailable, "workflow task moved while polling") }
+    let started = t.add(.WorkflowTaskStarted, .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes {
+        scheduled_event_id: scheduled_id.to_i64(), identity: req.identity.clone(),
+    }))
+    t.state.workflow_task = .Started { scheduled_id, started_id: started, attempt, scheduled_at, timeout_at: temporal.later(now, t.state.workflow_task_timeout) }
+    let token = TaskToken { run_id: t.state.run_id.clone(), scheduled_id, attempt }
+    let resp = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: token.encode(),
+        workflow_execution: execution(t.state),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: t.state.workflow_type.clone() }),
+        started_event_id: started.to_i64(),
+        attempt: attempt.to_i32(),
+        workflow_execution_task_queue: temporal.task_queue(t.state.task_queue),
+        scheduled_time: .Some(temporal.to_wire_timestamp(scheduled_at)),
+        started_time: .Some(temporal.to_wire_timestamp(now)),
+    }
+    t.commit()?
+    let events = Store.history(run_id) catch { e => fail error_from_store(e) }
+    .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: .Some(temporal.api.history.v1.History { events }), ..resp })
+}
+
+priv fn is_close_command(c: temporal.api.command.v1.Command) -> bool {
+    c.attributes is .Some(.CompleteWorkflowExecutionCommandAttributes(_)) | .Some(.FailWorkflowExecutionCommandAttributes(_))
+}
+
+/// Rejects malformed command lists before anything is written.
+priv fn validate_commands(state: MutableState, cmds: [temporal.api.command.v1.Command]) fails { temporal.Error } {
+    let activity_ids: Set<str> = Set.new()
+    for a in state.activities { let _ = activity_ids.insert(a.activity_id.clone()) }
+    let timer_ids: Set<str> = Set.new()
+    for x in state.timers { let _ = timer_ids.insert(x.timer_id.clone()) }
+    for i in 0..cmds.len() {
+        let c = cmds[i]
+        if is_close_command(c) && i + 1 != cmds.len() {
+            fail error(.InvalidArgument, "BadCompleteWorkflowExecutionAttributes: close command must be last")
+        }
+        match c.attributes {
+            .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+                if a.activity_id.is_empty() { fail error(.InvalidArgument, "BadScheduleActivityAttributes: activity_id is required") }
+                if !activity_ids.insert(a.activity_id.clone()) { fail error(.InvalidArgument, "BadScheduleActivityAttributes: duplicate activity_id ${a.activity_id}") }
+                let timeout = temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(0)
+                if timeout <= std.time.seconds(0) { fail error(.InvalidArgument, "BadScheduleActivityAttributes: start_to_close_timeout is required") }
+            },
+            .Some(.StartTimerCommandAttributes(a)) => {
+                if !timer_ids.insert(a.timer_id.clone()) { fail error(.InvalidArgument, "BadStartTimerAttributes: duplicate timer_id ${a.timer_id}") }
+            },
+            .Some(.CompleteWorkflowExecutionCommandAttributes(_)) | .Some(.FailWorkflowExecutionCommandAttributes(_)) => {},
+            _ => fail error(.InvalidArgument, "unsupported command: ${temporal.describe_command(c)}"),
+        }
+    }
+}
+
+pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse needs { Store, Bugs } fails { temporal.Error } {
+    let token = TaskToken.decode(req.task_token.view_of())?
+    let t = begin(token.run_id, now)?
+    let task = t.started_workflow_task(token)?
+    validate_commands(t.state, req.commands.view_of())?
+    let scheduled = task.scheduled_id.to_i64()
+    let started = task.started_id.to_i64()
+
+    // The workflow can't close while there are events it hasn't seen: the
+    // server fails the task with UnhandledCommand and schedules another.
+    let closes = !req.commands.is_empty() && is_close_command(req.commands[req.commands.len() - 1])
+    if closes && !t.state.buffered.is_empty() && !Bugs.planted(.NoUnhandledCommand) {
+        let _ = t.add(.WorkflowTaskFailed, .WorkflowTaskFailedEventAttributes(temporal.api.history.v1.WorkflowTaskFailedEventAttributes {
+            scheduled_event_id: scheduled, started_event_id: started, cause: .UnhandledCommand, identity: req.identity.clone(),
+        }))
+        t.state.workflow_task = .Idle
+        let _ = t.flush()
+        t.schedule_workflow_task(1)
+        t.commit()?
+        return temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {}
+    }
+
+    let completed = t.add(.WorkflowTaskCompleted, .WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {
+        scheduled_event_id: scheduled, started_event_id: started, identity: req.identity.clone(),
+    }))
+    t.state.workflow_task = .Idle
+    for c in req.commands {
+        match c.attributes {
+            .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+                let queue = if a.task_queue is .Some(q) && !q.name.is_empty() { q.name.clone() } else { t.state.task_queue.clone() }
+                let id = t.add(.ActivityTaskScheduled, .ActivityTaskScheduledEventAttributes(temporal.api.history.v1.ActivityTaskScheduledEventAttributes {
+                    activity_id: a.activity_id.clone(),
+                    activity_type: a.activity_type.clone(),
+                    task_queue: temporal.task_queue(queue),
+                    input: a.input.clone(),
+                    start_to_close_timeout: a.start_to_close_timeout.clone(),
+                    workflow_task_completed_event_id: completed.to_i64(),
+                    retry_policy: a.retry_policy.clone(),
+                }))
+                t.state.activities.push(PendingActivity {
+                    activity_id: a.activity_id.clone(),
+                    activity_type: if a.activity_type is .Some(ty) { ty.name.clone() } else { "" },
+                    task_queue: queue,
+                    input: encode_payloads(a.input),
+                    scheduled_id: id,
+                    start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(10),
+                    retry: temporal.RetryPolicy.from_wire(a.retry_policy),
+                    phase: .Scheduled { ready_at: now },
+                })
+            },
+            .Some(.StartTimerCommandAttributes(a)) => {
+                let id = t.add(.TimerStarted, .TimerStartedEventAttributes(temporal.api.history.v1.TimerStartedEventAttributes {
+                    timer_id: a.timer_id.clone(),
+                    start_to_fire_timeout: a.start_to_fire_timeout.clone(),
+                    workflow_task_completed_event_id: completed.to_i64(),
+                }))
+                t.state.timers.push(PendingTimer { timer_id: a.timer_id.clone(), started_id: id, fire_at: temporal.later(now, temporal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0)) })
+            },
+            .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => {
+                let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
+                    result: a.result.clone(), workflow_task_completed_event_id: completed.to_i64(),
+                }))
+                t.close(.Completed)
+            },
+            .Some(.FailWorkflowExecutionCommandAttributes(a)) => {
+                let _ = t.add(.WorkflowExecutionFailed, .WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {
+                    failure: a.failure.clone(), retry_state: .RetryPolicyNotSet, workflow_task_completed_event_id: completed.to_i64(),
+                }))
+                t.close(.Failed)
+            },
+            // `validate_commands` refused every other command.
+            _ => {},
+        }
+    }
+    if t.state.status == .Running && t.flush() { t.schedule_workflow_task(1) }
+    t.commit()?
+    temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {}
+}
+
+pub fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, now: std.time.Timestamp) needs { Store } fails { temporal.Error } {
+    let token = TaskToken.decode(req.task_token.view_of())?
+    let t = begin(token.run_id, now)?
+    let task = t.started_workflow_task(token)?
+    let attempt = task.attempt
+    let _ = t.add(.WorkflowTaskFailed, .WorkflowTaskFailedEventAttributes(temporal.api.history.v1.WorkflowTaskFailedEventAttributes {
+        scheduled_event_id: task.scheduled_id.to_i64(), started_event_id: task.started_id.to_i64(),
+        cause: req.cause, failure: req.failure.clone(), identity: req.identity.clone(),
+    }))
+    t.state.workflow_task = .Idle
+    let _ = t.flush()
+    t.schedule_workflow_task(attempt + 1)
+    t.commit()?
+}
+
+pub fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { Store } fails { temporal.Error } {
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    // FIFO by ready time, then scheduling order.
+    let pick: Option<(str, u64, std.time.Timestamp)> = .None
+    for state in open_runs()? {
+        for a in state.activities {
+            if a.task_queue != queue { continue }
+            if a.phase is .Scheduled { ready_at } {
+                let earlier = if pick is .Some(p) { ready_at < p.2 } else { true }
+                if ready_at <= now && earlier { pick = .Some((state.run_id.clone(), a.scheduled_id, ready_at)) }
+            }
+        }
+    }
+    let .Some(picked) = pick else { return .None }
+    let t = begin(picked.0, now)?
+    let .Some(i) = activity_index(t.state, picked.1) else { fail error(.Unavailable, "activity moved while polling") }
+    t.state.activities[i].phase = .Started { started_at: now, timeout_at: temporal.later(now, t.state.activities[i].start_to_close), identity: req.identity.clone() }
+    let a = t.state.activities[i].clone()
+    let resp = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+        task_token: TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt }.encode(),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: t.state.workflow_type.clone() }),
+        workflow_execution: execution(t.state),
+        activity_type: .Some(temporal.api.common.v1.ActivityType { name: a.activity_type.clone() }),
+        activity_id: a.activity_id.clone(),
+        input: decode_payloads(a.input.view_of()),
+        started_time: .Some(temporal.to_wire_timestamp(now)),
+        attempt: a.attempt.to_i32(),
+        start_to_close_timeout: .Some(temporal.to_wire_duration(a.start_to_close)),
+    }
+    t.commit()?
+    .Some(resp)
+}
+
+priv fn activity_index(state: MutableState, scheduled_id: u64) -> Option<u64> {
+    state.activities.find_index { a => a.scheduled_id == scheduled_id }
+}
+
+/// The started activity a token names, or `NotFound` (stale attempt, closed run, ...).
+priv fn Transaction.started_activity(t: Transaction, token: TaskToken) -> u64 needs { Bugs } fails { temporal.Error } {
+    if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    let .Some(i) = activity_index(t.state, token.scheduled_id) else { fail error(.NotFound, "activity task not found") }
+    let stale = t.state.activities[i].attempt != token.attempt && !Bugs.planted(.StaleActivityAttemptAccepted)
+    if !(t.state.activities[i].phase is .Started { .. }) || stale {
+        fail error(.NotFound, "activity task not found")
+    }
+    i
+}
+
+pub fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest, now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
+    let token = TaskToken.decode(req.task_token.view_of())?
+    let t = begin(token.run_id, now)?
+    let i = t.started_activity(token)?
+    let a = t.state.activities[i].clone()
+    t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
+    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: req.identity.clone(), kind: .Completed, payload: encode_payloads(req.result), time: now })
+    t.commit()?
+}
+
+/// Whether a failed attempt may be retried at all, before the retry policy decides.
+@derive(Copy, Eq, Show) priv enum Retry { Allowed, Forbidden }
+
+/// After attempt `i` failed: retry with backoff, or close the activity.
+priv fn Transaction.activity_attempt_failed(mut t: Transaction, i: u64, move failure: temporal.api.failure.v1.Failure, kind: CloseKind, retry: Retry) needs { Bugs } {
+    let a = t.state.activities[i].clone()
+    if retry == .Allowed && a.retry.allows(a.attempt + 1) {
+        t.state.activities[i].attempt = a.attempt + 1
+        let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else { a.retry.backoff(a.attempt) }
+        t.state.activities[i].phase = .Scheduled { ready_at: temporal.later(t.now, backoff) }
+        return
+    }
+    let identity = if a.phase is .Started { identity, .. } { identity.clone() } else { "" }
+    t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
+    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity, kind, payload: encode_failure(failure), time: t.now })
+}
+
+pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
+    let token = TaskToken.decode(req.task_token.view_of())?
+    let t = begin(token.run_id, now)?
+    let i = t.started_activity(token)?
+    let f = req.failure ?? temporal.api.failure.v1.Failure { message: "activity failed" }
+    let retry = if temporal.Failure.from_wire(req.failure).non_retryable { Retry.Forbidden } else { Retry.Allowed }
+    t.activity_attempt_failed(i, f.clone(), .Failed, retry)
+    t.commit()?
+}
+
+// ---------------------------------------------------------------------------
+// Time
+
+/// Fires everything due at `now`: workflow task and activity timeouts, and
+/// timers. A timer fires at or after its deadline, never before.
+pub fn tick(now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
+    let ids = Store.runs() catch { e => fail error_from_store(e) }
+    for id in ids {
+        let t = begin(id, now)?
+        if t.state.status != .Running { continue }
+        let changed = false
+        if t.state.workflow_task is .Started { scheduled_id, started_id, attempt, timeout_at, .. } {
+            if timeout_at <= now && !Bugs.planted(.WorkflowTaskTimeoutNeverFires) {
+                let _ = t.add(.WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
+                    scheduled_event_id: scheduled_id.to_i64(), started_event_id: started_id.to_i64(), timeout_type: .StartToClose,
+                }))
+                t.state.workflow_task = .Idle
+                let _ = t.flush()
+                t.schedule_workflow_task(attempt + 1)
+                changed = true
+            }
+        }
+        loop (i: u64 = 0) {
+            if i >= t.state.activities.len() { break }
+            let timed_out = t.state.activities[i].phase is .Started { timeout_at, .. } && timeout_at <= now && !Bugs.planted(.ActivityTimeoutNeverFires)
+            if timed_out {
+                let f = temporal.api.failure.v1.Failure {
+                    message: "activity StartToClose timeout",
+                    failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type: .StartToClose })),
+                }
+                let before = t.state.activities.len()
+                t.activity_attempt_failed(i, f, .TimedOut, .Allowed)
+                changed = true
+                if t.state.activities.len() < before { continue(i) }
+            }
+            continue(i + 1)
+        }
+        let horizon = if Bugs.planted(.TimersFireEarly) { temporal.later(now, std.time.seconds(1)) } else { now }
+        let due = t.state.timers.filter { x => x.fire_at <= horizon }
+        if !due.is_empty() {
+            due.sort_by { (a: PendingTimer, b: PendingTimer) -> Ordering => a.fire_at.cmp(b.fire_at) }
+            t.state.timers = t.state.timers.filter { x => x.fire_at > horizon }
+            for x in due { t.external(.TimerFired { timer_id: x.timer_id.clone(), started_id: x.started_id, time: now }) }
+            changed = true
+        }
+        if changed { t.commit()? }
+    }
+}
+
+/// The next time `tick` has something to do, or for an activity retry to
+/// become pollable.
+pub fn next_wakeup() -> Option<std.time.Timestamp> needs { Store } fails { temporal.Error } {
+    let best: Option<std.time.Timestamp> = .None
+    for state in open_runs()? {
+        if state.workflow_task is .Started { timeout_at, .. } { best = earliest(best, timeout_at) }
+        for a in state.activities {
+            match a.phase {
+                .Scheduled { ready_at } => best = earliest(best, ready_at),
+                .Started { timeout_at, .. } => best = earliest(best, timeout_at),
+            }
+        }
+        for x in state.timers { best = earliest(best, x.fire_at) }
+    }
+    best
+}
+
+priv fn earliest(a: Option<std.time.Timestamp>, b: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    if a is .Some(x) { .Some(std.num.min(x, b)) } else { .Some(b) }
+}

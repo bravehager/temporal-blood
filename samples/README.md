@@ -1,0 +1,25 @@
+# Samples
+
+Official Temporal samples ported to Blood. Each sample is a folder holding
+the port, its tests (the original's tests ported one for one), and the
+original source, unmodified and under its own license, so the two can be
+read side by side:
+
+```
+samples/<name>/
+  <name>.blood          the port
+  <name>_tests.blood    the original's tests, ported
+  README.md             what maps to what, and what isn't ported
+  go/ (or java/, ...)   the original sample, unmodified, with its LICENSE
+```
+
+Recorded histories that an original ships (such as Go's `helloworld.json`)
+stay with it, so a replay test can read them once we can decode Temporal's
+JSON history format.
+
+Run the tests with `blood test samples`. Tests tagged `live` need
+`temporal server start-dev` on 127.0.0.1:7233 and skip without it.
+
+| Sample | Ported from | Status |
+|---|---|---|
+| [hello_world](hello_world/) | Go [helloworld](https://github.com/temporalio/samples-go/tree/dac9d7d5dd82683f60c2f8870d057ad25713f786/helloworld) | 3 of 4 tests ported; the replay test needs a JSON history decoder |
