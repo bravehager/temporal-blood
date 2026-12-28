@@ -6,11 +6,22 @@
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
 # wire format, so we strip them into a build copy and generate from that.
 #
+# bproto is Blood's protobuf compiler. The first run builds it from the Blood
+# release this workspace pins, into build/. Set BPROTO to use another.
+#
 # usage: tools/gen-protos.sh [check]
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-bproto=${BPROTO:-$HOME/src/github.com/anomalyco/blood/target/bproto}
-[ -x "$bproto" ] || { echo "gen-protos: build bproto first (blood build bproto.main -o target/bproto in the Blood repo), or set BPROTO" >&2; exit 2; }
+version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$root/workspace.blood")
+bproto=${BPROTO:-$root/build/bproto-$version}
+if [ ! -x "$bproto" ]; then
+  [ -z "${BPROTO:-}" ] || { echo "gen-protos: BPROTO is not a program: $BPROTO" >&2; exit 2; }
+  src="$root/build/blood-$version"
+  rm -rf "$src"
+  git -c advice.detachedHead=false clone -q --depth 1 --branch "v$version" https://github.com/anomalyco/blood "$src"
+  (cd "$src" && blood build bproto.main -o "$bproto")
+  rm -rf "$src"
+fi
 
 stage="$root/build/proto"
 rm -rf "$stage"
