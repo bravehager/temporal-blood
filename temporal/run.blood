@@ -1,0 +1,142 @@
+/// Running workers and clients against a `Frontend`: the poll loops that wrap
+/// the sans-IO task handlers (worker.blood), and waiting for a workflow's
+/// result. Used with `Frontend.Grpc` against a real server; the simulator
+/// drives `Frontend` itself instead (sim.blood).
+namespace temporal
+
+/// What a poll loop saw that a worker can't act on, in order.
+pub struct PollerReport {
+    pub tasks: u64 = 0
+    pub errors: Vec<Error> = []
+}
+
+/// Waits a moment after an `Unavailable`, so a server that is down isn't
+/// hammered. False if the scope was cancelled meanwhile.
+priv fn back_off() -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.millis(100))).is_ok()
+}
+
+/// Records `e` unless it is routine: `NotFound` on a respond means the task
+/// timed out or was already answered, which a worker just drops.
+priv fn PollerReport.saw(mut r: PollerReport, move e: Error) {
+    if e.kind != .NotFound && e.kind != .Unavailable { r.errors.push(e) }
+}
+
+/// Polls `queue` for workflow tasks and answers them with `w`, until
+/// `stop` is cancelled. A poll already waiting on the server is cut short.
+pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, std.tasks.Tasks } {
+    let r = PollerReport {}
+    loop {
+        if stop.is_cancelled() { break }
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
+        let task = match try Frontend.poll_workflow_task_queue(req) {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => continue,
+            .Err(e) => {
+                if stop.is_cancelled() { break }
+                let retry = e.kind == .Unavailable
+                r.saw(move e)
+                if retry && !back_off() { break }
+                continue
+            },
+        }
+        r.tasks += 1
+        let sent = match handle_workflow_task(w, task, identity) {
+            .Completed(c) => (try Frontend.respond_workflow_task_completed(c)).err(),
+            .Failed(f) => (try Frontend.respond_workflow_task_failed(f)).err(),
+        }
+        if sent is .Some(e) { r.saw(move e) }
+    }
+    r
+}
+
+/// Polls `queue` for activity tasks and runs them with `a`, until
+/// `stop` is cancelled. A poll already waiting on the server is cut short.
+pub fn poll_activity_tasks<A: ActivitySet>(a: A, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, std.tasks.Tasks } {
+    let r = PollerReport {}
+    loop {
+        if stop.is_cancelled() { break }
+        let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
+        let task = match try Frontend.poll_activity_task_queue(req) {
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => continue,
+            .Err(e) => {
+                if stop.is_cancelled() { break }
+                let retry = e.kind == .Unavailable
+                r.saw(move e)
+                if retry && !back_off() { break }
+                continue
+            },
+        }
+        r.tasks += 1
+        let sent = match handle_activity_task(a, task, identity) {
+            .Completed(c) => (try Frontend.respond_activity_task_completed(c)).err(),
+            .Failed(f) => (try Frontend.respond_activity_task_failed(f)).err(),
+        }
+        if sent is .Some(e) { r.saw(move e) }
+    }
+    r
+}
+
+/// What a worker's two pollers saw.
+pub struct WorkerReport {
+    pub workflow: PollerReport
+    pub activity: PollerReport
+}
+
+priv fn workflow_poller<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    provide { Frontend.Grpc(host, at.port, ns) } { poll_workflow_tasks(w, queue, identity, stop) }
+}
+
+priv fn activity_poller<A: ActivitySet>(at: Endpoint, a: A, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    provide { Frontend.Grpc(host, at.port, ns) } { poll_activity_tasks(a, queue, identity, stop) }
+}
+
+/// A worker on `queue` at `at`: a workflow-task poller and an activity-task
+/// poller, each on its own connection, until `stop` is cancelled.
+pub fn run_worker<W: WorkflowSet, A: ActivitySet>(at: Endpoint, w: W, a: A, queue: str, identity: str, stop: std.tasks.CancelToken) -> WorkerReport
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    scope {
+        let wf = fork { workflow_poller(at, w, queue, identity, stop)? }
+        let act = fork { activity_poller(at, a, queue, identity, stop)? }
+        let wf_done = wf.join()
+        let act_done = act.join()
+        let workflow = match wf_done { .Ok(r) => r, .Err(e) => fail e }
+        let activity = match act_done { .Ok(r) => r, .Err(e) => fail e }
+        WorkerReport { workflow, activity }
+    }
+}
+
+/// How a workflow closed.
+@derive(Eq, Show) pub enum Closed {
+    Completed(Payload)
+    Failed(Failure)
+    /// Terminated, canceled, timed out or continued as new: the close event.
+    Other(str)
+}
+
+/// Waits for `workflow_id`'s current run to close, with the long poll every
+/// SDK's `result()` uses (`wait_new_event` on the close event).
+pub fn wait_closed(workflow_id: str) -> Closed needs { Frontend } fails { Error } {
+    loop {
+        let h = Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
+            wait_new_event: true,
+            history_event_filter_type: .CloseEvent,
+        })?
+        let events = (h.history ?? temporal.api.history.v1.History {}).events
+        if events.is_empty() { continue }
+        let last = events[events.len() - 1]
+        return match last.attributes {
+            .Some(.WorkflowExecutionCompletedEventAttributes(a)) => .Completed(Payload.from_wire_result(a.result)),
+            .Some(.WorkflowExecutionFailedEventAttributes(a)) => .Failed(Failure.from_wire(a.failure)),
+            _ => .Other(describe_event(last)),
+        }
+    }
+}

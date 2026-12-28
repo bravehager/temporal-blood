@@ -28,7 +28,7 @@ convention (docs saying "don't call `time.Now()`") plus runtime detection
 - **Services and layers are dependency injection the compiler checks.** Workers
   and clients talk to the server through the `temporal.Frontend` service.
   `provide` picks the in-process server, a fault-injecting wrapper around it,
-  or (milestone 2) a gRPC client, without changing any caller.
+  or a gRPC client to a real server, without changing any caller.
 - **DST is built into the toolchain.** `blood test` has seeded tests
   (`(seed: u64)`), `std.sim` (a shared choice tape, a simulated disk with
   power loss), and `pkg/verify` (simulation campaigns that shrink failures to
@@ -48,9 +48,11 @@ impls) bans `std.perf.*` reachable from workflow code.
 | Rust SDK (reference client) | `temporalio-sdk` **1.4.0** / `temporalio/sdk-rust` **v1.4.0** (2026-12-07) | latest stable; GA since Sept 2026 |
 | Blood | **0.0.25** | `toolchain:` pin in `workspace.blood` |
 
-The reference server runs in Docker (OrbStack) as `temporalio/temporal:1.11.0`
-(the CLI image). The Rust harness builds in a pinned `rust` image. Bumping any
-pin re-records the golden transcripts (§7).
+The reference server is the CLI's dev server, run by `tools/dev-server.sh`:
+it downloads the v1.11.0 release binary into `build/temporal-cli/`, checks
+its SHA-256 against the pin in the script, and serves on `127.0.0.1:7233`
+in memory, with no UI and no container. The Rust harness (§7) will build in a
+pinned `rust` image. Bumping any pin re-records the golden transcripts (§7).
 
 ## 3. Architecture
 
@@ -64,7 +66,7 @@ pin re-records the golden transcripts (§7).
                                               │  temporal.Frontend (service)
               ┌───────────────────────────────┼──────────────────────────────┐
               ▼                               ▼                              ▼
-   Frontend.InProcess              Frontend.Faulty (wrapper)        Frontend.Grpc (milestone 2)
+   Frontend.InProcess              Frontend.Faulty (wrapper)        Frontend.Grpc
    → server over Store             → RPC faults from Chaos          → real Temporal server
               │
               ▼  temporal.Store (service)
@@ -90,12 +92,15 @@ Layout (one Blood workspace, `workspace.blood`):
 | `core.blood` | The replay engine: `WorkflowSet`, `Context`, `activate`, `replay` |
 | `worker.blood` | `ActivitySet` and the sans-IO task handlers |
 | `frontend.blood` | The `Frontend` service and `Frontend.InProcess` |
+| `frontend_grpc.blood` | `Frontend.Grpc` over the generated `WorkflowServiceClient`, `Endpoint`, gRPC status to `Error` |
+| `run.blood` | Poll loops (`poll_workflow_tasks`, `poll_activity_tasks`), `run_worker`, `wait_closed` |
 | `server.blood` | RPC handlers as functions of (request, now, `Store`), plus the timer queue (`tick`, `next_wakeup`) |
 | `store.blood`, `store/` | `Store`, `MutableState`; `memory.blood`, `sqlite.blood`, `record.blood` (the persistence codec) |
 | `faults.blood` | `Fault`, `Chaos`, `Frontend.Faulty`, `Store.Faulty` (§6) |
 | `bugs.blood` | Planted server bugs for the mutation gate (§6.4) |
 | `sim.blood` | The simulator: actors, invariants, coverage (§6) |
 | `demo.blood` | The scenario workflows and activities |
+| `live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
 
 We generate rather than hand-write the API so the server and SDK speak the
 exact wire format of the pinned server, and so new RPCs and event types cost
@@ -107,10 +112,10 @@ a regeneration, not a port. Generated messages model oneofs as enums
 
 | Rust (`sdk-rust` v1.4.0) | temporal-blood |
 |---|---|
-| `temporalio-sdk-core`: workflow state machines, activations, polling | `temporal.activate` (replay engine) and the task handlers; a polling worker loop comes with milestone 2 |
+| `temporalio-sdk-core`: workflow state machines, activations, polling | `temporal.activate` (replay engine), the task handlers, and `run_worker` (one poller per task kind) |
 | `temporalio-sdk`: `#[workflow]`, `#[run]`, `WorkflowContext`, `ctx.timer`, `ctx.start_activity` | `impl temporal.WorkflowSet`, `mut ctx: temporal.Context`, `ctx.sleep(d)?`, `ctx.activity(..)?` |
 | `#[workflow]` macros' generated registry and typed inputs | `@derive(temporal.WorkflowInput)` (§4.2) |
-| `temporalio-client` | `temporal.Frontend`; `Frontend.Grpc` in milestone 2 |
+| `temporalio-client` | `temporal.Frontend` with `Frontend.Grpc`; `wait_closed` for a result |
 | `temporalio-common` / protos | `temporal.api` |
 | `WorkflowReplayer` | `temporal.replay(workflows, history)`: every workflow task is already a replay (§4) |
 | ephemeral dev server / `WorkflowEnvironment::start_local` | the in-process server and the pinned CLI dev server (dual verification) |
@@ -118,6 +123,35 @@ a regeneration, not a port. Generated messages model oneofs as enums
 We reuse Core's vocabulary so the two codebases read side by side: workflow
 commands (`StartTimer`, `ScheduleActivityTask`, `CompleteWorkflowExecution`,
 `FailWorkflowExecution`), following `workflow_commands.proto`.
+
+### 3.2 Running against a real server
+
+`Frontend.Grpc(host, port, namespace)` opens a cleartext `pkg/grpc` channel
+and fills in `namespace` on every request. Long polls get a 70s deadline (the
+server answers empty after about 60s, which the layer returns as `.None`,
+like `Frontend.InProcess` with nothing ready); other calls get 10s. gRPC
+statuses map onto `Error.Kind`: `NotFound`, `AlreadyExists`,
+`InvalidArgument` (also `FailedPrecondition`, `OutOfRange`), `Unavailable`
+(also `DeadlineExceeded`, `ResourceExhausted`, `Aborted`, `Cancelled`: worth
+retrying) and `Internal` for the rest.
+
+A channel carries one call at a time here, and a long poll holds it for up
+to a minute, so `run_worker` gives the workflow-task poller and the
+activity-task poller a connection each, in two forks. Both stop when the
+caller cancels the scope token it passed in, which also cuts short a poll
+waiting on the server. A poller backs off 100ms after `Unavailable`, drops
+`NotFound` on a respond (the task timed out or was answered already), and
+reports anything else in `PollerReport.errors`.
+
+```
+tools/dev-server.sh &                       # pinned CLI, 127.0.0.1:7233
+blood test temporal --tag live              # the scenarios: about 7s, plus 60s for the timer
+blood test temporal --skip-tag live         # everything else
+```
+
+The live tests skip when nothing answers on 7233. They check each
+scenario's result, not its history: comparing histories with the Rust SDK's
+is milestone 4 (§7).
 
 ## 4. Workflow execution model: re-execution with a visibility horizon
 
@@ -355,8 +389,9 @@ provide { Store.Memory, Store.Faulty, Chaos.Swarm, Frontend.InProcess, Frontend.
 | `Terminate` | the simulator's operator | `temporal workflow terminate` | buffered signals are written first; nothing after the close |
 
 Not modeled yet: duplicate task delivery, heartbeats, cancellation, run and
-execution timeouts, reset, history limits, and the gRPC transport faults
-`std.sim.Env.set_net_faults` will provide once `Frontend.Grpc` exists.
+execution timeouts, reset, history limits, and faults below the RPC layer.
+`Frontend.Grpc` itself is not under simulation; `std.sim.Env.set_net_faults`
+could put it there once the server has a gRPC front (milestone 3).
 
 ### 6.2 How faults are chosen
 
@@ -461,7 +496,7 @@ Our two halves each get a trusted counterpart:
   transcripts serve as debugging context.
 - **Offline replay:** recorded server responses replay against our client
   without a server, and recorded client requests replay against our server
-  without a client. That runs in CI, with no Docker, on every commit.
+  without a client. That runs in CI, with no server, on every commit.
 - **Differences** that are legal variation (event batching, timestamps) go in
   an explicit, reviewed allowlist. Everything else fails.
 
@@ -490,7 +525,9 @@ the development Mac. A and B land with milestones 2 and 3.
    `Store.Memory` and `Store.Sqlite` with differential and crash tests.
    Done.
 2. `Frontend.Grpc` and a worker loop on the generated `WorkflowServiceClient`;
-   run against the pinned dev server (path C); benchmark stack B.
+   run against the pinned dev server (path C); benchmark stack B. The client
+   side is done: every scenario completes on the dev server (§3.2). Stack B
+   needs the Rust harness, which is still to come.
 3. gRPC front for the server; connect the Rust SDK 1.4.0 harness (path B).
 4. Recording proxy, normalizer, differ, golden transcripts, offline replay in
    CI.
