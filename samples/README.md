@@ -10,7 +10,7 @@ samples/<name>/
   <name>.blood          the port
   <name>_tests.blood    the original's tests, ported
   README.md             what maps to what, and what isn't ported
-  go/ (or java/, ...)   the original sample, unmodified, with its LICENSE
+  go/, java/, ...       the original sample, unmodified, with its LICENSE
 ```
 
 Recorded histories that an original ships (such as Go's `helloworld.json`)
@@ -22,4 +22,5 @@ Run the tests with `blood test samples`. Tests tagged `live` need
 
 | Sample | Ported from | Status |
 |---|---|---|
+| [hello_activity_retry](hello_activity_retry/) | Java [HelloActivityRetry](https://github.com/temporalio/samples-java/blob/016353cc6031f57a1c227013b0961f2d8ec45fbe/core/src/main/java/io/temporal/samples/hello/HelloActivityRetry.java) | Both tests ported, and one for the non-retryable failure type the sample sets but never tests |
 | [hello_world](hello_world/) | Go [helloworld](https://github.com/temporalio/samples-go/tree/dac9d7d5dd82683f60c2f8870d057ad25713f786/helloworld) | 3 of 4 tests ported; the replay test needs a JSON history decoder |

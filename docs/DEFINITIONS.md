@@ -248,7 +248,9 @@ Which mistakes are caught at compile time:
   Purity holds: a workflow that reads the clock doesn't compile.
 - `@derive(temporal.WorkflowDefinition)` and
   `@derive(temporal.ActivityDefinitions)` (`derives.blood`), as described
-  above, with the name overrides.
+  above, with the name overrides. An operation's declared failures (an
+  enum) go out with the variant's name as the failure type, so a retry
+  policy's `non_retryable_error_types` can name them.
 - `temporal.WorkflowDef<I, O, W>` (`definitions.blood`), which the workflow
   derive writes and which can be written by hand with `temporal.External {}`
   for a workflow another program implements. `ActivityDef<I, O>` with
@@ -266,7 +268,8 @@ The first port, Go's helloworld, uses these; see
 `pkg/testing/definitions_tests.blood` covers the rest: renames,
 multi-argument activities, an activity type no worker serves.
 
-Not built: typed failures, activity info (the attempt number, heartbeats),
+Not built: typed failures on the workflow side (the workflow sees a
+declared failure as `temporal.Failure` with the variant's name), activity info (the attempt number, heartbeats),
 typed signals and queries, and the signal-to-workflow binding in client
 handles. Two probes stand in for typed failures and signals:
 

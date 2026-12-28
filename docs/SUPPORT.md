@@ -67,7 +67,7 @@ version; confirm them when we vendor those protos.
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Schedule, start, complete, fail | yes | `PendingActivity` | `ActivityInfo` |
-| Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts | `ActivityInfo` retry fields |
+| Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts, non-retryable error types (matched against an application failure's type) | `ActivityInfo` retry fields |
 | Non-retryable error types | no | | `ActivityInfo.retry_non_retryable_error_types` |
 | Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
 | Schedule-to-start, schedule-to-close timeouts | no | | `ActivityInfo` timeout fields |
