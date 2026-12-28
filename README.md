@@ -66,7 +66,7 @@ Requires Blood 0.0.26 (pinned in `workspace.blood`).
 
 ```sh
 blood check
-blood test --skip-tag live              # SDK, in-process server, simulation, stores, samples
+blood test --skip-tag live --skip-tag slow   # SDK, server, simulation, stores, samples, conformance: about 6s
 ```
 
 The DST sweep takes a seed range: `--seeds 0:250` is 2000 simulated runs,
@@ -76,6 +76,11 @@ about 20 seconds.
 blood test pkg/testing -k 'seeded runs' --seeds 0:250
 ```
 
+Conformance tests compare our server's histories with Temporal's, field by
+field: every run replays histories recorded from the real server
+(`pkg/testing/fixtures/conformance`), and the live tests compare against a
+running one (docs/DESIGN.md §7).
+
 The live tests run the demo workflows on a real server. `tools/dev-server.sh`
 downloads the pinned Temporal CLI (v1.11.0, server v1.33.0), checks its
 checksum, and serves on `127.0.0.1:7233`. The tests skip if nothing is
@@ -84,6 +89,7 @@ listening.
 ```sh
 tools/dev-server.sh &
 blood test --tag live
+blood test pkg/testing --tag record     # re-record the conformance fixtures
 ```
 
 ## Layout

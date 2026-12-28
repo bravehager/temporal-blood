@@ -30,3 +30,14 @@ files=$(cd "$stage" && find temporal/api temporal/persistence google/protobuf -n
 mode=${1:-generate}
 # shellcheck disable=SC2086
 "$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg/api/gen}" $files
+
+# The descriptor set: every message's field names and types, so tests can
+# print any message with its field names (pkg/testing/schema.blood).
+desc="$root/pkg/api/gen/temporal.desc"
+# shellcheck disable=SC2086
+"$bproto" export --out "$stage/export" --proto-path "$stage" --descriptor-out "$stage/temporal.desc" $files
+if [ "$mode" = check ]; then
+  cmp -s "$stage/temporal.desc" "$desc" || { echo "gen-protos: $desc is stale; run tools/gen-protos.sh" >&2; exit 1; }
+else
+  cp "$stage/temporal.desc" "$desc"
+fi

@@ -1,0 +1,280 @@
+/// Conformance (docs/DESIGN.md §7): the same scenarios on a real
+/// Temporal server and on ours, with each workflow's final history
+/// compared field by field, in text format with the run-specific values
+/// normalized away.
+namespace temporal.testing
+
+/// The worker identity both runs use, so it compares equal.
+pub fn conformance_identity() -> str { "conformance-worker" }
+
+/// What differs between any two runs of a scenario, on any server: run ids
+/// (numbered placeholders, so which event names which run still compares),
+/// timestamps, and the server's internal task ids.
+pub fn history_normalize() -> Normalize {
+    Normalize {
+        ids: ["run_id", "original_execution_run_id", "first_execution_run_id", "new_execution_run_id", "request_id"],
+        drop: ["task_id"],
+        // Encoded sizes differ with the times and task ids in them; what
+        // compares is that the server reports one.
+        opaque: ["history_size_bytes"],
+    }
+}
+
+/// One scenario's final history.
+pub struct ScenarioHistory {
+    pub workflow_type: str
+    pub events: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+/// What the driver does when a poll comes back empty.
+pub service Idle {
+    fn idle() fails { temporal.Error };
+}
+
+/// A real server: nothing, since the next long poll waits for the task.
+pub layer Idle.Real: Idle {
+    fn idle() fails { temporal.Error } {}
+}
+
+/// Our server: moves the test clock to the next timer, timeout or retry,
+/// and fires it.
+pub layer Idle.InProcess: Idle needs { temporal.server.Store, temporal.server.Bugs, std.sys.Clock, std.sys.Clock.TestControl } {
+    fn idle() fails { temporal.Error } {
+        let .Some(at) = temporal.server.next_wakeup()? else { fail temporal.Error { kind: .Internal, message: "nothing to poll and nothing scheduled" } }
+        let now = std.sys.Clock.wall()
+        if at > now { std.sys.Clock.TestControl.advance(std.time.between(now, at)) }
+        temporal.server.tick(std.sys.Clock.wall())?
+    }
+}
+
+/// The order a run started its activities in, as `workflow_id/activity_id`
+/// keys: the order of the `ActivityTaskStarted` events in its history. The
+/// driver completes each activity before polling the next, so this is the
+/// order the server dispatched them in.
+pub fn dispatch_order(runs: [ScenarioHistory], suffix: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in runs {
+        let ids: Map<i64, str> = Map.new()
+        for e in r.events {
+            match e.attributes {
+                .Some(.ActivityTaskScheduledEventAttributes(a)) => ids.insert(e.event_id, a.activity_id.clone()),
+                .Some(.ActivityTaskStartedEventAttributes(a)) => {
+                    let id = ids.lookup(a.scheduled_event_id) ?? "?"
+                    out.push("${r.workflow_type}-$suffix/$id")
+                },
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+/// Hands out ready activity tasks in `order` (`dispatch_order` of a real
+/// server's run), so our server makes the dispatch choices the real one
+/// made. A task `order` doesn't name goes first in, first out.
+pub layer temporal.server.Dispatch.Following(order: Vec<str>): temporal.server.Dispatch {
+    fn choose(ready: [temporal.server.ReadyTask]) -> u64 {
+        let best: u64 = 0
+        let best_at: u64 = order.len()
+        for i in 0..ready.len() {
+            let key = "${ready[i].workflow_id}/${ready[i].activity_id}"
+            let found = order.find_index { k => k == key }
+            if found is .Some(at) && at < best_at { best = i; best_at = at }
+        }
+        best
+    }
+}
+
+/// Starts scenario `ty` as `workflow_id` on `queue`, and sends the signals
+/// it waits for before any task runs.
+pub fn start_scenario(ty: str, workflow_id: str, queue: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let args: Vec<temporal.Payload> = [temporal.text(ty)]
+    if ty == "repeat" { args.push(temporal.Payload.encode(2u64)) }
+    start_live(workflow_id, ty, queue, args)?
+    if ty == "signals" { for i in [1u64, 2u64, 3u64] { signal_live(workflow_id, "$ty-$i")? } }
+}
+
+/// `workflow_id`'s history, in one page.
+pub fn final_history(workflow_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.Frontend } fails { temporal.Error } {
+    let h = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
+    })?
+    if !h.next_page_token.is_empty() { fail temporal.Error { kind: .Internal, message: "$workflow_id's history is longer than one page" } }
+    (h.history ?? temporal.api.history.v1.History {}).events
+}
+
+priv fn is_closed(events: [temporal.api.history.v1.HistoryEvent]) -> bool {
+    if events.is_empty() { return false }
+    match events[events.len() - 1].event_type {
+        .WorkflowExecutionCompleted | .WorkflowExecutionFailed | .WorkflowExecutionTimedOut | .WorkflowExecutionTerminated | .WorkflowExecutionCanceled | .WorkflowExecutionContinuedAsNew => true,
+        _ => false,
+    }
+}
+
+/// An activity is scheduled and has no close event yet.
+priv fn has_open_activity(events: [temporal.api.history.v1.HistoryEvent]) -> bool {
+    let open: Vec<i64> = []
+    let closed: Vec<i64> = []
+    for e in events {
+        match e.attributes {
+            .Some(.ActivityTaskScheduledEventAttributes(_)) => open.push(e.event_id),
+            .Some(.ActivityTaskCompletedEventAttributes(a)) => closed.push(a.scheduled_event_id),
+            .Some(.ActivityTaskFailedEventAttributes(a)) => closed.push(a.scheduled_event_id),
+            .Some(.ActivityTaskTimedOutEventAttributes(a)) => closed.push(a.scheduled_event_id),
+            .Some(.ActivityTaskCanceledEventAttributes(a)) => closed.push(a.scheduled_event_id),
+            _ => {},
+        }
+    }
+    open.any { id => !closed.contains(id) }
+}
+
+/// Runs `workflow_id` to its close one task at a time, choosing from its
+/// history what to poll: an open activity before the workflow task. A
+/// concurrent worker's timing decides how results batch into workflow
+/// tasks; this makes the same calls in the same order on either server.
+pub fn drive(workflow_id: str, queue: str) needs { temporal.Activities, temporal.Frontend, Idle } fails { temporal.Error } {
+    loop (steps: u64 = 0) {
+        if steps > 1000 { fail temporal.Error { kind: .Internal, message: "$workflow_id didn't close in 1000 steps" } }
+        let events = final_history(workflow_id)?
+        if is_closed(events) { break }
+        let ran = if has_open_activity(events) { activity_step(queue)? } else { workflow_step(queue)? }
+        if !ran { Idle.idle()? }
+        continue(steps + 1)
+    }
+}
+
+/// Each scenario, one after another, each on its own queue.
+pub fn run_scenarios(types: [str], suffix: str) -> Vec<ScenarioHistory> needs { temporal.Activities, temporal.Frontend, Idle } fails { temporal.Error } {
+    let out: Vec<ScenarioHistory> = []
+    for ty in types {
+        let id = "$ty-$suffix"
+        let queue = "conformance-$id"
+        start_scenario(ty, id, queue)?
+        drive(id, queue)?
+        out.push(ScenarioHistory { workflow_type: ty.clone(), events: final_history(id)? })
+    }
+    out
+}
+
+priv fn workflow_step(queue: str) -> bool needs { temporal.Frontend } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: conformance_identity() }
+    let .Some(task) = temporal.Frontend.poll_workflow_task_queue(req)? else { return false }
+    match temporal.handle_workflow_task(temporal.testing.demo.Workflows {}, task, conformance_identity()) {
+        .Completed(r) => { let _ = temporal.Frontend.respond_workflow_task_completed(r)? },
+        .Failed(r) => temporal.Frontend.respond_workflow_task_failed(r)?,
+    }
+    true
+}
+
+priv fn activity_step(queue: str) -> bool needs { temporal.Activities, temporal.Frontend } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: conformance_identity() }
+    let .Some(task) = temporal.Frontend.poll_activity_task_queue(req)? else { return false }
+    match temporal.handle_activity_task(task, conformance_identity()) {
+        .Completed(r) => temporal.Frontend.respond_activity_task_completed(r)?,
+        .Failed(r) => temporal.Frontend.respond_activity_task_failed(r)?,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Comparing
+
+/// A history in normalized text format, one block per event, blank lines
+/// between.
+pub fn history_text(s: Schema, events: [temporal.api.history.v1.HistoryEvent]) -> Vec<str> fails { proto.Error } {
+    let seen: Map<str, str> = Map.new()
+    let n = history_normalize()
+    let out: Vec<str> = []
+    for e in events {
+        if !out.is_empty() { out.push("") }
+        for l in s.print("temporal.api.history.v1.HistoryEvent", e.encode().view_of(), n, mut seen)? { out.push(l.clone()) }
+    }
+    out
+}
+
+/// `a` and `b` as a line diff, `-` for lines only in `a` and `+` for lines
+/// only in `b`, with `context` lines around each change. Empty if they are
+/// equal.
+pub fn line_diff(a: [str], b: [str], context: u64) -> Vec<str> {
+    // Longest common subsequence, by suffix lengths.
+    let w = b.len() + 1
+    let lcs: Vec<u64> = [0u64 for _ in 0..((a.len() + 1) * w)]
+    loop (i: u64 = a.len()) {
+        if i == 0 { break }
+        loop (j: u64 = b.len()) {
+            if j == 0 { break }
+            let k = (i - 1) * w + (j - 1)
+            lcs[k] = if a[i - 1] == b[j - 1] { lcs[i * w + j] + 1 } else { std.num.max(lcs[i * w + (j - 1)], lcs[(i - 1) * w + j]) }
+            continue(j - 1)
+        }
+        continue(i - 1)
+    }
+    // Walk it into marked lines: ' ' same, '-' only in a, '+' only in b.
+    let marked: Vec<(str, str)> = []
+    loop (i: u64 = 0, j: u64 = 0) {
+        if i < a.len() && j < b.len() && a[i] == b[j] { marked.push((" ", a[i].clone())); continue(i + 1, j + 1) }
+        if i < a.len() && (j >= b.len() || lcs[(i + 1) * w + j] >= lcs[i * w + (j + 1)]) { marked.push(("-", a[i].clone())); continue(i + 1, j) }
+        if j < b.len() { marked.push(("+", b[j].clone())); continue(i, j + 1) }
+        break
+    }
+    // Keep changed lines and `context` lines around them.
+    let out: Vec<str> = []
+    let last_kept: Option<u64> = .None
+    for k in 0..marked.len() {
+        let near = false
+        for x in k.saturating_sub(context)..std.num.min(k + context + 1, marked.len()) { if marked[x].0 != " " { near = true } }
+        if !near { continue }
+        if last_kept is .Some(p) && p + 1 < k { out.push("...") }
+        if last_kept is .None && k > 0 { out.push("...") }
+        let (mark, line) = marked[k]
+        out.push("$mark $line")
+        last_kept = .Some(k)
+    }
+    if last_kept is .Some(p) && p + 1 < marked.len() { out.push("...") }
+    out
+}
+
+/// Each scenario whose histories differ, with the diff (`-` real server,
+/// `+` ours). Empty if all match.
+pub fn compare_histories(s: Schema, real: [ScenarioHistory], ours: [ScenarioHistory]) -> Vec<str> fails { proto.Error } {
+    let out: Vec<str> = []
+    for r in real {
+        let mine: Option<ScenarioHistory> = .None
+        for o in ours { if o.workflow_type == r.workflow_type { mine = .Some(o.clone()) } }
+        let .Some(o) = mine else { out.push("${r.workflow_type}: no run on our server"); continue }
+        let d = line_diff(history_text(s, r.events)?, history_text(s, o.events)?, 3)
+        if d.is_empty() { continue }
+        out.push("${r.workflow_type}: histories differ (- real server, + ours)")
+        for l in d { out.push("  $l") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Recorded histories
+
+/// Where the real server's histories are recorded, from the workspace root.
+pub fn recorded_dir() -> str { "pkg/testing/fixtures/conformance" }
+
+/// Writes each run's history as `<scenario>.pb` (the record replay reads)
+/// and `<scenario>.txt` (its normalized text, for review).
+pub fn record(s: Schema, runs: [ScenarioHistory]) needs { std.sys.Fs } fails { std.sys.IoError, proto.Error } {
+    std.sys.Fs.make_dir_all(recorded_dir())?
+    for r in runs {
+        let base = "${recorded_dir()}/${r.workflow_type}"
+        std.sys.Fs.write("$base.pb", temporal.api.history.v1.History.encode(temporal.api.history.v1.History { events: r.events.clone() }))?
+        std.sys.Fs.write("$base.txt", std.bytes.of_str("${std.text.join(history_text(s, r.events)?, "\n")}\n"))?
+    }
+}
+
+/// Scenario `ty`'s recorded history, and the suffix its ids were made with.
+pub fn recorded(ty: str) -> (ScenarioHistory, str) needs { std.sys.Fs } fails { std.sys.IoError, proto.Error, temporal.Error } {
+    let data = std.sys.Fs.read("${recorded_dir()}/$ty.pb")?
+    let events = temporal.api.history.v1.History.decode(data.view_of(), proto.Options {})?.events
+    let suffix: Option<str> = .None
+    if !events.is_empty() && events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) {
+        suffix = try std.text.strip_prefix(a.workflow_id, "$ty-")
+    }
+    let .Some(sfx) = suffix else { fail temporal.Error { kind: .Internal, message: "$ty.pb doesn't start with $ty's WorkflowExecutionStarted" } }
+    (ScenarioHistory { workflow_type: ty.clone(), events }, sfx)
+}

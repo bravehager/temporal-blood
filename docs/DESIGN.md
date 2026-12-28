@@ -112,12 +112,16 @@ By file:
 | `pkg/server/store.blood`, `store/` | `Store`, `MutableState`; `memory.blood`, `sqlite.blood`, `record.blood` (the persistence codec) |
 | `pkg/server/grpc.blood` | `serve_grpc`: our server over gRPC (§5.2) |
 | `pkg/server/bugs.blood` | Planted server bugs for the mutation gate (§6.4) |
+| `pkg/server/dispatch.blood` | `Dispatch`: which ready activity task a poll gets (§7) |
 | `pkg/testing/local.blood` | `execute_locally`: a workflow run to completion in process, time skipped to each timer |
 | `pkg/testing/faults.blood` | `Fault`, `Chaos`, `Frontend.Faulty`, `Store.Faulty` (§6) |
 | `pkg/testing/sim.blood` | The simulator: actors, invariants, coverage (§6) |
 | `pkg/testing/demo.blood` | The scenario workflows and activities |
 | `pkg/testing/live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
 | `pkg/testing/grpc_server_tests.blood` | The scenarios through `Frontend.Grpc` against `serve_grpc` |
+| `pkg/testing/conformance.blood`, `conformance_tests.blood` | Our server's histories against Temporal's: lockstep driver, normalizer, differ, recorded fixtures (§7) |
+| `pkg/testing/schema.blood` | Any message in protobuf text format, field names from the descriptor set |
+| `pkg/testing/fixtures/conformance/` | The real server's recorded histories (§7) |
 
 We generate rather than hand-write the API so the server and SDK speak the
 exact wire format of the pinned server, and so new RPCs and event types cost
@@ -135,7 +139,7 @@ a regeneration, not a port. Generated messages model oneofs as enums
 | `temporalio-client` | `temporal.Frontend` with `Frontend.Grpc`; `wait_closed` for a result |
 | `temporalio-common` / protos | `temporal.api` |
 | `WorkflowReplayer` | `temporal.replay(workflows, history)`: every workflow task is already a replay (§4) |
-| ephemeral dev server / `WorkflowEnvironment::start_local` | the in-process server and the pinned CLI dev server (dual verification) |
+| ephemeral dev server / `WorkflowEnvironment::start_local` | the in-process server and the pinned CLI dev server (conformance) |
 
 We reuse Core's vocabulary so the two codebases read side by side: workflow
 commands (`StartTimer`, `ScheduleActivityTask`, `CompleteWorkflowExecution`,
@@ -162,8 +166,9 @@ reports anything else in `PollerReport.errors`.
 
 ```
 tools/dev-server.sh &                       # pinned CLI, 127.0.0.1:7233
-blood test --tag live                       # the scenarios: about 7s, plus 60s for the timer
-blood test --skip-tag live                  # everything else
+blood test --skip-tag live --skip-tag slow  # the everyday run, no server: about 6s
+blood test --tag live                       # against the dev server
+blood test pkg/testing --tag record         # re-record the conformance fixtures (§7)
 ```
 
 The live tests skip when nothing answers on 7233. They check each
@@ -410,7 +415,7 @@ serves everything, so throughput is bounded by one core. The binary uses
 
 Rule one: **only inject behavior a real Temporal server can exhibit.**
 Otherwise the sim reports bugs that can't happen, and nobody will trust it.
-Dual verification (§7) checks that the in-process server's fault-free
+Conformance testing (§7) checks that the in-process server's fault-free
 behavior matches the real one.
 
 ### 6.1 Faults as wrapping layers
@@ -519,7 +524,7 @@ missing from code. They were caught when planted by hand (the first by
 replay agreement, the rest by unit tests in `core_tests.blood` and
 `e2e_tests.blood`), but they are not in the in-tree gate.
 
-## 7. Dual verification
+## 7. Conformance
 
 Our two halves each get a trusted counterpart:
 
@@ -530,24 +535,42 @@ Our two halves each get a trusted counterpart:
  (D) ours:       temporal SDK     ⇄  temporal server (in-proc)  → DST (no network)
 ```
 
-- **Scenarios** are written once as data (workflow name, inputs, signals,
-  activity behaviors) and implemented twice: as a Rust workflow (harness
-  crate) and as a Blood workflow. The scenario set starts with: hello
-  activity, timer, parallel activities, signals, activity retry, race,
-  repeat (two arguments), terminate.
-- **Transcripts** are recorded by a gRPC recording proxy written in Blood with
-  `pkg/grpc` server plus client. It logs each RPC as
-  `{method, request, response | status}` in protobuf JSON, one per line.
-- **Normalization** before diffing: workflow, run and request IDs, task
-  tokens, identities, timestamps → placeholders (`$run1`, `$t+60s`);
-  long-poll empties dropped; the order of independent pollers canonicalized.
-  The main artifact compared is the **final history per workflow**. RPC
-  transcripts serve as debugging context.
-- **Offline replay:** recorded server responses replay against our client
-  without a server, and recorded client requests replay against our server
-  without a client. That runs in CI, with no server, on every commit.
-- **Differences** that are legal variation (event batching, timestamps) go in
-  an explicit, reviewed allowlist. Everything else fails.
+Built so far: (C) against (D), comparing our server with Temporal's through
+our own client (`pkg/testing/conformance.blood`).
+
+- **Scenarios:** the demo workflows (hello, a five-second timer, parallel,
+  signals, retry, race, repeat). Each runs alone on its own task queue, and its signals are
+  sent before any task runs.
+- **Lockstep driver:** one task at a time, choosing from the history what to
+  poll (an open activity before the workflow task), so both servers get the
+  same calls in the same order. A concurrent worker's timing would decide
+  how results batch into workflow tasks, which is not server behavior.
+- **Dispatch order:** Temporal hands out ready tasks on a queue in no fixed
+  order (history hands tasks to matching from a pool of workers, partitions
+  are picked at random, and only one partition is first in, first out). Our
+  server makes that choice through `Dispatch` (`pkg/server/dispatch.blood`):
+  first in, first out by default, drawn from the tape in the simulator, and
+  in conformance runs the order the real server took, read from its history.
+  The check is then whether our server can produce exactly Temporal's
+  history.
+- **Comparison:** the final history per workflow, every field, printed in
+  protobuf text format with field names from the descriptor set
+  (`pkg/testing/schema.blood`, `pkg/api/gen/temporal.desc`). Normalized:
+  run and request IDs become `$id1`, `$id2`, ... by first appearance;
+  timestamps become `$time`; task IDs are dropped; `history_size_bytes`
+  compares only as present, since the encoded sizes include the times. A
+  difference fails with a line diff.
+- **Fixtures:** the real server's histories are recorded in
+  `pkg/testing/fixtures/conformance` (`<scenario>.pb`, with `<scenario>.txt`
+  for review), and replayed against our server in every `blood test`, with
+  no server. `blood test pkg/testing --tag record` re-records them against
+  the dev server; do that when the pinned server changes, and review the
+  `.txt` diff. The `live` conformance tests compare against the running
+  server directly.
+
+Still to come: the Rust SDK harness, (A) and (B), which checks our client
+against the reference SDK and our server against a client that isn't ours;
+and RPC transcripts (a recording proxy) as debugging context.
 
 ## 8. Benchmarks
 
@@ -560,8 +583,8 @@ The same scenario suite runs on three stacks:
 | C | `temporal` (Blood) | in-process server, `Store.Memory` or `Store.Sqlite` | virtual |
 
 Metrics: workflows per second, wall time per scenario, and for C also DST
-runs per second with faults on. A and B use the same harness crate as dual
-verification (§7), so the benchmark is also a behaviour check: final
+runs per second with faults on. A and B use the same harness crate as conformance
+testing (§7), so the benchmark is also a behaviour check: final
 histories must normalise to the same transcript on all three. For now, C
 runs the 2000-run sweep (12 workflows each, faults on) in about 21s wall on
 the development Mac. A and B land with milestones 2 and 3.
@@ -579,8 +602,8 @@ the development Mac. A and B land with milestones 2 and 3.
    needs the Rust harness, which is still to come.
 3. gRPC front for the server; connect the Rust SDK 1.4.0 harness (path B).
    The front is done (§5.2); the Rust harness is still to come.
-4. Recording proxy, normalizer, differ, golden transcripts, offline replay in
-   CI.
+4. Normalizer, differ, recorded histories, offline replay (§7). Done for
+   histories; the recording proxy for RPC transcripts is still to come.
 5. Breadth, tracked in SUPPORT.md: cancellation, child workflows,
    continue-as-new, queries, updates, patching, local activities, heartbeats;
    sticky cache optimization.
