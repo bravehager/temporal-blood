@@ -1,0 +1,150 @@
+/// Matching: which waiting task a poll gets, modeled on Temporal v1.33.0's
+/// matching service (docs/DESIGN.md). `Dispatch` makes the choices;
+/// this file holds the rules they are made under.
+///
+/// - A task queue has partitions; 0 is the root, the rest are its children.
+///   A task is written to one partition when it reaches matching, and a
+///   poll is sent to one.
+/// - Within a partition, tasks wait in the order they arrived.
+/// - Each child forwards its oldest task to the root, one at a time, while
+///   forwarding is allowed: its backlog is younger than 5s, or it has not
+///   seen a poll for 200ms. The root takes forwarded tasks only while its
+///   own backlog is younger than 5s, and hands one back after 60s if no
+///   poll took it.
+/// - A poll on a child gets the child's oldest task that is not at the
+///   root. A poll on a child with nothing left is forwarded to the root;
+///   there, or polling the root itself, it gets a forwarded task if there
+///   is one, in no fixed order, else the root's oldest task.
+///
+/// Polls never wait here: no task means the poll would wait.
+namespace temporal.server
+
+/// `matching.backlogNegligibleAge`: a backlog younger than this does not
+/// stop forwarding.
+priv fn negligible_age() -> std.time.Duration { std.time.seconds(5) }
+
+/// `matching.maxWaitForPollerBeforeFwd`: a child that has not seen a poll
+/// for this long forwards even with an old backlog.
+priv fn max_wait_for_poller() -> std.time.Duration { std.time.millis(200) }
+
+/// `matching.backlogTaskForwardTimeout`: how long the root holds a
+/// forwarded task no poll takes.
+priv fn forward_timeout() -> std.time.Duration { std.time.seconds(60) }
+
+/// A task waiting in matching, and where.
+@derive(Eq, Show) pub struct Waiting {
+    pub key: TaskKey
+    pub placement: Placement
+    pub task: ReadyTask
+}
+
+/// Where a task reaching matching now goes.
+pub fn placement_for(task: ReadyTask) -> Placement needs { Dispatch } {
+    let n = std.num.max(Dispatch.partitions(), 1)
+    let p = Dispatch.place(task, n)
+    Placement { partition: std.num.min(p.partition, n - 1), arrival: p.arrival }
+}
+
+/// The memory key of a queue of one task type, since Temporal partitions
+/// workflow and activity queues of the same name separately.
+pub fn queue_key(task_type: str, queue: str) -> str { "$task_type/$queue" }
+
+/// A poll on `queue` at `now`: the task it gets from `waiting` (every task
+/// on the queue in matching), or none if it would wait.
+pub fn match_poll(queue: str, waiting: [Waiting], now: std.time.Timestamp) -> Option<Waiting> needs { Dispatch, Bugs } {
+    let n = std.num.max(Dispatch.partitions(), 1)
+    let parts = by_partition(waiting, n)
+    let mem = sized(Dispatch.recall(queue), n)
+    forward(mut mem, parts.view_of(), now)
+    let r = std.num.min(Dispatch.read_partition(n), n - 1)
+    let candidates = reachable(mem, parts.view_of(), r)
+    let picked: Option<Waiting> = if candidates.is_empty() { .None } else {
+        let tasks: Vec<ReadyTask> = [c.task.clone() for c in candidates]
+        .Some(candidates[std.num.min(Dispatch.choose(tasks), candidates.len() - 1)].clone())
+    }
+    mem.last_poll[r] = .Some(now)
+    // The task the poll took leaves its partition, and the forwarders act at once.
+    if picked is .Some(p) {
+        let at = std.num.min(p.placement.partition, n - 1)
+        parts[at] = parts[at].filter { w => w.key != p.key }
+    }
+    forward(mut mem, parts.view_of(), now)
+    Dispatch.remember(queue, move mem)
+    picked
+}
+
+/// Each partition's tasks, in arrival order.
+priv fn by_partition(waiting: [Waiting], n: u64) -> Vec<Vec<Waiting>> {
+    let parts: Vec<Vec<Waiting>> = [[] for _ in 0..n]
+    for w in waiting { parts[std.num.min(w.placement.partition, n - 1)].push(w.clone()) }
+    for i in 0..n {
+        parts[i].sort_by { (a: Waiting, b: Waiting) -> Ordering => a.task.ready_at.cmp(b.task.ready_at).then(a.placement.arrival.cmp(b.placement.arrival)) }
+    }
+    parts
+}
+
+/// `m` with one slot per partition.
+priv fn sized(move m: QueueMemory, n: u64) -> QueueMemory {
+    let QueueMemory { last_poll, forwarded } = m
+    QueueMemory {
+        last_poll: [if i < last_poll.len() { last_poll[i] } else { .None } for i in 0..n],
+        forwarded: [if i < forwarded.len() { forwarded[i].clone() } else { .None } for i in 0..n],
+    }
+}
+
+/// The task child `c` has at the root, if it is still waiting.
+priv fn forwarded_task(m: QueueMemory, parts: [Vec<Waiting>], c: u64) -> Option<Waiting> {
+    let .Some(.Some(f)) = m.forwarded.get_view(c) else { return .None }
+    let i = parts[c].find_index { w => w.key == f.key } ?? return .None
+    .Some(parts[c][i].clone())
+}
+
+/// Partition `p`'s tasks that are in the partition itself, oldest first:
+/// for a child, all but the one it has at the root.
+priv fn local(m: QueueMemory, parts: [Vec<Waiting>], p: u64) -> Vec<Waiting> {
+    if p == 0 { return parts[0].clone() }
+    let .Some(.Some(f)) = m.forwarded.get_view(p) else { return parts[p].clone() }
+    parts[p].filter { w => w.key != f.key }
+}
+
+/// A backlog whose oldest task arrived less than 5s ago.
+priv fn negligible(backlog: [Waiting], now: std.time.Timestamp) -> bool {
+    backlog.is_empty() || now < temporal.later(backlog[0].task.ready_at, negligible_age())
+}
+
+/// What the forwarders have done by `now`: a forward ends when its task
+/// leaves matching or the root hands it back, and a child with nothing at
+/// the root forwards its oldest task if it may and the root takes it.
+priv fn forward(mut m: QueueMemory, parts: [Vec<Waiting>], now: std.time.Timestamp) needs { Bugs } {
+    let root_takes = negligible(parts[0].view_of(), now)
+    for c in 1..parts.len() {
+        let ended = match m.forwarded.get_view(c) {
+            .Some(.Some(f)) => !parts[c].any { w => w.key == f.key }
+                || (temporal.later(f.since, forward_timeout()) <= now && !Bugs.planted(.ForwardedTaskLost)),
+            _ => false,
+        }
+        if ended { m.forwarded[c] = .None }
+        if m.forwarded[c] is .Some(_) { continue }
+        let mine = local(m, parts, c)
+        let idle = if m.last_poll[c] is .Some(at) { temporal.later(at, max_wait_for_poller()) <= now } else { true }
+        if mine.get_view(0) is .Some(head) && root_takes && (negligible(mine.view_of(), now) || idle) {
+            m.forwarded[c] = .Some(Forward { key: head.key.clone(), since: now })
+        }
+    }
+}
+
+/// The tasks a poll sent to partition `r` can get.
+priv fn reachable(m: QueueMemory, parts: [Vec<Waiting>], r: u64) -> Vec<Waiting> needs { Bugs } {
+    if r > 0 {
+        let mine = local(m, parts, r)
+        if !mine.is_empty() { return [mine[0].clone()] }
+    }
+    // At the root, forwarded tasks sort ahead of the root's own backlog,
+    // and nothing orders them among themselves.
+    let forwarded: Vec<Waiting> = []
+    if !Bugs.planted(.ForwardedTaskLost) {
+        for c in 1..parts.len() { if forwarded_task(m, parts, c) is .Some(w) { forwarded.push(move w) } }
+    }
+    if !forwarded.is_empty() { return forwarded }
+    if parts[0].is_empty() { [] } else { [parts[0][0].clone()] }
+}

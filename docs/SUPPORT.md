@@ -1,19 +1,12 @@
 # What we support
 
-This tracks how much of a Temporal run's state our server models
-(`MutableState` in `pkg/server/store.blood`, persisted by
-`schema/temporal/persistence/v1/mutable_state.proto`). It is the checklist
-for growing toward Temporal's own persistence records. Update it in the same
-change that adds or removes a feature.
+What our server models of a Temporal run, feature by feature. Update it in the change that adds or removes one.
 
-Status: **yes** means modeled and covered by the DST invariants; **partial**
-means modeled with the limits noted; **no** means not modeled, and the server
-refuses any command that needs it with `InvalidArgument: unsupported command`.
+- **yes**: modeled, and covered by the simulation or a test.
+- **partial**: modeled, within the limits noted.
+- **no**: not modeled. A command that needs it is refused with `InvalidArgument`.
 
-The Temporal column names the record that holds the same state in
-`temporal/server/api/persistence/v1` (server v1.33.0). Those names are from
-the server source as we remember it, not yet checked against the pinned
-version; confirm them when we vendor those protos.
+"Ours" names the field in `MutableState` (`pkg/server/store.blood`) or the function that does it. "Temporal" names where Temporal v1.33.0 keeps the same state, in `temporal/server/api/persistence/v1` unless noted.
 
 ## Run lifecycle
 
@@ -27,7 +20,7 @@ version; confirm them when we vendor those protos.
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
 | Workflow retry policy, cron | no | | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
-| Reset | no | | `WorkflowExecutionInfo.reset_runs`, `auto_reset_points` |
+| Reset | no | | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo, search attributes | no | | `WorkflowExecutionInfo.memo`, `search_attributes` |
 | Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
 | One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
@@ -41,7 +34,7 @@ version; confirm them when we vendor those protos.
 | Fail, with cause | yes | `respond_workflow_task_failed`; terminating a run fails the task a worker holds, with cause `ForceCloseCommand` | same |
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
-| Schedule-to-start timeout (sticky queues) | no | | `workflow_task_schedule_to_start_timeout` |
+| Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
 | Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
@@ -104,7 +97,7 @@ version; confirm them when we vendor those protos.
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
 | Workflow type name override | no | the variant name is the type name |
-| Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; failures are untyped (docs/DEFINITIONS.md) |
+| Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; failures are untyped ([DEFINITIONS.md](DEFINITIONS.md)) |
 
 ## Persistence layout
 
@@ -115,4 +108,4 @@ version; confirm them when we vendor those protos.
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables (activities, timers, ...) | no | we keep one record per run; Temporal splits them out |
 | Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
-| Crash consistency | yes | `store/crash_tests.blood`, on `std.sim`'s simulated disk |
+| Crash consistency | yes | `pkg/testing/crash_tests.blood`, on `std.sim`'s simulated disk |

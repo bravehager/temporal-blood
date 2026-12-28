@@ -1,0 +1,117 @@
+# Testing
+
+`temporal.testing` runs workflows on our own server, inside the test. This page covers testing your workflows, then how we test the server and SDK.
+
+## Run a workflow
+
+`execute_locally` runs a workflow to completion on an in-memory server and returns its result. Timers cost no real time. The activities are whatever the test provides:
+
+```blood
+test "the workflow returns its activity's result" {
+    provide { Greetings.Fake, Greetings.Worker } {
+        assert temporal.testing.execute_locally(hello_world_workflow, "Temporal")? == "Hello Temporal!"
+    }
+}
+```
+
+`Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided.
+
+## Simulate faults
+
+`simulate` does the same while things go wrong:
+
+```blood
+test "an order is charged once" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+        assert Ledger.charges("order-1") == 1
+    }
+}
+```
+
+`blood test` runs the test for eight seeds, or as many as `--seeds 0:500` asks for. Each seed picks which faults are on and how often they strike. Faults stop after a while, so a correct workflow always finishes.
+
+`Simulated` provides the virtual clock, which your activities share, and prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+
+| Fault | What your code sees |
+|---|---|
+| A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
+| A worker reports an activity after its timeout | Two attempts overlap, and the late result is dropped |
+| A worker crashes or is slow during a workflow task | The workflow replays from its history |
+| An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
+| A database call fails, or succeeds and reports failure | The same, inside the server |
+| Timers fire late | More time has passed than the workflow asked for |
+| Tasks wait in different partitions | Work starts in any order |
+
+A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
+
+Not simulated yet: signals from a client, several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+
+## Which test to write
+
+| To check | Use |
+|---|---|
+| An activity on its own | Provide its layer and call it |
+| What a workflow does with a given activity result | `execute_locally` with a fake layer |
+| What must hold whatever fails | `simulate` |
+| That a code change still replays an old history | `temporal.replay(workflow, history)` |
+
+## How we test the server and SDK
+
+### Simulation
+
+`sim.blood` runs 12 workflows at once on three workers, with a client that starts and signals them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+
+The faults are layers that wrap the real ones, so the server knows nothing about them:
+
+```blood
+provide { Store.Memory, Store.Faulty, Chaos.Swarm, Dispatch.Chaos, Frontend.InProcess, Frontend.Faulty } { sim.run(..) }
+```
+
+We only inject what a real Temporal deployment can do. Otherwise the simulator would report bugs that can't happen.
+
+Every run is checked for these:
+
+- Every workflow finishes once the faults stop, with the result it would have had without them.
+- Client calls succeed if retried, and never fail in a way a caller can't handle.
+- History event IDs have no gaps, and there is exactly one close event.
+- Timers never fire early, and activity retries wait out their backoff.
+- An activity's result is recorded once, for the attempt that produced it.
+- A signal the server acknowledged is applied exactly once.
+- Replaying the history gives the same history.
+
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one.
+
+```sh
+blood test pkg/testing -k 'seeded runs' --seeds 0:250   # 2000 runs
+```
+
+### Storage
+
+`Store.Memory` and `Store.Sqlite` run the same simulation from the same tape and must end byte for byte alike. A separate test runs `Store.Sqlite` on a simulated disk that loses power: acknowledged writes must survive, and a failed write must land whole or not at all.
+
+### Conformance
+
+The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
+
+Temporal's histories are recorded in `pkg/testing/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page.
+
+Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
+
+To record again after changing the pinned server or a scenario, start the server and review the `.txt` changes:
+
+```sh
+tools/dev-server.sh &
+blood test pkg/testing --tag record
+```
+
+Our own SDK drives both servers in these tests, so they can't show a mistake our SDK makes with either one.
+
+### Tags
+
+| Tag | Needs |
+|---|---|
+| none | Nothing. Time is simulated |
+| `live` | A Temporal server on port 7233; skipped without one |
+| `slow` | Nothing, but waits on the real clock |
+| `record` | A Temporal server; rewrites the fixtures |

@@ -1,0 +1,218 @@
+/// Running a caller's workflow under injected faults, for property tests.
+namespace temporal.testing
+
+/// An answer a slow worker sends later.
+priv enum LateReply {
+    Workflow(temporal.WorkflowReply)
+    Activity(temporal.ActivityReply)
+}
+
+priv struct Late {
+    due: std.time.Timestamp
+    reply: LateReply
+}
+
+/// How long faults last, in simulator steps, and when a run counts as stuck.
+priv const FAULTY_STEPS: u64 = 300
+priv const MAX_STEPS: u64 = 20_000
+
+/// What `simulate` needs from a test: a virtual clock, which activities
+/// share, and stderr for the story of a failed run.
+pub layer Simulated = { std.sys.Clock.Test, std.sys.SystemStdio }
+
+/// The in-memory server behind every fault, with tasks in any order.
+priv layer FaultyServer = { Chaos.Swarm, temporal.server.Store.Memory, temporal.server.Store.Faulty, temporal.server.Dispatch.Chaos, temporal.Frontend.InProcess, temporal.Frontend.Faulty }
+
+/// Runs workflow `def` with `input` to completion on an in-memory server
+/// while things go wrong around it, and returns its result. `tape` decides
+/// what: RPCs and persistence calls fail or lose their reply, workers crash
+/// or answer after a timeout, timers fire late, and tasks arrive in any
+/// order. Faults stop after a while, so a correct workflow finishes.
+///
+/// Write it as a property test, and check what must hold however the run
+/// went. `blood test` runs it once per seed; a failure prints what happened
+/// in that run and a command that repeats it:
+///
+///     test "an order is charged once" (seed: u64, mut tape: std.Tape) {
+///         provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+///             let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+///             assert Ledger.charges("order-1") == 1
+///         }
+///     }
+///
+/// Time is virtual, for activities too: provide `Simulated`. Fails with `Failure` if the workflow fails or can't
+/// finish, or if its code doesn't replay to the same history.
+pub fn simulate<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, W>, input: I) -> O needs { temporal.Activities, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio } fails { temporal.Failure } {
+    let mine = std.mem.replace(mut tape, std.tape.fresh(0))
+    let log: Vec<str> = []
+    let result = provide { std.sim.SimTapeStore, temporal.server.Bugs.None } {
+        std.sim.TapeCtrl.load_tape(move mine)
+        let r = provide { FaultyServer } {
+            try simulate_or_fail(def, input, mut log)
+        }
+        let (used, token) = std.sim.TapeCtrl.take_tape()
+        std.sim.TapeCtrl.put_tape(std.tape.fresh(0), token)
+        tape = used
+        r
+    }
+    // `blood test` shows a test's stderr only when it fails.
+    std.sys.Stdio.eprintln(std.text.join(log, "\n"))
+    result?
+}
+
+/// `simulate_run`, with a server error no fault explains as a `Failure`.
+priv fn simulate_or_fail<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Vec<str>) -> O
+    needs { temporal.Activities, temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Failure } {
+    simulate_run(def, input, mut log) catch {
+        temporal.Error { kind, message } => fail temporal.Failure.from_kind("ServerError", "$kind: $message"),
+        _ => ?,
+    }
+}
+
+priv fn note(mut log: Vec<str>, what: str) needs { std.sys.Clock } {
+    log.push("${temporal.testing.sim.seconds_text(std.time.between(temporal.epoch(), std.sys.Clock.wall()))} $what")
+}
+
+/// Sends a late or prompt answer, again while the server is unavailable. A
+/// task that has timed out is `NotFound`, and the worker drops its answer.
+priv fn send(reply: LateReply) needs { temporal.Frontend } fails { temporal.Error } {
+    loop {
+        let sent = match reply {
+            .Workflow(.Completed(r)) => (try temporal.Frontend.respond_workflow_task_completed(r)).err(),
+            .Workflow(.Failed(r)) => (try temporal.Frontend.respond_workflow_task_failed(r)).err(),
+            .Activity(.Completed(r)) => (try temporal.Frontend.respond_activity_task_completed(r)).err(),
+            .Activity(.Failed(r)) => (try temporal.Frontend.respond_activity_task_failed(r)).err(),
+        }
+        let .Some(e) = sent else { break }
+        if e.kind == .Unavailable { continue }
+        // InvalidArgument: signals arrived that this completion didn't see.
+        if e.kind == .NotFound || e.kind == .InvalidArgument { break }
+        fail e
+    }
+}
+
+priv fn simulate_run<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Vec<str>) -> O
+    needs { temporal.Activities, temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error, temporal.Failure } {
+    std.sys.Clock.Test.reset()
+    let queue: Option<temporal.api.taskqueue.v1.TaskQueue> = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "simulated" })
+    let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: "simulated",
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: def.name.clone() }),
+        task_queue: queue.clone(),
+        input: temporal.to_wire_args([temporal.Payload.encode(input)]),
+        request_id: "simulated",
+    }
+    loop {
+        match try temporal.Frontend.start_workflow_execution(start) {
+            .Ok(_) => break,
+            .Err(e) => if e.kind != .Unavailable { fail e },
+        }
+    }
+    let late: Vec<Late> = []
+    loop (step: u64 = 0) {
+        if step == FAULTY_STEPS { Chaos.heal() }
+        if step > MAX_STEPS { fail temporal.Failure.from_kind("WorkflowStuck", "workflow ${def.name} had not finished $MAX_STEPS steps in, long after the faults stopped") }
+        let open = match try temporal.server.describe_run("simulated") { .Ok(m) => m.status == .Running, .Err(_) => true }
+        if !open { break }
+        let first = Chaos.pick(2)
+        let acted = if first == 0 {
+            simulate_workflow_task(def, queue, mut late, mut log)? || simulate_activity_task(queue, mut late, mut log)?
+        } else {
+            simulate_activity_task(queue, mut late, mut log)? || simulate_workflow_task(def, queue, mut late, mut log)?
+        }
+        if !acted { simulate_time(mut late, mut log)? }
+        continue(step + 1)
+    }
+    Chaos.heal()
+    let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "simulated" }),
+    })?
+    let events = (h.history ?? temporal.api.history.v1.History {}).events
+    if temporal.replay(def, events) is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
+    let last = events[events.len() - 1]
+    match last.attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => temporal.Payload.from_wire_result(a.result).decode<O>()?,
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => fail temporal.Failure.from_wire(a.failure),
+        _ => fail temporal.Failure.from_kind("WorkflowNotCompleted", "workflow ${def.name} stopped at ${temporal.describe_event(last)}"),
+    }
+}
+
+/// A worker polls for a workflow task and answers it, unless a fault
+/// strikes. False if it got none.
+priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Vec<str>) -> bool
+    needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    let polled = try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: "worker" })
+    let task = match polled {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => if e.kind == .Unavailable { return false } else { fail e },
+    }
+    // Losing a page is losing the task: it times out and is handed out again.
+    let .Ok(full) = try temporal.with_full_history(task) else { return true }
+    let reply = temporal.handle_workflow_task(w, full, "worker")
+    if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
+    if Chaos.strikes(.WorkerCrashWorkflowTask) {
+        note(mut log, "the worker crashed holding a workflow task")
+        return true
+    }
+    if Chaos.strikes(.WorkerSlowWorkflowTask) {
+        note(mut log, "the worker is slow to answer a workflow task")
+        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.pick(25_000).to_i64())), reply: .Workflow(move reply) })
+        return true
+    }
+    send(.Workflow(move reply))?
+    true
+}
+
+/// `simulate_workflow_task`, for an activity.
+priv fn simulate_activity_task(queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Vec<str>) -> bool
+    needs { temporal.Activities, temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
+    let polled = try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue.clone(), identity: "worker" })
+    let task = match polled {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => if e.kind == .Unavailable { return false } else { fail e },
+    }
+    let name = "${(task.activity_type ?? temporal.api.common.v1.ActivityType {}).name}, attempt ${task.attempt}"
+    let crashes = Chaos.strikes(.WorkerCrashActivity)
+    if crashes && Chaos.pick(2) == 1 {
+        note(mut log, "the worker crashed before running $name")
+        return true
+    }
+    let reply = temporal.handle_activity_task(task, "worker")
+    if crashes {
+        note(mut log, "the worker ran $name, then crashed before reporting it")
+        return true
+    }
+    if Chaos.strikes(.WorkerSlowActivity) {
+        note(mut log, "the worker ran $name, but is slow to report it")
+        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.pick(20_000).to_i64())), reply: .Activity(move reply) })
+        return true
+    }
+    note(mut log, "the worker ran $name")
+    send(.Activity(move reply))?
+    true
+}
+
+/// Nothing is ready: moves time to the next deadline or late answer.
+priv fn simulate_time(mut late: Vec<Late>, mut log: Vec<str>)
+    needs { temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    let now = std.sys.Clock.wall()
+    if late.find_index({ l => l.due <= now }) is .Some(i) {
+        if late.try_remove(i) is .Some(l) { send(l.reply)? }
+        return
+    }
+    // A persistence fault can hide the next deadline; the next step asks again.
+    let wake: Option<std.time.Timestamp> = (try temporal.server.next_wakeup()).ok() ?? .None
+    let next = loop (i: u64 = 0, at: Option<std.time.Timestamp> = wake) {
+        if i >= late.len() { break at }
+        let due = late[i].due
+        continue(i + 1, if at is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
+    }
+    let .Some(next) = next else { return }
+    let to = std.num.max(now, next)
+    let delay = if Chaos.strikes(.LateTimers) { std.time.millis(Chaos.pick(30_000).to_i64()) } else { std.time.seconds(0) }
+    std.sys.Clock.Test.advance(std.time.between(now, temporal.later(to, delay)))
+    if delay > std.time.seconds(0) { note(mut log, "timers fired ${temporal.testing.sim.seconds_text(delay)} late") }
+    if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
+}

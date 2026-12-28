@@ -1,9 +1,9 @@
 # Defining workflows and activities
 
-This is the API for declaring workflows, activities, signals and queries:
-partly built, the rest planned. "Built so far" lists which is which. It is v0: we expect to revise it as we port the official samples,
-which TESTING.md (not yet written) will plan. Comparisons with other SDKs
-come from the [definitions survey](survey/definitions.md).
+How workflows, activities, signals and queries are declared, and why it is
+done this way. Part of it isn't built yet: "Built so far" says which. It
+will change as we port more of Temporal's samples. Comparisons with other
+SDKs come from the [definitions survey](survey/definitions.md).
 
 One rule governs the design. Behavior follows Temporal: what is retried,
 when a failure reaches the workflow, what goes on the wire, how names
@@ -174,7 +174,7 @@ worker registers it by being handed it, and a test runs it with
 A workflow takes one input. Rust requires this, and Python and .NET
 recommend it, because a struct can gain fields compatibly and positional
 arguments can't. This replaces the enum written by
-`@derive(temporal.WorkflowInput)` (DESIGN.md §4.2).
+`@derive(temporal.WorkflowInput)` ([DESIGN.md](DESIGN.md#arguments)).
 
 Workflow code reaches the engine with `needs { temporal.Workflow }`, rather
 than a context parameter as in Go and Rust. A helper that schedules
@@ -199,7 +199,7 @@ order, or suspends until one arrives. Go works this way. Java, TypeScript,
 Python, .NET and Rust instead call a handler method when a signal arrives.
 
 We can't use handlers because our engine re-runs the workflow function from
-the start on each workflow task (DESIGN.md §4). There is no long-lived
+the start on each workflow task ([DESIGN.md](DESIGN.md#how-a-workflow-runs)). There is no long-lived
 workflow object for a handler to change. Delivery order, buffering and
 signal-with-start are the server's and work as usual.
 

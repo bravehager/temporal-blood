@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the pinned Temporal dev server (CLI v1.11.0, server v1.33.0; see
-# docs/DESIGN.md §2) on 127.0.0.1:7233, in memory and without the web UI.
+# docs/DESIGN.md) on 127.0.0.1:7233, in memory and without the web UI.
 # The first run downloads the CLI from its GitHub release into build/ and
 # checks it against the release's SHA-256. The live tests
 # (pkg/testing/live_tests.blood, samples/) talk to this server.

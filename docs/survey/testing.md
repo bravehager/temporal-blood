@@ -1,8 +1,8 @@
 # Survey: how Temporal's SDKs test workflows
 
 What Temporal's official SDKs and sample repos offer for testing workflows
-and activities, checked against their source on 2026-12-28. TESTING.md, not
-yet written, will compare against it. Every claim links to a pinned commit,
+and activities, checked against their source on 2026-12-28. [TESTING.md](../TESTING.md)
+compares ours with it. Every claim links to a pinned commit,
 so it can be rechecked when the SDKs move.
 
 | Repo | Commit |

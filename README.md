@@ -1,34 +1,93 @@
 # temporal-blood
 
-A [Temporal](https://temporal.io) SDK in pure [Blood](https://github.com/anomalyco/blood),
-modeled on Temporal's Rust SDK, plus an in-process Temporal server for
-deterministic simulation testing (DST).
+A [Temporal](https://temporal.io) server and SDK written in [Blood](https://github.com/anomalyco/blood), built for deterministic simulation testing.
 
-- **SDK.** Workflows are plain Blood functions that need `temporal.Workflow`:
-  timers, typed activity calls (with retries), signals, and waiting on any of
-  several handles. The replay engine re-executes the workflow from the start on every
-  workflow task, so replay is the normal path, not a special one.
-- **Real server.** `Frontend.Grpc` talks to a Temporal server through a gRPC
-  client generated from Temporal's own protos. `run_worker` polls for
-  workflow and activity tasks.
-- **In-process server.** The same RPCs implemented over a pluggable `Store`
-  (`Store.Memory` or `Store.Sqlite`), with time as a parameter, so a test
-  controls the clock.
-- **Our server over gRPC.** `serve_grpc` puts the in-process server behind a
-  real gRPC front, so any Temporal client, the `temporal` CLI included, can
-  use it.
-- **Simulation.** Seeded runs of many workflows under RPC, persistence and
-  worker faults, checked against 15 invariants. A failure shrinks to a
-  minimal replay token. Ten planted server bugs must each be caught, which
-  shows the checks have teeth.
+The server runs inside your test. That puts everything around a workflow under the test's control: the clock, the network, the database, the workers and the order tasks arrive in. A test can crash a worker between charging a card and reporting it, and a seed repeats that exact run.
 
-Status: early. What the server models, feature by feature, is in
-[docs/SUPPORT.md](docs/SUPPORT.md); the design and the roadmap are in
-[docs/DESIGN.md](docs/DESIGN.md).
+> [!WARNING]
+> This is early, and the API will change. The server is for testing. Don't run production workflows on it.
 
-## Example
+- **Simulation.** Run your workflow under crashes, lost replies, database errors and late timers, in virtual time.
+- **A Temporal server.** It implements the workflow, activity, timer and signal parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
+- **An SDK.** Workflows and activities are plain Blood functions. Workers and clients also run against a real Temporal server.
+- **Checked against Temporal.** The server's histories are compared, event by event, with histories recorded from Temporal v1.33.0.
 
-Go's helloworld sample, ported (`samples/hello_world/`, beside the Go original):
+## Find a double charge
+
+This workflow waits an hour, then charges an order:
+
+```blood
+@derive(temporal.ActivityDefinitions)
+pub service Payments {
+    fn charge(order: str, cents: u64) -> str;
+}
+
+@derive(temporal.WorkflowDefinition)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    temporal.Workflow.sleep(std.time.seconds(3600))?
+    Payments.execute_charge(order, 500, temporal.ActivityOptions {})?
+}
+```
+
+The test runs it once per seed, each time with different faults:
+
+```blood
+/// Virtual time, a payment provider in memory, and the activity under test.
+layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker }
+
+test "an order is charged once" (seed: u64, mut tape: std.Tape) {
+    provide { Shop } {
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+        assert Ledger.charges("order-1") == 1
+    }
+}
+```
+
+If `Payments.Live` charges every time it is called, `blood test --seeds 0:100` fails at seed 14 and prints, abridged:
+
+```text
+3603.106s timers fired 3.106s late
+3603.106s the worker ran charge, attempt 1, then crashed before reporting it
+3614.106s the worker ran charge, attempt 2
+assert failed: 2 != 1
+
+rerun: blood test 'an order is charged once' --seeds 14:1
+```
+
+Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes. The full example is in [`simulate_tests.blood`](pkg/testing/simulate_tests.blood).
+
+Temporal's own SDKs can mock an activity, skip time and replay a history. None of them injects faults or explores orderings for you:
+
+| | Temporal's SDKs | temporal-blood |
+|---|---|---|
+| Skip timers | Yes, except Rust | Yes |
+| Replay a recorded history | Yes | Yes |
+| Worker crashes after an activity's side effect | Script it by hand | Simulated |
+| Worker answers after its task timed out | Script it by hand, where possible | Simulated |
+| RPC and database failures | No | Simulated |
+| Timers that fire late | No | Simulated |
+| Many orderings, repeatable by seed | No | Yes |
+
+The [survey](docs/survey/testing.md) has the details and sources. [`docs/TESTING.md`](docs/TESTING.md) covers the testing library and what it can't simulate yet.
+
+## Run the server
+
+```sh
+blood build temporal.server.cmd.main -o build/temporal-blood-server
+build/temporal-blood-server 7243
+```
+
+It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
+
+```sh
+temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
+```
+
+[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works. Queries, updates, child workflows and cancellation don't yet.
+
+## Use the SDK
+
+An activity is a service, and a layer implements it. A test can provide a different layer.
 
 ```blood
 @derive(temporal.ActivityDefinitions)
@@ -46,66 +105,40 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 }
 ```
 
-The activity is a service implemented by a layer, so a test swaps in a fake
-by providing a different one, and runs the workflow in process:
+A workflow can't read the clock or the network by accident: a Blood function lists the services it needs, and `hello_world` needs only `temporal.Workflow`.
 
-```blood
-test "the workflow returns its activity's result" {
-    provide { Greetings.Fake, Greetings.Worker } {
-        assert temporal.testing.execute_locally(hello_world_workflow, "Temporal")? == "Hello Temporal!"
-    }
-}
-```
+The [samples](samples/README.md) are Temporal's own, ported with their tests and kept beside the originals. They include a worker and a client running against a real server.
 
-docs/DEFINITIONS.md is the plan for how workflows and activities are
-declared; each sample's README compares the port with the original.
+## Development
 
-## Running it
-
-Requires Blood 0.0.26 (pinned in `workspace.blood`).
+You need Blood 0.0.26, which `workspace.blood` pins.
 
 ```sh
 blood check
-blood test --skip-tag live --skip-tag slow   # SDK, server, simulation, stores, samples, conformance: about 6s
+blood test --skip-tag live --skip-tag slow
 ```
 
-The DST sweep takes a seed range: `--seeds 0:250` is 2000 simulated runs,
-about 20 seconds.
-
-```sh
-blood test pkg/testing -k 'seeded runs' --seeds 0:250
-```
-
-Conformance tests compare our server's histories with Temporal's, field by
-field: every run replays histories recorded from the real server
-(`pkg/testing/fixtures/conformance`), and the live tests compare against a
-running one (docs/DESIGN.md §7).
-
-The live tests run the demo workflows on a real server. `tools/dev-server.sh`
-downloads the pinned Temporal CLI (v1.11.0, server v1.33.0), checks its
-checksum, and serves on `127.0.0.1:7233`. The tests skip if nothing is
-listening.
+Some tests need a Temporal server. This downloads the pinned one and starts it on port 7233:
 
 ```sh
 tools/dev-server.sh &
-blood test --tag live
-blood test pkg/testing --tag record     # re-record the conformance fixtures
+blood test --tag live --skip-tag record
 ```
 
-## Layout
-
-| Path | What |
+| Path | |
 |---|---|
-| `pkg/temporal/` | The SDK (`temporal`): workflows, activities, worker, client |
-| `pkg/server/` | Our server (`temporal.server`): RPC handlers over a pluggable `Store`, and the same over gRPC |
-| `pkg/testing/` | Testing (`temporal.testing`): `execute_locally`, the simulator, fault injection |
-| `pkg/api/` | Generated Blood types and gRPC client for `temporalio/api` v1.64.3; never hand-edited |
-| `cmd/server/` | `temporal-blood-server`: our server over gRPC, for any Temporal client |
-| `samples/` | Official Temporal samples ported, each with its tests |
-| `proto/`, `schema/` | Vendored Temporal protos, and our own persistence record |
-| `tools/` | `gen-protos.sh` (regenerates `pkg/api/`), `dev-server.sh` |
-| `docs/` | `DESIGN.md`, `DEFINITIONS.md`, `SUPPORT.md`, and `survey/` (how the official SDKs define and test workflows) |
+| [`pkg/server`](pkg/server) | The server |
+| [`pkg/temporal`](pkg/temporal) | The SDK |
+| [`pkg/testing`](pkg/testing) | The testing library, and the tests of the server and SDK together |
+| [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
+| [`cmd/server`](cmd/server) | The server as a program |
+| [`samples`](samples) | Temporal's samples, ported |
+
+- [Design](docs/DESIGN.md): how the server and the replay engine work
+- [Testing](docs/TESTING.md): simulating your workflows, and how we test ourselves
+- [Definitions](docs/DEFINITIONS.md): how workflows and activities are declared
+- [Support](docs/SUPPORT.md): what the server models, feature by feature
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The vendored protos in `proto/` keep their own licenses (Temporal's: [proto/LICENSE-temporalio-api](proto/LICENSE-temporalio-api)).
+[MIT](LICENSE). The vendored protos in `proto/` keep [their own license](proto/LICENSE-temporalio-api).
