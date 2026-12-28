@@ -57,7 +57,7 @@ pinned `rust` image. Bumping any pin re-records the golden transcripts (§7).
 ## 3. Architecture
 
 ```
-     user workflows (impl temporal.WorkflowSet, pure)     user activities (impl temporal.ActivitySet)
+     user workflows (impl temporal.WorkflowSet, pure)     user activities (layer temporal.Activities, does I/O)
                           │                                        │
                     ┌─────▼────────────────────────────────────────▼─────┐
                     │ replay engine (temporal.Context), sans-IO task     │
@@ -91,7 +91,7 @@ Layout (one Blood workspace, `workspace.blood`):
 | `types.blood` | `Payload`, `Failure`, `RetryPolicy`, `ActivityOptions`; argument and result wire conversions; `std.time` to proto time conversions |
 | `typed.blood` | Typed payloads (`Payload.encode`/`decode`) and `@derive(temporal.WorkflowInput)` (§4.2) |
 | `core.blood` | The replay engine: `WorkflowSet`, `Context`, `activate`, `replay` |
-| `worker.blood` | `ActivitySet` and the sans-IO task handlers |
+| `worker.blood` | The `Activities` service and the sans-IO task handlers |
 | `frontend.blood` | The `Frontend` service and `Frontend.InProcess` |
 | `frontend_grpc.blood` | `Frontend.Grpc` over the generated `WorkflowServiceClient`, `Endpoint`, gRPC status to `Error` |
 | `run.blood` | Poll loops (`poll_workflow_tasks`, `poll_activity_tasks`), `run_worker`, `wait_closed` |
