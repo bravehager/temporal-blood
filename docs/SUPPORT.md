@@ -1,0 +1,115 @@
+# What we support
+
+This tracks how much of a Temporal run's state our server models
+(`MutableState` in `temporal/store.blood`, persisted by
+`schema/temporal/persistence/v1/mutable_state.proto`). It is the checklist
+for growing toward Temporal's own persistence records. Update it in the same
+change that adds or removes a feature.
+
+Status: **yes** means modeled and covered by the DST invariants; **partial**
+means modeled with the limits noted; **no** means not modeled, and the server
+refuses any command that needs it with `InvalidArgument: unsupported command`.
+
+The Temporal column names the record that holds the same state in
+`temporal/server/api/persistence/v1` (server v1.33.0). Those names are from
+the server source as we remember it, not yet checked against the pinned
+version; confirm them when we vendor those protos.
+
+## Run lifecycle
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Start, with `request_id` dedupe | yes | `start_request_id` | `WorkflowExecutionState.create_request_id` |
+| Run status | yes | `status: RunStatus` | `WorkflowExecutionState.status` |
+| Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
+| Terminate | yes | `terminate_workflow_execution` | same |
+| Cancel requests | no | | `WorkflowExecutionInfo.cancel_requested` |
+| Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
+| Workflow retry policy, cron | no | | `WorkflowExecutionInfo` retry and cron fields |
+| Execution and run timeouts | no | | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
+| Reset | no | | `WorkflowExecutionInfo.reset_runs`, `auto_reset_points` |
+| Memo, search attributes | no | | `WorkflowExecutionInfo.memo`, `search_attributes` |
+| Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
+| One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
+| ID reuse and conflict policies | partial | a new start is refused while the current run is open, allowed after it closes | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
+
+## Workflow tasks
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Schedule, start, complete | yes | `workflow_task: WorkflowTask` | `WorkflowExecutionInfo.workflow_task_*` |
+| Fail, with cause | yes | `respond_workflow_task_failed` | same |
+| Start-to-close timeout | yes | `workflow_task_timeout` | `WorkflowExecutionInfo.default_workflow_task_timeout` |
+| Schedule-to-start timeout (sticky queues) | no | | `workflow_task_schedule_to_start_timeout` |
+| Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
+| Speculative and transient tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
+| Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
+| `UnhandledCommand` when buffered events would be skipped | yes | | same |
+| Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
+| Dynamic workflows (one handler for any type) | no | | |
+
+## Commands
+
+| Command | Status | Notes |
+|---|---|---|
+| `ScheduleActivityTask` | partial | start-to-close timeout only (see Activities) |
+| `StartTimer` | yes | |
+| `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
+| `CancelTimer`, `RequestCancelActivityTask` | no | |
+| `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
+| `ContinueAsNewWorkflowExecution`, `CancelWorkflowExecution` | no | |
+| `RecordMarker` (side effects, versioning) | no | |
+| `UpsertWorkflowSearchAttributes`, `ModifyWorkflowProperties` | no | |
+| `ProtocolMessage` (updates) | no | |
+
+## Activities
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Schedule, start, complete, fail | yes | `PendingActivity` | `ActivityInfo` |
+| Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts | `ActivityInfo` retry fields |
+| Non-retryable error types | no | | `ActivityInfo.retry_non_retryable_error_types` |
+| Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
+| Schedule-to-start, schedule-to-close timeouts | no | | `ActivityInfo` timeout fields |
+| Heartbeats and heartbeat timeout | no | | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
+| Cancellation | no | | `ActivityInfo.cancel_requested` |
+| Last failure on retries | no | | `ActivityInfo.retry_last_failure` |
+| Stale-attempt rejection | yes | attempt checked against the task token | same |
+| Local activities | no | | markers (`RecordMarker`) |
+
+## Timers and signals
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Start and fire timers | yes | `PendingTimer` | `TimerInfo` |
+| Cancel timers | no | | `TimerInfo` and `TimerCanceled` |
+| Signals, buffered during a task | yes | `Buffered.Signal` | `buffered_events` |
+| Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
+| Signal-with-start | no | | |
+| Queries | no | | not persisted |
+| Updates | no | | `UpdateInfo` |
+
+## Arguments and payloads
+
+| Feature | Status | Notes |
+|---|---|---|
+| One payload per argument | yes | workflow, activity and signal inputs are argument lists |
+| `json/plain` | yes | the default for everything we write |
+| `binary/null` | read only | read as JSON `null`; we never write it |
+| `binary/plain`, `json/protobuf`, `binary/protobuf` | no | other SDKs' converters write these; we read them as JSON |
+| Payload codecs (encryption, compression) | no | |
+| Workflow type names | yes | the name as written; no case changes |
+| Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
+| No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
+| Workflow type name override | no | the variant name is the type name |
+| Typed activity calls | no | activities take and return `Payload`s |
+
+## Persistence layout
+
+| Feature | Status | Notes |
+|---|---|---|
+| A run's state in one versioned record | yes | `executions` row with a `db_version` guard |
+| History as encoded `HistoryEvent`s | yes | one row per event; Temporal stores batches |
+| Per-item tables (activities, timers, ...) | no | we keep one record per run; Temporal splits them out |
+| Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
+| Crash consistency | yes | `store/crash_tests.blood`, on `std.sim`'s simulated disk |

@@ -1,9 +1,10 @@
 # temporal-blood: design
 
-A Temporal SDK written in pure Blood, plus an in-memory Temporal server for
+A Temporal SDK written in pure Blood, plus an in-process Temporal server for
 deterministic simulation testing (DST). Modeled on Temporal's Rust SDK.
 
-Status: draft, 2026-12-28.
+Status: draft, 2026-12-28. What the server models, feature by feature, is in
+[SUPPORT.md](SUPPORT.md).
 
 ## 1. Why Blood is a good fit for Temporal
 
@@ -16,22 +17,22 @@ convention (docs saying "don't call `time.Now()`") plus runtime detection
   function without `needs { std.sys.Clock }` cannot read the clock
   (`service_wiring` is a compile error). Workflows are trait impls, so the
   compiler proves they do no I/O, read no clock, draw no randomness and touch
-  no network. The only side channel is the explicit `mut ctx: temporal.Ctx` value
-  the SDK hands in. (Verified with a probe: a workflow impl that calls a
+  no network. The only side channel is the explicit `mut ctx: temporal.Context`
+  value the SDK hands in. (Verified with a probe: a workflow impl that calls a
   `needs { std.sys.Clock }` helper is refused at `blood check`.)
 - **Failures are typed rows.** Suspension is a normal failure
   (`fails { temporal.Suspend }`) rather than a hidden coroutine yield. User code
   cannot catch it by accident: a `catch` must name what it handles.
 - **No globals, no hidden sharing.** There is no ambient mutable state for a
   workflow to read across runs.
-- **Services and layers are dependency injection the compiler checks.** The
-  SDK talks to the server through a `temporal.Frontend` interface. `provide` picks
-  the real gRPC implementation or the in-memory server without changing any
-  SDK code.
+- **Services and layers are dependency injection the compiler checks.** Workers
+  and clients talk to the server through the `temporal.Frontend` service.
+  `provide` picks the in-process server, a fault-injecting wrapper around it,
+  or (milestone 2) a gRPC client, without changing any caller.
 - **DST is built into the toolchain.** `blood test` has seeded tests
-  (`(seed: u64)`), tape-driven tests with `--replay` tokens and shrinking, a
-  deterministic fiber VM with virtual time (`std.tasks.SimClock`), and
-  `pkg/verify` for model checking and linearizability.
+  (`(seed: u64)`), `std.sim` (a shared choice tape, a simulated disk with
+  power loss), and `pkg/verify` (simulation campaigns that shrink failures to
+  `bt1_` replay tokens, reachability tracking, mutation gates).
 
 Known leak: `std.perf.now_ns()` needs no capability, and `dbg` needs no
 service. A `temporal lint` pass (plan: `blood show --callers` over `WorkflowSet`
@@ -45,7 +46,7 @@ impls) bans `std.perf.*` reachable from workflow code.
 | Dev server binary | `temporalio/cli` **v1.11.0**, `temporal server start-dev` | embeds server v1.33.0 (`go.mod`) |
 | API protos | `temporalio/api` **v1.64.3** | what server v1.33.0 builds against (`go.mod`) |
 | Rust SDK (reference client) | `temporalio-sdk` **1.4.0** / `temporalio/sdk-rust` **v1.4.0** (2026-12-07) | latest stable; GA since Sept 2026 |
-| Blood | **0.0.25** | `toolchain:` pin in `package.blood` |
+| Blood | **0.0.25** | `toolchain:` pin in `workspace.blood` |
 
 The reference server runs in Docker (OrbStack) as `temporalio/temporal:1.11.0`
 (the CLI image). The Rust harness builds in a pinned `rust` image. Bumping any
@@ -54,20 +55,20 @@ pin re-records the golden transcripts (§7).
 ## 3. Architecture
 
 ```
-            user workflows (impl temporal.WorkflowSet, pure)    user activities (layer, any needs)
+     user workflows (impl temporal.WorkflowSet, pure)     user activities (impl temporal.ActivitySet)
                           │                                        │
                     ┌─────▼────────────────────────────────────────▼─────┐
-     temporal.sdk         │ Worker: replay engine (temporal.Ctx), activity runner,    │
-                    │ client API (start, signal, result)                  │
+                    │ replay engine (temporal.Context), sans-IO task     │
+                    │ handlers (handle_workflow_task / _activity_task)   │
                     └─────────────────────────┬──────────────────────────┘
                                               │  temporal.Frontend (service)
-                 ┌────────────────────────────┼─────────────────────────────┐
-                 ▼                            ▼                             ▼
-   Frontend.Grpc (pkg/grpc)       Frontend.Mem (in-process)      Frontend.Record (wrapper)
-   → real Temporal server         → temporal server+Store               → transcript file
-                                              ▲
-                                  temporal.server.grpc (pkg/grpc server)
-                                  ← Rust SDK 1.4.0 / Temporal CLI
+              ┌───────────────────────────────┼──────────────────────────────┐
+              ▼                               ▼                              ▼
+   Frontend.InProcess              Frontend.Faulty (wrapper)        Frontend.Grpc (milestone 2)
+   → server over Store             → RPC faults from Chaos          → real Temporal server
+              │
+              ▼  temporal.Store (service)
+   Store.Memory │ Store.Sqlite(path)   (Store.Faulty wraps either)
 ```
 
 Layout (one Blood workspace, `workspace.blood`):
@@ -75,9 +76,26 @@ Layout (one Blood workspace, `workspace.blood`):
 | Path | Package | Role |
 |---|---|---|
 | `proto/` | — | Vendored `temporalio/api` v1.64.3 protos (`proto/VERSION` pins the commit) plus `google/protobuf`. |
-| `tools/` | — | `gen-protos.sh [check]`: strips proto2 annotations (`strip_proto_options.py`) into `build/proto`, then runs `bproto --grpc`. |
-| `api/` | `temporal.api` | **Generated**, never hand-edited: all of `temporal.api.*` and `google.protobuf.*` as Blood types with wire codecs, plus a typed `WorkflowServiceClient`. `tools/gen-protos.sh check` fails CI if `api/gen` is stale. |
-| `temporal/` | `temporal` | SDK and server: `types` (user-facing `Payload`, `Failure`, `RetryPolicy`, wire conversions), `core` (replay engine), `worker` (sans-IO task handlers), `store` (`Store` service, `Store.Memory`), `store_sqlite` (`Store.Sqlite`), `server` (frontend RPC handlers over `Store`), `sim` (DST), `demo` (scenario workflows). |
+| `schema/` | — | Our own protos: `temporal/persistence/v1/mutable_state.proto`, the record `Store.Sqlite` persists (§5.1). |
+| `tools/` | — | `gen-protos.sh [check]`: strips proto2 annotations (`strip_proto_options.py`) into `build/proto`, then runs `bproto --grpc` over `proto/` and `schema/`. |
+| `api/` | `temporal.api` | **Generated**, never hand-edited: all of `temporal.api.*`, `temporal.persistence.*` and `google.protobuf.*` as Blood types with wire codecs, plus a typed `WorkflowServiceClient`. `tools/gen-protos.sh check` fails if `api/gen` is stale. |
+| `temporal/` | `temporal` | SDK, server and simulator (below). |
+
+`temporal/` by file:
+
+| File | Holds |
+|---|---|
+| `types.blood` | `Payload`, `Failure`, `RetryPolicy`, `ActivityOptions`; argument and result wire conversions; `std.time` to proto time conversions |
+| `typed.blood` | Typed payloads (`Payload.encode`/`decode`) and `@derive(temporal.WorkflowInput)` (§4.2) |
+| `core.blood` | The replay engine: `WorkflowSet`, `Context`, `activate`, `replay` |
+| `worker.blood` | `ActivitySet` and the sans-IO task handlers |
+| `frontend.blood` | The `Frontend` service and `Frontend.InProcess` |
+| `server.blood` | RPC handlers as functions of (request, now, `Store`), plus the timer queue (`tick`, `next_wakeup`) |
+| `store.blood`, `store/` | `Store`, `MutableState`; `memory.blood`, `sqlite.blood`, `record.blood` (the persistence codec) |
+| `faults.blood` | `Fault`, `Chaos`, `Frontend.Faulty`, `Store.Faulty` (§6) |
+| `bugs.blood` | Planted server bugs for the mutation gate (§6.4) |
+| `sim.blood` | The simulator: actors, invariants, coverage (§6) |
+| `demo.blood` | The scenario workflows and activities |
 
 We generate rather than hand-write the API so the server and SDK speak the
 exact wire format of the pinned server, and so new RPCs and event types cost
@@ -89,18 +107,17 @@ a regeneration, not a port. Generated messages model oneofs as enums
 
 | Rust (`sdk-rust` v1.4.0) | temporal-blood |
 |---|---|
-| `temporalio-sdk-core`: workflow state machines, activations, polling | `temporal.core` (replay engine) + `temporal.sdk` worker loop |
-| `temporalio-sdk`: `#[workflow]`, `WorkflowContext`, `ctx.timer`, `ctx.execute_activity` | `impl temporal.WorkflowSet`, `mut ctx: temporal.Ctx`, `ctx.timer(d)?`, `ctx.activity(..)?` |
-| `temporalio-client` | `temporal.Frontend` + `Frontend.Grpc` |
+| `temporalio-sdk-core`: workflow state machines, activations, polling | `temporal.activate` (replay engine) and the task handlers; a polling worker loop comes with milestone 2 |
+| `temporalio-sdk`: `#[workflow]`, `#[run]`, `WorkflowContext`, `ctx.timer`, `ctx.start_activity` | `impl temporal.WorkflowSet`, `mut ctx: temporal.Context`, `ctx.sleep(d)?`, `ctx.activity(..)?` |
+| `#[workflow]` macros' generated registry and typed inputs | `@derive(temporal.WorkflowInput)` (§4.2) |
+| `temporalio-client` | `temporal.Frontend`; `Frontend.Grpc` in milestone 2 |
 | `temporalio-common` / protos | `temporal.api` |
-| `WorkflowReplayer` | `temporal.core.replay(history, workflows)`: every workflow task is already a replay (§4) |
-| ephemeral dev server / `WorkflowEnvironment::start_local` | the in-process server (`temporal/server.blood`) and the pinned CLI dev server (dual verification) |
+| `WorkflowReplayer` | `temporal.replay(workflows, history)`: every workflow task is already a replay (§4) |
+| ephemeral dev server / `WorkflowEnvironment::start_local` | the in-process server and the pinned CLI dev server (dual verification) |
 
-We reuse Core's vocabulary so the two codebases read side by side: activation
-jobs (`InitializeWorkflow`, `FireTimer`, `ResolveActivity`, `SignalWorkflow`,
-`CancelWorkflow`, ...) and workflow commands (`StartTimer`, `ScheduleActivity`,
-`CompleteWorkflowExecution`, `FailWorkflowExecution`, `CancelTimer`, ...),
-following `workflow_activation.proto` and `workflow_commands.proto`.
+We reuse Core's vocabulary so the two codebases read side by side: workflow
+commands (`StartTimer`, `ScheduleActivityTask`, `CompleteWorkflowExecution`,
+`FailWorkflowExecution`), following `workflow_commands.proto`.
 
 ## 4. Workflow execution model: re-execution with a visibility horizon
 
@@ -111,40 +128,40 @@ workflow task. That's deterministic by construction (§1):
 
 ```blood
 impl temporal.WorkflowSet for App {
-    fn run(w: App, mut ctx: temporal.Ctx, name: str, input: temporal.Payload) -> temporal.Payload fails { temporal.Suspend, temporal.WorkflowFailure } {
-        match name {
-            "greet" => greet(mut ctx, input)?,
-            _ => fail temporal.WorkflowFailure.unknown_type(name),
-        }
+    fn handles(w: App, workflow_type: str) -> bool { workflow_type == "Greet" }
+    fn run(w: App, mut ctx: temporal.Context, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+        greet(mut ctx, temporal.arg(args, 0)?.text()?)?
     }
 }
 
-fn greet(mut ctx: temporal.Ctx, input: temporal.Payload) -> temporal.Payload fails { temporal.Suspend, temporal.WorkflowFailure } {
-    let name = input.to_str()?
-    ctx.sleep(60 * temporal.SECOND)?
-    let a = ctx.start_activity("compose", temporal.Payload.str(name), temporal.ActivityOptions.default())
-    let b = ctx.start_activity("lookup",  temporal.Payload.str(name), temporal.ActivityOptions.default())
+fn greet(mut ctx: temporal.Context, name: str) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+    ctx.sleep(std.time.seconds(60))?
+    let a = ctx.start_activity("compose", [temporal.text(name)], temporal.ActivityOptions {})?
+    let b = ctx.start_activity("lookup", [temporal.text(name)], temporal.ActivityOptions {})?
     let msg = ctx.wait(a)?          // suspends if not resolved yet
-    ctx.wait(b)?
+    let _ = ctx.wait(b)?
     msg
 }
 ```
 
+A worker asked to run a type its set doesn't `handles` fails the workflow task
+with `WorkflowWorkerUnhandledFailure`, leaving the run open for a worker that
+has the type, as every Temporal SDK does.
+
 Before each run, the engine builds a **resolution table** from history:
 
-- `seq → Resolution` for every timer and activity (`TimerFired`,
-  `ActivityTaskCompleted`/`Failed`/`TimedOut`/`Canceled`) and signals in
-  arrival order.
+- `Handle → Resolution` for every timer and activity (`TimerFired`,
+  `ActivityTaskCompleted`/`Failed`/`TimedOut`), and signals in arrival order.
 - Each resolution is tagged with its **visibility task**: the index of the
   first workflow task that could have seen it (the first `WorkflowTaskStarted`
   after the event).
-- `history_commands[k]`: the command events produced by the completion of
-  workflow task `k`, in order.
+- Per completed workflow task, the command events its completion wrote, in
+  order.
 
-`temporal.Ctx` tracks a **horizon** `h`, the workflow task the original execution
-was in at this point of the code. It starts at 1.
+`temporal.Context` tracks a **horizon** `h`, the workflow task the original
+execution was in at this point of the code. It starts at 1.
 
-- `ctx.start_*` emits command `#seq` at horizon `h` and never blocks.
+- `ctx.start_*` emits a command at horizon `h` and never blocks.
 - `ctx.wait(x)` checks whether `x` resolved with visibility `≤ h`. If so, it
   returns the result. If `x` resolved later, the original run must have
   blocked here, so it sets `h` to that visibility task and returns. If `x`
@@ -154,16 +171,14 @@ was in at this point of the code. It starts at 1.
   awaited items, then picks the first one in argument order among those
   visible. That's what a live coroutine would have seen.
 - `ctx.now()` returns the `WorkflowTaskStarted` time of task `h`.
-  `ctx.random()` uses a PRNG seeded from the first execution's run ID.
-- Signals are channels (Go SDK style): `ctx.recv_signal("name")?` follows the
-  same rule.
+- Signals are channels (Go SDK style): `ctx.recv_signal("name")?` returns the
+  next signal's arguments and follows the same rule.
 
 **Nondeterminism detection** is exact: a command emitted at horizon `k < N`
-must equal the next unconsumed entry of `history_commands[k]` (same type, same
-seq/ID, same activity type and timer duration). Commands emitted at the
-frontier horizon `N` that have no history counterpart become the workflow task
-completion. A mismatch fails the workflow task with
-`WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR`, as Core does.
+must equal the next unconsumed command of task `k` (same type, same ID, same
+activity type and timer duration). Commands emitted at the frontier horizon
+`N` that have no history counterpart become the workflow task completion. A
+mismatch fails the workflow task with `NonDeterministicError`, as Core does.
 
 A workflow can also swallow suspension (a catch-all in user code). If the
 function returns normally after a `Suspend` was raised, the engine treats it
@@ -171,46 +186,86 @@ as a nondeterminism bug and reports it.
 
 **Cost:** re-execution makes every task O(history), so a whole run is O(n²).
 That's acceptable for v0: Blood is native, and every task doubles as a replay
-test. A later sticky-cache optimization can snapshot `temporal.Ctx` plus user state
-at the horizon when Blood gains a way to resume, or the engine can skip
-already-verified prefixes.
+test. A later sticky-cache optimization can snapshot `temporal.Context` plus
+user state at the horizon when Blood gains a way to resume, or the engine can
+skip already-verified prefixes.
 
-Not in v0: queries, updates, child workflows, local activities, patching
-(`ctx.patched`), continue-as-new, Nexus, search attributes. Each one is an
+Not in v0: queries, updates, child workflows, local activities, patching,
+continue-as-new, cancellation, Nexus, search attributes. Each one is an
 activation job and command pair in this model, and none needs new machinery.
+SUPPORT.md tracks them.
+
+### 4.1 Arguments and payloads
+
+Like every Temporal SDK, arguments go out as one payload each inside
+`Payloads`: workflow, activity and signal inputs are `Vec<Payload>`, and
+`temporal.arg(args, i)` reads one, failing `MissingArgument` if the caller
+sent too few. Results are a single value. Everything we write is `json/plain`.
+A `binary/null` payload, which other SDKs send for nil, reads as JSON `null`.
+Other encodings (`binary/plain`, `json/protobuf`, `binary/protobuf`) and
+payload codecs are not supported yet.
+
+### 4.2 Typed inputs
+
+Other SDKs decode arguments by reflection (Go, Java, .NET), type hints
+(Python), the exported function (TypeScript) or macros (Rust 1.4.0). Blood
+has no runtime reflection, so we generate the code at compile time.
+A workflow set's inputs are one enum, a variant per workflow type, and
+`@derive(temporal.WorkflowInput)` generates:
+
+- `workflow_type`: the variant's name, exactly as written (`SendInvoice`).
+  Every SDK takes the name from code unchanged; .NET's leading-`I` trim on
+  interfaces is the only exception.
+- `knows(workflow_type)`, for `WorkflowSet.handles`.
+- `to_args` and `from_args`: each field is one argument, so
+  `SendInvoice(Invoice, u64)` is a two-argument workflow.
+
+`run` then matches on `temporal.decode_input<Inputs>(workflow_type, args)?`,
+which the compiler checks is exhaustive, and a client builds a start request
+from a typed value with `temporal.start_request`. Arguments that don't
+decode fail the workflow (`PayloadDecode` or `MissingArgument`) before
+workflow code runs. A hand-written string match, as in `demo.blood`, still
+works; the two can be mixed.
+
+Limits: a variant must have at least one field (no-argument workflows are
+refused at compile time), names can't be overridden, and activity calls are
+still untyped.
 
 ## 5. In-process server (`temporal/server.blood`)
 
-It's a set of RPC handlers, each a pure function of (request, now, `Store`).
-Nothing in it reads a real clock: time is an argument the driver advances.
+It's a set of RPC handlers, each a function of (request, now, `Store`).
+Nothing in it reads a real clock: time is an argument. `Frontend.InProcess`
+reads it from `std.sys.Clock`, which tests provide as `std.sys.Clock.Test`.
 
 - **Persistence** is the `Store` service (§5.1). Every RPC is one
   transaction: load mutable state, append events, write back with a
   conditional update.
-- **Workflow task state machine:** none → scheduled → started → completed,
-  failed or timed out. Events that arrive while a task is started are
-  **buffered** and flushed after `WorkflowTaskCompleted`, as the real history
-  service does. If anything was flushed, a new task is scheduled.
-- **Matching:** each task queue holds FIFO workflow tasks and activity tasks.
-  A poll returns `Option` and never blocks. The driver decides when pollers
-  run, which is how the sim controls interleaving.
-- **Timer queue:** `(fire_at, run, timer_id)`, fired when the driver advances
-  time.
+- **Workflow task state machine:** idle → scheduled → started → completed,
+  failed or timed out (`WorkflowTask` in `store.blood`). Events that arrive
+  while a task is started are **buffered** and written after
+  `WorkflowTaskCompleted`, as the real history service does. If anything was
+  written, a new task is scheduled. A completion that would close the
+  workflow while events are buffered fails with `UnhandledCommand`.
+- **Matching:** a poll scans open runs for a scheduled task on its queue and
+  returns `Option`; it never blocks. The caller decides when pollers run,
+  which is how the simulator controls interleaving.
+- **Timer queue:** `tick(now)` fires due timers and timeouts;
+  `next_wakeup()` says when the next one is due. Both scan open runs; there
+  are no shards or task queues.
 - **Activity retries** happen server-side and are invisible in history:
   `ActivityTaskStarted` is written with the final attempt, as on the real
-  server, and `RetryPolicy` backoff runs on the timer queue.
-- **Timeouts:** workflow task start-to-close (10s default), activity
-  start-to-close, schedule-to-close and heartbeat.
-- **Task tokens** are `(run, scheduled_event_id, attempt)`. Stale tokens get
+  server, and `RetryPolicy` backoff delays the next dispatch.
+- **Timeouts:** workflow task start-to-close (10s default) and activity
+  start-to-close. A timed-out activity attempt is retried like a failed one.
+- **Task tokens** are `(run_id, scheduled_id, attempt)`. Stale tokens get
   `NotFound`, as on the real server.
 
-Frontend RPCs implemented in v0: `StartWorkflowExecution`,
-`SignalWorkflowExecution`, `PollWorkflowTaskQueue`,
-`RespondWorkflowTaskCompleted`, `RespondWorkflowTaskFailed`,
-`PollActivityTaskQueue`, `RespondActivityTaskCompleted`,
-`RespondActivityTaskFailed`, `RecordActivityTaskHeartbeat`,
-`GetWorkflowExecutionHistory`, `TerminateWorkflowExecution`,
-`RequestCancelWorkflowExecution`, `DescribeWorkflowExecution`.
+Frontend RPCs implemented: `StartWorkflowExecution` (deduped by request ID),
+`SignalWorkflowExecution` (deduped by request ID),
+`TerminateWorkflowExecution`, `GetWorkflowExecutionHistory`,
+`PollWorkflowTaskQueue`, `RespondWorkflowTaskCompleted`,
+`RespondWorkflowTaskFailed`, `PollActivityTaskQueue`,
+`RespondActivityTaskCompleted`, `RespondActivityTaskFailed`.
 
 ### 5.1 Pluggable persistence (`Store`)
 
@@ -218,9 +273,9 @@ Shaped like Temporal's `ExecutionManager`:
 
 ```
 service Store {
-    create(ms, events)    // fails AlreadyExists if a running run holds the workflow ID
-    update(ms, events)    // conditional: stored db_version == ms.db_version - 1
-                          // and events start at the stored next_event_id
+    create(state, events)  // fails AlreadyExists while the current run is open
+    update(state, events)  // conditional: stored db_version == state.db_version - 1
+                           // and events start at the stored next_event_id
     load(run_id) -> MutableState
     history(run_id) -> Vec<HistoryEvent>
     current_run(workflow_id) -> Option<run_id>
@@ -229,172 +284,173 @@ service Store {
 }
 ```
 
-The shared `check_update` holds the conditional-write rules, so both
-backends refuse the same writes.
+Failures are `Store.Error` (`NotFound`, `ConditionFailed`, `AlreadyExists`,
+`Unavailable`). The shared `check_update` holds the conditional-write rules,
+so both backends refuse the same writes.
 
 - **`Store.Memory`**: maps behind a `std.sync.Mutex`. The default for DST.
 - **`Store.Sqlite(path)`**: pure-Blood `bsqlite`, laid out like Temporal's
-  SQL schema: `executions` (mutable state as JSON, plus `db_version`,
+  SQL schema: `executions` (the run's state as an encoded
+  `temporal.persistence.v1.MutableState` blob, plus `db_version`,
   `next_event_id`, `running`), `current_executions`, and `history` rows of
   encoded `HistoryEvent` protos. Each update runs in one transaction guarded
-  by `UPDATE … WHERE db_version = ?`. `bsqlite` runs over `std.sys.Fs`, so
-  under `provide { std.sys.MemFs }` it is deterministic and runs inside
-  the sim.
+  by `UPDATE … WHERE db_version = ?`. `bsqlite` runs over `std.sys.Fs`, so it
+  runs deterministically on `std.sys.MemFs` or `std.sim`'s simulated disk.
 
-**Differential test** (`temporal/store_tests.blood`): the same seeded,
-fault-injected sim run executes once on each backend. Both runs must pass
-every invariant, take the same number of steps and end at the same virtual
-time, and produce a byte-identical digest of every mutable state and every
-encoded history event. Planting a bug (an update that drops its events, or
-`runs()` ordered by ID instead of creation) fails it. Eight seeds take about
-7s.
+The persistence record is our own proto, like Temporal's own persistence
+records (`temporal/server/api/persistence/v1`), with times as
+`google.protobuf.Timestamp`/`Duration` and payloads kept encoded. The domain
+type (`MutableState`) uses `std.time`, and `store/record.blood` converts. We
+keep one record per run where Temporal splits activities, timers and
+buffered events into their own tables. Moving to Temporal's records is a
+possible next step; SUPPORT.md is its checklist.
 
-Persistence faults to add next: `Store.Faulty` wraps any backend and
-injects `Unavailable` before the write (the write is lost), after the write
-(it landed and the caller can't tell), and `ConditionFailed` races. These
-model Temporal's "shard ownership lost" and timeout-after-commit cases.
+**Differential test** (`store/backends_tests.blood`): one seeded,
+fault-injected simulation runs on `Store.Memory`, then again on
+`Store.Sqlite`, strictly replaying the first run's tape, so any difference in
+what the server read back shows up as tape drift. Both runs must keep every
+invariant, take the same number of steps, end at the same virtual time, and
+produce a byte-identical digest of every mutable state and history event.
 
-## 6. Fault injection
+**Crash test** (`store/crash_tests.blood`): `Store.Sqlite` on `std.sim`'s
+simulated disk, 200 trials of four epochs each. Writes to three runs meet
+one EIO (SimDisk counts writes, syncs and truncates across the whole trial)
+and sometimes a space limit, then power loss tears or drops unsynced writes,
+and the store reopens. Every acknowledged write must survive, a write that
+failed must land whole or not at all, and history must match the recovered
+state. Planting a non-atomic update (state committed before its history)
+fails it. bsqlite acknowledges only after sync and rolls back on an I/O
+error, so a failed write is always lost there; "landed but reported failed"
+is what `Store.Faulty` covers in the DST.
+
+## 6. Fault injection and the simulator
 
 Rule one: **only inject behavior a real Temporal server can exhibit.**
 Otherwise the sim reports bugs that can't happen, and nobody will trust it.
-Each fault below names the real-world cause it models and the guarantee that
-still holds, which is what the invariant checkers assert. Dual verification
-(§7) checks that the mem server's fault-free behavior matches the real one.
+Dual verification (§7) checks that the in-process server's fault-free
+behavior matches the real one.
 
-### 6.1 Fault catalogue
+### 6.1 Faults as wrapping layers
 
-**RPC and transport** (frontend overloaded, shard moving, network partition)
+Faults sit at the service boundaries, as layers that wrap the real ones, so
+nothing inside the server knows about them:
 
-| Fault | Real cause | What must still hold |
-|---|---|---|
-| `Unavailable` / `ResourceExhausted` before the call applies | overload, rate limits, shard movement | SDK retries with backoff; no duplicate side effects |
-| **Applied, then the response is lost** (ambiguous success) | timeout after commit; the connection dropped after the write | Retrying `RespondWorkflowTaskCompleted` gets `NotFound`, which the SDK must tolerate; a retried `StartWorkflowExecution` is deduped by request ID / `WorkflowExecutionAlreadyStarted` |
-| Added latency, `DeadlineExceeded` | slow persistence | Same as above; workflow task timeout may fire meanwhile |
-| Long poll returns empty | poll timeout (~60s), matching partition moved | Worker re-polls; no task lost |
+```
+provide { Store.Memory, Store.Faulty, Chaos.Swarm, Frontend.InProcess, Frontend.Faulty } { sim.run(..) }
+```
 
-**Workflow tasks** (worker crashes, sticky cache loss, slow workers)
+`Chaos` decides when a fault strikes; the actors and wrappers ask it.
 
-| Fault | Real cause | Must hold |
-|---|---|---|
-| Task delivered, response never arrives, then `WorkflowTaskTimedOut` and redelivery | worker crash or GC pause | Replay from full history gives the same commands; no command applied twice |
-| Task delivered twice (stale duplicate) | matching backlog plus sync match race | Second completion gets `NotFound`; history unchanged |
-| Sticky queue lost, full-history replay on another worker | worker restart, `sticky_schedule_to_start` timeout | Identical commands (re-execution makes this the default path) |
-| Worker slower than the task timeout | CPU starvation | Late completion is rejected; the retried task completes |
-| Workflow task failure, then retry with backoff | panic, nondeterminism | `WorkflowTaskFailed` in history; transient attempts are not recorded |
+| Fault | Struck by | Real cause | What must still hold |
+|---|---|---|---|
+| `RpcUnavailable` | `Frontend.Faulty`, before the call | overload, shard movement | callers retry; nothing applied twice |
+| `RpcLostReply` | `Frontend.Faulty`, after the call applied | timeout after commit, dropped connection | retried starts and signals are deduped by request ID; a lost poll reply strands a task until it times out |
+| `StoreUnavailable` | `Store.Faulty`, before the call | persistence outage | the RPC fails `Unavailable`; nothing half-written |
+| `StoreLostReply` | `Store.Faulty`, after a write landed | timeout after commit | the server can't tell, so it must stay consistent either way |
+| `WorkerCrashWorkflowTask` | the simulator's worker | crash, GC pause | the task times out and replays from full history |
+| `WorkerSlowWorkflowTask` | the simulator's worker | CPU starvation | a late completion is rejected; the retried task completes |
+| `WorkerCrashActivity` | the simulator's worker, before or after running | crash | at least once: the activity may run again; its result is recorded once |
+| `WorkerSlowActivity` | the simulator's worker | slow worker | a late completion gets `NotFound`; the retry's result wins |
+| `LateTimers` | the simulator's clock | timer backlog, failover | **never early**: `TimerFired` ≥ start + duration; late is legal |
+| `Terminate` | the simulator's operator | `temporal workflow terminate` | buffered signals are written first; nothing after the close |
 
-**Activities** (at-least-once delivery)
-
-| Fault | Real cause | Must hold |
-|---|---|---|
-| Worker dies mid-activity, then start-to-close timeout and retry (attempt+1) | crash | Activity runs ≥1 time per success; the result recorded once |
-| Completion after timeout | slow worker | `NotFound`; the retry's result wins |
-| Heartbeat timeout | worker hang | Retry is scheduled; heartbeat details carry over |
-| Heartbeat response says `cancel_requested` | workflow cancelled the activity | Activity sees cancellation |
-| Schedule-to-start delay (backlog) | queue backlog, few pollers | Only latency; schedule-to-close still enforced |
-| Retries exhausted, then `ActivityTaskFailed` / `TimedOut` | persistent failure | Workflow sees a typed failure, not a hang |
-
-**Timers and time**
-
-| Fault | Real cause | Must hold |
-|---|---|---|
-| **Late firing**, bounded or unbounded under load | timer queue backlog, shard failover | **Never early**: `TimerFired` time ≥ start + duration. Late is legal. |
-| Coalescing: timer and activity completion land in one workflow task, in either order | events racing while a task is in flight | Workflow behaves per the visibility rule (§4); `wait_any` stays deterministic in replay |
-| Worker clock skew vs server | NTP drift | Workflow time comes only from history; activity timeouts are server-judged |
-
-**Workflow lifecycle** (operator actions, limits)
-
-| Fault | Real cause | Must hold |
-|---|---|---|
-| **Unexpected termination** | operator `temporal workflow terminate`, a bad deploy | No further commands accepted; in-flight activity completions get `NotFound`; client `result()` sees `Terminated` |
-| Cancellation request at any point | user or parent action | `CancelWorkflow` activation is delivered once; cleanup code can still schedule activities |
-| Run or execution timeout | configured limits | `WorkflowExecutionTimedOut`; no task after close |
-| Reset to an earlier workflow task | operator reset after a bug | New run replays the prefix; activities after the reset point re-execute (at-least-once) |
-| History size or count limit exceeded | runaway loops | Server terminates the run; SDK surfaces it |
-| Signals during an in-flight task, buffered and then a new task | normal concurrency, more of it under load | Every signal is delivered exactly once, in order |
-
-**Worker-side (sim only)**
-
-| Fault | Must hold |
-|---|---|
-| Worker process killed at any point between operations (cache gone) | Equivalent to sticky loss plus delivered-but-lost tasks |
-| Deploy changed workflow code: replay old histories against new code | Nondeterminism detected and reported, never silently diverging |
+Not modeled yet: duplicate task delivery, heartbeats, cancellation, run and
+execution timeouts, reset, history limits, and the gRPC transport faults
+`std.sim.Env.set_net_faults` will provide once `Frontend.Grpc` exists.
 
 ### 6.2 How faults are chosen
 
-- **Swarm testing:** each seed picks a random subset of fault kinds, each with
-  a random probability. A run that enables everything at 1% finds less than
-  many runs that each enable a few faults at high rates.
-- **Buggify points:** every fault site in `temporal.server` and `temporal.sim` calls
-  `plan.roll(.LateTimer)` with the sim's seeded PRNG. Nothing else draws
-  randomness.
-- **Healing:** faults run during a chaos phase, then stop, after which every
-  workflow must complete within a bounded number of steps (liveness).
-- **Repro:** a failure prints `seed + fault mask`. `blood test --seed S`
-  replays it exactly. Tape-based tests (`(seed, mut t: std.Tape)`) get
-  `pkg/verify` shrinking for free.
+- **One tape.** Every choice in a run (the actor order, which worker polls,
+  delays, and whether each fault strikes) is a draw from `std.sim`'s shared
+  tape. A run is a pure function of its tape, so `pkg/verify` can replay and
+  shrink it.
+- **Swarm testing** (Groce et al.): `Chaos.Swarm` turns each fault on or off
+  for the whole run (`verify.swarm_fault_mask`), and an enabled fault strikes
+  1%, 5% or 20% of the time. A draw of 0 means off and 1%, so shrinking a
+  failure turns off the faults it doesn't need.
+- **Healing:** faults run for the first 600 steps, then `Chaos.heal()` stops
+  them, after which every workflow must close (liveness). A run counts as
+  stuck only once healed.
+- **Repro:** a failure prints the run's log and a `bt1_` token;
+  `blood test --replay <token>` replays it exactly.
+
+The sweep, `test "seeded runs under faults keep every invariant" (seed)`, runs
+a `verify.simulate` campaign of 8 runs per seed, 12 workflows each across the
+seven demo scenarios. `blood test temporal -k 'seeded runs' --seeds 0:250` is
+2000 runs.
 
 ### 6.3 Invariants (oracles)
 
-1. **Result equivalence:** every workflow that completes under faults returns
-   the same value as in the fault-free run of the same scenario.
-2. **History well-formedness:** event IDs are contiguous; each
-   `*Scheduled`/`*Started` has at most one terminal event; nothing comes after
-   a close event; workflow tasks alternate correctly.
-3. **Timers are never early.**
-4. **Activities run at least once** per recorded success; the effect count is
-   ≥ 1 and is exactly 1 when no activity fault fired.
-5. **Signals are delivered exactly once, in order.**
-6. **No nondeterminism errors** for unchanged code, and nondeterminism is
-   always detected for changed code (mutation test).
-7. **Replay agreement:** replaying the final history from scratch yields
-   exactly the recorded commands.
-8. **Liveness after healing.**
+Each is a `sim.Invariant`, checked during the run or on the final histories:
+
+1. **Client calls succeed** once the client retries through faults, and no RPC
+   fails with a status a caller can't handle.
+2. **Liveness:** every workflow closes once faults heal.
+3. **History well-formedness:** event IDs are contiguous; exactly one close
+   event.
+4. **Timers are never early.**
+5. **Activities:** every `ActivityTaskCompleted` comes from a run a worker
+   really did; no completion is accepted twice; history records the attempt
+   whose result was accepted; a retry waits out its backoff.
+6. **Results match** the fault-free result of the same scenario; no workflow
+   fails.
+7. **Signals exactly once:** none applied twice, none the server acknowledged
+   missing.
+8. **No nondeterminism** for unchanged code, and **replay agreement:**
+   replaying the final history reproduces it.
+
+A check that never sees its situation proves nothing, so `sim.Coverage`
+lists situations a campaign must reach (a `verify.ReachTracker` `sometimes`
+site each): a signal landing mid-task, an activity retry, both kinds of
+timeout, `UnhandledCommand`, a stale completion, a termination, a
+termination with events buffered, and a deduped retry. The test "a campaign
+reaches every situation the invariants guard" checks all of them in 300 runs.
 
 ### 6.4 Do the oracles have teeth? (mutation testing)
 
-We planted 14 bugs in the server and the replay engine, one at a time, and
-ran the unit tests plus 500 DST seeds against each. All 14 are caught:
+`bugs.blood` plants ten server bugs behind a `Bugs` service (`Bugs.None` in
+normal runs). The test "every planted bug breaks an invariant" runs a
+500-run campaign per bug and requires, through `verify.breaks`, that it
+breaks the invariant expected to catch it:
 
 | Planted bug | Caught by |
 |---|---|
-| Timers fire 1s early | DST: timers never early |
-| No buffering while a workflow task is in flight | DST: liveness |
-| Signal `request_id` dedupe removed | DST: signal delivered twice |
-| Stale activity attempt's completion accepted | DST: recorded attempt is the accepted one |
-| Start `request_id` dedupe removed | DST: AlreadyExists on a retried start |
-| UnhandledCommand check removed | DST: acknowledged signal missing from history |
-| Activity retry ignores backoff | DST: attempt dispatched before backoff ends |
-| Activity StartToClose timeout never fires | DST: liveness |
-| Workflow task timeout never fires | DST: liveness |
-| Signals visible one task early in replay | DST: replay agreement |
-| Terminate drops buffered events | unit: terminate writes buffered signals |
-| `wait_any` picks the last ready handle | unit: hand-built history, both ready |
-| Replay skips command matching | unit: code-change table |
-| Replay ignores commands missing from code | unit: dropped-command history |
+| Timers fire up to 1s early | `TimersNeverFireEarly` |
+| No buffering while a workflow task is in flight | `Liveness` |
+| Signal `request_id` dedupe removed | `SignalsExactlyOnce` |
+| Start `request_id` dedupe removed | `NoUnexpectedErrors` (AlreadyExists on a retried start) |
+| Stale activity attempt's completion accepted | `AcceptedAttemptRecorded` |
+| UnhandledCommand check removed | `SignalsExactlyOnce` (acknowledged signal missing) |
+| Terminate drops buffered events | `SignalsExactlyOnce` |
+| Activity retry ignores backoff | `RetriesWaitForBackoff` |
+| Activity StartToClose timeout never fires | `Liveness` |
+| Workflow task timeout never fires | `Liveness` |
 
-Four bugs first survived. Each pointed at a missing oracle, now added: an
-acknowledged-signals ledger, an accepted-attempt ledger, a backoff check,
-and "ping" signals sent to every workflow so some land mid-task. The last
-four rows can't come up from the demo workflows under faults. They need
-targeted unit tests, which is the honest limit of the scenario set.
+With nothing planted, the gate fails, which is how we know it can.
+
+Four more bugs live in the replay engine, which is pure and so can't read a
+service: signals visible one task early, `wait_any` picking the last ready
+handle, replay skipping command matching, and replay ignoring commands
+missing from code. They were caught when planted by hand (the first by
+replay agreement, the rest by unit tests in `core_tests.blood` and
+`e2e_tests.blood`), but they are not in the in-tree gate.
 
 ## 7. Dual verification
 
 Our two halves each get a trusted counterpart:
 
 ```
- (A) reference:  Rust SDK 1.4.0  ⇄  Temporal v1.33.0      → golden transcript
- (B) server:     Rust SDK 1.4.0  ⇄  temporal.server (gRPC)      → diff vs golden
- (C) client:     temporal.sdk          ⇄  Temporal v1.33.0      → diff vs golden
- (D) ours:       temporal.sdk          ⇄  temporal.server (in-proc)   → DST (no network)
+ (A) reference:  Rust SDK 1.4.0   ⇄  Temporal v1.33.0           → golden transcript
+ (B) server:     Rust SDK 1.4.0   ⇄  temporal server (gRPC)     → diff vs golden
+ (C) client:     temporal SDK     ⇄  Temporal v1.33.0           → diff vs golden
+ (D) ours:       temporal SDK     ⇄  temporal server (in-proc)  → DST (no network)
 ```
 
 - **Scenarios** are written once as data (workflow name, inputs, signals,
   activity behaviors) and implemented twice: as a Rust workflow (harness
   crate) and as a Blood workflow. The scenario set starts with: hello
-  activity, timer, parallel activities, signal-then-complete, activity retry,
-  cancel, terminate.
+  activity, timer, parallel activities, signals, activity retry, race,
+  repeat (two arguments), terminate.
 - **Transcripts** are recorded by a gRPC recording proxy written in Blood with
   `pkg/grpc` server plus client. It logs each RPC as
   `{method, request, response | status}` in protobuf JSON, one per line.
@@ -411,32 +467,33 @@ Our two halves each get a trusted counterpart:
 
 ## 8. Benchmarks
 
-The same scenario suite (hello, timer, parallel, signals, retry, race) runs
-on three stacks:
+The same scenario suite runs on three stacks:
 
 | Stack | Client | Server | Time |
 |---|---|---|---|
 | A | Rust SDK 1.4.0 | Temporal time-skipping test server | skipped by the server |
 | B | Rust SDK 1.4.0 | `temporal server start-dev` (v1.33.0) | real |
-| C | `temporal` (Blood) | in-process server, `Store.Memory` or `Store.Sqlite`+MemFs | virtual |
+| C | `temporal` (Blood) | in-process server, `Store.Memory` or `Store.Sqlite` | virtual |
 
 Metrics: workflows per second, wall time per scenario, and for C also DST
-seeds per second with faults on. A and B use the same harness crate as dual
+runs per second with faults on. A and B use the same harness crate as dual
 verification (§7), so the benchmark is also a behaviour check: final
 histories must normalise to the same transcript on all three. For now, C
-runs 2000 fault-injected seeds (12 workflows each, about 100 steps and
-100s of virtual time) in about 16.5s. A and B land with milestones 2 and 3.
+runs the 2000-run sweep (12 workflows each, faults on) in about 21s wall on
+the development Mac. A and B land with milestones 2 and 3.
 
-## 8. Milestones
+## 9. Milestones
 
-1. ✅ **Pure core plus in-process server plus DST**, all in-process, on the
-   generated `temporal.api`: timers, activities, signals; fault plan;
-   invariants; seed sweeps; mutation-tested oracles; `Store.Memory` and
-   `Store.Sqlite` with a differential test.
+1. **Pure core plus in-process server plus DST**, all in-process, on the
+   generated `temporal.api`: timers, activities, signals; faults as wrapping
+   layers; invariants and coverage on `pkg/verify`; an in-tree mutation gate;
+   `Store.Memory` and `Store.Sqlite` with differential and crash tests.
+   Done.
 2. `Frontend.Grpc` and a worker loop on the generated `WorkflowServiceClient`;
    run against the pinned dev server (path C); benchmark stack B.
-3. gRPC front for `temporal.server`; connect the Rust SDK 1.4.0 harness (path B).
+3. gRPC front for the server; connect the Rust SDK 1.4.0 harness (path B).
 4. Recording proxy, normalizer, differ, golden transcripts, offline replay in
    CI.
-5. Breadth: cancellation, child workflows, continue-as-new, queries, updates,
-   patching, local activities; sticky cache optimization.
+5. Breadth, tracked in SUPPORT.md: cancellation, child workflows,
+   continue-as-new, queries, updates, patching, local activities, heartbeats;
+   sticky cache optimization.

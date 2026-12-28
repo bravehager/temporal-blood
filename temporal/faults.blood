@@ -1,0 +1,219 @@
+/// Fault injection as wrapping layers (DESIGN.md §6). `Chaos` decides when a
+/// fault strikes, drawing from the shared `std.sim` tape so every run replays
+/// and shrinks; `Frontend.Faulty` and `Store.Faulty` wrap the real layers and
+/// strike at their boundaries. Worker, clock and operator faults are struck
+/// by the simulator's actors (sim.blood) through the same `Chaos`.
+namespace temporal
+
+@derive(Copy, Eq, Show) pub enum Fault {
+    /// An RPC fails before the server applies it (overload, shard movement).
+    RpcUnavailable
+    /// The server applies an RPC but the reply is lost; the caller retries.
+    RpcLostReply
+    /// A persistence call fails before it applies.
+    StoreUnavailable
+    /// A write lands but the server is told it failed (a timeout after commit).
+    StoreLostReply
+    /// A worker takes a workflow task and dies.
+    WorkerCrashWorkflowTask
+    /// A worker answers a workflow task late, maybe after it timed out.
+    WorkerSlowWorkflowTask
+    /// A worker takes an activity and dies, before or after running it.
+    WorkerCrashActivity
+    /// A worker answers an activity late, maybe after it timed out.
+    WorkerSlowActivity
+    /// Timers and timeouts fire late: time jumps past deadlines.
+    LateTimers
+    /// An operator terminates a random running workflow.
+    Terminate
+}
+
+pub fn all_faults() -> [Fault; 10] {
+    [.RpcUnavailable, .RpcLostReply, .StoreUnavailable, .StoreLostReply, .WorkerCrashWorkflowTask, .WorkerSlowWorkflowTask,
+     .WorkerCrashActivity, .WorkerSlowActivity, .LateTimers, .Terminate]
+}
+
+priv fn Fault.index(f: Fault) -> u64 {
+    match f {
+        .RpcUnavailable => 0, .RpcLostReply => 1, .StoreUnavailable => 2, .StoreLostReply => 3,
+        .WorkerCrashWorkflowTask => 4, .WorkerSlowWorkflowTask => 5, .WorkerCrashActivity => 6, .WorkerSlowActivity => 7,
+        .LateTimers => 8, .Terminate => 9,
+    }
+}
+
+pub service Chaos {
+    /// Whether `f` strikes now. Never after `heal`.
+    fn strikes(f: Fault) -> bool;
+    /// A schedule choice in `0..n`.
+    fn pick(n: u64) -> u64;
+    /// Turns every fault off: the rest of the run is healthy.
+    fn heal();
+    /// The faults this run can inject, like `Fault.RpcLostReply@5% Fault.LateTimers@1%`.
+    fn describe() -> str;
+}
+
+/// Per-fault strike rates in 1/10000, and whether the run has healed.
+priv struct ChaosState {
+    priv rates: Vec<u64>
+    priv healed: bool
+}
+
+/// Swarm testing (Groce et al.): each fault is on or off for the whole run
+/// (`verify.swarm_fault_mask`), and an enabled fault strikes 1%, 5% or 20%
+/// of the time. Draws of 0 mean "off" and "1%", so shrinking a failure
+/// turns off the faults it doesn't need.
+priv fn swarm_state() -> std.sync.Mutex<ChaosState> needs { std.sim.TapeCtrl } {
+    let (t, token) = std.sim.TapeCtrl.take_tape()
+    let mask = verify.swarm_fault_mask(mut t, 10)
+    let levels: [u64; 3] = [100, 500, 2_000]
+    let rates: Vec<u64> = []
+    for i in 0..10 {
+        let level = levels[t.pick(3)]
+        rates.push(if mask.enabled(i) { level } else { 0 })
+    }
+    std.sim.TapeCtrl.put_tape(move t, token)
+    std.sync.Mutex.new(ChaosState { rates, healed: false })
+}
+
+priv fn calm_state() -> std.sync.Mutex<ChaosState> { std.sync.Mutex.new(ChaosState { rates: Vec.filled(10, 0), healed: false }) }
+
+/// A strike costs a draw only while its fault is on; a draw of 0 never strikes.
+priv fn strike(rate: u64) -> bool needs { std.sim.TapeCtrl } {
+    rate > 0 && std.sim.TapeCtrl.pick(10_000) >= 10_000 - rate
+}
+
+priv fn describe_rates(c: ChaosState) -> str {
+    let parts = ["$f@${c.rates[f.index()] / 100}%" for f in all_faults() if c.rates[f.index()] > 0]
+    if parts.is_empty() { "none" } else { std.text.join(parts, " ") }
+}
+
+/// Faults drawn swarm-style from the tape.
+pub layer Chaos.Swarm: Chaos needs { std.sim.TapeCtrl } {
+    let st: std.sync.Mutex<ChaosState> = swarm_state()
+    fn strikes(f: Fault) -> bool {
+        let rate = st.with { c => if c.healed { 0 } else { c.rates[f.index()] } }
+        strike(rate)
+    }
+    fn pick(n: u64) -> u64 { std.sim.TapeCtrl.pick(n) }
+    fn heal() { st.with { mut c => c.healed = true } }
+    fn describe() -> str { st.with { c => describe_rates(c) } }
+}
+
+/// No faults; schedule choices still come from the tape.
+pub layer Chaos.Calm: Chaos needs { std.sim.TapeCtrl } {
+    let st: std.sync.Mutex<ChaosState> = calm_state()
+    fn strikes(f: Fault) -> bool { false }
+    fn pick(n: u64) -> u64 { std.sim.TapeCtrl.pick(n) }
+    fn heal() { st.with { mut c => c.healed = true } }
+    fn describe() -> str { "none" }
+}
+
+priv fn rpc_before() needs { Chaos } fails { Error } {
+    if Chaos.strikes(.RpcUnavailable) { fail error(.Unavailable, "injected: frontend unavailable") }
+}
+
+priv fn rpc_after() needs { Chaos } fails { Error } {
+    if Chaos.strikes(.RpcLostReply) { fail error(.Unavailable, "injected: reply lost") }
+}
+
+/// RPC faults around any `Frontend`: a call fails before it reaches the
+/// server, or reaches it and loses the reply. A lost poll reply strands a
+/// started task until it times out, as on a real server.
+pub layer Frontend.Faulty: Frontend needs { Frontend, Chaos } {
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
+        rpc_before()?
+        let r = Frontend.start_workflow_execution(req)?
+        rpc_after()?
+        r
+    }
+    fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { Error } {
+        rpc_before()?
+        Frontend.signal_workflow_execution(req)?
+        rpc_after()?
+    }
+    fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { Error } {
+        rpc_before()?
+        Frontend.terminate_workflow_execution(req)?
+        rpc_after()?
+    }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
+        rpc_before()?
+        Frontend.get_workflow_execution_history(req)?
+    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
+        rpc_before()?
+        let r = Frontend.poll_workflow_task_queue(req)?
+        rpc_after()?
+        r
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
+        rpc_before()?
+        let r = Frontend.respond_workflow_task_completed(req)?
+        rpc_after()?
+        r
+    }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
+        rpc_before()?
+        Frontend.respond_workflow_task_failed(req)?
+        rpc_after()?
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
+        rpc_before()?
+        let r = Frontend.poll_activity_task_queue(req)?
+        rpc_after()?
+        r
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
+        rpc_before()?
+        Frontend.respond_activity_task_completed(req)?
+        rpc_after()?
+    }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
+        rpc_before()?
+        Frontend.respond_activity_task_failed(req)?
+        rpc_after()?
+    }
+}
+
+priv fn store_before() needs { Chaos } fails { Store.Error } {
+    if Chaos.strikes(.StoreUnavailable) { fail .Unavailable { message: "injected: persistence unavailable" } }
+}
+
+priv fn store_after() needs { Chaos } fails { Store.Error } {
+    if Chaos.strikes(.StoreLostReply) { fail .Unavailable { message: "injected: write landed, reply lost" } }
+}
+
+/// Persistence faults around any `Store`: a call fails before it applies,
+/// or a write applies and reports failure, so the server can't tell.
+pub layer Store.Faulty: Store needs { Store, Chaos } {
+    fn create(move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
+        store_before()?
+        Store.create(move state, move events)?
+        store_after()?
+    }
+    fn update(move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
+        store_before()?
+        Store.update(move state, move events)?
+        store_after()?
+    }
+    fn load(run_id: str) -> MutableState fails { Store.Error } {
+        store_before()?
+        Store.load(run_id)?
+    }
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error } {
+        store_before()?
+        Store.history(run_id)?
+    }
+    fn current_run(workflow_id: str) -> Option<str> fails { Store.Error } {
+        store_before()?
+        Store.current_run(workflow_id)?
+    }
+    fn runs() -> Vec<str> fails { Store.Error } {
+        store_before()?
+        Store.runs()?
+    }
+    fn next_seq() -> u64 fails { Store.Error } {
+        store_before()?
+        Store.next_seq()?
+    }
+}

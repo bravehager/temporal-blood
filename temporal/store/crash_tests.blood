@@ -1,0 +1,126 @@
+namespace temporal.store
+
+/// One run's state as the test last knew it, and the write that failed on it
+/// (an I/O error leaves a write in doubt: it may or may not have landed).
+priv struct Known {
+    priv run_id: str
+    priv committed: Option<temporal.MutableState>
+    priv in_doubt: Option<temporal.MutableState>
+}
+
+priv fn signaled(id: u64) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent {
+        event_id: id.to_i64(),
+        event_type: .WorkflowExecutionSignaled,
+        attributes: .Some(.WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes {
+            signal_name: "s", input: temporal.to_wire_args([temporal.text("v$id")]),
+        })),
+    }
+}
+
+/// The next state of `k`: a fresh run, or one more event and version, with a
+/// big enough record that writes span pages.
+priv fn next_state(k: Known) -> temporal.MutableState needs { std.sim.TapeCtrl } {
+    let pad = "x".repeat(std.sim.TapeCtrl.pick(3_000))
+    match k.committed {
+        .None => temporal.MutableState { workflow_id: "wf-${k.run_id}", run_id: k.run_id.clone(), workflow_type: "t", task_queue: "q", next_event_id: 2, db_version: 1, start_request_id: pad },
+        .Some(m) => {
+            let n = m.clone()
+            n.next_event_id = m.next_event_id + 1
+            n.db_version = m.db_version + 1
+            n.start_request_id = pad
+            n
+        },
+    }
+}
+
+/// Writes `k`'s next state. True if the store acknowledged it.
+priv fn write(mut k: Known) -> bool needs { temporal.Store, std.sim.TapeCtrl } {
+    let state = next_state(k)
+    let event = signaled(state.next_event_id - 1)
+    let r = if k.committed is .None { try temporal.Store.create(state.clone(), [event]) } else { try temporal.Store.update(state.clone(), [event]) }
+    match r {
+        .Ok(_) => {
+            k.committed = .Some(state)
+            true
+        },
+        .Err(_) => {
+            k.in_doubt = .Some(state)
+            false
+        },
+    }
+}
+
+/// After a crash, each run must hold its acknowledged state or its in-doubt
+/// one, whole: the history must match the state's `next_event_id`.
+priv fn recovered(mut known: Vec<Known>, mut rt: verify.ReachTracker) needs { temporal.Store } {
+    for i in 0..known.len() {
+        let k = known[i]
+        let loaded: Option<temporal.MutableState> = (try temporal.Store.load(k.run_id)).ok()
+        let ok_committed = loaded == k.committed
+        let ok_doubt = k.in_doubt.is_some() && loaded == k.in_doubt
+        let _ = rt.always("acknowledged writes survive a crash, failed ones land whole or not at all", ok_committed || ok_doubt)
+        // bsqlite acknowledges only after sync and rolls back on an I/O
+        // error, so a failed write is always lost here; "landed but reported
+        // failed" is what `Store.Faulty`'s StoreLostReply covers in the DST.
+        if k.in_doubt.is_some() { let _ = rt.sometimes("a failed write was lost", ok_committed) }
+        if loaded is .Some(m) {
+            let events = (try temporal.Store.history(k.run_id)).ok() ?? []
+            let _ = rt.always("history matches the recovered state", events.len() + 1 == m.next_event_id)
+        }
+        known[i].committed = loaded
+        known[i].in_doubt = .None
+    }
+}
+
+/// Four epochs of writes to three runs, each ending in power loss (unsynced
+/// writes are torn or dropped) and a reopen. One write, sync or truncate in
+/// the trial fails with EIO (SimDisk counts them across the whole trial), and
+/// some epochs also cap the disk's space.
+priv fn epochs(mut rt: verify.ReachTracker) needs { std.sys.Fs, std.sim.Disk, std.sim.TapeCtrl } fails { temporal.Store.Error } {
+    let known: Vec<Known> = [Known { run_id: "a", committed: .None, in_doubt: .None }, Known { run_id: "b", committed: .None, in_doubt: .None }, Known { run_id: "c", committed: .None, in_doubt: .None }]
+    let eio_at = 1 + std.sim.TapeCtrl.pick(1_500)
+    for _epoch in 0..4 {
+        let space = if std.sim.TapeCtrl.pick(2) == 0 { 0 } else { 8_192 + std.sim.TapeCtrl.pick(65_536) }
+        let failed = provide { temporal.Store.Sqlite("/temporal.db") } {
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at, space })
+            let failed = loop (step: u64 = 0) {
+                if step >= 12 { break false }
+                let i = std.sim.TapeCtrl.pick(known.len())
+                if !write(mut known[i]) { break true }
+                continue(step + 1)
+            }
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            std.sim.Env.disk_crash()
+            failed
+        }
+        let _ = rt.sometimes("a disk fault failed a write", failed)
+        provide { temporal.Store.Sqlite("/temporal.db") } { recovered(mut known, mut rt) }
+    }
+}
+
+/// One trial on a fresh simulated disk, every choice drawn from `t`.
+priv fn crash_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let tape = std.mem.replace(mut t, std.tape.fresh(0))
+    provide { std.sim.SimTapeStore } {
+        std.sim.TapeCtrl.load_tape(move tape)
+        let opened: bool = provide { std.sim.SimDisk, std.sys.SimFs } {
+            (try epochs(mut rt)).is_ok()
+        }
+        let (used, token) = std.sim.TapeCtrl.take_tape()
+        std.sim.TapeCtrl.put_tape(std.tape.fresh(0), token)
+        t = used
+        if opened { verify.Check.Pass } else { verify.Check.fail("reopen", .Custom("open"), "the store failed to open after a crash") }
+    }
+}
+
+/// The SQLite store over `std.sim`'s simulated disk (`SimDisk`): acknowledged
+/// writes survive power loss, and a write that failed with an I/O error
+/// lands whole or not at all, across 200 trials.
+test "sqlite store survives disk faults and power loss" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a failed write was lost")
+    let proof = verify.simulate_with("sqlite crash", verify.CampaignOptions { seed: 3, trials: 200, shrink_replays: 64 }, mut reach, crash_trial)
+    proof.assert_ok()
+    reach.assert_all()
+}
