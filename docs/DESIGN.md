@@ -82,6 +82,7 @@ Layout (one Blood workspace, `workspace.blood`):
 | `tools/` | — | `gen-protos.sh [check]`: strips proto2 annotations (`strip_proto_options.py`) into `build/proto`, then runs `bproto --grpc` over `proto/` and `schema/`. |
 | `api/` | `temporal.api` | **Generated**, never hand-edited: all of `temporal.api.*`, `temporal.persistence.*` and `google.protobuf.*` as Blood types with wire codecs, plus a typed `WorkflowServiceClient`. `tools/gen-protos.sh check` fails if `api/gen` is stale. |
 | `temporal/` | `temporal` | SDK, server and simulator (below). |
+| `server/` | `temporal.server` | `temporal-blood-server [port]`: `serve_grpc` on 127.0.0.1 (default 7243), in memory. Its own package so the library has no `main`. |
 
 `temporal/` by file:
 
@@ -101,6 +102,8 @@ Layout (one Blood workspace, `workspace.blood`):
 | `sim.blood` | The simulator: actors, invariants, coverage (§6) |
 | `demo.blood` | The scenario workflows and activities |
 | `live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
+| `grpc_server.blood` | `serve_grpc`: our server over gRPC (§5.2) |
+| `grpc_server_tests.blood` | The scenarios through `Frontend.Grpc` against `serve_grpc` |
 
 We generate rather than hand-write the API so the server and SDK speak the
 exact wire format of the pinned server, and so new RPCs and event types cost
@@ -357,6 +360,38 @@ fails it. bsqlite acknowledges only after sync and rolls back on an I/O
 error, so a failed write is always lost there; "landed but reported failed"
 is what `Store.Faulty` covers in the DST.
 
+### 5.2 The gRPC front (`temporal/grpc_server.blood`)
+
+`serve_grpc(listener, stop)` serves the WorkflowService over the caller's
+`Store` and `Bugs`, so any Temporal client can use our server: the
+`temporal` CLI starts and shows workflows against it, and our own client
+runs every scenario through it (`grpc_server_tests.blood`).
+
+It doesn't use pkg/grpc's server. That calls handlers through a trait, Blood
+traits are pure, and a plain generic parameter must be discardable, so a
+handler can't reach `Store` or the clock, or share state with another
+connection. Instead one task owns every connection and pulls whole requests
+from `http.H2Socket.next`, using pkg/grpc only for header parsing, framing
+and status trailers. Each pass it accepts new connections, fires due timers,
+answers up to 16 ready requests per connection, and retries parked waits.
+
+A poll with no task, and a close-event history wait (`wait_new_event` with
+`CloseEvent`, what `wait_closed` and every SDK's `result()` send) is parked
+and answered when there is something to return, or empty after 60s, as a
+real server's long poll is.
+
+```
+blood build temporal.server.main -o build/temporal-blood-server
+build/temporal-blood-server 7243
+temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
+```
+
+Limits: 12 RPCs (the ten in §5 plus `GetSystemInfo` and
+`DescribeNamespace`); the rest answer `Unimplemented`. Cleartext only. Any
+namespace is accepted, and all of them share one set of runs. One task
+serves everything, so throughput is bounded by one core. The binary uses
+`Store.Memory`; `serve_grpc` itself takes any `Store`.
+
 ## 6. Fault injection and the simulator
 
 Rule one: **only inject behavior a real Temporal server can exhibit.**
@@ -390,8 +425,8 @@ provide { Store.Memory, Store.Faulty, Chaos.Swarm, Frontend.InProcess, Frontend.
 
 Not modeled yet: duplicate task delivery, heartbeats, cancellation, run and
 execution timeouts, reset, history limits, and faults below the RPC layer.
-`Frontend.Grpc` itself is not under simulation; `std.sim.Env.set_net_faults`
-could put it there once the server has a gRPC front (milestone 3).
+`Frontend.Grpc` and `serve_grpc` are not under simulation;
+`std.sim.Env.set_net_faults` could put the pair there.
 
 ### 6.2 How faults are chosen
 
@@ -529,6 +564,7 @@ the development Mac. A and B land with milestones 2 and 3.
    side is done: every scenario completes on the dev server (§3.2). Stack B
    needs the Rust harness, which is still to come.
 3. gRPC front for the server; connect the Rust SDK 1.4.0 harness (path B).
+   The front is done (§5.2); the Rust harness is still to come.
 4. Recording proxy, normalizer, differ, golden transcripts, offline replay in
    CI.
 5. Breadth, tracked in SUPPORT.md: cancellation, child workflows,

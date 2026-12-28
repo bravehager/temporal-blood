@@ -14,6 +14,9 @@ deterministic simulation testing (DST).
 - **In-process server.** The same RPCs implemented over a pluggable `Store`
   (`Store.Memory` or `Store.Sqlite`), with time as a parameter, so a test
   controls the clock.
+- **Our server over gRPC.** `serve_grpc` puts the in-process server behind a
+  real gRPC front, so any Temporal client, the `temporal` CLI included, can
+  use it.
 - **Simulation.** Seeded runs of many workflows under RPC, persistence and
   worker faults, checked against 15 invariants. A failure shrinks to a
   minimal replay token. Ten planted server bugs must each be caught, which
@@ -77,6 +80,7 @@ blood test temporal --tag live
 | Path | What |
 |---|---|
 | `temporal/` | The SDK, the in-process server, the stores and the simulator |
+| `server/` | `temporal-blood-server`: the in-process server over gRPC, for any Temporal client |
 | `api/` | Generated Blood types and gRPC client for `temporalio/api` v1.64.3; never hand-edited |
 | `proto/`, `schema/` | Vendored Temporal protos, and our own persistence record |
 | `tools/` | `gen-protos.sh` (regenerates `api/`), `dev-server.sh` |
