@@ -81,3 +81,7 @@ blood test temporal --tag live
 | `proto/`, `schema/` | Vendored Temporal protos, and our own persistence record |
 | `tools/` | `gen-protos.sh` (regenerates `api/`), `dev-server.sh` |
 | `docs/` | `DESIGN.md`, `SUPPORT.md` |
+
+## License
+
+MIT; see [LICENSE](LICENSE). The vendored protos in `proto/` keep their own licenses (Temporal's: [proto/LICENSE-temporalio-api](proto/LICENSE-temporalio-api)).
