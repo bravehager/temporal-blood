@@ -118,6 +118,7 @@ By file:
 | `pkg/testing/sim.blood` | The simulator: actors, invariants, coverage (§6) |
 | `pkg/testing/demo.blood` | The scenario workflows and activities |
 | `pkg/testing/live_tests.blood` | The scenarios against a real server over gRPC, tagged `live` (§3.2) |
+| `pkg/testing/worker_tests.blood` | The real poll loops against our server on virtual time: failed polls, resent answers |
 | `pkg/testing/grpc_server_tests.blood` | The scenarios through `Frontend.Grpc` against `serve_grpc` |
 | `pkg/testing/conformance.blood`, `conformance_tests.blood` | Our server's histories against Temporal's: lockstep driver, normalizer, differ, recorded fixtures (§7) |
 | `pkg/testing/schema.blood` | Any message in protobuf text format, field names from the descriptor set |
@@ -539,8 +540,14 @@ Built so far: (C) against (D), comparing our server with Temporal's through
 our own client (`pkg/testing/conformance.blood`).
 
 - **Scenarios:** the demo workflows (hello, a five-second timer, parallel,
-  signals, retry, race, repeat). Each runs alone on its own task queue, and its signals are
-  sent before any task runs.
+  signals, retry, race, repeat), and one for each way things go wrong:
+  `exhausted` (an activity runs out of attempts), `task_failure` (a worker
+  fails the same task twice), `bad_command` (a worker sends an invalid
+  command), `terminated` (while a worker holds the task), `long` (a history
+  of more than one page) and `long_interval` (a retry policy whose first
+  delay is over 100 seconds). Each runs alone on its own task queue, and its
+  signals are sent before any task runs. For the ones where the worker
+  misbehaves, the driver does it (`make_trouble`).
 - **Lockstep driver:** one task at a time, choosing from the history what to
   poll (an open activity before the workflow task), so both servers get the
   same calls in the same order. A concurrent worker's timing would decide
@@ -565,7 +572,8 @@ our own client (`pkg/testing/conformance.blood`).
   for review), and replayed against our server in every `blood test`, with
   no server. `blood test pkg/testing --tag record` re-records them against
   the dev server; do that when the pinned server changes, and review the
-  `.txt` diff. The `live` conformance tests compare against the running
+  `.txt` diff, which leaves out names that differ between recordings.
+  GitHub collapses both files in diffs (`.gitattributes`). The `live` conformance tests compare against the running
   server directly.
 
 Still to come: the Rust SDK harness, (A) and (B), which checks our client

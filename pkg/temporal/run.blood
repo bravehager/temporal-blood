@@ -8,72 +8,137 @@ namespace temporal
 pub struct PollerReport {
     pub tasks: u64 = 0
     pub errors: Vec<Error> = []
+    /// Polling failed for good, with the last of `errors`.
+    pub stopped: bool = false
 }
 
-/// Waits a moment after an `Unavailable`, so a server that is down isn't
-/// hammered. False if the scope was cancelled meanwhile.
-priv fn back_off() -> bool needs { std.tasks.Tasks } {
-    (try std.tasks.sleep(std.time.millis(100))).is_ok()
+/// The delay between retries: 100ms, doubling to 5s.
+@derive(Copy) priv struct Backoff { ms: u64 = 100 }
+
+/// Waits before a retry. False if the scope was cancelled meanwhile.
+priv fn Backoff.pause(mut b: Backoff) -> bool needs { std.tasks.Tasks } {
+    let ms = b.ms
+    b.ms = std.num.min(ms * 2, 5_000)
+    (try std.tasks.sleep(std.time.millis(ms.to_i64()))).is_ok()
 }
 
-/// Records `e` unless it is routine: `NotFound` on a respond means the task
-/// timed out or was already answered, which a worker just drops.
-priv fn PollerReport.saw(mut r: PollerReport, move e: Error) {
+/// How many times an answer is sent before the worker gives up on it: about
+/// a minute, by when the server has likely timed the task out.
+priv const SEND_TRIES: u64 = 16
+
+/// Whether a call that failed with `e`, its try number `tries`, is worth
+/// another try, after waiting for it.
+priv fn Backoff.again(mut b: Backoff, e: temporal.Error, tries: u64) -> bool needs { std.tasks.Tasks } {
+    e.kind == .Unavailable && tries < SEND_TRIES && b.pause()
+}
+
+/// Whether a poll that failed this way can never succeed: the namespace
+/// doesn't exist, or the request is refused. The worker stops, as other
+/// SDKs' workers do.
+priv fn is_fatal(e: Error) -> bool { e.kind == .NotFound || e.kind == .InvalidArgument }
+
+/// After a failed poll: records it unless it is routine, and waits. False
+/// if the poller should stop.
+priv fn PollerReport.poll_failed(mut r: PollerReport, mut b: Backoff, move e: Error) -> bool needs { std.tasks.Tasks } {
+    let fatal = is_fatal(e)
+    if e.kind != .Unavailable { r.errors.push(e) }
+    if fatal { r.stopped = true }
+    !fatal && b.pause()
+}
+
+/// Records why an answer couldn't be sent, unless it is routine:
+/// `NotFound` means the task timed out or was already answered, which a
+/// worker just drops, and `Unavailable` that the server was down too long.
+priv fn PollerReport.send_failed(mut r: PollerReport, move e: Error) {
     if e.kind != .NotFound && e.kind != .Unavailable { r.errors.push(e) }
 }
 
-/// Polls `queue` for workflow tasks and answers them with `w`, until
-/// `stop` is cancelled. A poll already waiting on the server is cut short.
-pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, std.tasks.Tasks } {
-    let r = PollerReport {}
-    loop {
-        if stop.is_cancelled() { break }
-        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
-        let task = match try Frontend.poll_workflow_task_queue(req) {
-            .Ok(.Some(t)) => t,
-            .Ok(.None) => continue,
-            .Err(e) => {
-                if stop.is_cancelled() { break }
-                let retry = e.kind == .Unavailable
-                r.saw(move e)
-                if retry && !back_off() { break }
-                continue
-            },
-        }
-        r.tasks += 1
-        let sent = match handle_workflow_task(w, task, identity) {
+priv fn send_workflow_reply(reply: WorkflowReply) needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let b = Backoff {}
+    loop (tries: u64 = 1) {
+        let sent = match reply {
             .Completed(c) => (try Frontend.respond_workflow_task_completed(c)).err(),
             .Failed(f) => (try Frontend.respond_workflow_task_failed(f)).err(),
         }
-        if sent is .Some(e) { r.saw(move e) }
+        let .Some(e) = sent else { break }
+        if !b.again(e, tries) { fail e }
+        continue(tries + 1)
+    }
+}
+
+priv fn send_activity_reply(reply: ActivityReply) needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let b = Backoff {}
+    loop (tries: u64 = 1) {
+        let sent = match reply {
+            .Completed(c) => (try Frontend.respond_activity_task_completed(c)).err(),
+            .Failed(f) => (try Frontend.respond_activity_task_failed(f)).err(),
+        }
+        let .Some(e) = sent else { break }
+        if !b.again(e, tries) { fail e }
+        continue(tries + 1)
+    }
+}
+
+/// `with_full_history`, retried while the server is unavailable.
+priv fn fetch_full_history(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let b = Backoff {}
+    loop (tries: u64 = 1) {
+        match try with_full_history(task) {
+            .Ok(full) => break full,
+            .Err(e) => if !b.again(e, tries) { fail e },
+        }
+        continue(tries + 1)
+    }
+}
+
+/// Polls `queue` for workflow tasks and answers them with `w`, until
+/// `stop` is cancelled or a poll fails for good. A poll already waiting on
+/// the server is cut short.
+pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, std.tasks.Tasks } {
+    let r = PollerReport {}
+    let b = Backoff {}
+    loop {
+        if stop.is_cancelled() { break }
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
+        let polled = match try Frontend.poll_workflow_task_queue(req) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if stop.is_cancelled() || !r.poll_failed(mut b, move e) { break }
+                continue
+            },
+        }
+        b = Backoff {}
+        let .Some(task) = polled else { continue }
+        r.tasks += 1
+        let full = match try fetch_full_history(task) {
+            .Ok(t) => t,
+            .Err(e) => { r.send_failed(move e); continue },
+        }
+        if (try send_workflow_reply(handle_workflow_task(w, full, identity))) is .Err(e) { r.send_failed(e.clone()) }
     }
     r
 }
 
 /// Polls `queue` for activity tasks and runs them with `Activities`, until
-/// `stop` is cancelled. A poll already waiting on the server is cut short.
+/// `stop` is cancelled or a poll fails for good. A poll already waiting on
+/// the server is cut short.
 pub fn poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, Activities, std.tasks.Tasks } {
     let r = PollerReport {}
+    let b = Backoff {}
     loop {
         if stop.is_cancelled() { break }
         let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
-        let task = match try Frontend.poll_activity_task_queue(req) {
-            .Ok(.Some(t)) => t,
-            .Ok(.None) => continue,
+        let polled = match try Frontend.poll_activity_task_queue(req) {
+            .Ok(p) => p,
             .Err(e) => {
-                if stop.is_cancelled() { break }
-                let retry = e.kind == .Unavailable
-                r.saw(move e)
-                if retry && !back_off() { break }
+                if stop.is_cancelled() || !r.poll_failed(mut b, move e) { break }
                 continue
             },
         }
+        b = Backoff {}
+        let .Some(task) = polled else { continue }
         r.tasks += 1
-        let sent = match handle_activity_task(task, identity) {
-            .Completed(c) => (try Frontend.respond_activity_task_completed(c)).err(),
-            .Failed(f) => (try Frontend.respond_activity_task_failed(f)).err(),
-        }
-        if sent is .Some(e) { r.saw(move e) }
+        if (try send_activity_reply(handle_activity_task(task, identity))) is .Err(e) { r.send_failed(e.clone()) }
     }
     r
 }
@@ -99,7 +164,8 @@ priv fn activity_poller(at: Endpoint, queue: str, identity: str, stop: std.tasks
 }
 
 /// A worker on `queue` at `at`: a workflow-task poller and an activity-task
-/// poller, each on its own connection, until `stop` is cancelled.
+/// poller, each on its own connection, until `stop` is cancelled. Fails if
+/// the server refuses its polls, as for a namespace that doesn't exist.
 pub fn run_worker<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> WorkerReport
     needs { Activities, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
     scope {
@@ -109,6 +175,8 @@ pub fn run_worker<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str,
         let act_done = act.join()
         let workflow = match wf_done { .Ok(r) => r, .Err(e) => fail e }
         let activity = match act_done { .Ok(r) => r, .Err(e) => fail e }
+        if workflow.stopped { fail workflow.errors[workflow.errors.len() - 1].clone() }
+        if activity.stopped { fail activity.errors[activity.errors.len() - 1].clone() }
         WorkerReport { workflow, activity }
     }
 }

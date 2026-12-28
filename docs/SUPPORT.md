@@ -38,11 +38,13 @@ version; confirm them when we vendor those protos.
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Schedule, start, complete | yes | `workflow_task: WorkflowTask` | `WorkflowExecutionInfo.workflow_task_*` |
-| Fail, with cause | yes | `respond_workflow_task_failed` | same |
-| Start-to-close timeout | yes | `workflow_task_timeout` | `WorkflowExecutionInfo.default_workflow_task_timeout` |
+| Fail, with cause | yes | `respond_workflow_task_failed`; terminating a run fails the task a worker holds, with cause `ForceCloseCommand` | same |
+| Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
+| Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | no | | `workflow_task_schedule_to_start_timeout` |
 | Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
-| Speculative and transient tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
+| Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
+| Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
 | `UnhandledCommand` when buffered events would be skipped | yes | | same |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
@@ -68,12 +70,12 @@ version; confirm them when we vendor those protos.
 |---|---|---|---|
 | Schedule, start, complete, fail | yes | `PendingActivity` | `ActivityInfo` |
 | Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts, non-retryable error types (matched against an application failure's type) | `ActivityInfo` retry fields |
-| Non-retryable error types | no | | `ActivityInfo.retry_non_retryable_error_types` |
 | Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
-| Schedule-to-start, schedule-to-close timeouts | no | | `ActivityInfo` timeout fields |
-| Heartbeats and heartbeat timeout | no | | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
+| Why retries stopped (`retry_state`) | partial | attempts ran out, or not retryable | also timeouts and cancellation |
+| Schedule-to-start, schedule-to-close timeouts | no | refused with `InvalidArgument` | `ActivityInfo` timeout fields |
+| Heartbeats and heartbeat timeout | no | the timeout is refused with `InvalidArgument` | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | no | | `ActivityInfo.cancel_requested` |
-| Last failure on retries | no | | `ActivityInfo.retry_last_failure` |
+| Last failure on retries | yes | `last_failure`, in the started event | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | no | | markers (`RecordMarker`) |
 
@@ -102,7 +104,7 @@ version; confirm them when we vendor those protos.
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
 | Workflow type name override | no | the variant name is the type name |
-| Typed activity calls | no | activities take and return `Payload`s |
+| Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; failures are untyped (docs/DEFINITIONS.md) |
 
 ## Persistence layout
 
@@ -110,6 +112,7 @@ version; confirm them when we vendor those protos.
 |---|---|---|
 | A run's state in one versioned record | yes | `executions` row with a `db_version` guard |
 | History as encoded `HistoryEvent`s | yes | one row per event; Temporal stores batches |
+| Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables (activities, timers, ...) | no | we keep one record per run; Temporal splits them out |
 | Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
 | Crash consistency | yes | `store/crash_tests.blood`, on `std.sim`'s simulated disk |
