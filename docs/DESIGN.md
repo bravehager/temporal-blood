@@ -170,6 +170,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Failed workflow tasks.** The first failure is recorded. Retries aren't written to history until one completes, so a broken worker doesn't grow the history. From the fourth attempt, the task's timeout grows.
 - **Invalid commands.** They fail the workflow task with Temporal's cause and message, and nothing else from that completion is applied.
 - **Cancellation.** The first request to cancel a workflow is recorded, and the workflow decides what to do. A canceled activity that no worker has ends at once. One that is running finds out from its next heartbeat, and isn't retried if it fails.
+- **Reset.** The new run starts with a copy of the old one's history up to the point, which has to be in a workflow task. That task fails, which marks the reset, and a new one runs the workflow from there. An activity that was pending starts over, and a timer keeps its deadline. The run that was open, if any, is terminated in the same write that creates the new one. Copying the history is a step before that: if the write then fails, the copy belongs to no run and nothing sees it.
 - **Activity retries.** They happen inside the server. History shows one started event, for the last attempt.
 - **Activity timeouts.** Schedule-to-close covers all attempts. It limits the other timeouts, and fills in for schedule-to-start and start-to-close if they are unset. Once a retry would start after it, there are no more. An attempt that timed out then ends the activity as a schedule-to-close timeout, whichever timeout it hit. Schedule-to-start is how long an attempt may wait for a worker, not counting its backoff, and it isn't retried. If several are due together, the order is by time, then by activity, then start-to-close, schedule-to-start, schedule-to-close, heartbeat.
 - **Heartbeats.** A heartbeat puts off the activity's heartbeat timeout, and its details go to the next attempt.
@@ -183,7 +184,7 @@ The server scans its open runs to find tasks and timers. Temporal has queues and
 
 A write names the version of the run it expects, and fails if the stored one differs. Both stores share that check, so they refuse the same writes.
 
-`Store.Sqlite` keeps the run's state as one encoded record, defined in `schema/temporal/persistence/v1/mutable_state.proto`, and history as one row per event. Temporal splits activities, timers and buffered events into their own tables. SQLite here is written in Blood, so tests can run it on a simulated disk.
+`Store.Sqlite` keeps the run's state as one encoded record, defined in `schema/temporal/persistence/v1/mutable_state.proto`, history as one row per event, and where each batch of events begins. A workflow can only be reset to the end of a batch. Temporal splits activities, timers and buffered events into their own tables. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
 ### Matching
 

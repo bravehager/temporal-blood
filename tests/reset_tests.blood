@@ -1,0 +1,106 @@
+/// Resetting workflows: what conformance (reset_scenarios.blood) and the
+/// simulator (sim.blood) don't show.
+namespace temporal.tests
+
+layer ResetServer = { std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, Idle.InProcess }
+
+/// A long poll for the close of `id`'s current run, or of the one `token` names.
+priv fn awaited(id: str, token: Vec<u8>) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+        wait_new_event: true, history_event_filter_type: .CloseEvent, next_page_token: token.clone(),
+    })?
+}
+
+test "whoever waits for a run that is reset hears that it was terminated" {
+    provide { ResetServer } {
+        start_scenario("waited", "w", "q")?
+        let s = Script { id: "w", queue: "q" }
+        s.step([])?
+        let waiting = awaited("w", [])?
+        assert !waiting.next_page_token.is_empty()
+        let _ = temporal.Frontend.reset_workflow_execution(reset_request(s, 4, "r"))?
+        let old = awaited("w", waiting.next_page_token)?
+        let events = (old.history ?? temporal.api.history.v1.History {}).events
+        assert events.len() == 1 && events[0].event_type == .WorkflowExecutionTerminated
+        assert old.next_page_token.is_empty()
+        // Asking anew is about the new run, which is open.
+        assert (awaited("w", [])?.history ?? temporal.api.history.v1.History {}).events.is_empty()
+    }
+}
+
+/// `n` events from ID `from` on.
+priv fn signals(from: i64, n: i64) -> Vec<temporal.api.history.v1.HistoryEvent> {
+    [temporal.api.history.v1.HistoryEvent { event_id: from + i, event_type: .WorkflowExecutionSignaled } for i in 0..n]
+}
+
+priv fn state(run_id: str, next_event_id: u64, db_version: u64, status: temporal.server.RunStatus) -> temporal.server.MutableState {
+    temporal.server.MutableState { workflow_id: "w", run_id: run_id.clone(), workflow_type: "t", task_queue: "q", next_event_id, db_version, status }
+}
+
+/// What a reset asks of a store, step by step.
+priv fn check_forks() needs { temporal.server.Store, std.test.Asserts } fails { temporal.server.Store.Error } {
+    temporal.server.Store.create(state("a", 3, 1, .Running), signals(1, 2))?
+    temporal.server.Store.update(state("a", 5, 2, .Running), signals(3, 2))?
+    // A crash after the fork leaves a branch that nothing can see.
+    temporal.server.Store.fork_events("a", 3, "lost")?
+    assert (try temporal.server.Store.load("lost")) is .Err(.NotFound { .. })
+    assert temporal.server.Store.current_run("w")? == .Some("a")
+    assert temporal.server.Store.history("a")?.len() == 4
+
+    temporal.server.Store.fork_events("a", 3, "b")?
+    // The write that follows is refused whole: while the current run is
+    // open, and if that run has changed since it was read.
+    let new = state("b", 4, 1, .Running)
+    assert (try temporal.server.Store.update_with_new([temporal.server.RunWrite { state: state("a", 5, 3, .Running), events: [] }], new.clone(), signals(3, 1))) is .Err(.AlreadyExists { .. })
+    assert (try temporal.server.Store.update_with_new([temporal.server.RunWrite { state: state("a", 6, 9, .Terminated), events: signals(5, 1) }], new.clone(), signals(3, 1))) is .Err(.ConditionFailed { .. })
+    assert temporal.server.Store.load("a")?.db_version == 2 && temporal.server.Store.history("a")?.len() == 4
+    assert (try temporal.server.Store.load("b")) is .Err(.NotFound { .. })
+
+    temporal.server.Store.update_with_new([temporal.server.RunWrite { state: state("a", 6, 3, .Terminated), events: signals(5, 1) }], new, signals(3, 1))?
+    assert temporal.server.Store.current_run("w")? == .Some("b")
+    assert temporal.server.Store.history("a")?.len() == 5
+    let batches: Vec<u64> = [b.len() for b in temporal.server.Store.history_by_batch("b")?]
+    std.test.assert_eq("batches", batches, [2, 1])
+    let ids: Vec<i64> = [e.event_id for e in temporal.server.Store.history("b")?]
+    std.test.assert_eq("events", ids, [1, 2, 3])
+}
+
+test "a fork without its run is invisible, and the write after it lands whole" {
+    provide { temporal.server.Store.Memory } { check_forks()? }
+    provide { std.sys.MemFs, temporal.server.Store.Sqlite("/temporal.db") } { check_forks()? }
+}
+
+/// Sets the search attribute `BatcherUser`.
+priv fn set_user(name: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .UpsertWorkflowSearchAttributes,
+        attributes: .Some(.UpsertWorkflowSearchAttributesCommandAttributes(temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes {
+            search_attributes: .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "BatcherUser", value: .Some(temporal.Payload.encode(name).to_wire()) }] }),
+        })),
+    }
+}
+
+/// The search attributes of `run_id`: each name, and its encoded value.
+priv fn attributes_of(run_id: str) -> Vec<temporal.server.SearchAttribute> needs { temporal.server.Store } fails { temporal.server.Store.Error } {
+    let all = temporal.server.Store.load(run_id)?.search_attributes
+    all.sort_by({ (a: temporal.server.SearchAttribute, b: temporal.server.SearchAttribute) -> std.Ordering => a.name.cmp(b.name) })
+    all
+}
+
+test "a reset run has the search attributes set before the point, and not those set after" {
+    provide { ResetServer } {
+        start_scenario("markers", "w", "q")?
+        let s = Script { id: "w", queue: "q" }
+        s.step([set_user("one")])?
+        let old = temporal.server.Store.current_run("w")? ?? ""
+        let before = attributes_of(old)?
+        assert before.any({ a => a.name == "BatcherUser" })
+        s.signal(1)?
+        s.step([set_user("two")])?
+        assert attributes_of(old)? != before
+        // Event 9 is where the second workflow task completed.
+        let new = temporal.Frontend.reset_workflow_execution(reset_request(s, 9, "r"))?.run_id
+        std.test.assert_eq("search attributes", attributes_of(new)?, before)
+    }
+}
