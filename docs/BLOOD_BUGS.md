@@ -1,0 +1,250 @@
+# Bugs found in Blood
+
+Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix.
+
+| Bug | What it means for us |
+|---|---|
+| [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
+| [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
+| [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
+
+## 1. Values in a `Mutex` are never freed
+
+Title: [compiler] On `--engine vm`, a value held in a `Mutex` is never reclaimed once the lock is used, so tests are refused at the 64 MiB cap
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+Both tests allocate the same 20,000 short-lived 8 KiB vectors, one at a time. Only the second puts each one in a `Mutex`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+test "vec" (seed: u64, mut t: std.Tape) {
+    for i in 0..20_000 {
+        let v = Vec.filled(1024, i)
+        assert v.len() == 1024
+    }
+}
+
+test "vec in a mutex" (seed: u64, mut t: std.Tape) {
+    for i in 0..20_000 {
+        let m = std.sync.Mutex.new(Vec.filled(1024, i))
+        assert m.with { v => v.len() } == 1024
+        let _ = std.sync.Mutex.into_inner(move m)
+    }
+}
+```
+
+**Command**
+```sh
+blood test --engine vm
+```
+
+**Expected vs actual**
+- Expected: both tests pass. At most one vector is live at a time, and #4883 made the VM reclaim dropped values.
+- Actual: `vec` passes and `vec in a mutex` is refused (exit 2):
+
+```
+query-v2 test scope=workspace
+repro.vec (depth 0, Direct) vm
+  pass cases=8
+repro.vec in a mutex (depth 0, Direct) vm
+  gap cases=0: VM byte cap spent (67108864)
+refused repro.vec in a mutex: VM byte cap spent (67108864)
+listed=0 picked=2 executed=1 passed=1 failed=0 skipped=0 refused=1
+```
+
+The Mutex test passes at 7,875 iterations and is refused at 8,000, which is about 8.4 KB kept per 8 KiB vector.
+
+Variations, all on `--engine vm`:
+- Without the `m.with` call, 20,000 iterations pass.
+- If `m.with` takes the vector out (`std.mem.replace(mut v, [])`) before `into_inner`, 128,000 iterations pass. This works as a workaround.
+- With a `u64` in the Mutex instead of a vector, about 300 bytes are still kept per Mutex.
+- A Mutex in a layer's `let`, with the layer provided anew on each iteration, is refused too. The same layer with a plain `Vec` passes.
+
+Native runs are not affected: peak RSS stays at about 2.7 MB over 400,000 iterations.
+
+**Cause**
+Locking takes the addresses of the Mutex's cells. `AtomicAddr` [calls `heap_expose_cell`](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/interp.blood#L3548-L3553), which [sets `h.exposed[k]`](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/value.blood#L495-L502). The collector then [pins and marks every exposed cell as a root](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/value/gc.blood#L1020-L1026). Apart from truncating the table, nothing clears the flag, so the cell and what it refers to stay live after `into_inner` or the end of the Mutex's scope. These two files and the `AtomicAddr` arm are the same on `dev` at 047ca00e8c (read, not run).
+
+Related: #4050 (closed by #4883), #9310.
+
+**Kind**
+- Rejected code that should be accepted
+
+## 2. Memory for fibers is never given back
+
+Title: [compiler] On `--engine vm`, the 1,024 bytes reserved for each fiber are never given back, so tests with many short forks are refused at the 64 MiB cap
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+test "yield" (seed: u64, mut t: std.Tape) {
+    for _ in 0..100_000 { std.tasks.fiber_yield() }
+}
+
+test "spawn and join" (seed: u64, mut t: std.Tape) {
+    for _ in 0..100_000 {
+        let id = std.tasks.fiber_spawn({ => () })
+        std.tasks.fiber_join(id)
+    }
+}
+
+test "fork and join" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        for i in 0..20_000 {
+            scope {
+                let a = fork { i }
+                let _ = a.join_ok()
+            }
+        }
+    }
+}
+```
+
+**Command**
+```sh
+blood test --engine vm
+```
+
+**Expected vs actual**
+- Expected: all three tests pass. Each child is joined before the next one starts, so at most two fibers are live.
+- Actual: `yield` passes and the other two are refused (exit 2):
+
+```
+query-v2 test scope=workspace
+repro.fork and join (depth 0, Direct) vm
+  gap cases=0: VM byte cap spent (67108864)
+repro.spawn and join (depth 0, Direct) vm
+  gap cases=0: VM byte cap spent (67108864)
+repro.yield (depth 0, Direct) vm
+  pass cases=8
+refused repro.fork and join: VM byte cap spent (67108864)
+refused repro.spawn and join: VM byte cap spent (67108864)
+listed=0 picked=3 executed=1 passed=1 failed=0 skipped=0 refused=2
+```
+
+The bare spawn and join passes at 65,000 iterations and is refused at 66,000, which is about 1,024 bytes each. A `scope` with one `fork` keeps about 4,550 bytes, so it is refused between 14,500 and 14,750 iterations.
+
+**Cause**
+`fiber_entry` [reserves `FIBER_SPAWN_BYTES`](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/vm_fibers.blood#L433) for each spawn, and nothing refunds it when the fiber ends, although the fiber's slot is reused. #4883 lists this as a known limit. It accounts for 1,024 of the 4,550 bytes per scope and fork; I have not traced the rest.
+
+Related: #4050 (closed by #4883), #11131 (timer fibers that outlive their wait).
+
+**Kind**
+- Rejected code that should be accepted
+
+## 3. A closure is refused in a layer
+
+Title: [compiler] A closure passed straight to a call is refused as "unsupported closure" in a layer operation that returns `str`
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+The same call works in a function, and in a layer operation that returns `u64`. In one that returns `str` it is refused.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn each<T, U>(xs: [T], f: T -> U) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs { out.push(f(x)) }
+    out
+}
+
+fn joined() -> str { std.text.join(each(["a", "b"]) { x => "$x!" }, " ") }
+
+test "in a function" { assert joined() == "a! b!" }
+
+service Names { fn count() -> u64; fn joined() -> str; }
+
+layer Names.Live: Names {
+    fn count() -> u64 { (each(["a", "b"]) { x => "$x!" }).len() }
+    fn joined() -> str { "" }
+}
+
+test "in a layer, returning u64" { provide { Names.Live } { assert Names.count() == 2 } }
+
+layer Names.Refused: Names {
+    fn count() -> u64 { 0 }
+    fn joined() -> str { std.text.join(each(["a", "b"]) { x => "$x!" }, " ") }
+}
+
+test "in a layer, returning str" { provide { Names.Refused } { assert Names.joined() == "a! b!" } }
+```
+
+**Command**
+```sh
+blood test
+```
+
+**Expected vs actual**
+- Expected: all three tests pass. The closure captures nothing and goes straight into a parameter written `f: T -> U`, as the message asks.
+- Actual: the first two pass, and the last one is refused:
+
+```
+query-v2 test scope=workspace
+repro.in a layer, returning str (depth 0, Direct) unprepared
+refused repro.in a layer, returning str: [access] unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing: `let f: fn(u64) -> u64 = { x => x + 1 }`. A closure that captures goes straight into a call whose parameter is written `f: T -> R`, without `move` or `mut`. If it moves a captured value, let it move a `.clone()`, or move the value outside the closure. Wrap a generic function: `{ x => my_fn(x) }` (repro:repro.Names.Refused) at main.blood:26:64 (expr 16)
+  --> main.blood:26:64
+   |
+26 |     fn joined() -> str { std.text.join(each(["a", "b"]) { x => "$x!" }, " ") }
+listed=0 picked=3 executed=2 passed=2 failed=0 skipped=0 refused=1
+```
+
+Putting the call in a function of its own, as `joined` does here, works around it. I have not looked for the cause.
+
+**Kind**
+- Rejected code that should be accepted

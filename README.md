@@ -147,6 +147,7 @@ blood test --tag live --skip-tag record
 - [The programming model](docs/DEFINITIONS.md): how workflows and activities are written, registered and called
 - [Support](docs/SUPPORT.md): what the server models, feature by feature
 - [Bugs found in Temporal](docs/TEMPORAL_BUGS.md): what our simulator found in the real server
+- [Bugs found in Blood](docs/BLOOD_BUGS.md): reports to file, and how we work around them
 
 ## License
 
