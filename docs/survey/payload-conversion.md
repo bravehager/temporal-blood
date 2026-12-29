@@ -1,11 +1,12 @@
 # Survey: payload conversion
 
 How Temporal's SDKs let a program change how its values are written: payload
-converters, payload codecs, failure converters and serialization context.
-[SUPPORT.md](../SUPPORT.md#arguments-and-payloads) lists what this SDK has. The encodings
-every SDK shares are in `pkg/temporal/encodings.blood`.
+converters, payload codecs, failure converters and serialization context. The
+last part proposes an API for them here. None of it is built. The encodings
+every SDK shares are, in `pkg/temporal/encodings.blood`.
 
-Read from source at the releases below on 2026-12-29.
+Read from source at the releases below on 2026-12-29. What was tried, and not
+only read, is under [What was probed](#what-was-probed).
 
 | Source | Release | Links below are relative to |
 |---|---|---|
@@ -265,3 +266,170 @@ browser, CORS headers.
 - An unknown key is an error, never a payload passed on as it is. A payload
   that isn't encrypted is passed on, so that encryption can be turned on while
   workflows run.
+
+## A design for Blood
+
+The names are proposals.
+
+### Codecs are a service, applied by a layer around `Frontend`
+
+```blood
+pub service PayloadCodec {
+    fn encode(context: SerializationContext, payloads: Vec<temporal.api.common.v1.Payload>) -> Vec<temporal.api.common.v1.Payload> fails { CodecError };
+    fn decode(context: SerializationContext, payloads: Vec<temporal.api.common.v1.Payload>) -> Vec<temporal.api.common.v1.Payload> fails { CodecError };
+}
+
+/// Encodes what goes to the server and decodes what comes back.
+pub layer Frontend.WithCodec: Frontend needs { Frontend, PayloadCodec } { ... }
+```
+
+Clients and workers both reach the server through `Frontend`, so one layer
+serves both, for the real server and the one in tests:
+
+```blood
+provide { temporal.Frontend.Grpc("127.0.0.1", 7233, "default"), PayloadCodec.AesGcm(keys), temporal.Frontend.WithCodec, temporal.Worker.Live } {
+    worker.run()?
+}
+```
+
+- **The boundary holds by itself.** Workflow code has no `Frontend`, and the
+  compiler refuses a workflow that needs `std.sys.Random`, as an encrypting
+  codec does. The engine and replay see decoded payloads only.
+- **A failed decode is the layer's to report.** `poll_workflow_task_queue`
+  fails the task with Rust's cause and message, and returns no task. An
+  activity's is a retryable failure. A client's call fails.
+- **Pages of history** are fetched by the worker while it has a task. A page
+  that can't be decoded must fail that task too, and not only the call.
+- **What is encoded** is every `Payload` in a message except search
+  attributes, and headers as in Rust. The message types come from
+  `pkg/api/gen`, so the walk should be generated from the same descriptors.
+  A hand-written list would miss new fields without a sign.
+- **One codec, as in Rust.** Compression and then encryption is one layer
+  that calls two. A list would need a choice between TypeScript's order and
+  Go's.
+
+### Bundles
+
+A bundle groups the two layers that belong together:
+
+```blood
+pub layer Encrypted = { PayloadCodec.Keyed, temporal.Frontend.WithCodec }
+```
+
+A bundle can't take parameters. So the keys come from a service of their own,
+which `PayloadCodec.Keyed` needs. That is also the place to call a key
+management system.
+
+### Encryption
+
+Blood's standard library has AES-GCM (`std.crypto.aes_gcm_seal` and
+`aes_gcm_open`). An example uses those and writes no cryptography:
+
+```blood
+let nonce = std.sys.Random.bytes(12) catch { _ => fail CodecError { message: "no randomness for a nonce" } }
+let sealed = std.bytes.Bytes.with_capacity(64)
+sealed.push_bytes(nonce.view_of())
+std.crypto.aes_gcm_seal(key.bytes, nonce.view_of(), "", p.encode(), mut sealed) catch { e => fail CodecError { message: "can't encrypt: $e" } }
+```
+
+Blood's own documentation calls its cryptography early, unaudited and not for
+production. An example must say so where it is used. This one has the layout of
+Temporal's Python sample, so that each should read the other's payloads.
+
+### Custom converters are types
+
+A type that writes its own JSON already does so with `std.Json`. For another
+encoding, a wrapper names the converter in its type:
+
+```blood
+pub trait PayloadConverter<T> {
+    fn to_payload(v: T) -> temporal.api.common.v1.Payload
+    fn from_payload(p: temporal.api.common.v1.Payload) -> T fails { std.json.Bad }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn cool(now: temporal.Converted<Celsius, Csv>) -> str { ... }
+```
+
+This is Rust's `TemporalSerializable` on a wrapper, and `Protobuf<M>` works
+this way already. Its functions list no effects, so the compiler refuses a
+converter that isn't deterministic.
+
+What it can't do is replace the converter for every type at once, which each
+SDK allows. The alternatives cost more. A converter as a service would need
+operations generic over the value's type, chosen while the program runs. A
+converter as a parameter of `Worker` and of each client call would put it in
+every signature.
+
+### Failures
+
+```blood
+temporal.Frontend.WithCodec(encode_common_attributes: true)
+```
+
+The same walk that finds payloads finds failures, so the layer can move the
+message and stack trace first. Reading always restores them. Without a codec
+the option still works, as in the other SDKs, with a codec that changes
+nothing.
+
+A replacement for the whole failure converter isn't proposed. Failures here
+are declared as types (`temporal.FailureType`), and that is where a program
+says how its errors look on the wire.
+
+### Serialization context
+
+```blood
+pub enum SerializationContext {
+    Workflow { temporal_namespace: str, workflow_id: str }
+    Activity { temporal_namespace: str, workflow_id: str, workflow_type: str, activity_type: str, task_queue: str, is_local: bool }
+    None
+}
+```
+
+It is an argument, as in Rust, but with the fields that Java and Python share,
+because an empty context serves no codec. The layer knows most of them from
+the message. Two it has to look for: an activity's type and queue when its
+result is read from history, which are in its scheduled event, and the target
+of a signal sent to another workflow.
+
+### Tests and the simulator
+
+```blood
+test "history holds only encrypted payloads" {
+    provide { Server, PayloadCodec.AesGcm([key("k2"), key("k1")]), temporal.Frontend.WithCodec, temporal.Worker.Live } {
+        let h = temporal.start_workflow(echo_workflow, "secret", id: "e", task_queue: "q")?
+        ...
+        assert h.result()? == "echo secret"
+    }
+}
+```
+
+- `temporal.testing.execute_locally` and the simulator provide their own
+  `Frontend`, so they need a way to take a codec.
+- The simulator should run some seeds with a codec that gives different bytes
+  each time, from the seed's random numbers. Every check it makes must still
+  hold, and the store must contain no payload that isn't encoded, apart from
+  search attributes.
+- It should also run a codec that fails now and then. A workflow may be
+  delayed by that, and never failed.
+- Replaying a downloaded history needs the codec first, since `temporal.replay`
+  takes decoded events.
+
+## What was probed
+
+Small programs, compiled and run against copies of the packages here with
+Blood 0.0.26:
+
+| Tried | Result |
+|---|---|
+| `PayloadCodec` as a service, with an AES-GCM layer that needs `std.sys.Random` | works |
+| `Frontend.WithCodec` around the server in memory, encoding a workflow's input and result | works for client and worker. Only those two fields and the history were walked |
+| A workflow function that needs `std.sys.Random` | refused by the compiler |
+| Two keys: one payload written with the old key and read after rotation, and read without it | reads, and fails |
+| A worker without the key | the workflow task fails with `WorkflowWorkerUnhandledFailure` and the workflow stays open |
+| A bundle of the codec's layers, with the keys from a service | works. A bundle with parameters is refused |
+| `Converted<T, C>`, with `C` chosen by its type | a value survives `std.Json`. It wasn't sent in a workflow |
+| Moving a failure's message to `encoded_attributes` | gives the JSON above, through causes |
+
+Not tried: the generated walk, contexts with fields, activities, a real server,
+and payloads encrypted by another SDK's sample.
