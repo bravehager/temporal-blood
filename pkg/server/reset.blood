@@ -1,0 +1,212 @@
+/// Resetting a workflow, in the history service: a new run that starts as a
+/// copy of another up to a point, as service/history/ndc/workflow_resetter.go
+/// makes it.
+namespace temporal.server
+
+/// Who writes the events a reset adds, and who terminates the run it replaces.
+priv const HISTORY_SERVICE: str = "history-service"
+priv const RESETTER: str = "history-resetter"
+
+/// The request ID Temporal gives a workflow task that no worker took.
+priv const NO_REQUEST: str = "emptyUuid"
+
+/// The run that `run_id`'s history began with: itself, unless a reset made it.
+fn first_run(run_id: str) -> str needs { Store } fails { temporal.Error } {
+    let events = Store.history(run_id) catch { e => fail error_from_store(e) }
+    if !events.is_empty() && events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { a.first_execution_run_id.clone() } else { run_id.clone() }
+}
+
+/// Why something a reset should do to the new run is refused, if it is.
+priv fn unsupported_operation(ops: [temporal.api.workflow.v1.PostResetOperation]) -> Option<str> {
+    for op in ops {
+        return .Some(match op.variant {
+            .None => "unsupported post reset operation: <nil>",
+            .Some(.SignalWorkflow(_)) => "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_",
+            .Some(.UpdateWorkflowOptions(_)) => "unsupported post reset operation: the temporal-blood server does not update workflow options",
+        })
+    }
+    .None
+}
+
+/// Whether signals that came after the point are sent to the new run too.
+priv fn reapplies_signals(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> bool {
+    !(req.reset_reapply_type is .None) && !req.reset_reapply_exclude_types.any { x => x is .Signal }
+}
+
+/// Starts a new run of `execution` from a point in its history, and
+/// terminates the workflow's current run if that is open.
+///
+/// The new run has the old one's events up to the point, which must be in a
+/// workflow task. That task fails, which marks the reset, and a new one runs
+/// the workflow from there. Activities and timers that were pending are
+/// pending again: the activities start over, and the timers fire when they
+/// would have. Signals that came later are sent again.
+fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let base = begin(resolve_run(execution)?, now)?
+    let finish = req.workflow_task_finish_event_id
+    if finish <= 1 || finish >= base.state.next_event_id.to_i64() { fail error(.InvalidArgument, "Workflow task finish ID must be > 1 && <= workflow last event ID.") }
+    if unsupported_operation(req.post_reset_operations.view_of()) is .Some(why) { fail error(.InvalidArgument, why) }
+
+    let current = begin(current_run(execution.workflow_id)?, now)?
+    // A reset sent again with the same request ID is the same reset.
+    if current.state.start_request_id == req.request_id && !Bugs.planted(.NoResetDedupe) {
+        return temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id: current.state.run_id.clone() }
+    }
+    let batches = Store.history_by_batch(base.state.run_id) catch { e => fail error_from_store(e) }
+    let seq = Store.next_seq() catch { e => fail error_from_store(e) }
+    let run_id = "run-$seq"
+    let base_run_id = base.state.run_id.clone()
+    if current.state.status == .Running { current.terminate(req.reason, RESETTER) }
+    let closing = current.events.clone()
+
+    // The history branch comes first, in a step of its own. If the rest
+    // fails, no run has it.
+    Store.fork_events(base_run_id, finish.to_u64(), run_id) catch { e => fail error_from_store(e) }
+    let t = Transaction { state: rebuilt(base.state, run_id, batches, finish.to_u64(), now)?, events: [], now }
+    t.state.start_request_id = req.request_id.clone()
+    t.fail_for_reset(base_run_id, req.reason, finish)?
+    if reapplies_signals(req) && !Bugs.planted(.ResetDropsSignals) { t.reapply_signals(base_run_id, batches, finish.to_u64(), current.state.run_id, closing)? }
+    t.ensure_workflow_task()
+
+    // The base run keeps the ID of the run made from it.
+    let updates: Vec<RunWrite> = []
+    if base_run_id == current.state.run_id { current.state.reset_run_id = run_id.clone() } else {
+        base.state.reset_run_id = run_id.clone()
+        updates.push(base.finished())
+    }
+    updates.push(current.finished())
+    let RunWrite { state, events } = t.finished()
+    Store.update_with_new(updates, move state, move events) catch { e => fail error_from_store(e) }
+    temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id }
+}
+
+/// What `commit` would write.
+priv fn Transaction.finished(move t: Transaction) -> RunWrite {
+    let Transaction { state, events, .. } = t
+    state.db_version += 1
+    state.history_size += batch_size(events)
+    RunWrite { state, events }
+}
+
+/// The state of a run called `run_id` whose history is that of `base` before
+/// event `end`, as of `now`, when it starts. Fails unless a batch ends there.
+priv fn rebuilt(base: MutableState, run_id: str, batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>, end: u64, now: std.time.Timestamp) -> MutableState needs { Dispatch, Bugs } fails { temporal.Error } {
+    let state = MutableState {
+        workflow_id: base.workflow_id.clone(), run_id: run_id.clone(), workflow_type: base.workflow_type.clone(), task_queue: base.task_queue.clone(),
+        workflow_task_timeout: base.workflow_task_timeout,
+    }
+    let attempt: u64 = 1
+    for batch in batches {
+        if state.next_event_id >= end { break }
+        state.history_size += batch_size(batch)
+        for e in batch { state.replay_event(e, mut attempt, now) }
+        state.next_event_id += batch.len()
+    }
+    if state.next_event_id != end {
+        fail error(.InvalidArgument, "StateRebuilder unable to Rebuild mutable state to event ID: ${end - 1}, version: 0, this event must be at the boundary")
+    }
+    state
+}
+
+/// Applies `e` from another run's history. `attempt` is the workflow task's.
+priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.history.v1.HistoryEvent, mut attempt: u64, now: std.time.Timestamp) needs { Dispatch, Bugs } {
+    let id = e.event_id.to_u64()
+    let at = temporal.from_wire_timestamp(e.event_time) ?? now
+    match e.attributes {
+        .Some(.WorkflowTaskScheduledEventAttributes(a)) => {
+            attempt = std.num.max(a.attempt, 1).to_u64()
+            state.workflow_task = .Scheduled { scheduled_id: id, attempt, scheduled_at: at, placement: Placement {} }
+        },
+        .Some(.WorkflowTaskStartedEventAttributes(a)) =>
+            state.workflow_task = .Started { scheduled_id: a.scheduled_event_id.to_u64(), started_id: id, attempt, scheduled_at: at, started_at: at, timeout_at: at },
+        .Some(.WorkflowTaskCompletedEventAttributes(_)) => { state.workflow_task = .Idle; attempt = 1 },
+        // The next attempt is pending from here on, without events.
+        .Some(.WorkflowTaskFailedEventAttributes(_)) | .Some(.WorkflowTaskTimedOutEventAttributes(_)) => {
+            attempt += 1
+            state.workflow_task = .Scheduled { scheduled_id: id + 1, attempt, scheduled_at: now, placement: Placement {} }
+        },
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => state.activities.push(pending_again(state, id, a, now)),
+        .Some(.ActivityTaskCancelRequestedEventAttributes(a)) =>
+            if activity_index(state, a.scheduled_event_id.to_u64()) is .Some(i) { state.activities[i].cancel_requested_id = .Some(id) },
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => state.drop_activity(a.scheduled_event_id),
+        .Some(.ActivityTaskFailedEventAttributes(a)) => state.drop_activity(a.scheduled_event_id),
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) => state.drop_activity(a.scheduled_event_id),
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => state.drop_activity(a.scheduled_event_id),
+        .Some(.TimerStartedEventAttributes(a)) => {
+            let from = if Bugs.planted(.ResetRestartsTimers) { now } else { at }
+            state.timers.push(PendingTimer { timer_id: a.timer_id.clone(), started_id: id, fire_at: temporal.later(from, temporal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0)) })
+        },
+        .Some(.TimerFiredEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
+        .Some(.TimerCanceledEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
+        .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => state.cancel_requested = true,
+        _ => {},
+    }
+}
+
+priv fn MutableState.drop_activity(mut state: MutableState, scheduled_id: i64) { state.activities.retain { x => x.scheduled_id != scheduled_id.to_u64() } }
+
+/// The activity that event `id` scheduled, waiting for a worker as if it had
+/// just been scheduled.
+priv fn pending_again(state: MutableState, id: u64, a: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, now: std.time.Timestamp) -> PendingActivity needs { Dispatch } {
+    let none = std.time.seconds(0)
+    PendingActivity {
+        activity_id: a.activity_id.clone(),
+        activity_type: if a.activity_type is .Some(ty) { ty.name.clone() } else { "" },
+        task_queue: if a.task_queue is .Some(q) { q.name.clone() } else { state.task_queue.clone() },
+        input: encode_payloads(a.input),
+        scheduled_id: id,
+        schedule_to_start: temporal.from_wire_duration(a.schedule_to_start_timeout) ?? none,
+        schedule_to_close: temporal.from_wire_duration(a.schedule_to_close_timeout) ?? none,
+        start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? none,
+        retry: temporal.RetryPolicy.from_wire(a.retry_policy),
+        phase: .Scheduled { ready_at: now, placement: placement_for(ReadyTask { workflow_id: state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at: now }) },
+        heartbeat_timeout: temporal.from_wire_duration(a.heartbeat_timeout) ?? none,
+        first_scheduled_at: now,
+    }
+}
+
+/// Fails the workflow task the new run begins in, which marks the reset.
+/// `finish` is the event the caller asked for. Fails if there is no task.
+priv fn Transaction.fail_for_reset(mut t: Transaction, base_run_id: str, reason: str, finish: i64) fails { temporal.Error } {
+    let (scheduled, started) = match t.state.workflow_task {
+        .Idle => fail error(.InvalidArgument, "Can only reset workflow to event ID in range [WorkflowTaskScheduled +1, WorkflowTaskStarted + 1]: $finish"),
+        .Started { scheduled_id, started_id, .. } => (scheduled_id, started_id),
+        .Scheduled { scheduled_id, .. } => {
+            // One that failed before has no event yet. It gets one, and counts as new.
+            let id = if scheduled_id == t.state.next_event_id { t.add(.WorkflowTaskScheduled, scheduled_attributes(t.state, 1)) } else { scheduled_id }
+            (id, t.add(.WorkflowTaskStarted, started_attributes(t.state, id, NO_REQUEST, HISTORY_SERVICE, .None)))
+        },
+    }
+    let run_id = t.state.run_id.clone()
+    let _ = t.add(.WorkflowTaskFailed, .WorkflowTaskFailedEventAttributes(temporal.api.history.v1.WorkflowTaskFailedEventAttributes {
+        scheduled_event_id: scheduled.to_i64(), started_event_id: started.to_i64(), cause: .ResetWorkflow, identity: HISTORY_SERVICE,
+        failure: .Some(temporal.api.failure.v1.Failure { message: reason.clone(), failure_info: .Some(.ResetWorkflowFailureInfo(temporal.api.failure.v1.ResetWorkflowFailureInfo {})) }),
+        base_run_id: base_run_id.clone(), new_run_id: run_id,
+    }))
+    t.state.workflow_task = .Idle
+}
+
+/// Sends the new run every signal that its base got from event `from` on,
+/// and those of the runs it continued as. If the last of them is the current
+/// run, `closing` has the events that terminating it wrote. As on Temporal's
+/// server, a request to cancel isn't sent again, and a signal's request ID
+/// isn't remembered.
+priv fn Transaction.reapply_signals(mut t: Transaction, base_run_id: str, batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>, from: u64, current_run_id: str, closing: Vec<temporal.api.history.v1.HistoryEvent>) needs { Store } fails { temporal.Error } {
+    let run_id = base_run_id.clone()
+    let left: Vec<temporal.api.history.v1.HistoryEvent> = []
+    for batch in batches { for e in batch { if e.event_id.to_u64() >= from { left.push(e.clone()) } } }
+    loop {
+        for e in left { t.reapply(e) }
+        if left.is_empty() { break }
+        let .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) = left[left.len() - 1].attributes else { break }
+        run_id = a.new_execution_run_id.clone()
+        left = Store.history(run_id) catch { e => fail error_from_store(e) }
+    }
+    if run_id == current_run_id { for e in closing { t.reapply(e) } }
+}
+
+priv fn Transaction.reapply(mut t: Transaction, e: temporal.api.history.v1.HistoryEvent) {
+    let .Some(.WorkflowExecutionSignaledEventAttributes(a)) = e.attributes else { return }
+    let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(a.clone()))
+    t.events[t.events.len() - 1].links = e.links.clone()
+}

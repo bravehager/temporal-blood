@@ -126,7 +126,7 @@ let _ = temporal.testing.execute_locally(checkout_workflow, "order-1")?
 assert Ledger.charged("order-1") == 1
 ```
 
-This is also most of what a reset does to your activities. Our server can't reset a workflow yet. In these tests an activity from the first run has finished before the second starts, which on a real worker it may not have.
+In these tests an activity from the first run has finished before the second starts, which on a real worker it may not have.
 
 `each_cancellation` asks the workflow to cancel instead, so it can clean up:
 
@@ -144,9 +144,29 @@ test "a canceled order is refunded, wherever the cancel comes" {
 
 Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/testing/stops_tests.blood) has workflows that pass and ones that are caught.
 
+## Reset it to every point
+
+An operator can reset a workflow: it runs again from a point in its history, and what it did after that point it does twice. `each_reset` runs the workflow once to its end, then once for each workflow task: to its end, reset to where that task ended, and to its end again.
+
+```blood
+test "an order is charged once, wherever it is reset to" {
+    let resets = temporal.testing.each_reset()
+    while resets.next()? {
+        provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+            assert resets.simulate(checkout_workflow, "order-1")? == "shipped"
+            assert Ledger.charged("order-1") == 1
+        }
+    }
+}
+```
+
+To check that a workflow can be terminated and then reset, write the same test with `each_termination_and_reset`. It terminates the workflow at each moment, as `each_termination` does, and resets it to its last workflow task. An activity that was running then runs again.
+
+Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/testing/resets_tests.blood) has a shop that passes and one that charges twice.
+
 ## With signals
 
-A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation` and `execute_locally` each have a form that takes one:
+A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` each have a form that takes one:
 
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
@@ -200,6 +220,8 @@ With two invitations there are 56 orders. The number grows fast with each call a
 | What must hold when Temporal is slow or down | `simulate` with `during` |
 | What must hold wherever the workflow is terminated | `each_termination` |
 | That a canceled workflow cleans up | `each_cancellation` |
+| What must not happen twice when a workflow is reset | `each_reset` |
+| That a terminated workflow can be reset | `each_termination_and_reset` |
 | Any of these for a workflow with handlers | the same with `_with_client` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
@@ -207,7 +229,7 @@ With two invitations there are 56 orders. The number grows fast with each call a
 
 ### Simulation
 
-`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 

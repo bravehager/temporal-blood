@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 19 | 0 | 115 | 7 |
 | Python hello samples | 22 | 12 | 0 | 9 | 1 |
-| Rust tests, in groups | 116 | 23 | 4 | 89 | 0 |
-| Rust tests, one by one | 285 | 58 | 7 | 220 | 0 |
+| Rust tests, in groups | 116 | 24 | 4 | 88 | 0 |
+| Rust tests, one by one | 285 | 59 | 7 | 219 | 0 |
 
 ## Blockers
 
@@ -42,7 +42,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 3 | 0 |
 | schedules and cron | both | The schedule RPCs and cron schedules | 7 | 6 | 0 | 0 |
-| workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 4 |
+| workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 5 |
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, more than one workflow task at a time | 4 | 2 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
@@ -56,7 +56,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
 | patching | both | Patch markers in history | 1 | 1 | 17 | 14 |
 | activity options | both | Task queue, activity ID, priority and summary. The server honors the task queue, but the SDK can't set it | 1 | 0 | 3 | 1 |
-| reset | both | Resetting a run to an earlier event, and deleting it | 1 | 0 | 2 | 1 |
+| deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
@@ -167,7 +167,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_arguments | works | "unexpected_arguments: a wrong or missing argument fails the query, and an extra one is dropped" (Go instead gives a missing argument its default) |
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
-| reset/reset_and_delete | blocked | reset, describe and list |
+| reset/reset_and_delete | blocked | deletion, describe and list |
 | schedule/backfill | blocked | schedules and cron |
 | schedule/basic | blocked | schedules and cron |
 | schedule/cron | blocked | schedules and cron, describe and list |
@@ -343,8 +343,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | replay.rs: Replay many histories | works | "multiple_histories_replay: one set of workflows replays several histories, repeats too" | `multiple_histories_replay`, `multiple_histories_can_handle_dupe_run_ids` |
 | replay.rs: A replay worker's shutdown hook | blocked | headers and interceptors | `replay_shutdown_worker` |
 | replay.rs: An older patch marker format | blocked | patching | `replay_old_patch_format` |
-| resets.rs: Reset a workflow | blocked | reset | `reset_workflow` |
-| resets.rs: Random seeds after a reset | blocked | reset, workflow context | `reset_randomseed` |
+| resets.rs: Reset a workflow | works | "reset_workflow: a reset workflow runs again from its first task" | `reset_workflow` |
+| resets.rs: Random seeds after a reset | blocked | workflow context | `reset_randomseed` |
 | signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
 | signals.rs: Signal-with-start from a workflow test | blocked | signal-with-start | `sends_signal_with_create_wf` |
 | signals.rs: Signal a child | blocked | external workflows, child workflows | `sends_signal_to_child` |

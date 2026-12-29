@@ -1,0 +1,772 @@
+/// The language of list and count queries, for the visibility service: a
+/// query's checks and errors, and whether a run matches it. It reads what a
+/// list returns of a run (`WorkflowExecutionInfo`), and stores nothing.
+///
+/// It follows common/persistence/visibility/store/query/converter.go and
+/// the SQL stores' converter. A query is the WHERE clause of an SQL
+/// statement, so the errors count from the start of the statement. Not
+/// read, and so a syntax error here: subqueries, CASE, COLLATE and the like,
+/// which Temporal reads and then refuses.
+namespace temporal.server
+
+// ---------------------------------------------------------------------------
+// Words
+
+@derive(Copy, Eq, Show) priv enum TokenKind { Name, Keyword, Text, Whole, Decimal, Symbol, Wrong, End }
+
+priv struct Token {
+    kind: TokenKind
+    /// The word, in lower case if it is a keyword.
+    text: str
+    /// How much of the statement had been read, as an error tells it.
+    at: u64
+}
+
+/// What comes before the query, whose length the errors count.
+priv const STATEMENT: str = "select * from table1 "
+
+priv const KEYWORDS: [str; 30] = ["and", "or", "not", "in", "is", "null", "true", "false", "between", "like", "regexp", "rlike", "starts_with", "group", "order", "by",
+    "having", "limit", "asc", "desc", "div", "mod", "select", "from", "where", "union", "exists", "case", "default", "distinct"]
+
+priv fn is_letter(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b == 64 }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_blank(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = [if b >= 65 && b <= 90 { b + 32 } else { b } for b in std.bytes.of_str(s)]
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// The words of `s`, from byte `from` on.
+priv fn words(s: str, from: u64) -> Vec<Token> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    let out: Vec<Token> = []
+    let i = from
+    while true {
+        while i < n && is_blank(b[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        let c = b[i]
+        let kind: TokenKind = .Symbol
+        let text = ""
+        if is_letter(c) {
+            while i < n && (is_letter(b[i]) || is_digit(b[i])) { i += 1 }
+            text = s[start..i].clone()
+            let low = lower(text)
+            kind = if KEYWORDS.any({ k => k == low }) { text = low; .Keyword } else { .Name }
+        } else if is_digit(c) || (c == 46 && i + 1 < n && is_digit(b[i + 1])) {
+            kind = .Whole
+            while i < n && is_digit(b[i]) { i += 1 }
+            if i < n && b[i] == 46 { kind = .Decimal; i += 1; while i < n && is_digit(b[i]) { i += 1 } }
+            if i < n && (b[i] == 101 || b[i] == 69) {
+                kind = .Decimal
+                i += 1
+                if i < n && (b[i] == 43 || b[i] == 45) { i += 1 }
+                while i < n && is_digit(b[i]) { i += 1 }
+            }
+            text = s[start..i].clone()
+            if i < n && is_letter(b[i]) { kind = .Wrong }
+        } else if c == 39 || c == 34 {
+            let (body, end, closed) = quoted_text(b, i)
+            text = body
+            i = end
+            kind = if closed { .Text } else { .Wrong }
+        } else if c == 96 {
+            let end = loop (k: u64 = i + 1) { if k >= n || b[k] == 96 { break k }; continue(k + 1) }
+            text = s[i + 1..end].clone()
+            kind = if end < n { .Name } else { .Wrong }
+            i = std.num.min(end + 1, n)
+        } else {
+            let two = if i + 1 < n && b[i + 1] < 128 && c < 128 { s[i..i + 2].clone() } else { "" }
+            if two == "<=" && i + 2 < n && b[i + 2] == 62 { text = "<=>"; i += 3 } else if ["<=", ">=", "<>", "!=", "<<", ">>", "&&", "||"].any({ t => t == two }) { text = two; i += 2 } else if c < 128 { text = s[i..i + 1].clone(); i += 1 } else { kind = .Wrong; i += 1 }
+        }
+        // One more byte has been looked at, or the end has.
+        out.push(Token { kind, text, at: i + 1 })
+    }
+    out.push(Token { kind: .End, text: "", at: n + 1 })
+    out
+}
+
+/// The text of the string that starts at `from`, where it ends, and whether
+/// it does. A quote in it is doubled or has a backslash.
+priv fn quoted_text(b: Vec<u8>, from: u64) -> (str, u64, bool) {
+    let quote = b[from]
+    let out: Vec<u8> = []
+    let i = from + 1
+    let closed = false
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            i += 1
+            out.push(match b[i] { 48 => 0, 110 => 10, 114 => 13, 116 => 9, 98 => 8, 90 => 26, x => x })
+        } else if b[i] == quote {
+            if i + 1 < b.len() && b[i + 1] == quote { i += 1; out.push(quote) } else { closed = true; i += 1; break }
+        } else { out.push(b[i]) }
+        i += 1
+    }
+    (std.text.from_utf8_slice(out.view_of()) ?? "", i, closed)
+}
+
+// ---------------------------------------------------------------------------
+// Expressions, as they are written
+
+/// An expression. `of` has its operands.
+priv enum Node {
+    Paren { of: Vec<Node> }
+    Tuple { of: Vec<Node> }
+    Not { of: Vec<Node> }
+    And { of: Vec<Node> }
+    Or { of: Vec<Node> }
+    Compare { op: str, of: Vec<Node> }
+    /// The value, then the two ends.
+    Range { negated: bool, of: Vec<Node> }
+    Is { what: str, of: Vec<Node> }
+    Call { name: str, of: Vec<Node> }
+    Binary { op: str, of: Vec<Node> }
+    Unary { op: str, of: Vec<Node> }
+    Column(str)
+    Text(str)
+    Whole(str)
+    Decimal(str)
+    Bool(bool)
+    Null
+}
+
+/// What Temporal calls this kind of expression in an error.
+priv fn Node.kind(n: Node) -> str {
+    match n {
+        .Paren { .. } => "*sqlparser.ParenExpr", .Tuple { .. } => "sqlparser.ValTuple", .Not { .. } => "*sqlparser.NotExpr", .And { .. } => "*sqlparser.AndExpr",
+        .Or { .. } => "*sqlparser.OrExpr", .Compare { .. } => "*sqlparser.ComparisonExpr", .Range { .. } => "*sqlparser.RangeCond", .Is { .. } => "*sqlparser.IsExpr",
+        .Call { .. } => "*sqlparser.FuncExpr", .Binary { .. } => "*sqlparser.BinaryExpr", .Unary { .. } => "*sqlparser.UnaryExpr", .Column(_) => "*sqlparser.ColName",
+        .Text(_) | .Whole(_) | .Decimal(_) => "*sqlparser.SQLVal", .Bool(_) => "sqlparser.BoolVal", .Null => "*sqlparser.NullVal",
+    }
+}
+
+priv fn all(of: Vec<Node>, by: str) -> str {
+    let parts: Vec<str> = [x.shown() for x in of]
+    std.text.join(parts, by)
+}
+
+/// The expression as an error shows it.
+priv fn Node.shown(n: Node) -> str {
+    match n {
+        .Paren { of } | .Tuple { of } => "(${all(of, ", ")})",
+        .Not { of } => "not ${of[0].shown()}",
+        .And { of } => all(of, " and "),
+        .Or { of } => all(of, " or "),
+        .Compare { op, of } => "${of[0].shown()} $op ${of[1].shown()}",
+        .Range { negated, of } => "${of[0].shown()} ${if negated { "not between" } else { "between" }} ${of[1].shown()} and ${of[2].shown()}",
+        .Is { what, of } => "${of[0].shown()} $what",
+        .Call { name, of } => "$name(${all(of, ", ")})",
+        .Binary { op, of } => "${of[0].shown()} $op ${of[1].shown()}",
+        .Unary { op, of } => "$op${of[0].shown()}",
+        .Column(c) => c.clone(),
+        .Text(t) => "'${t.replace("\\", "\\\\").replace("'", "\\'")}'",
+        .Whole(t) | .Decimal(t) => t.clone(),
+        .Bool(b) => "$b",
+        .Null => "null",
+    }
+}
+
+priv struct Reader {
+    tokens: Vec<Token>
+    i: u64 = 0
+    nesting: u64 = 0
+}
+
+/// How deep a query may nest.
+priv const MAX_NESTING: u64 = 200
+
+priv fn invalid(why: str) -> temporal.Error { error(.InvalidArgument, "invalid query: $why") }
+
+priv fn Reader.wrong(r: Reader, what: str) -> temporal.Error {
+    let t = r.tokens[r.i]
+    invalid("malformed SQL query: $what at position ${t.at}${if t.kind is .Symbol | .End { "" } else { " near '${t.text}'" }}")
+}
+
+/// Whether the next word is keyword or symbol `w`.
+priv fn Reader.sees(r: Reader, w: str) -> bool { let t = r.tokens[r.i]; t.text == w && t.kind is .Keyword | .Symbol }
+
+priv fn Reader.takes(mut r: Reader, w: str) -> bool {
+    if !r.sees(w) { return false }
+    r.i += 1
+    true
+}
+
+priv fn Reader.expect(mut r: Reader, w: str) fails { temporal.Error } { if !r.takes(w) { fail r.wrong("syntax error") } }
+
+priv fn Reader.deeper(mut r: Reader) fails { temporal.Error } {
+    r.nesting += 1
+    if r.nesting > MAX_NESTING { fail r.wrong("max nesting level reached") }
+}
+
+priv fn Reader.either(mut r: Reader) -> Node fails { temporal.Error } {
+    let left = r.both()?
+    while r.takes("or") || r.takes("||") { left = .Or { of: [left, r.both()?] } }
+    left
+}
+
+priv fn Reader.both(mut r: Reader) -> Node fails { temporal.Error } {
+    let left = r.one()?
+    while r.takes("and") || r.takes("&&") { left = .And { of: [left, r.one()?] } }
+    left
+}
+
+priv fn Reader.one(mut r: Reader) -> Node fails { temporal.Error } {
+    if r.takes("not") {
+        r.deeper()?
+        let inner = r.one()?
+        r.nesting -= 1
+        return .Not { of: [inner] }
+    }
+    let left = r.condition()?
+    while r.takes("is") {
+        let negated = r.takes("not")
+        let what = if r.takes("null") { "null" } else if r.takes("true") { "true" } else if r.takes("false") { "false" } else { fail r.wrong("syntax error") }
+        left = .Is { what: if negated { "is not $what" } else { "is $what" }, of: [left] }
+    }
+    left
+}
+
+priv fn Reader.condition(mut r: Reader) -> Node fails { temporal.Error } {
+    let left = r.value(0)?
+    for op in ["=", "<=>", "<>", "!=", "<=", ">=", "<", ">"] {
+        if r.takes(op) { return .Compare { op: if op == "<>" { "!=" } else { op.clone() }, of: [left, r.value(0)?] } }
+    }
+    let negated = r.takes("not")
+    let no = if negated { "not " } else { "" }
+    if r.takes("in") {
+        if !r.sees("(") { fail r.wrong("syntax error") }
+        let items = match r.list()? { .Paren { of } | .Tuple { of } => of.clone(), _ => [] }
+        return .Compare { op: "${no}in", of: [left, .Tuple { of: items }] }
+    }
+    for (word, op) in [("like", "like"), ("regexp", "regexp"), ("rlike", "regexp"), ("starts_with", "starts_with")] {
+        if r.takes(word) { return .Compare { op: "$no$op", of: [left, r.value(0)?] } }
+    }
+    if r.takes("between") {
+        let from = r.value(0)?
+        r.expect("and")?
+        return .Range { negated, of: [left, from, r.value(0)?] }
+    }
+    if negated { fail r.wrong("syntax error") }
+    left
+}
+
+/// The operators of values, the loosest first.
+priv fn strength(op: str) -> u64 {
+    match op { "|" => 1, "&" => 2, "<<" | ">>" => 3, "+" | "-" => 4, "*" | "/" | "div" | "%" | "mod" => 5, "^" => 6, _ => 0 }
+}
+
+/// A value whose operators are all stronger than `than`.
+priv fn Reader.value(mut r: Reader, than: u64) -> Node fails { temporal.Error } {
+    let left = r.operand()?
+    loop {
+        let t = r.tokens[r.i]
+        let s = if t.kind is .Keyword | .Symbol { strength(t.text) } else { 0 }
+        if s <= than { break }
+        let op = if t.text == "mod" { "%" } else { t.text.clone() }
+        r.i += 1
+        left = .Binary { op, of: [left, r.value(s)?] }
+    }
+    left
+}
+
+/// `( ... )`: one expression in parentheses, or a list.
+priv fn Reader.list(mut r: Reader) -> Node fails { temporal.Error } {
+    r.expect("(")?
+    r.deeper()?
+    let of: Vec<Node> = [r.either()?]
+    while r.takes(",") { of.push(r.either()?) }
+    r.expect(")")?
+    r.nesting -= 1
+    if of.len() == 1 { .Paren { of } } else { .Tuple { of } }
+}
+
+priv fn Reader.operand(mut r: Reader) -> Node fails { temporal.Error } {
+    if r.sees("(") { return r.list()? }
+    for op in ["-", "+", "~", "!"] {
+        if r.takes(op) {
+            r.deeper()?
+            let of = r.operand()?
+            r.nesting -= 1
+            if of is .Whole(n) {
+                if op == "+" { return .Whole(n.clone()) }
+                if op == "-" { return .Whole(if n.starts_with("-") { n[1..n.len()].clone() } else { "-$n" }) }
+            }
+            return .Unary { op: op.clone(), of: [of] }
+        }
+    }
+    let t = r.tokens[r.i]
+    let node: Node = match t.kind {
+        .Text => .Text(t.text.clone()),
+        .Whole => .Whole(t.text.clone()),
+        .Decimal => .Decimal(t.text.clone()),
+        .Name => .Column(t.text.clone()),
+        .Keyword if t.text == "true" => .Bool(true),
+        .Keyword if t.text == "false" => .Bool(false),
+        .Keyword if t.text == "null" => .Null,
+        .Keyword | .Symbol | .Wrong | .End => fail r.wrong("syntax error"),
+    }
+    r.i += 1
+    let .Column(name) = node else { return node }
+    if r.takes(".") {
+        let part = r.tokens[r.i]
+        if part.kind != .Name { fail r.wrong("syntax error") }
+        r.i += 1
+        return .Column("$name.${part.text}")
+    }
+    if !r.takes("(") { return node }
+    let of: Vec<Node> = []
+    if !r.sees(")") {
+        of.push(r.either()?)
+        while r.takes(",") { of.push(r.either()?) }
+    }
+    r.expect(")")?
+    .Call { name: name.clone(), of }
+}
+
+// ---------------------------------------------------------------------------
+// Queries that make sense
+
+@derive(Copy, Eq, Show) priv enum FieldType { Keyword, KeywordList, Datetime, Int, Bool }
+
+priv fn FieldType.name(t: FieldType) -> str { match t { .Keyword => "Keyword", .KeywordList => "KeywordList", .Datetime => "Datetime", .Int => "Int", .Bool => "Bool" } }
+
+priv struct Field { alias: str, name: str, ty: FieldType }
+
+/// The search attributes every namespace has.
+priv fn builtin(name: str) -> Option<FieldType> {
+    match name {
+        "WorkflowId" | "RunId" | "WorkflowType" | "ExecutionStatus" | "TaskQueue" | "ParentWorkflowId" | "ParentRunId" | "RootWorkflowId" | "RootRunId"
+            | "BatcherNamespace" | "BatcherUser" | "TemporalScheduledById" | "TemporalNamespaceDivision" | "TemporalWorkerDeploymentVersion"
+            | "TemporalWorkflowVersioningBehavior" | "TemporalWorkerDeployment" => .Some(.Keyword),
+        "StartTime" | "ExecutionTime" | "CloseTime" | "TemporalScheduledStartTime" => .Some(.Datetime),
+        "HistoryLength" | "ExecutionDuration" | "StateTransitionCount" | "HistorySizeBytes" | "TemporalExternalPayloadCount" | "TemporalExternalPayloadSizeBytes" => .Some(.Int),
+        "TemporalSchedulePaused" => .Some(.Bool),
+        "TemporalChangeVersion" | "BinaryChecksums" | "BuildIds" | "TemporalPauseInfo" | "TemporalReportedProblems" | "TemporalUsedWorkerDeploymentVersions" => .Some(.KeywordList),
+        _ => .None,
+    }
+}
+
+priv fn field(n: Node) -> Field fails { temporal.Error } {
+    let .Column(alias) = n else { fail invalid("invalid expression: must be a column name but was ${n.kind()}") }
+    if builtin(alias) is .Some(ty) { return Field { alias: alias.clone(), name: alias.clone(), ty } }
+    // `ScheduleId` is the ID of the schedule's own workflow. Any other name
+    // may have `Temporal` in front, or lack it.
+    let name = if alias == "ScheduleId" || alias == "TemporalScheduleId" { "WorkflowId" } else if alias.starts_with("Temporal") { alias[8..alias.len()].clone() } else { "Temporal$alias" }
+    match builtin(name) {
+        .Some(ty) => Field { alias: alias.clone(), name, ty },
+        .None => fail invalid("invalid search attribute: $alias"),
+    }
+}
+
+/// A value, as the SQL stores compare it: a time to the microsecond, and a
+/// status by its number.
+@derive(Copy, Show) priv enum Number { Whole(i64), Decimal(f64) }
+@derive(Show) priv enum FieldValue { Text(str), Number(Number), Time(i64), Bool(bool) }
+
+/// A query that has been checked.
+priv enum Filter {
+    Not { of: Vec<Filter> }
+    And { of: Vec<Filter> }
+    Or { of: Vec<Filter> }
+    Compare { name: str, op: str, values: Vec<FieldValue> }
+    Range { name: str, negated: bool, from: FieldValue, to: FieldValue }
+    Null { name: str, negated: bool }
+}
+
+/// A list or count query.
+pub struct VisibilityQuery {
+    /// `.None` matches every run.
+    priv filter: Option<Filter>
+    /// The attribute a count is to be split by.
+    pub group_by: Option<str>
+}
+
+/// Go's `%#v` and `%T` of a value.
+priv fn go_value(v: Raw) -> (str, str) {
+    match v {
+        .Text(s) => ("\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"", "string"),
+        .Number(.Whole(n)) => ("$n", "int64"),
+        .Number(.Decimal(f)) => ("$f", "float64"),
+        .Bool(b) => ("$b", "bool"),
+    }
+}
+@derive(Show) priv enum Raw { Text(str), Number(Number), Bool(bool) }
+
+/// A literal's value. As in Temporal, quotes at the ends of a string go too.
+priv fn raw(n: Node) -> Raw fails { temporal.Error } {
+    match n {
+        .Text(t) => {
+            let (from, to) = (0u64, t.len())
+            while from < to && t.byte(from) == 39 { from += 1 }
+            while to > from && t.byte(to - 1) == 39 { to -= 1 }
+            .Text(t[from..to].clone())
+        },
+        .Whole(t) | .Decimal(t) => match whole_number(t) {
+            .Some(i) => .Number(.Whole(i)),
+            .None => match try std.num.parse_f64(t) { .Ok(f) => .Number(.Decimal(f)), .Err(_) => fail invalid("invalid expression: unable to parse value \"$t\"") },
+        },
+        .Bool(b) => .Bool(b),
+        _ => fail invalid("invalid expression: unexpected value type ${n.kind()}"),
+    }
+}
+
+priv fn typed(f: Field, r: Raw) -> FieldValue fails { temporal.Error } {
+    if f.name == "ExecutionStatus" {
+        return match r {
+            .Text(s) => .Number(.Whole(status_number(s) ?? fail invalid("invalid expression: invalid ExecutionStatus value '$s'"))),
+            .Number(.Whole(n)) if n >= 0 && n <= 8 => .Number(.Whole(n)),
+            .Number(.Whole(n)) => fail invalid("invalid expression: invalid ExecutionStatus value $n"),
+            .Number(.Decimal(_)) => fail invalid("invalid expression: unexpected value type float64 for search attribute ExecutionStatus"),
+            .Bool(_) => fail wrong_type(f, r),
+        }
+    }
+    if f.name == "ExecutionDuration" {
+        return match r {
+            .Text(s) => .Number(.Whole(duration_nanos(s) ?? fail invalid("invalid expression: invalid duration value for search attribute ExecutionDuration: $s"))),
+            .Number(.Whole(n)) => .Number(.Whole(n)),
+            .Number(.Decimal(_)) => fail invalid("invalid expression: unexpected value type float64 for search attribute ExecutionDuration"),
+            .Bool(_) => fail wrong_type(f, r),
+        }
+    }
+    match (f.ty, r) {
+        (.Keyword, .Text(s)) | (.KeywordList, .Text(s)) => .Text(s.clone()),
+        (.Int, .Number(n)) => .Number(n),
+        (.Bool, .Bool(b)) => .Bool(b),
+        (.Datetime, .Number(.Whole(n))) => .Time(floor_micros(n)),
+        (.Datetime, .Text(s)) => .Time(parse_rfc3339(s) ?? fail invalid("invalid expression: unable to parse datetime '$s'")),
+        _ => fail wrong_type(f, r),
+    }
+}
+
+priv fn wrong_type(f: Field, r: Raw) -> temporal.Error {
+    let (value, ty) = go_value(r)
+    invalid("invalid expression: invalid value type for search attribute ${f.alias} of type ${f.ty.name()}: $value (type: $ty)")
+}
+
+/// `n` as a value of `f`, or as several if it is a list. `now` is when the
+/// query came, in microseconds.
+priv fn values(f: Field, n: Node, now: i64) -> Vec<FieldValue> fails { temporal.Error } {
+    let unsupported = "operation is not supported"
+    match n {
+        .Text(_) | .Whole(_) | .Decimal(_) | .Bool(_) => {
+            // Only true and false skip what is special about a field.
+            [typed(f, raw(n)?)?]
+        },
+        .Tuple { of } => {
+            let out: Vec<FieldValue> = []
+            for x in of { for v in values(f, x, now)? { out.push(v.clone()) } }
+            out
+        },
+        .Unary { op, of } => {
+            if op != "-" && op != "+" { fail invalid("$unsupported: unary operator \"$op\"") }
+            let literal = of[0] is .Whole(_) | .Decimal(_)
+            if !literal { fail invalid("invalid expression: unary operator not supported in \"${n.shown()}\"") }
+            match typed(f, raw(of[0])?)? {
+                .Number(.Whole(v)) => [.Number(.Whole(if op == "-" { 0 - v } else { v }))],
+                .Number(.Decimal(v)) => [.Number(.Decimal(if op == "-" { 0.0 - v } else { v }))],
+                _ => fail invalid("invalid expression: unary expression \"${n.shown()}\""),
+            }
+        },
+        .Call { .. } => {
+            if f.ty != .Datetime { fail invalid("$unsupported: function calls are only supported with Datetime search attributes") }
+            check_now(n)?
+            [.Time(now)]
+        },
+        .Binary { op, of } => {
+            if f.ty != .Datetime { fail invalid("$unsupported: binary operators are only supported with Datetime search attributes") }
+            if !(of[0] is .Call { .. }) { fail invalid("$unsupported: expression \"${n.shown()}\", only NOW() and NOW() +/- 'duration' are supported") }
+            check_now(of[0])?
+            if op != "+" && op != "-" { fail invalid("$unsupported: operator \"$op\" in \"${n.shown()}\", only + and - are supported") }
+            let .Text(d) | .Whole(d) = of[1] else { fail invalid("invalid expression: duration offset in \"${n.shown()}\" must be a quoted string or integer nanoseconds, e.g. NOW() - '5h' or NOW() - 300000000000") }
+            let by = duration_nanos(d) ?? fail invalid("invalid expression: invalid duration in \"${n.shown()}\": invalid duration")
+            [.Time(floor_micros(now * 1_000 + if op == "-" { 0 - by } else { by }))]
+        },
+        .Column(c) => fail invalid("$unsupported: column name on the right side of comparison expression (did you forget to quote \"$c\"?)"),
+        _ => fail invalid("invalid expression: unexpected value type ${n.kind()}"),
+    }
+}
+
+priv fn check_now(n: Node) fails { temporal.Error } {
+    if !(n is .Call { name, of } && lower(name) == "now" && of.is_empty()) { fail invalid("operation is not supported: function \"${n.shown()}\"") }
+}
+
+priv fn checked(n: Node, now: i64) -> Filter fails { temporal.Error } {
+    match n {
+        .Paren { of } => checked(of[0], now)?,
+        .Not { of } => .Not { of: [checked(of[0], now)?] },
+        .And { of } => { let left = checked(of[0], now)?; .And { of: [left, checked(of[1], now)?] } },
+        .Or { of } => { let left = checked(of[0], now)?; .Or { of: [left, checked(of[1], now)?] } },
+        .Compare { op, of } => {
+            let f = field(of[0])?
+            let vs = values(f, of[1], now)?
+            let equality = ["=", "!=", "in", "not in"].any({ o => o == op })
+            let prefix = op == "starts_with" || op == "not starts_with"
+            let ordered = ["<", ">", "<=", ">="].any({ o => o == op })
+            let supported = equality || (f.ty != .KeywordList && ordered) || (f.ty == .Keyword && prefix)
+            if !supported { fail invalid("operation is not supported: operator '${upper(op)}' not supported for ${f.ty.name()} type search attribute '${f.alias}'") }
+            if prefix && !(vs.len() == 1 && vs[0] is .Text(_) && !(of[1] is .Tuple { .. })) {
+                let got = if of[1] is .Text(t) { t.clone() } else { of[1].shown() }
+                fail invalid("invalid expression: right-hand side of \"$op\" operator must be a literal string (got: $got)")
+            }
+            .Compare { name: f.name.clone(), op: op.clone(), values: vs }
+        },
+        .Range { negated, of } => {
+            let f = field(of[0])?
+            if f.ty is .Bool | .KeywordList { fail invalid("invalid expression: cannot do range condition on search attribute '${f.alias}' of type ${f.ty.name()}") }
+            let from = values(f, of[1], now)?
+            let to = values(f, of[2], now)?
+            .Range { name: f.name.clone(), negated, from: from[0].clone(), to: to[0].clone() }
+        },
+        .Is { what, of } => {
+            let f = field(of[0])?
+            match what {
+                "is null" => .Null { name: f.name.clone(), negated: false },
+                "is not null" => .Null { name: f.name.clone(), negated: true },
+                _ => fail invalid("invalid expression: 'IS' operator can only be used as 'IS NULL' or 'IS NOT NULL'"),
+            }
+        },
+        .Call { .. } => fail invalid("operation is not supported: function expression"),
+        .Column(_) => fail invalid("invalid expression: incomplete expression"),
+        _ => fail invalid("operation is not supported: expression of type ${n.kind()}"),
+    }
+}
+
+priv fn upper(s: str) -> str {
+    let out: Vec<u8> = [if b >= 97 && b <= 122 { b - 32 } else { b } for b in std.bytes.of_str(s)]
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Reads a list or count query, received at `now`. Fails with
+/// `InvalidArgument` if it isn't one, with what Temporal's server says.
+pub fn VisibilityQuery.parse(query: str, now: std.time.Timestamp) -> VisibilityQuery fails { temporal.Error } {
+    let text = query.trim()
+    let low = lower(text)
+    let bare = text.is_empty() || low.starts_with("order by") || low.starts_with("group by")
+    let sql = "$STATEMENT${if bare { "" } else { "where " }}$text"
+    let r = Reader { tokens: words(sql, STATEMENT.len()) }
+    let where_clause: Option<Node> = if r.takes("where") { .Some(r.either()?) } else { .None }
+    let groups: Vec<Node> = []
+    if r.takes("group") {
+        r.expect("by")?
+        groups.push(r.either()?)
+        while r.takes(",") { groups.push(r.either()?) }
+    }
+    if r.takes("having") { let _ = r.either()? }
+    let orders: Vec<Node> = []
+    if r.takes("order") {
+        r.expect("by")?
+        loop {
+            orders.push(r.either()?)
+            let _ = r.takes("asc") || r.takes("desc")
+            if !r.takes(",") { break }
+        }
+    }
+    let limited = r.takes("limit")
+    if limited { let _ = r.either()?; if r.takes(",") { let _ = r.either()? } }
+    if r.tokens[r.i].kind != .End { fail r.wrong("syntax error") }
+
+    if limited { fail invalid("operation is not supported: 'LIMIT' clause") }
+    let micros = std.time.between(temporal.epoch(), now).ns / 1_000
+    let filter: Option<Filter> = if where_clause is .Some(n) { .Some(checked(n, micros)?) } else { .None }
+    if groups.len() > 1 { fail invalid("operation is not supported: 'GROUP BY' clause supports only a single field") }
+    let group_by: Option<str> = .None
+    for g in groups {
+        let f = field(g)?
+        if f.name != "ExecutionStatus" && f.name != "TemporalNamespaceDivision" { fail invalid("operation is not supported: 'GROUP BY' clause is not supported for search attribute ${f.alias}") }
+        group_by = .Some(f.name.clone())
+    }
+    for o in orders { let _ = field(o)? }
+    // Elasticsearch can sort. The SQL stores, like the development server's, can't.
+    if !orders.is_empty() { fail invalid("operation is not supported: 'ORDER BY' clause") }
+    VisibilityQuery { filter, group_by }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+/// `s` as a whole number, if it is one.
+priv fn whole_number(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+priv fn floor_micros(ns: i64) -> i64 { if ns >= 0 { ns / 1_000 } else { 0 - (999 - ns) / 1_000 } }
+
+priv fn status_number(s: str) -> Option<i64> {
+    let names = ["Unspecified", "Running", "Completed", "Failed", "Canceled", "Terminated", "ContinuedAsNew", "TimedOut", "Paused"]
+    for i in 0..names.len() { if names[i] == s { return .Some(i.to_i64()) } }
+    .None
+}
+
+/// Nanoseconds as a number, `1h30m`, `2d`, or `hh:mm:ss`.
+priv fn duration_nanos(s: str) -> Option<i64> {
+    if whole_number(s) is .Some(n) { return .Some(n) }
+    unit_duration(s) ?? clock_duration(s)
+}
+
+priv fn unit_duration(s: str) -> Option<Option<i64>> {
+    let negative = s.starts_with("-")
+    let i: u64 = if negative || s.starts_with("+") { 1 } else { 0 }
+    if i >= s.len() { return .None }
+    let total = 0.0
+    while i < s.len() {
+        let start = i
+        while i < s.len() && (is_digit(s.byte(i)) || s.byte(i) == 46) { i += 1 }
+        let .Ok(n) = try std.num.parse_f64(s[start..i]) else { return .None }
+        let unit_at = i
+        while i < s.len() && !is_digit(s.byte(i)) && s.byte(i) != 46 { i += 1 }
+        let unit = match s[unit_at..i] { "ns" => 1.0, "us" | "µs" | "μs" => 1_000.0, "ms" => 1_000_000.0, "s" => 1_000_000_000.0, "m" => 60_000_000_000.0, "h" => 3_600_000_000_000.0, "d" => 86_400_000_000_000.0, _ => return .None }
+        total += n * unit
+    }
+    .Some(.Some(if negative { 0 - total.to_i64() } else { total.to_i64() }))
+}
+
+priv fn clock_duration(s: str) -> Option<i64> {
+    let parts = s.split(":")
+    if parts.len() != 3 { return .None }
+    let ns: Vec<i64> = []
+    for p in parts { match whole_number(p) { .Some(n) if n >= 0 => ns.push(n), _ => return .None } }
+    if ns[1] > 59 || ns[2] > 59 { return .None }
+    .Some((ns[0] * 3_600 + ns[1] * 60 + ns[2]) * 1_000_000_000)
+}
+
+/// The number that bytes `from` to `to` of `b` spell, or -1.
+priv fn digits(b: Vec<u8>, from: u64, to: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..to {
+        if !is_digit(b[i]) { return -1 }
+        v = v * 10 + (b[i] - 48).to_i64()
+    }
+    v
+}
+
+/// Microseconds since 1970 of a time like `2026-01-02T03:04:05.6Z`.
+priv fn parse_rfc3339(s: str) -> Option<i64> {
+    let b = std.bytes.of_str(s)
+    let n = b.len()
+    if n < 20 || b[4] != 45 || b[7] != 45 || b[10] != 84 || b[13] != 58 || b[16] != 58 { return .None }
+    let (y, mo, d, h, mi, sec) = (digits(b, 0, 4), digits(b, 5, 7), digits(b, 8, 10), digits(b, 11, 13), digits(b, 14, 16), digits(b, 17, 19))
+    if y < 0 || mo < 1 || mo > 12 || d < 1 || d > days_in(y, mo) || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 { return .None }
+    let i: u64 = 19
+    let micros: i64 = 0
+    if b[i] == 46 {
+        i += 1
+        let from = i
+        let unit: i64 = 100_000
+        while i < n && is_digit(b[i]) { micros += (b[i] - 48).to_i64() * unit; unit /= 10; i += 1 }
+        if i == from { return .None }
+    }
+    let offset: i64 = if i + 1 == n && b[i] == 90 { 0 } else {
+        if i + 6 != n || !(b[i] == 43 || b[i] == 45) || b[i + 3] != 58 { return .None }
+        let (oh, om) = (digits(b, i + 1, i + 3), digits(b, i + 4, i + 6))
+        if oh < 0 || oh > 23 || om < 0 || om > 59 { return .None }
+        (oh * 60 + om) * if b[i] == 45 { -60 } else { 60 }
+    }
+    .Some((days_since_1970(y, mo, d) * 86_400 + h * 3_600 + mi * 60 + sec - offset) * 1_000_000 + micros)
+}
+
+priv fn leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+priv fn days_in(y: i64, m: i64) -> i64 { match m { 2 => if leap(y) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 } }
+
+/// Days before year `y`, counted from year 1.
+priv fn days_before(y: i64) -> i64 { let p = y - 1; p * 365 + p / 4 - p / 100 + p / 400 }
+
+priv fn days_since_1970(y: i64, m: i64, d: i64) -> i64 {
+    let days = days_before(y) - days_before(1970) + d - 1
+    for i in 1..m { days += days_in(y, i) }
+    days
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+
+priv fn id_of(e: Option<temporal.api.common.v1.WorkflowExecution>, run: bool) -> Option<FieldValue> {
+    if e is .Some(x) { .Some(.Text(if run { x.run_id.clone() } else { x.workflow_id.clone() })) } else { .None }
+}
+
+priv fn time_of(t: Option<google.protobuf.Timestamp>) -> Option<FieldValue> {
+    if t is .Some(x) { .Some(.Time(x.seconds * 1_000_000 + x.nanos.to_i64() / 1_000)) } else { .None }
+}
+
+/// What is known only once a run has closed.
+priv fn once_closed(r: temporal.api.workflow.v1.WorkflowExecutionInfo, n: i64) -> Option<FieldValue> {
+    if r.close_time is .Some(_) { .Some(.Number(.Whole(n))) } else { .None }
+}
+
+/// What run `r` has for attribute `name`. `.None` is SQL's NULL.
+priv fn value_of(r: temporal.api.workflow.v1.WorkflowExecutionInfo, name: str) -> Option<FieldValue> {
+    match name {
+        "WorkflowId" => id_of(r.execution, false),
+        "RunId" => id_of(r.execution, true),
+        "ParentWorkflowId" => id_of(r.parent_execution, false),
+        "ParentRunId" => id_of(r.parent_execution, true),
+        "RootWorkflowId" => id_of(r.root_execution, false),
+        "RootRunId" => id_of(r.root_execution, true),
+        "WorkflowType" => if r.r#type is .Some(t) { .Some(.Text(t.name.clone())) } else { .None },
+        "TaskQueue" => .Some(.Text(r.task_queue.clone())),
+        "ExecutionStatus" => .Some(.Number(.Whole(r.status.to_i32().to_i64()))),
+        "StartTime" => time_of(r.start_time),
+        "ExecutionTime" => time_of(r.execution_time),
+        "CloseTime" => time_of(r.close_time),
+        "HistoryLength" => once_closed(r, r.history_length),
+        "HistorySizeBytes" => once_closed(r, r.history_size_bytes),
+        "StateTransitionCount" => once_closed(r, r.state_transition_count),
+        "ExecutionDuration" => if r.execution_duration is .Some(d) { .Some(.Number(.Whole(d.seconds * 1_000_000_000 + d.nanos.to_i64()))) } else { .None },
+        // Nothing here sets the others.
+        _ => .None,
+    }
+}
+
+priv fn order(less: bool, same: bool) -> i64 { if less { -1 } else if same { 0 } else { 1 } }
+
+/// How `a` compares to `b`: below zero if it comes first.
+priv fn compared(a: FieldValue, b: FieldValue) -> i64 {
+    match (a, b) {
+        (.Text(x), .Text(y)) => order(x < y, x == y),
+        (.Time(x), .Time(y)) | (.Number(.Whole(x)), .Number(.Whole(y))) => order(x < y, x == y),
+        (.Number(x), .Number(y)) => order(x.to_f64() < y.to_f64(), x.to_f64() == y.to_f64()),
+        (.Bool(x), .Bool(y)) => order(!x && y, x == y),
+        _ => 1,
+    }
+}
+
+priv fn Number.to_f64(n: Number) -> f64 { match n { .Whole(i) => i.to_f64(), .Decimal(f) => f } }
+
+/// Whether `r` is what `f` asks for. `.None` is SQL's NULL: neither.
+priv fn Filter.holds(f: Filter, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> Option<bool> {
+    match f {
+        .Not { of } => if of[0].holds(r) is .Some(b) { .Some(!b) } else { .None },
+        .And { of } => match (of[0].holds(r), of[1].holds(r)) { (.Some(false), _) | (_, .Some(false)) => .Some(false), (.Some(true), .Some(true)) => .Some(true), _ => .None },
+        .Or { of } => match (of[0].holds(r), of[1].holds(r)) { (.Some(true), _) | (_, .Some(true)) => .Some(true), (.Some(false), .Some(false)) => .Some(false), _ => .None },
+        .Null { name, negated } => .Some(value_of(r, name).is_none() != negated),
+        .Range { name, negated, from, to } => {
+            let v = value_of(r, name)?
+            .Some((compared(v, from) >= 0 && compared(v, to) <= 0) != negated)
+        },
+        .Compare { name, op, values } => {
+            let v = value_of(r, name)?
+            .Some(match op {
+                "=" => compared(v, values[0]) == 0,
+                "!=" => compared(v, values[0]) != 0,
+                "<" => compared(v, values[0]) < 0,
+                "<=" => compared(v, values[0]) <= 0,
+                ">" => compared(v, values[0]) > 0,
+                ">=" => compared(v, values[0]) >= 0,
+                "in" => values.any { x => compared(v, x) == 0 },
+                "not in" => !values.any { x => compared(v, x) == 0 },
+                "starts_with" => begins(v, values[0]),
+                _ => !begins(v, values[0]),
+            })
+        },
+    }
+}
+
+/// SQLite's LIKE doesn't tell `a` from `A`, so neither does STARTS_WITH.
+priv fn begins(v: FieldValue, prefix: FieldValue) -> bool { v is .Text(s) && prefix is .Text(p) && lower(s).starts_with(lower(p)) }
+
+/// Whether a list with this query has run `r`.
+pub fn VisibilityQuery.matches(q: VisibilityQuery, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> bool {
+    match q.filter { .Some(f) => f.holds(r) ?? false, .None => true }
+}

@@ -51,13 +51,19 @@ namespace temporal.tests.sim
     /// An answer reflects everything that happened before the query, and is
     /// what the workflow's code gives at some point of the final history.
     AnswersAreCurrent
+    /// A reset that the client sends again makes one run.
+    ResetOnce
+    /// A timer fires the first time the server looks once it is due, also in
+    /// a run that a reset made.
+    TimersKeepTheirDeadline
 }
 
-pub fn all_invariants() -> [Invariant; 23] {
+pub fn all_invariants() -> [Invariant; 25] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
-     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
+     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent,
+     .ResetOnce, .TimersKeepTheirDeadline]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -93,12 +99,20 @@ pub fn all_invariants() -> [Invariant; 23] {
     QueryWaitedForTask
     /// A query asked after the workflow closed was answered.
     QueryAfterClose
+    /// An open workflow was reset, and so terminated.
+    ResetWhileOpen
+    ResetAfterClose
+    /// A signal that came after the point was sent to the new run.
+    ResetKeptSignal
+    /// A timer was pending there, and fired in the new run.
+    ResetKeptTimer
 }
 
-pub fn all_coverage() -> [Coverage; 20] {
+pub fn all_coverage() -> [Coverage; 24] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
-     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled]
+     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled,
+     .ResetWhileOpen, .ResetAfterClose, .ResetKeptSignal, .ResetKeptTimer]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -131,6 +145,8 @@ priv enum Delivery {
     Cancel { workflow_id: str, reason: str }
     /// Asks this workflow what signals it has `seen`.
     Query(str)
+    /// Resets this workflow to the end of one of its workflow tasks.
+    Reset(str)
 }
 
 /// A query a client is waiting on, or its answer.
@@ -170,6 +186,10 @@ priv struct Sim {
     /// The first request to cancel each workflow that the server
     /// acknowledged while the workflow ran.
     priv acked_cancels: Map<str, str> = Map.new()
+    /// Signals that a closed workflow refused. Whoever resets it sends them again.
+    priv refused: Vec<temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest> = []
+    /// The run each reset workflow was reset from.
+    priv resets: Map<str, str> = Map.new()
     /// The attempt whose completion the server accepted.
     priv accepted: Map<ActivityKey, u64>
     /// When the server accepted a retryable failure, and for which attempt.
@@ -180,8 +200,9 @@ priv struct Sim {
     /// Queries without an answer yet, and those with one.
     priv asked: Vec<Question> = []
     priv answered: Vec<Question> = []
-    /// When the server last finished firing everything due.
+    /// When the server last finished firing everything due, and each time it did.
     priv ticked_at: std.time.Timestamp
+    priv ticks: Vec<std.time.Timestamp> = []
     priv violations: Vec<Violation>
     priv covered: Set<Coverage>
     priv log: Vec<str>
@@ -316,6 +337,8 @@ priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.te
         if temporal.testing.Chaos.pick(2) == 1 { for k in 1..=2 {
             s.pending.push(Pending { due: early(150_000), what: .Cancel { workflow_id: id.clone(), reason: "$id-cancel-$k" } })
         } }
+        // And a third of them are reset, open or closed.
+        if temporal.testing.Chaos.pick(3) == 0 { s.pending.push(Pending { due: early(200_000), what: .Reset(id.clone()) }) }
         if ty == "GuestsWorkflow" { for k in 1..=3 { s.pending.push(Pending { due: early(120_000), what: .Signal(signal(id, "invite", "$id-$k")) }) } }
         if ty == "signals" {
             let dues: Vec<std.time.Timestamp> = [early(120_000), early(120_000), early(120_000)]
@@ -373,7 +396,11 @@ priv fn Sim.send_signal(mut s: Sim, r: temporal.api.workflowservice.v1.SignalWor
                 let _ = s.acked_signals.insert(SignalKey { workflow_id: workflow_id.clone(), value: first_arg(r.input) })
                 break
             },
-            .Err(e) => if s.outcome("signal ${r.request_id}", e) == .Retry { continue(tries + 1) } else { break },
+            .Err(e) => match s.outcome("signal ${r.request_id}", e) {
+                .Retry => continue(tries + 1),
+                .Stale => { s.refused.push(r.clone()); break },
+                .Bug => break,
+            },
         }
     }
 }
@@ -400,6 +427,46 @@ priv fn Sim.request_cancel(mut s: Sim, workflow_id: str, reason: str) needs { te
                 break
             },
             .Err(e) => if s.outcome(reason, e) == .Retry { continue(tries + 1) } else { break },
+        }
+    }
+}
+
+/// An operator resets `workflow_id`'s current run to the end of one of its
+/// workflow tasks, retrying until the server answers.
+priv fn Sim.reset(mut s: Sim, workflow_id: str) needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+    let (.Ok(before), .Ok(events)) = (try temporal.server.describe_run(workflow_id), try temporal.server.whole_history(workflow_id)) else {
+        s.retry_later(.Reset(workflow_id.clone()))
+        return
+    }
+    let ends: Vec<i64> = [e.event_id for e in events if e.event_type is .WorkflowTaskCompleted | .WorkflowTaskFailed | .WorkflowTaskTimedOut]
+    if ends.is_empty() {
+        // Too early, or it closed before it ever ran.
+        if before.status == .Running { s.retry_later(.Reset(workflow_id.clone())) }
+        return
+    }
+    let to = ends[temporal.testing.Chaos.pick(ends.len())]
+    loop (tries: u64 = 0) {
+        if tries >= MAX_TRIES {
+            s.violate(.ClientCallsSucceed, "reset $workflow_id: still unavailable after $tries tries")
+            break
+        }
+        let r = try temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }), workflow_task_finish_event_id: to, reason: "sim operator", request_id: "reset-$workflow_id",
+        })
+        match r {
+            .Ok(resp) => {
+                s.note("reset ${before.run_id} to event $to -> ${resp.run_id}")
+                if tries > 0 { s.cover(.RetriedCallDeduped) }
+                s.cover(if before.status == .Running { .ResetWhileOpen } else { .ResetAfterClose })
+                s.resets.insert(workflow_id.clone(), before.run_id.clone())
+                // A request to cancel that came later is not sent again.
+                for r in move std.mem.replace(mut s.refused, []) {
+                    if r.workflow_execution is .Some(ex) && ex.workflow_id == workflow_id { s.send_signal(r) } else { s.refused.push(r) }
+                }
+                if !(events.any { e => e.event_id < to && e.attributes is .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) }) { let _ = s.acked_cancels.remove(workflow_id) }
+                break
+            },
+            .Err(e) => if s.outcome("reset $workflow_id", e) == .Retry { continue(tries + 1) } else { break },
         }
     }
 }
@@ -483,6 +550,10 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         s.ask(id)
         return
     }
+    if what is .Reset(id) {
+        s.reset(id)
+        return
+    }
     let retry = what.clone()
     let err: Option<(str, temporal.Error)> = match what {
         .WorkflowTask(.Completed(r)) => {
@@ -534,7 +605,7 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         },
         // No activity here looks for a request to stop.
         .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err().map { move e => ("RespondActivityTaskCanceled", e) },
-        .Signal(_) | .Query(_) | .Cancel { .. } => .None,
+        .Signal(_) | .Query(_) | .Cancel { .. } | .Reset(_) => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move retry) }
@@ -734,7 +805,10 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
     // The server's timer queue: a persistence fault here is retried on the next round.
     if (try temporal.server.tick(now())) is .Err(e) {
         if e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
-    } else { s.ticked_at = now() }
+    } else {
+        s.ticked_at = now()
+        s.ticks.push(now())
+    }
     true
 }
 
@@ -853,16 +927,26 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
     let last = events[events.len() - 1]
     let timer_due: Map<str, std.time.Timestamp> = Map.new()
     let run = ""
+    // Since when the server has been able to fire this run's timers.
+    let runs_since = temporal.epoch()
+    let timer_started: Map<str, i64> = Map.new()
+    let reset_at: i64 = 0
     let seen: Set<str> = Set.new()
     let cancels: Vec<str> = []
     for e in events {
         let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
         match e.attributes {
             .Some(.WorkflowExecutionStartedEventAttributes(a)) => run = a.original_execution_run_id.clone(),
-            .Some(.TimerStartedEventAttributes(a)) =>
-                timer_due.insert(a.timer_id.clone(), temporal.later(at, temporal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0))),
+            .Some(.TimerStartedEventAttributes(a)) => {
+                timer_due.insert(a.timer_id.clone(), temporal.later(at, temporal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0)))
+                timer_started.insert(a.timer_id.clone(), e.event_id)
+            },
             .Some(.TimerFiredEventAttributes(a)) => match timer_due.get_cloned(a.timer_id) {
-                .Some(due) => if at < due { s.violate(.TimersNeverFireEarly, "$id: timer ${a.timer_id} fired ${temporal.testing.seconds_text(std.time.between(at, due))} early") },
+                .Some(due) => {
+                    if (timer_started.get_cloned(a.timer_id) ?? 0) < reset_at { s.cover(.ResetKeptTimer) }
+                    if s.ticks.find({ t => t >= due && t > runs_since && t < at }) is .Some(t) { s.violate(.TimersKeepTheirDeadline, "$id: timer ${a.timer_id} was due ${temporal.testing.seconds_text(std.time.between(due, t))} before the server last looked, and hadn't fired") }
+                    if at < due { s.violate(.TimersNeverFireEarly, "$id: timer ${a.timer_id} fired ${temporal.testing.seconds_text(std.time.between(at, due))} early") }
+                },
                 .None => s.violate(.TimersNeverFireEarly, "$id: timer ${a.timer_id} fired but never started"),
             },
             .Some(.ActivityTaskStartedEventAttributes(a)) => {
@@ -882,10 +966,21 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
             .Some(.ActivityTaskCancelRequestedEventAttributes(_)) => s.cover(.ActivityCancelRequested),
             .Some(.ActivityTaskCanceledEventAttributes(_)) => s.cover(.ActivityCanceled),
             .Some(.WorkflowTaskTimedOutEventAttributes(_)) => s.cover(.WorkflowTaskTimedOut),
-            .Some(.WorkflowTaskFailedEventAttributes(a)) => if a.cause == .UnhandledCommand { s.cover(.UnhandledCommand) },
+            .Some(.WorkflowTaskFailedEventAttributes(a)) => {
+                if a.cause == .UnhandledCommand { s.cover(.UnhandledCommand) }
+                // What follows happened in the run that the reset made.
+                if !a.new_run_id.is_empty() {
+                    run = a.new_run_id.clone()
+                    runs_since = at
+                    reset_at = e.event_id
+                    let from = s.resets.get_cloned(id) ?? ""
+                    if a.base_run_id != from { s.violate(.ResetOnce, "$id: reset once, from $from, but its run is made from ${a.base_run_id}") }
+                }
+            },
             .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => s.cover(.WorkflowTerminated),
             .Some(.WorkflowExecutionSignaledEventAttributes(a)) => {
                 let v = first_arg(a.input)
+                if reset_at > 0 && at == runs_since && e.event_id > reset_at { s.cover(.ResetKeptSignal) }
                 if !seen.insert(v.clone()) { s.violate(.SignalsExactlyOnce, "$id: signal $v applied twice") }
             },
             .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => cancels.push(a.cause.clone()),

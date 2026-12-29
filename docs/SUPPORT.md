@@ -23,7 +23,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
 | Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
-| Reset | no | | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
+| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo, search attributes | no | a start that sets either is refused | `WorkflowExecutionInfo.memo`, `search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Eager start, links, user metadata | no | accepted and ignored: the first task comes from a poll | same request |
