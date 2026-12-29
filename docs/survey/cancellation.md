@@ -5,8 +5,7 @@ canceled, and why cancellation works the way
 [DEFINITIONS.md](../DEFINITIONS.md#cancellation) describes. Checked against
 source at the releases below on 2026-12-28. Our server does
 what [the server table](#what-the-server-does) says, checked against a real
-one. The SDK's part isn't built: its workflow code has run against a scripted
-stand-in for the engine, which has no history or replay.
+one.
 
 | Source | Release | Links below are relative to |
 |---|---|---|
@@ -147,9 +146,39 @@ This is closest to Java and TypeScript.
   that cancels part of its own work, and lets that through, would look as if
   someone had canceled it.
 
-An operation that finished before the cancel keeps its result. An activity
-that raises `temporal.Canceled` when nobody asked has failed, since the server
-would refuse the report.
+An operation that finished before the cancel keeps its result.
+
+## Activities
+
+How a running activity finds out, and what it does to stop:
+
+| | Finds out by | Stops by |
+|---|---|---|
+| Rust | `ctx.is_cancelled()` or awaiting `ctx.cancelled()` (`sdk/src/activities.rs#L301-L307`) | returning `ActivityError::cancelled()` |
+| Go | its context's `Done()` (`internal/internal_task_handlers.go#L2367-L2376`) | returning the context's error, or a `CanceledError` with details |
+| Java | `heartbeat` throws, or a cancellation token (`internal/activity/HeartbeatContextImpl.java#L192-L214`) | letting `ActivityCanceledException` through |
+| Python | `CancelledError` raised in its task or thread, or `is_cancelled()` (`activity.py#L374`) | letting it through |
+| .NET | `ActivityExecutionContext.Current.CancellationToken` (`Activities/ActivityExecutionContext.cs#L114`) | letting `OperationCanceledException` through |
+
+All learn of it from heartbeats, keep sending them afterwards, and let the
+activity complete instead. In Rust, a heartbeat that gets `NotFound` cancels
+the activity as well, and its answer isn't sent
+(`sdk-core/src/worker/activities.rs#L398-L399`, `#L704-L708`).
+
+We do what Rust does, with `Activity.is_canceled()` and `temporal.Canceled`. We
+send the answer after a `NotFound` too, which the server drops.
+
+- **Why not raise it from `heartbeat`, as Java does?** Then every activity with
+  heartbeats lists `temporal.Canceled`, also one that never means to stop.
+- **Why not cancel the activity's Blood task, as Python does?** Its calls would
+  fail in the middle with errors of their own, and its cleanup would be cut
+  short too.
+- **Why no token, as in .NET?** A Blood `CancelToken` can't outlive the
+  function that holds its source, so `Activity` can't hand one out.
+- **What if nobody asked?** Go reports an ordinary failure
+  (`internal/internal_task_pollers.go#L2221-L2225`). Rust sends the report, the
+  server refuses it, and the attempt times out. We do as Go does, so that the
+  retry doesn't have to wait.
 
 ## Handlers
 
@@ -201,8 +230,3 @@ this with TypeScript's scopes and Effect's fibers.
 - **A `shielded { .. }` helper**, as in TypeScript. It compiles and doesn't
   shield: a closure uses the `Workflow` in scope where it is written, so a
   `provide` inside the helper doesn't reach it.
-- **Cleanup in `errdefer`.** It can't fail, and every wait can.
-- **Cleanup in `defer`.** The engine stops a waiting workflow by raising
-  `temporal.Suspend`, and `defer` runs then too, so a refund would start as
-  soon as the workflow waits for the shipment. The engine fails the workflow
-  task instead.

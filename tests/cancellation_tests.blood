@@ -1,0 +1,534 @@
+/// Canceling workflows from a client, and activities that find out and stop.
+/// The worker's loop is the real one, on virtual time. To place each command
+/// exactly, most tests answer workflow tasks by hand, as
+/// cancellation_scenarios.blood does. What a cancel does to workflow code is
+/// in workflow_cancellation_tests.blood.
+namespace temporal.tests
+
+/// What a test wants to look at afterwards, by topic.
+priv service Noted {
+    /// Gives how many lines the topic now has.
+    fn add(topic: str, line: str) -> u64;
+    fn all(topic: str) -> Vec<str>;
+}
+
+priv fn no_notes() -> std.sync.Mutex<Vec<(str, str)>> { std.sync.Mutex.new([]) }
+
+priv layer Noted.Memory: Noted {
+    let lines: std.sync.Mutex<Vec<(str, str)>> = no_notes()
+    fn add(topic: str, line: str) -> u64 { lines.with { mut l => l.push((topic.clone(), line.clone())); l.filter({ n => n.0 == topic }).len() } }
+    fn all(topic: str) -> Vec<str> { lines.with { l => [n.1.clone() for n in l if n.0 == topic] } }
+}
+
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum CopyError { DiskFull { at: u64 } }
+
+/// Activities that take ten seconds unless they are told to stop.
+@derive(temporal.ActivityDefinitions)
+pub service Copying {
+    /// Stops at once, and says how far it got.
+    fn copy(rows: u64) -> u64 fails { CopyError, temporal.Canceled };
+    /// Stops after `cleanup_s` seconds of cleaning up.
+    fn copy_carefully(cleanup_s: u64) -> u64 fails { temporal.Canceled };
+    /// Knows that it should stop, and completes.
+    fn copy_anyway() -> str;
+    /// Fails once it is told to stop.
+    fn copy_or_fail() -> bool fails { CopyError };
+    /// Never sends a heartbeat. Gives whether it was told.
+    fn copy_silently() -> bool;
+    /// Says it was canceled, though nobody asks, `times` times.
+    fn give_up(times: u64) -> u64 fails { temporal.Canceled };
+}
+
+pub layer Copying.Live: Copying needs { temporal.Activity, Noted, std.tasks.Tasks, std.sys.Clock } {
+    fn copy(rows: u64) -> u64 fails { CopyError, temporal.Canceled } {
+        for i in 0..rows {
+            temporal.heartbeat(i)
+            pause(1)
+            if temporal.Activity.is_canceled() { fail temporal.Canceled { details: [temporal.Payload.encode(i)] } }
+        }
+        rows
+    }
+    fn copy_carefully(cleanup_s: u64) -> u64 fails { temporal.Canceled } {
+        for i in 0..10u64 {
+            temporal.heartbeat(i)
+            pause(1)
+            if temporal.Activity.is_canceled() {
+                for left in 0..cleanup_s {
+                    temporal.heartbeat("cleaning up, $left")
+                    pause(1)
+                }
+                fail temporal.Canceled { reason: "not sent", details: [temporal.text("clean"), temporal.Payload.encode(i)] }
+            }
+        }
+        10
+    }
+    fn copy_anyway() -> str {
+        let told = false
+        for i in 0..10u64 {
+            temporal.heartbeat(i)
+            pause(1)
+            told = told || temporal.Activity.is_canceled()
+        }
+        let _ = Noted.add("told", "$told after ${seconds_in()} s")
+        "done"
+    }
+    fn copy_or_fail() -> bool fails { CopyError } {
+        for i in 0..10u64 {
+            temporal.heartbeat(i)
+            pause(1)
+            if temporal.Activity.is_canceled() { fail CopyError.DiskFull { at: i } }
+        }
+        true
+    }
+    fn copy_silently() -> bool {
+        pause(10)
+        temporal.Activity.is_canceled()
+    }
+    fn give_up(times: u64) -> u64 fails { temporal.Canceled } {
+        let attempt = temporal.Activity.info().attempt
+        if attempt <= times { fail temporal.Canceled { details: [temporal.text("bored")] } }
+        attempt
+    }
+}
+
+/// A workflow that calls one that can stop.
+@derive(temporal.WorkflowFunction)
+pub fn copies(rows: u64) -> u64 needs { temporal.Workflow } fails { CopyError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Copying.execute_copy(rows, temporal.ActivityOptions { heartbeat_timeout: .Some(std.time.seconds(5)) })?
+}
+
+// ---------------------------------------------------------------------------
+// Activities
+
+/// Writes down each answer to an activity task, as `scheduled event: what`,
+/// and refuses the first `refused`. The first `broken` heartbeats fail in a
+/// way that isn't worth another try.
+priv layer temporal.Frontend.Answers(refused: u64, broken: u64): temporal.Frontend needs { temporal.Frontend, Noted } {
+    fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { temporal.Error } {
+        if Noted.add("heartbeats", "") <= broken { fail temporal.Error { kind: .Internal, message: "broken" } }
+        temporal.Frontend.record_activity_task_heartbeat(req)?
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } {
+        take_answer(req.task_token, "completed", refused)?
+        temporal.Frontend.respond_activity_task_completed(req)?
+    }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { temporal.Error } {
+        take_answer(req.task_token, "failed", refused)?
+        temporal.Frontend.respond_activity_task_failed(req)?
+    }
+    fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { temporal.Error } {
+        take_answer(req.task_token, "canceled", refused)?
+        temporal.Frontend.respond_activity_task_canceled(req)?
+    }
+    ..
+}
+
+priv fn take_answer(token: Vec<u8>, what: str, refused: u64) needs { Noted } fails { temporal.Error } {
+    let of = match try temporal.server.TaskToken.decode(token.view_of()) { .Ok(t) => "${t.scheduled_id}", .Err(_) => "?" }
+    if Noted.add("answers", "$of: $what") <= refused { fail temporal.Error { kind: .Unavailable, message: "try again" } }
+}
+
+/// Schedules `ty` with these arguments, a heartbeat timeout of `beat_s` and
+/// retries after a second.
+pub fn schedule_copy(queue: str, id: str, ty: str, args: [temporal.Payload], beat_s: i64) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .ScheduleActivityTask,
+        attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+            activity_id: id.clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: ty.clone() }), task_queue: temporal.task_queue(queue), input: temporal.to_wire_args(args),
+            start_to_close_timeout: .Some(temporal.to_wire_duration(std.time.seconds(120))), heartbeat_timeout: .Some(temporal.to_wire_duration(std.time.seconds(beat_s))),
+            retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(3) }.to_wire()),
+        })),
+    }
+}
+
+/// How the activity scheduled by event `id` ended, with what came with it.
+priv fn ending(events: [temporal.api.history.v1.HistoryEvent], id: i64) -> Option<str> {
+    for e in events {
+        match e.attributes {
+            .Some(.ActivityTaskCompletedEventAttributes(a)) if a.scheduled_event_id == id => return .Some("completed ${temporal.Payload.from_wire_result(a.result).json}"),
+            .Some(.ActivityTaskCanceledEventAttributes(a)) if a.scheduled_event_id == id => return .Some("canceled ${std.text.join([p.json.clone() for p in temporal.from_wire_args(a.details)], ", ")}"),
+            .Some(.ActivityTaskFailedEventAttributes(a)) if a.scheduled_event_id == id => {
+                let f = temporal.Failure.from_wire(a.failure)
+                return .Some("failed ${f.kind}(${std.text.join([p.json.clone() for p in f.details], ", ")}), ${a.retry_state}")
+            },
+            .Some(.ActivityTaskTimedOutEventAttributes(a)) if a.scheduled_event_id == id => return .Some("timed out, ${a.retry_state}"),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// What came of the activities of one workflow.
+priv struct Outcome {
+    /// How each ended, in the order they were scheduled.
+    endings: Vec<str>
+    /// Each answer that the worker tried to send.
+    answers: Vec<str>
+    /// What `copy_anyway` found out.
+    told: Vec<str>
+    errors: Vec<temporal.Error>
+}
+
+/// What happens three seconds in.
+@derive(Copy, Eq) priv enum Then {
+    Nothing
+    /// The workflow cancels this one of its activities, counted from 0.
+    Cancels(i64)
+    /// Someone terminates the workflow.
+    Terminated
+}
+
+/// Runs the worker's loop over `commands`, which schedule activities, until
+/// each has ended or a minute has passed. The first `refused` answers have to
+/// be sent again, and the first `broken` heartbeats are lost.
+priv fn play(commands: [temporal.api.command.v1.Command], then: Then, refused: u64 = 0, broken: u64 = 0) -> Outcome needs { std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    provide { Noted.Memory, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.Answers(refused, broken), temporal.Worker.Live, Copying.Live, Copying.Worker } {
+        start_live("w", "by hand", "q", [])?
+        let s = Script { id: "w", queue: "q" }
+        s.step(commands)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { poll_gently_for_activities(stop) }
+            let played = try {
+                pause(3)
+                if then == .Terminated {
+                    temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }) })?
+                } else if then is .Cancels(i) {
+                    s.signal(1)?
+                    s.step([cancel_activity(FIRST + i)])?
+                }
+                loop (waited: u64 = 0) {
+                    pause(1)
+                    let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+                    let events = final_history("w")?
+                    let endings = [ending(events, FIRST + i.to_i64()) ?? "open" for i in 0..commands.len()]
+                    if !endings.contains("open") || waited == 60 { break endings }
+                    continue(waited + 1)
+                }
+            }
+            stop.cancel()
+            let report = worker.join_ok()
+            Outcome { endings: played?, answers: Noted.all("answers"), told: Noted.all("told"), errors: report.errors.clone() }
+        }
+    }
+}
+
+priv fn assert_ends(o: Outcome, endings: str, answers: str) needs { std.test.Asserts } {
+    std.test.assert_eq("endings", std.text.join(o.endings, "; "), endings)
+    std.test.assert_eq("answers", std.text.join(o.answers, "; "), answers)
+    std.test.assert_eq("errors", "${o.errors}", "[]")
+}
+
+test "an activity that is asked to stop reports how far it got" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        // Heartbeats go out at 0 and 4.8 seconds. The reply to the second says so.
+        assert_ends(play([schedule_copy("q", "a", "copy", [temporal.Payload.encode(30u64)], 6)], .Cancels(0))?, "canceled 4", "5: canceled")
+    }
+}
+
+test "an activity can clean up for longer than its heartbeat timeout" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        assert_ends(play([schedule_copy("q", "a", "copy_carefully", [temporal.Payload.encode(20u64)], 6)], .Cancels(0))?, "canceled \"clean\", 4", "5: canceled")
+    }
+}
+
+test "an activity can complete though it was asked to stop" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let o = play([schedule_copy("q", "a", "copy_anyway", [], 6)], .Cancels(0))?
+        assert_ends(o, "completed \"done\"", "5: completed")
+        std.test.assert_eq("told", std.text.join(o.told, "; "), "true after 10 s")
+    }
+}
+
+test "an activity that fails after it was asked to stop has failed, and isn't retried" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        assert_ends(play([schedule_copy("q", "a", "copy_or_fail", [], 6)], .Cancels(0))?, "failed DiskFull(4), RetryState.CancelRequested", "5: failed")
+    }
+}
+
+test "an activity without heartbeats never finds out" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        assert_ends(play([schedule_copy("q", "a", "copy_silently", [], 60)], .Cancels(0))?, "completed false", "5: completed")
+    }
+}
+
+test "of several activities, only the one that was canceled stops" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let rows = [temporal.Payload.encode(12u64)]
+        let o = play([schedule_copy("q", "a", "copy", rows, 6), schedule_copy("q", "b", "copy", rows, 6), schedule_copy("q", "c", "copy", rows, 6)], .Cancels(1))?
+        o.answers.sort()
+        assert_ends(o, "completed 12; canceled 4; completed 12", "5: completed; 6: canceled; 7: completed")
+    }
+}
+
+test "the report of a canceled activity is sent again until the server takes it" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        assert_ends(play([schedule_copy("q", "a", "copy", [temporal.Payload.encode(30u64)], 6)], .Cancels(0), 3)?, "canceled 4", "5: canceled; 5: canceled; 5: canceled; 5: canceled")
+    }
+}
+
+test "a heartbeat that fails doesn't keep the next from telling the activity" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        assert_ends(play([schedule_copy("q", "a", "copy", [temporal.Payload.encode(30u64)], 6)], .Cancels(0), 0, 1)?, "canceled 4", "5: canceled")
+    }
+}
+
+test "raising Canceled when nobody asked is a failure like any other" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        // It is retried, and then fails when its attempts run out.
+        let twice = play([schedule_copy("q", "a", "give_up", [temporal.Payload.encode(2u64)], 6)], .Nothing)?
+        assert_ends(twice, "completed 3", "5: failed; 5: failed; 5: completed")
+        let always = play([schedule_copy("q", "a", "give_up", [temporal.Payload.encode(9u64)], 6)], .Nothing)?
+        assert_ends(always, "failed UnrequestedCancellation(\"bored\"), RetryState.MaximumAttemptsReached", "5: failed; 5: failed; 5: failed")
+    }
+}
+
+/// As in the Rust SDK: the server no longer knows the task, so there is
+/// nothing left to do it for. What it then answers is dropped.
+test "an activity is told to stop once its workflow has closed" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let o = play([schedule_copy("q", "a", "copy_anyway", [], 6), schedule_copy("q", "b", "copy", [temporal.Payload.encode(30u64)], 6)], .Terminated)?
+        o.answers.sort()
+        assert_ends(o, "open; open", "5: completed; 6: canceled")
+        std.test.assert_eq("told", std.text.join(o.told, "; "), "true after 10 s")
+    }
+}
+
+test "a workflow calls an activity that can stop" {
+    provide { temporal.registry_tests.OwnServer, Noted.Memory, temporal.Worker.Live, Copying.Live, Copying.Worker } {
+        let h = temporal.start_workflow(copies_workflow, 0u64, id: "c", task_queue: "q")?
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(copies_workflow).register_activity(Copying.activity_copy()))?
+        assert h.result()? == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clients
+
+/// The reasons in `workflow_id`'s requests to cancel.
+priv fn reasons(workflow_id: str) -> Vec<str> needs { temporal.Frontend } fails { temporal.Error } {
+    [a.cause.clone() for e in final_history(workflow_id)? if e.attributes is .Some(.WorkflowExecutionCancelRequestedEventAttributes(a))]
+}
+
+/// Writes down the request ID of each request to cancel.
+priv layer temporal.Frontend.RequestIds: temporal.Frontend needs { temporal.Frontend, Noted } {
+    fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest) fails { temporal.Error } {
+        let _ = Noted.add("ids", req.request_id)
+        temporal.Frontend.request_cancel_workflow_execution(req)?
+    }
+    ..
+}
+
+test "a client cancels a workflow, and its result says so" {
+    provide { temporal.registry_tests.OwnServer, Noted.Memory, temporal.Frontend.RequestIds } {
+        let h = temporal.start_workflow(settle_workflow, 100u64, id: "s", task_queue: "q")?
+        h.cancel("changed my mind")?
+        h.cancel("again")?
+        let s = Script { id: "s", queue: "q" }
+        s.step([close_canceled()])?
+        // It has closed, so this does nothing.
+        h.cancel("too late")?
+        std.test.assert_eq("reasons", std.text.join(reasons("s")?, "; "), "changed my mind")
+        let got = h.result() catch {
+            temporal.Canceled { details, .. } => "canceled ${details[0].json}",
+            temporal.Failure { kind, .. } => "failed $kind",
+            temporal.Error { message, .. } => "error $message",
+        }
+        std.test.assert_eq("result", got, "canceled \"stopped early\"")
+        let ids = Noted.all("ids")
+        assert ids.len() == 3 && ids[0].len() == 36 && ids[0] != ids[1]
+    }
+}
+
+test "the handle of a workflow with handlers cancels it too" {
+    provide { temporal.registry_tests.OwnServer } {
+        let h = temporal.start_workflow(temporal.handlers_tests.ApprovalWorkflow.definition(), "Ann", id: "a", task_queue: "q")?
+        h.cancel("changed my mind")?
+        h.cancel("again")?
+        let s = Script { id: "a", queue: "q" }
+        s.step([close_canceled()])?
+        h.cancel("too late")?
+        std.test.assert_eq("reasons", std.text.join(reasons("a")?, "; "), "changed my mind")
+        let got = h.result() catch { temporal.Canceled { details, .. } => details[0].text()?, _ => ? }
+        std.test.assert_eq("result", got, "stopped early")
+    }
+}
+
+test "a workflow can complete though a client canceled it" {
+    provide { temporal.registry_tests.OwnServer } {
+        let h = temporal.start_workflow(settle_workflow, 100u64, id: "s", task_queue: "q")?
+        h.cancel("changed my mind")?
+        let s = Script { id: "s", queue: "q" }
+        s.step([complete()])?
+        assert h.result()? == "done"
+    }
+}
+
+test "canceling a workflow that never was fails" {
+    provide { temporal.registry_tests.OwnServer } {
+        let plain = temporal.get_workflow_handle(settle_workflow, "nobody").cancel("why not") catch { e => { assert e.kind == .NotFound; return } }
+        std.test.fail_msg("$plain")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Over gRPC
+
+/// Cancels a workflow while a worker runs its activity, and has it close as
+/// canceled once the activity has stopped. How the activity ended, and what
+/// the client got.
+priv fn cancel_over_grpc(at: temporal.Endpoint) -> (str, str)
+    needs { temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let id = "canceled-${fresh_suffix()}"
+    let queue = "live-$id"
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new(queue).register_activity(Copying.activity_copy()).run(at, "copier", stop)? }
+        let got = try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                let h = temporal.start_workflow(temporal.handlers_tests.ApprovalWorkflow.definition(), "Ann", id: id.clone(), task_queue: queue.clone())?
+                let s = Script { id: id.clone(), queue: queue.clone() }
+                s.step([schedule_copy(queue, "a", "copy", [temporal.Payload.encode(30u64)], 2)])?
+                pause(1)
+                h.cancel("enough")?
+                s.step([cancel_activity(FIRST)])?
+                // This task comes when the activity has ended.
+                s.step([close_canceled()])?
+                let result = h.result() catch {
+                    temporal.Canceled { details, .. } => "canceled ${details[0].json}",
+                    temporal.Failure { kind, .. } => "failed $kind",
+                    _ => ?,
+                }
+                (ending(final_history(id)?, FIRST) ?? "open", result)
+            }
+        }
+        stop.cancel()
+        let report = worker.join()?
+        for e in report.activity.errors { fail e.clone() }
+        got?
+    }
+}
+
+/// Cancels work of its own, then waits for a client to cancel the rest, and
+/// cleans up.
+@derive(temporal.WorkflowFunction)
+pub fn stops_all(rows: u64) -> u64 needs { temporal.Workflow } fails { CopyError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let beats = temporal.ActivityOptions { heartbeat_timeout: .Some(std.time.seconds(2)), cancellation: .WaitCompleted }
+    // An activity and a timer that are canceled as soon as they are started.
+    let part = temporal.CancellationScope.new()
+    let early = provide { temporal.Workflow.In(part) } {
+        let _ = temporal.Workflow.start_timer(std.time.seconds(100))?
+        Copying.start_copy_carefully(0, beats)?
+    }
+    part.cancel("not needed")
+    let _ = Copying.wait_copy_carefully(early) catch { temporal.Canceled { .. } => 0u64, _ => ? }
+    errdefer { provide { temporal.Workflow.Detached } { let _ = Copying.execute_copy(1, beats) ?? 0u64 } }
+    Copying.execute_copy(rows, beats) catch {
+        temporal.Canceled { reason, details } => fail temporal.Canceled { reason: reason.clone(), details: [temporal.text("stopped early, $reason, ${details.len()}")] },
+        _ => ?,
+    }
+}
+/// Runs `stops_all` with a real worker and cancels it. What the client got,
+/// how each activity ended, and why the history doesn't replay, if it doesn't.
+priv fn cancel_code_over_grpc(at: temporal.Endpoint) -> Vec<str>
+    needs { temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let id = "stops-all-${fresh_suffix()}"
+    let queue = "live-$id"
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new(queue).register_workflow(stops_all_workflow).register_activities(Copying.activities()).run(at, "copier", stop)? }
+        let got = try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                let h = temporal.start_workflow(stops_all_workflow, 30, id: id.clone(), task_queue: queue.clone())?
+                // The one that is canceled at once is never scheduled.
+                let waited = 0u64
+                while scheduled(final_history(id)?).is_empty() && waited < 30 { pause(1); waited += 1 }
+                h.cancel("enough")?
+                let result = try { "completed ${h.result()?}" } catch {
+                    temporal.Canceled { details, .. } => "canceled ${details[0].json}",
+                    temporal.Failure { kind, message, .. } => "failed $kind: $message",
+                    _ => ?,
+                }
+                let events = final_history(id)?
+                let out: Vec<str> = [result]
+                for a in scheduled(events) { out.push(std.text.split(ending(events, a) ?? "open", " ")[0].clone()) }
+                if temporal.replay(stops_all_workflow, events) is .Some(why) { out.push(why) }
+                out
+            }
+        }
+        stop.cancel()
+        let report = worker.join()?
+        for e in report.activity.errors { fail e.clone() }
+        got?
+    }
+}
+priv fn scheduled(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<i64> {
+    [e.event_id for e in events if e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_))]
+}
+priv fn assert_stopped_all(got: Vec<str>) needs { std.test.Asserts } {
+    let want: Vec<str> = ["canceled \"stopped early, enough, 1\"", "canceled", "completed"]
+    if got != want { std.test.fail_msg(std.text.join(got, "\n")) }
+}
+
+priv fn assert_canceled(ended: str, result: str) needs { std.test.Asserts } {
+    // How far it got depends on when the heartbeats went out.
+    if !ended.starts_with("canceled ") { std.test.fail_msg("the activity ended as $ended") }
+    std.test.assert_eq("result", result, "canceled \"stopped early\"")
+}
+
+@tag("slow")
+test "a client cancels a workflow and its activity stops, on our server over gRPC" {
+    provide { Noted.Memory, temporal.Worker.Live, Copying.Live, Copying.Worker, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, temporal_namespace: "default" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try cancel_over_grpc(at)
+            stop.cancel()
+            server.join()?
+            match got { .Ok((ended, result)) => assert_canceled(ended, result), .Err(e) => std.test.fail_msg("$e") }
+        }
+    }
+}
+
+@tag("live")
+test "a client cancels a workflow and its activity stops, on a real server" {
+    provide { Noted.Memory, temporal.Worker.Live, Copying.Live, Copying.Worker, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.Endpoint.dev()
+        if !at.reachable() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let (ended, result) = cancel_over_grpc(at)?
+        assert_canceled(ended, result)
+    }
+}
+
+@tag("slow")
+test "workflow code cancels, is canceled and cleans up, on our server over gRPC" {
+    provide { Noted.Memory, temporal.Worker.Live, Copying.Live, Copying.Worker, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, temporal_namespace: "default" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try cancel_code_over_grpc(at)
+            stop.cancel()
+            server.join()?
+            match got { .Ok(all) => assert_stopped_all(all), .Err(e) => std.test.fail_msg("$e") }
+        }
+    }
+}
+
+@tag("live")
+test "workflow code cancels, is canceled and cleans up, on a real server" {
+    provide { Noted.Memory, temporal.Worker.Live, Copying.Live, Copying.Worker, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.Endpoint.dev()
+        if !at.reachable() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        assert_stopped_all(cancel_code_over_grpc(at)?)
+    }
+}

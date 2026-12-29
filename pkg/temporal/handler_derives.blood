@@ -38,7 +38,7 @@ pub fn RegisteredWorkflow.named<W>(move w: RegisteredWorkflow<W>, name: str) -> 
 
 impl<W: WorkflowSet> WorkflowSet for RegisteredWorkflow<W> {
     fn handles(w: RegisteredWorkflow<W>, workflow_type: str) -> bool { workflow_type == w.name }
-    fn run(w: RegisteredWorkflow<W>, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure } { w.worker.run(engine, workflow_type, args)? }
+    fn run(w: RegisteredWorkflow<W>, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure, Canceled } { w.worker.run(engine, workflow_type, args)? }
 }
 impl<W> Registrable for RegisteredWorkflow<W> { fn names(w: RegisteredWorkflow<W>) -> Vec<str> { [w.name.clone()] } }
 
@@ -72,14 +72,14 @@ priv fn read_param(name: str, ty: std.meta.Ty) -> std.meta.ParamSig { std.meta.P
 ///
 /// - `ApprovalWorkflow.definition()`, for `temporal.start_workflow`;
 /// - `ApprovalWorkflow.Handle`, which that returns, with a function for each
-///   handler and `result()`;
+///   handler, `cancel(reason)` and `result()`;
 /// - `ApprovalWorkflow.serve()`, which does what the worker asks with the
 ///   `ApprovalWorkflow` provided, for `temporal.WorkflowWorker`.
 ///
 /// The workflow's name on the wire is the service's name.
 @deriver(temporal.derive_workflow_definition,
-    uses: [temporal.run, temporal.signal, temporal.query, temporal.Suspend, temporal.Failure, temporal.FailureType, temporal.raised, temporal.Workflow, temporal.WorkflowDef, temporal.WorkflowInterface, temporal.Opens, temporal.Signal, temporal.Query, temporal.NoValue, temporal.Served, temporal.Payload.encode, temporal.workflow_input, temporal.handler_input, temporal.WorkflowHandle, temporal.WorkflowHandle.signal, temporal.WorkflowHandle.result, temporal.ask, temporal.Frontend, std.sys.Random, std.tasks.Tasks],
-    outputs: ["struct {T}.Workflow", "struct {T}.Handle", "impl temporal.WorkflowInterface for {T}.Workflow", "impl temporal.Opens for {T}.Handle", "fn {T}.definition", "fn {T}.serve", "fn {T}.Handle.{op}", "fn {T}.Handle.result"])
+    uses: [temporal.run, temporal.signal, temporal.query, temporal.Canceled, temporal.Suspend, temporal.Failure, temporal.FailureType, temporal.raised, temporal.Workflow, temporal.WorkflowDef, temporal.WorkflowInterface, temporal.Opens, temporal.Signal, temporal.Query, temporal.NoValue, temporal.Served, temporal.Payload.encode, temporal.workflow_input, temporal.handler_input, temporal.WorkflowHandle, temporal.WorkflowHandle.signal, temporal.WorkflowHandle.result, temporal.ask, temporal.State, temporal.State.lend, temporal.State.give_back, temporal.Lent, temporal.Frontend, std.sys.Random, std.tasks.Tasks, temporal.WorkflowHandle.cancel],
+    outputs: ["struct {T}.Workflow", "struct {T}.Handle", "impl temporal.WorkflowInterface for {T}.Workflow", "impl temporal.Opens for {T}.Handle", "fn {T}.definition", "fn {T}.serve", "fn {T}.Handle.{op}", "fn {T}.Handle.cancel", "fn {T}.Handle.result"])
 pub trait WorkflowDefinition {}
 
 @budget(max_steps: 2000000)
@@ -109,12 +109,27 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
     let handler_input = std.meta.declared_use(s, "temporal.handler_input")?
     let handle_def = std.meta.declared_use(s, "temporal.WorkflowHandle")?
     let send = std.meta.declared_use(s, "temporal.WorkflowHandle.signal")?
+    let cancel = std.meta.declared_use(s, "temporal.WorkflowHandle.cancel")?
     let wait = std.meta.declared_use(s, "temporal.WorkflowHandle.result")?
     let ask = std.meta.declared_use(s, "temporal.ask")?
     let frontend = std.meta.declared_use(s, "temporal.Frontend")?
     let random = std.meta.declared_use(s, "std.sys.Random")?
     let tasks = std.meta.declared_use(s, "std.tasks.Tasks")?
     let service = s.target
+    let state_def = std.meta.declared_use(s, "temporal.State")?
+    let lent_def = std.meta.declared_use(s, "temporal.Lent")?
+    let lend = std.meta.declared_use(s, "temporal.State.lend")?
+    let give_back = std.meta.declared_use(s, "temporal.State.give_back")?
+    let b = std.meta.builder(s)
+    let no_state = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: no_value, args: [] })
+    // The state's struct: `State<S>` is some operation's first parameter.
+    let found: Option<std.meta.Ty> = .None
+    for op in ops { if !op.sig.params.is_empty() {
+        if s.types[op.sig.params[0].ty.id] is .Named { def, args } { if def.id == state_def.id { found = .Some(args[0]) } }
+    } }
+    // One that no operation takes can be left out, as for a workflow this
+    // program only starts and signals.
+    let inner = found ?? no_state
 
     // What each operation is, and the workflow's result, before anything
     // that mentions it.
@@ -132,10 +147,17 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
         if kind == "run" {
             if main.is_some() { fail std.meta.Refused { field: sig.name.clone(), reason: "a workflow has one @temporal.run" } }
             main = .Some(i)
-        } else if sig.name == "result" || sig.name == "cancel" {
-            fail std.meta.Refused { field: sig.name.clone(), reason: "a handler can't be named ${sig.name}: the workflow's handle has a function of that name" }
         }
-        if sig.params.len() > 1 { fail std.meta.Refused { field: sig.name.clone(), reason: "it takes one input; pass several values as a struct" } }
+        if sig.name == "cancel" || (kind != "run" && sig.name == "result") {
+            fail std.meta.Refused { field: sig.name.clone(), reason: "it can't be named ${sig.name}: the workflow's handle has a function of that name" }
+        }
+        let waits = sig.fails.any { f => f.id == suspend.id }
+        let whole = found.is_some() && !sig.params.is_empty() && same_ty(s, sig.params[0].ty, inner)
+        let held = !sig.params.is_empty() && is_state(s, sig.params[0].ty, state_def)
+        if kind == "query" && (held || (whole && !(sig.params[0].convention is .Read))) { fail std.meta.Refused { field: sig.name.clone(), reason: "a query reads the state: take it as s: YourState" } }
+        if waits && whole { fail std.meta.Refused { field: sig.name.clone(), reason: "it can wait, so take the state as state: temporal.State<YourState>" } }
+        if kind == "signal" && !waits && (held || (whole && !(sig.params[0].convention is .Inout))) { fail std.meta.Refused { field: sig.name.clone(), reason: "it can't wait, so take the state itself: mut s: YourState" } }
+        if sig.params.len() > (if whole || held { 2 } else { 1 }) { fail std.meta.Refused { field: sig.name.clone(), reason: "it takes one input; pass several values as a struct" } }
         if kind == "signal" {
             if !(s.types[sig.return_type.id] is .Unit) { fail std.meta.Refused { field: sig.name.clone(), reason: "a signal handler returns nothing, since nobody receives it" } }
             for f in sig.fails { if f.id != suspend.id { fail std.meta.Refused { field: sig.name.clone(), reason: "a signal handler can only list temporal.Suspend: catch other failures in it, since nobody receives them" } } }
@@ -145,7 +167,6 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
     }
     let .Some(main_at) = main else { fail std.meta.Refused { field: "", reason: "mark the workflow's main function @temporal.run" } }
 
-    let b = std.meta.builder(s)
     let tag = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
     let mine = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 1 })
     let none = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: no_value, args: [] })
@@ -164,7 +185,12 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
     let handle_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: handle_def, args: [result_ty, tag] })
     let handle = std.meta.field_expr(mut b, std.meta.param(mut b, 0), "handle")
 
-    let fns: Vec<std.meta.Item> = []
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let reason = std.meta.param(mut b, 1)
+    let fns: Vec<std.meta.Item> = [std.meta.Item.Fn {
+        name: info.name.concat(".Handle.cancel"), params: [read_param("h", mine), read_param("reason", str_ty)], overflow: .Default,
+        return_type: unit_ty, needs: [frontend_ty, random_ty], body: quote { $cancel($handle, $reason)? },
+    }]
     let arms: Vec<std.meta.MatchArm> = []
     let signals: Vec<std.meta.Expr> = []
     let queries: Vec<std.meta.Expr> = []
@@ -173,20 +199,32 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
         let kind = kinds[i].clone()
         let opname = sig.name
         let output = if kind == "run" { result_ty } else { sig.return_type }
-        let input = if sig.params.is_empty() { none } else { sig.params[0].ty }
+        let whole = found.is_some() && !sig.params.is_empty() && same_ty(s, sig.params[0].ty, inner)
+        let stateful = whole || (!sig.params.is_empty() && is_state(s, sig.params[0].ty, state_def))
+        let at = if stateful { 1u64 } else { 0 }
+        let input = if sig.params.len() <= at { none } else { sig.params[at].ty }
         let passed: Vec<std.meta.CallArg> = []
-        if !sig.params.is_empty() {
+        if stateful { passed.push(std.meta.CallArg { convention: sig.params[0].convention, value: if whole { std.meta.field_expr(mut b, std.meta.local(mut b, "held"), "value") } else { std.meta.param(mut b, 0) } }) }
+        if sig.params.len() > at {
             passed.push(std.meta.read_arg(if kind == "run" { quote { $workflow_input::<$(input)>($workflow.call().args)? } } else { quote { $handler_input::<$(input)>()? } }))
         }
         let call = if sig.fails.is_empty() { quote { $service.$opname(..$passed) } } else { quote { $service.$opname(..$passed)? } }
         if kind == "run" {
-            let declared = declared_failures(s, sig.name, sig.fails.view_of(), [suspend, failure])?
+            let declared = declared_failures(s, sig.name, sig.fails.view_of(), [suspend, failure, std.meta.declared_use(s, "temporal.Canceled")?])?
             let catches = raise_as_failure_arms(s, mut b, failure_type, declared.view_of(), .Some(raised))
             if !catches.is_empty() { call = std.meta.push_expr(mut b, std.meta.ExprNode.Try { body: call, arms: catches, pass_on: true }) }
         }
         if kind == "run" && returns_nothing { call = quote { $call; $nothing } }
+        let state = std.meta.param(mut b, 0)
+        let held_ty = if whole { std.meta.push_ty(mut b, std.meta.TyNode.Named { def: lent_def, args: [inner] }) } else { none }
+        let held = std.meta.local(mut b, "held")
+        let changes = std.meta.push_expr(mut b, std.meta.ExprNode.Bool { value: kind == "signal" })
+        let taken = quote { $lend($state, $changes) }
+        let value = if kind == "signal" { call } else { quote { $workflow.call_done($encode::<$(output)>($call)) } }
+        if whole && kind == "signal" { value = quote { $value; $give_back($state, move $held) } }
+        let does = if whole { std.meta.let_expr(mut b, "held", held_ty, taken, value) } else { value }
         let key = std.meta.push_pat(mut b, std.meta.PatNode.Str { value: if kind == "run" { "run" } else { "$kind:$opname" } })
-        arms.push(std.meta.arm(mut b, key, if kind == "signal" { call } else { quote { $workflow.call_done($encode::<$(output)>($call)) } }))
+        arms.push(std.meta.arm(mut b, key, does))
 
         if kind == "run" {
             let wire = std.meta.str_lit(mut b, info.name)
@@ -210,8 +248,8 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
         let of_args: Vec<std.meta.Ty> = if kind == "signal" { [tag, input] } else { [tag, input, output] }
         let which = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: of, type_args: of_args, fields: [std.meta.FieldInit { name: "name", value: wire }] })
         let params: Vec<std.meta.ParamSig> = [read_param("h", mine)]
-        if !sig.params.is_empty() { params.push(read_param(sig.params[0].name, input)) }
-        let given = if sig.params.is_empty() { nothing } else { std.meta.param(mut b, 1) }
+        if sig.params.len() > at { params.push(read_param(sig.params[at].name, input)) }
+        let given = if sig.params.len() <= at { nothing } else { std.meta.param(mut b, 1) }
         fns.push(std.meta.Item.Fn {
             name: "${info.name}.Handle.$opname", params, overflow: .Default,
             return_type: if kind == "signal" { unit_ty } else { output },
@@ -225,6 +263,7 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
     let id = std.meta.param(mut b, 0)
     let handle_of_id = std.meta.trait_call_typed(mut b, opens, "opened", [handle_ty], [std.meta.read_arg(id)])
     let opened = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: std.meta.emitted_def(1), type_args: [], fields: [std.meta.FieldInit { name: "handle", value: handle_of_id }] })
+    let state_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: state_def, args: [inner] })
     let items: Vec<std.meta.Item> = [
         std.meta.Item.Struct { name: info.name.concat(".Workflow"), fields: [] },
         std.meta.Item.Struct { name: info.name.concat(".Handle"), fields: [std.meta.StructField { name: "handle", ty: handle_ty }] },
@@ -233,10 +272,16 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
             std.meta.ImplFn { name: "queries", overflow: .Default, body: quote { [..$queries] } },
         ] },
         std.meta.Item.Impl { trait_def: opens, self_type: mine, fns: [std.meta.ImplFn { name: "opened", overflow: .Default, body: opened }] },
-        std.meta.Item.Fn { name: info.name.concat(".serve"), params: [], return_type: served_ty, needs: [service_ty, workflow_ty], overflow: .Default, body: quote { match $workflow.call().key { ..$arms }; $done } },
+        std.meta.Item.Fn { name: info.name.concat(".serve"), params: [read_param("state", state_ty)], return_type: served_ty, needs: [service_ty, workflow_ty], overflow: .Default, body: quote { match $workflow.call().key { ..$arms }; $done } },
     ]
     for f in fns { items.push(f.clone()) }
     std.meta.items(b, items)
+}
+
+priv fn is_state(s: std.meta.Schema, t: std.meta.Ty, state: std.meta.Def) -> bool { if s.types[t.id] is .Named { def, args: _ } { def.id == state.id } else { false } }
+priv fn same_ty(s: std.meta.Schema, a: std.meta.Ty, b: std.meta.Ty) -> bool {
+    if a.id == b.id { return true }
+    match (s.types[a.id], s.types[b.id]) { (.Named { def, args }, .Named { def: other, args: others }) => args.is_empty() && others.is_empty() && def.id == other.id, _ => false }
 }
 
 /// Makes a worker of the function that says which layer implements a
@@ -252,7 +297,7 @@ pub fn derive_workflow_definition(s: std.meta.Schema) -> std.meta.DerivePlan fai
 /// It writes `approval_workflow`, for `Worker.register_workflow`. The state
 /// starts from the defaults of its struct's fields.
 @deriver(temporal.derive_workflow_worker,
-    uses: [temporal.RegisteredWorkflow, temporal.Implemented, temporal.Workflow, temporal.Workflow.On, temporal.Workflow.With, temporal.WorkflowSet, temporal.WorkflowInterface, temporal.Handlers, temporal.State, temporal.State.new, temporal.State.discard, temporal.Served, temporal.Engine, temporal.Engine.set_call, temporal.Engine.set_signal, temporal.Engine.set_query, temporal.has_name, temporal.Engine.queries, temporal.Engine.result, temporal.AskedQuery, temporal.Payload, temporal.Suspend, temporal.Failure, std.Vec],
+    uses: [temporal.RegisteredWorkflow, temporal.Implemented, temporal.Workflow, temporal.Workflow.On, temporal.Workflow.With, temporal.WorkflowSet, temporal.WorkflowInterface, temporal.Handlers, temporal.State, temporal.StateCell, temporal.StateCell.new, temporal.StateCell.state, temporal.StateCell.discard, temporal.Served, temporal.Engine, temporal.Engine.set_call, temporal.Engine.set_signal, temporal.Engine.set_query, temporal.has_name, temporal.Engine.queries, temporal.Engine.result, temporal.AskedQuery, temporal.Payload, temporal.Suspend, temporal.Failure, std.Vec],
     outputs: ["struct {T}.Worker", "layer {T}.Handlers", "fn {T}.Worker.main", "fn {T}.Worker.answer", "fn {T}.Worker.whole", "impl temporal.WorkflowSet for {T}.Worker", "const {T}_workflow"])
 pub trait WorkflowWorker {}
 
@@ -284,8 +329,10 @@ pub fn derive_workflow_worker(s: std.meta.Schema) -> std.meta.DerivePlan fails {
     let workflow = std.meta.declared_use(s, "temporal.Workflow")?
     let interface = std.meta.declared_use(s, "temporal.WorkflowInterface")?
     let handlers = std.meta.declared_use(s, "temporal.Handlers")?
-    let state_new = std.meta.declared_use(s, "temporal.State.new")?
-    let discard = std.meta.declared_use(s, "temporal.State.discard")?
+    let cell_def = std.meta.declared_use(s, "temporal.StateCell")?
+    let state_new = std.meta.declared_use(s, "temporal.StateCell.new")?
+    let state_of = std.meta.declared_use(s, "temporal.StateCell.state")?
+    let discard = std.meta.declared_use(s, "temporal.StateCell.discard")?
     let engine_def = std.meta.declared_use(s, "temporal.Engine")?
     let set_call = std.meta.declared_use(s, "temporal.Engine.set_call")?
     let set_signal = std.meta.declared_use(s, "temporal.Engine.set_signal")?
@@ -315,6 +362,7 @@ pub fn derive_workflow_worker(s: std.meta.Schema) -> std.meta.DerivePlan fails {
     let main = std.meta.emitted_def(2)
     let answer = std.meta.emitted_def(3)
     let whole = std.meta.emitted_def(4)
+    let cell_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: cell_def, args: [inner] })
     let unit = std.meta.push_expr(mut b, std.meta.ExprNode.Unit)
     let answered = std.meta.push_expr(mut b, std.meta.ExprNode.Try {
         body: quote { provide { temporal.Workflow.On($p1) } { let _: $(done_ty) = $me($p0)? } },
@@ -353,9 +401,9 @@ pub fn derive_workflow_worker(s: std.meta.Schema) -> std.meta.DerivePlan fails {
         std.meta.Item.Impl { trait_def: set, self_type: worker_ty, fns: [
             std.meta.ImplFn { name: "handles", overflow: .Default, body: quote { $p1 == $wire } },
             std.meta.ImplFn { name: "run", overflow: .Default, body: quote {
-                let state: $(state_ty) = $state_new($initial)
-                defer $discard(move state)
-                $whole(state, $p1, $p3)?
+                let cell: $(cell_ty) = $state_new($initial)
+                defer $discard(move cell)
+                $whole($state_of(cell), $p1, $p3)?
             } },
         ] },
         std.meta.Item.Const {

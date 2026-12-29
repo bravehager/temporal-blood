@@ -51,8 +51,6 @@ priv fn encode_failure(f: temporal.api.failure.v1.Failure) -> Vec<u8> { temporal
 /// request ID; ours is deterministic, and unique per attempt.
 priv fn dispatch_request_id(run_id: str, scheduled_id: u64, attempt: u64) -> str { "$run_id/$scheduled_id/$attempt" }
 
-priv fn zero_duration() -> google.protobuf.Duration { temporal.to_wire_duration(std.time.seconds(0)) }
-
 priv fn decode_failure(b: [u8]) -> Option<temporal.api.failure.v1.Failure> {
     if b.is_empty() { return .None }
     let r: Option<temporal.api.failure.v1.Failure> = try { .Some(temporal.api.failure.v1.Failure.decode(b, proto.Options {})?) } catch { proto.Error { .. } => .None }
@@ -185,12 +183,13 @@ priv fn Transaction.ensure_workflow_task(mut t: Transaction) needs { Dispatch } 
 /// An event from outside the workflow task: buffered while a task is in
 /// flight, otherwise written now with a workflow task to process it.
 priv fn Transaction.external(mut t: Transaction, move b: Buffered) needs { Bugs, Dispatch } {
-    if t.state.workflow_task is .Started { .. } && !Bugs.planted(.NoBuffering) {
-        t.state.buffered.push(move b)
-        return
-    }
-    t.materialize(b)
+    t.arrive(move b)
     t.ensure_workflow_task()
+}
+
+/// `external` without the workflow task, for when more events may follow.
+priv fn Transaction.arrive(mut t: Transaction, move b: Buffered) needs { Bugs } {
+    if t.state.workflow_task is .Started { .. } && !Bugs.planted(.NoBuffering) { t.state.buffered.push(move b) } else { t.materialize(b) }
 }
 
 /// Writes buffered events. True if there were any. As on Temporal's server,
@@ -227,6 +226,7 @@ priv fn Transaction.write_event(mut t: Transaction, b: Buffered) -> u64 {
             })),
         // As on the real server, ActivityTaskStarted is written only when the
         // activity closes, carrying the final attempt.
+        .ActivityClosed { started: false, .. } => 0,
         .ActivityClosed { scheduled_id, attempt, identity, request_id, worker_version, last_failure, .. } =>
             t.add(.ActivityTaskStarted, .ActivityTaskStartedEventAttributes(temporal.api.history.v1.ActivityTaskStartedEventAttributes {
                 scheduled_event_id: scheduled_id.to_i64(), identity: identity.clone(), request_id: request_id.clone(), attempt: attempt.to_i32(),
@@ -238,11 +238,13 @@ priv fn Transaction.write_event(mut t: Transaction, b: Buffered) -> u64 {
 }
 
 /// Writes how the activity in `b` ended, if it is one. `started` is its
-/// `ActivityTaskStarted` event.
+/// `ActivityTaskStarted` event, or 0 if it never started.
 priv fn Transaction.write_end(mut t: Transaction, b: Buffered, started: u64) {
     match b {
-        .ActivityClosed { scheduled_id, identity, kind, exhausted, cancel_requested_id, payload, .. } => {
-            let retry_state: temporal.api.enums.v1.RetryState = if cancel_requested_id.is_some() { .CancelRequested } else if exhausted { .MaximumAttemptsReached } else { .NonRetryableFailure }
+        .ActivityClosed { scheduled_id, identity, kind, retry_stop, cancel_requested_id, payload, .. } => {
+            let retry_state: temporal.api.enums.v1.RetryState = if cancel_requested_id.is_some() { .CancelRequested } else {
+                match retry_stop { .Some(.AttemptsRanOut) => .MaximumAttemptsReached, .Some(.OutOfTime) => .Timeout, .Some(.NotRetryable) | .None => .NonRetryableFailure }
+            }
             let _ = match kind {
                 .Completed => t.add(.ActivityTaskCompleted, .ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes {
                     result: decode_payloads(payload.view_of()), scheduled_event_id: scheduled_id.to_i64(), started_event_id: started.to_i64(), identity: identity.clone(),
@@ -626,6 +628,61 @@ priv fn bad_retry_policy(p: Option<temporal.api.common.v1.RetryPolicy>) -> Optio
     .None
 }
 
+/// An activity's timeouts. Zero is no timeout.
+@derive(Copy, Eq, Show) priv struct ActivityTimeouts {
+    schedule_to_close: std.time.Duration
+    schedule_to_start: std.time.Duration
+    start_to_close: std.time.Duration
+    heartbeat: std.time.Duration
+}
+
+/// What Temporal's server refuses in an activity's attributes.
+@derive(Eq, Show) priv struct BadAttributes { why: str }
+
+/// The longest timeout, in seconds: 100 years. A longer one is cut to this.
+priv const MAX_TIMEOUT_SECONDS: i64 = 100 * 365 * 24 * 3600
+
+/// The timeout called `name`, or zero if it is unset.
+priv fn read_timeout(name: str, d: Option<google.protobuf.Duration>) -> std.time.Duration fails { BadAttributes } {
+    let .Some(v) = d else { return std.time.seconds(0) }
+    if (v.seconds > 0 && v.nanos < 0) || (v.seconds < 0 && v.nanos > 0) { fail BadAttributes { why: "invalid $name: duration has seconds and nanos with different signs" } }
+    if v.seconds < 0 || v.nanos < 0 { fail BadAttributes { why: "invalid $name: negative duration" } }
+    if v.seconds >= MAX_TIMEOUT_SECONDS { return std.time.seconds(MAX_TIMEOUT_SECONDS) }
+    temporal.from_wire_duration(d) ?? std.time.seconds(0)
+}
+
+/// The timeouts an activity gets, as Temporal's server fills them in. The
+/// schedule-to-close timeout limits the others and stands in for those that
+/// are unset, but nothing stands in for it.
+priv fn activity_timeouts(a: temporal.api.command.v1.ScheduleActivityTaskCommandAttributes) -> ActivityTimeouts fails { BadAttributes } {
+    let none = std.time.seconds(0)
+    let whole = read_timeout("ScheduleToCloseTimeout", a.schedule_to_close_timeout)?
+    let wait = read_timeout("ScheduleToStartTimeout", a.schedule_to_start_timeout)?
+    let attempt = read_timeout("StartToCloseTimeout", a.start_to_close_timeout)?
+    let heartbeat = read_timeout("HeartbeatTimeout", a.heartbeat_timeout)?
+    if whole > none {
+        wait = if wait > none { std.num.min(wait, whole) } else { whole }
+        attempt = if attempt > none { std.num.min(attempt, whole) } else { whole }
+    }
+    if attempt <= none {
+        fail BadAttributes { why: "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=${a.activity_id} ActivityType=${activity_type_name(a)}" }
+    }
+    ActivityTimeouts { schedule_to_close: whole, schedule_to_start: wait, start_to_close: attempt, heartbeat: std.num.min(heartbeat, attempt) }
+}
+
+priv fn activity_type_name(a: temporal.api.command.v1.ScheduleActivityTaskCommandAttributes) -> str {
+    if a.activity_type is .Some(ty) { ty.name.clone() } else { "" }
+}
+
+/// Checks an activity's attributes in the order Temporal's server does, and
+/// returns its timeouts.
+priv fn check_activity(a: temporal.api.command.v1.ScheduleActivityTaskCommandAttributes) -> ActivityTimeouts fails { BadAttributes } {
+    if a.activity_id.is_empty() { fail BadAttributes { why: "activityId is not set" } }
+    if activity_type_name(a).is_empty() { fail BadAttributes { why: "activityType is not set" } }
+    if bad_retry_policy(a.retry_policy) is .Some(why) { fail BadAttributes { why } }
+    activity_timeouts(a)?
+}
+
 /// Carries out a workflow task's commands in order, `completed` being its
 /// `WorkflowTaskCompleted` event. Returns what is wrong with the first bad
 /// one, if any: then the task fails, and none of this may be committed.
@@ -639,27 +696,19 @@ priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command
         }
         match c.attributes {
             .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
-                if a.activity_id.is_empty() { return bad(.BadScheduleActivityAttributes, "ActivityId is not set on ScheduleActivityTaskCommand.") }
+                let timeouts = check_activity(a) catch { BadAttributes { why } => return bad(.BadScheduleActivityAttributes, why) }
                 if t.state.activities.any({ x => x.activity_id == a.activity_id }) { return bad(.ScheduleActivityDuplicateId, "ActivityId ${a.activity_id} is already in use.") }
-                if is_set(a.schedule_to_close_timeout) || is_set(a.schedule_to_start_timeout) {
-                    fail error(.InvalidArgument, "unsupported activity timeout: the temporal-blood server has only start_to_close_timeout and heartbeat_timeout")
-                }
-                let timeout = temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(0)
-                if timeout <= std.time.seconds(0) { 
-                    return bad(.BadScheduleActivityAttributes, "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=${a.activity_id} ActivityType=${(a.activity_type ?? temporal.api.common.v1.ActivityType {}).name}")
-                }
-                if bad_retry_policy(a.retry_policy) is .Some(why) { return bad(.BadScheduleActivityAttributes, why) }
                 let queue = if a.task_queue is .Some(q) && !q.name.is_empty() { q.name.clone() } else { t.state.task_queue.clone() }
                 let id = t.add(.ActivityTaskScheduled, .ActivityTaskScheduledEventAttributes(temporal.api.history.v1.ActivityTaskScheduledEventAttributes {
                     activity_id: a.activity_id.clone(),
                     activity_type: a.activity_type.clone(),
                     task_queue: temporal.task_queue(queue),
                     input: a.input.clone(),
-                    // As Temporal's server does, unset timeouts are written as zero.
-                    schedule_to_close_timeout: .Some(a.schedule_to_close_timeout.clone() ?? zero_duration()),
-                    schedule_to_start_timeout: .Some(a.schedule_to_start_timeout.clone() ?? zero_duration()),
-                    start_to_close_timeout: a.start_to_close_timeout.clone(),
-                    heartbeat_timeout: .Some(a.heartbeat_timeout.clone() ?? zero_duration()),
+                    // As Temporal's server does, no timeout is written as zero.
+                    schedule_to_close_timeout: .Some(temporal.to_wire_duration(timeouts.schedule_to_close)),
+                    schedule_to_start_timeout: .Some(temporal.to_wire_duration(timeouts.schedule_to_start)),
+                    start_to_close_timeout: .Some(temporal.to_wire_duration(timeouts.start_to_close)),
+                    heartbeat_timeout: .Some(temporal.to_wire_duration(timeouts.heartbeat)),
                     workflow_task_completed_event_id: completed.to_i64(),
                     // As Temporal's server does, with the defaults filled in.
                     retry_policy: .Some(temporal.RetryPolicy.from_wire(a.retry_policy).filled().to_wire()),
@@ -669,14 +718,16 @@ priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command
                 }))
                 t.state.activities.push(PendingActivity {
                     activity_id: a.activity_id.clone(),
-                    activity_type: if a.activity_type is .Some(ty) { ty.name.clone() } else { "" },
+                    activity_type: activity_type_name(a),
                     task_queue: queue,
                     input: encode_payloads(a.input),
                     scheduled_id: id,
-                    start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(10),
+                    schedule_to_start: timeouts.schedule_to_start,
+                    schedule_to_close: timeouts.schedule_to_close,
+                    start_to_close: timeouts.start_to_close,
                     retry: temporal.RetryPolicy.from_wire(a.retry_policy),
                     phase: .Scheduled { ready_at: now, placement: placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at: now }) },
-                    heartbeat_timeout: temporal.from_wire_duration(a.heartbeat_timeout) ?? std.time.seconds(0),
+                    heartbeat_timeout: timeouts.heartbeat,
                     first_scheduled_at: now,
                 })
             },
@@ -862,6 +913,7 @@ pub fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivit
         input: decode_payloads(a.input.view_of()),
         started_time: .Some(temporal.to_wire_timestamp(now)),
         attempt: a.attempt.to_i32(),
+        schedule_to_close_timeout: .Some(temporal.to_wire_duration(a.schedule_to_close)),
         start_to_close_timeout: .Some(temporal.to_wire_duration(a.start_to_close)),
         heartbeat_timeout: .Some(temporal.to_wire_duration(a.heartbeat_timeout)),
         heartbeat_details: decode_payloads(a.heartbeat_details.view_of()),
@@ -906,21 +958,27 @@ pub fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.Recor
     temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse { cancel_requested }
 }
 
-/// Removes activity `i`, closed by its worker, and tells the workflow.
-priv fn Transaction.close_activity(mut t: Transaction, i: u64, identity: str, kind: CloseKind, exhausted: bool, move payload: Vec<u8>) needs { Bugs, Dispatch } {
+/// Removes activity `i`, which is over, and tells the workflow.
+priv fn Transaction.close_activity(mut t: Transaction, i: u64, identity: str, kind: CloseKind, retry_stop: Option<RetryStop>, move payload: Vec<u8>) needs { Bugs, Dispatch } {
+    t.end_activity(i, identity, kind, retry_stop, move payload)
+    t.ensure_workflow_task()
+}
+
+/// `close_activity` without the workflow task, for when more events may follow.
+priv fn Transaction.end_activity(mut t: Transaction, i: u64, identity: str, kind: CloseKind, retry_stop: Option<RetryStop>, move payload: Vec<u8>) needs { Bugs } {
     let a = t.state.activities[i].clone()
     t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
     let request_id = if a.phase is .Started { request_id, .. } { request_id.clone() } else { "" }
     let worker_version: Vec<u8> = if a.phase is .Started { worker_version, .. } { worker_version.clone() } else { [] }
     let now = t.now
-    t.external(.ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: identity.clone(), request_id, worker_version, last_failure: a.last_failure.clone(), kind, exhausted, cancel_requested_id: a.cancel_requested_id, payload, time: now })
+    t.arrive(.ActivityClosed { scheduled_id: a.scheduled_id, started: a.phase is .Started { .. }, attempt: a.attempt, identity: identity.clone(), request_id, worker_version, last_failure: a.last_failure.clone(), kind, retry_stop, cancel_requested_id: a.cancel_requested_id, payload, time: now })
 }
 
 pub fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
     let t = begin(token.run_id, now)?
     let i = t.started_activity(token)?
-    t.close_activity(i, req.identity, .Completed, false, encode_payloads(req.result))
+    t.close_activity(i, req.identity, .Completed, .None, encode_payloads(req.result))
     t.commit()?
 }
 
@@ -932,44 +990,58 @@ pub fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.Respo
     if t.state.activities[i].cancel_requested_id.is_none() {
         fail error(.InvalidArgument, "unable to mark activity as canceled without activity being request canceled first")
     }
-    t.close_activity(i, req.identity, .Canceled, false, encode_payloads(req.details))
+    t.close_activity(i, req.identity, .Canceled, .None, encode_payloads(req.details))
     t.commit()?
 }
 
-/// Whether a failed attempt may be retried at all, before the retry policy decides.
-@derive(Copy, Eq, Show) priv enum Retry { Allowed, Forbidden }
-
-/// What an attempt that ran into a timeout failed with.
-priv fn timeout_failure(a: PendingActivity, timeout_type: temporal.api.enums.v1.TimeoutType) -> temporal.api.failure.v1.Failure {
-    let name = if timeout_type == .Heartbeat { "Heartbeat" } else { "StartToClose" }
+priv fn timeout_failure(message: str, timeout_type: temporal.api.enums.v1.TimeoutType) -> temporal.api.failure.v1.Failure {
     temporal.api.failure.v1.Failure {
-        message: "activity $name timeout",
+        message: message.clone(),
         source: "Server",
         failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type })),
     }
 }
 
-/// After an attempt of activity `i` failed: retry with backoff, or close the
-/// activity. One asked to cancel isn't retried.
-priv fn Transaction.activity_attempt_failed(mut t: Transaction, i: u64, move failure: temporal.api.failure.v1.Failure, kind: CloseKind, retry: Retry) needs { Bugs, Dispatch } {
+/// After activity `i` ran into `timeout_type`: retry it, or end it. Only
+/// what ends an attempt a worker had can be retried. True if it ended.
+priv fn Transaction.activity_timed_out(mut t: Transaction, i: u64, timeout_type: temporal.api.enums.v1.TimeoutType) -> bool needs { Bugs, Dispatch } {
+    let name = match timeout_type { .ScheduleToStart => "ScheduleToStart", .ScheduleToClose => "ScheduleToClose", .Heartbeat => "Heartbeat", _ => "StartToClose" }
+    let failure = timeout_failure("activity $name timeout", timeout_type)
+    let stop = if timeout_type is .ScheduleToStart | .ScheduleToClose { Option.Some(RetryStop.OutOfTime) } else { t.retry_activity(i, failure) }
     let a = t.state.activities[i].clone()
-    if a.cancel_requested_id.is_none() && retry == .Allowed && a.retry.allows(a.attempt + 1) {
-        t.state.activities[i].attempt = a.attempt + 1
-        t.state.activities[i].last_failure = encode_failure(failure)
-        if Bugs.planted(.HeartbeatDetailsLost) { t.state.activities[i].heartbeat_details = [] }
-        let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else { a.retry.backoff(a.attempt) }
-        // The retry reaches matching when its backoff ends, as a new task.
-        let ready_at = temporal.later(t.now, backoff)
-        let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at })
-        t.state.activities[i].phase = .Scheduled { ready_at, placement }
-        return
+    if stop is .None && a.cancel_requested_id.is_none() { return false }
+    // However it ran out of time to retry, Temporal calls it this.
+    if stop == .Some(.OutOfTime) && timeout_type != .ScheduleToStart && a.cancel_requested_id.is_none() {
+        failure = timeout_failure("Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying", .ScheduleToClose)
     }
-    // The workflow gets the last heartbeat's details with a timeout.
+    // The workflow gets the last heartbeat's details, and what the attempt
+    // before this one failed with.
     if failure.failure_info is .Some(.TimeoutFailureInfo(info)) {
         failure.failure_info = .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { last_heartbeat_details: decode_payloads(a.heartbeat_details.view_of()), ..info.clone() }))
     }
+    if decode_failure(a.last_failure.view_of()) is .Some(cause) { failure.cause = .Some(std.Box.new(cause)) }
     let identity = if a.phase is .Started { identity, .. } { identity.clone() } else { "" }
-    t.close_activity(i, identity, kind, retry == .Allowed, encode_failure(failure))
+    t.end_activity(i, identity, .TimedOut, stop, encode_failure(failure))
+    true
+}
+
+/// Schedules the next attempt of activity `i`, after one that failed with
+/// `failure`, and returns `.None`. Or returns why there can't be one. One
+/// asked to cancel isn't retried, and `.None` is then all this says.
+priv fn Transaction.retry_activity(mut t: Transaction, i: u64, failure: temporal.api.failure.v1.Failure) -> Option<RetryStop> needs { Bugs, Dispatch } {
+    let a = t.state.activities[i].clone()
+    if a.cancel_requested_id.is_some() { return .None }
+    if !a.retry.allows(a.attempt + 1) { return .Some(.AttemptsRanOut) }
+    let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else { a.retry.backoff(a.attempt) }
+    // The retry reaches matching when its backoff ends, as a new task.
+    let ready_at = temporal.later(t.now, backoff)
+    if a.close_due() is .Some(due) && ready_at > due { return .Some(.OutOfTime) }
+    t.state.activities[i].attempt = a.attempt + 1
+    t.state.activities[i].last_failure = encode_failure(failure)
+    if Bugs.planted(.HeartbeatDetailsLost) { t.state.activities[i].heartbeat_details = [] }
+    let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at })
+    t.state.activities[i].phase = .Scheduled { ready_at, placement }
+    .None
 }
 
 pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
@@ -983,20 +1055,46 @@ pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.Respond
     // the activity's retry policy lists, is not retried.
     // It looks at the failure itself, not at the cause of an activity's.
     let listed = t.state.activities[i].retry.non_retryable_error_types.contains(failure.kind)
-    let retry = if failure.activity.is_none() && (failure.non_retryable || listed) { Retry.Forbidden } else { Retry.Allowed }
-    t.activity_attempt_failed(i, f.clone(), .Failed, retry)
+    let stop = if failure.activity.is_none() && (failure.non_retryable || listed) { Option.Some(RetryStop.NotRetryable) } else { t.retry_activity(i, f) }
+    let a = t.state.activities[i]
+    if stop.is_some() || a.cancel_requested_id.is_some() { t.close_activity(i, req.identity, .Failed, stop, encode_failure(f)) }
     t.commit()?
 }
 
 // ---------------------------------------------------------------------------
 // Time
 
-/// The timeout `a` has reached at `now`, if any. The one that came due
-/// first wins, as on Temporal's server.
-priv fn timed_out_activity(a: PendingActivity, now: std.time.Timestamp) -> Option<temporal.api.enums.v1.TimeoutType> needs { Bugs } {
-    let .Started { timeout_at, .. } = a.phase else { return .None }
-    if a.heartbeat_due() is .Some(due) && due <= now && due < timeout_at && !Bugs.planted(.HeartbeatTimeoutNeverFires) { return .Some(.Heartbeat) }
-    if timeout_at <= now && !Bugs.planted(.ActivityTimeoutNeverFires) { .Some(.StartToClose) } else { .None }
+/// One of an activity's timeouts, for the attempt it is on.
+@derive(Copy, Eq, Show) priv struct ActivityTimeout {
+    due: std.time.Timestamp
+    scheduled_id: u64
+    attempt: u64
+    timeout_type: temporal.api.enums.v1.TimeoutType
+}
+
+/// The timeouts that apply to `a` now. Those due at the same time go in this order.
+priv fn timeouts_of(a: PendingActivity) -> Vec<ActivityTimeout> needs { Bugs } {
+    let started: Option<std.time.Timestamp> = if a.phase is .Started { timeout_at, .. } { .Some(timeout_at) } else { .None }
+    let all: [(temporal.api.enums.v1.TimeoutType, Bug, Option<std.time.Timestamp>); 4] = [
+        (.StartToClose, .ActivityTimeoutNeverFires, started),
+        (.ScheduleToStart, .ScheduleToStartNeverFires, a.start_due()),
+        (.ScheduleToClose, .ScheduleToCloseNeverFires, a.close_due()),
+        (.Heartbeat, .HeartbeatTimeoutNeverFires, a.heartbeat_due()),
+    ]
+    let out: Vec<ActivityTimeout> = []
+    for (timeout_type, bug, at) in all {
+        if at is .Some(due) && !Bugs.planted(bug) { out.push(ActivityTimeout { due, scheduled_id: a.scheduled_id, attempt: a.attempt, timeout_type }) }
+    }
+    out
+}
+
+/// The activity timeouts due at `now`, in the order Temporal's server takes
+/// them: by time, then by activity, then as `timeouts_of` has them.
+priv fn due_timeouts(state: MutableState, now: std.time.Timestamp) -> Vec<ActivityTimeout> needs { Bugs } {
+    let due: Vec<ActivityTimeout> = []
+    for a in state.activities { for x in timeouts_of(a) { if x.due <= now { due.push(x) } } }
+    due.sort_by { (a: ActivityTimeout, b: ActivityTimeout) -> Ordering => a.due.cmp(b.due) }
+    due
 }
 
 /// Fires everything due at `now`: workflow task and activity timeouts, and
@@ -1018,17 +1116,16 @@ pub fn tick(now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { tem
                 changed = true
             }
         }
-        loop (i: u64 = 0) {
-            if i >= t.state.activities.len() { break }
-            if timed_out_activity(t.state.activities[i], now) is .Some(timeout_type) {
-                let f = timeout_failure(t.state.activities[i], timeout_type)
-                let before = t.state.activities.len()
-                t.activity_attempt_failed(i, f, .TimedOut, .Allowed)
-                changed = true
-                if t.state.activities.len() < before { continue(i) }
-            }
-            continue(i + 1)
+        let ended = false
+        for x in due_timeouts(t.state, now) {
+            // One before it may have ended the activity or the attempt.
+            let .Some(i) = activity_index(t.state, x.scheduled_id) else { continue }
+            if t.state.activities[i].attempt != x.attempt { continue }
+            if t.activity_timed_out(i, x.timeout_type) { ended = true }
+            changed = true
         }
+        // As on Temporal's server, one workflow task for all of them.
+        if ended { t.ensure_workflow_task() }
         let horizon = if Bugs.planted(.TimersFireEarly) { temporal.later(now, std.time.seconds(1)) } else { now }
         let due = t.state.timers.filter { x => x.fire_at <= horizon }
         if !due.is_empty() {
@@ -1048,13 +1145,8 @@ pub fn next_wakeup() -> Option<std.time.Timestamp> needs { Store, Bugs } fails {
     for state in open_runs()? {
         if state.workflow_task is .Started { timeout_at, .. } { best = earliest(best, timeout_at) }
         for a in state.activities {
-            match a.phase {
-                .Scheduled { ready_at, .. } => best = earliest(best, ready_at),
-                .Started { timeout_at, .. } => {
-                    best = earliest(best, timeout_at)
-                    if a.heartbeat_due() is .Some(due) && !Bugs.planted(.HeartbeatTimeoutNeverFires) { best = earliest(best, due) }
-                },
-            }
+            if a.phase is .Scheduled { ready_at, .. } { best = earliest(best, ready_at) }
+            for x in timeouts_of(a) { best = earliest(best, x.due) }
         }
         for x in state.timers { best = earliest(best, x.fire_at) }
     }

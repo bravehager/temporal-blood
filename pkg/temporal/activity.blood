@@ -22,6 +22,9 @@ namespace temporal
     /// When this attempt became ready to run.
     pub attempt_scheduled_at: std.time.Timestamp
     pub started_at: std.time.Timestamp
+    /// Counted from `scheduled_at`. `.None`: all attempts may take forever.
+    pub schedule_to_close_timeout: Option<std.time.Duration>
+    /// Counted from `started_at`.
     pub start_to_close_timeout: Option<std.time.Duration>
     /// `.None`: the server doesn't expect heartbeats.
     pub heartbeat_timeout: Option<std.time.Duration>
@@ -38,10 +41,17 @@ pub service Activity default Activity.Live {
     /// The last details an earlier attempt sent, empty if there are none.
     /// See `heartbeat_details` for a typed value.
     fn heartbeat_details() -> Vec<Payload>;
+    /// Whether to stop: the workflow asked for that, or no longer waits for
+    /// this attempt. The worker learns of it from the reply to a heartbeat,
+    /// so this stays false in an activity that sends none. To stop, clean up
+    /// and raise `Canceled`. Going on is fine too.
+    fn is_canceled() -> bool { false }
     /// Gives job `job` a slot, for the task it is about to run.
     priv fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {}
     /// Heartbeat details job `job` has recorded and nothing has sent.
     priv fn take_heartbeat(job: u64) -> Option<Vec<Payload>> { .None }
+    /// Tells job `job` to stop.
+    priv fn cancel(job: u64) {}
     /// Gives up job `job`'s slot.
     priv fn close(job: u64) {}
 }
@@ -63,6 +73,7 @@ priv struct Slot {
     details: Vec<Payload>
     /// What this attempt recorded and nothing has sent.
     recorded: Option<Vec<Payload>>
+    canceled: bool = false
 }
 
 priv fn no_slots() -> std.sync.Mutex<Vec<Slot>> { std.sync.Mutex.new([]) }
@@ -79,6 +90,8 @@ pub layer Activity.Live: Activity {
     fn info() -> ActivityInfo { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].info.clone() } }
     fn heartbeat(details: Vec<Payload>) { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].recorded = .Some(details.clone()) } }
     fn heartbeat_details() -> Vec<Payload> { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].details.clone() } }
+    fn is_canceled() -> bool { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].canceled } }
+    fn cancel(job: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].canceled = true } } }
     fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {
         slots.with { mut all => all.push(Slot { job, info: info.clone(), details: details.clone(), recorded: .None }) }
     }
@@ -96,6 +109,7 @@ pub layer Activity.Live: Activity {
 pub enum ActivityReply {
     Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
     Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+    Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
 }
 
 priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> ActivityInfo {
@@ -113,6 +127,7 @@ priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueRespo
         scheduled_at,
         attempt_scheduled_at: from_wire_timestamp(task.current_attempt_scheduled_time) ?? scheduled_at,
         started_at,
+        schedule_to_close_timeout: set_duration(task.schedule_to_close_timeout),
         start_to_close_timeout: set_duration(task.start_to_close_timeout),
         heartbeat_timeout: set_duration(task.heartbeat_timeout),
     }
@@ -121,6 +136,12 @@ priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueRespo
 /// A timeout from the wire, where zero means unset.
 priv fn set_duration(d: Option<google.protobuf.Duration>) -> Option<std.time.Duration> {
     from_wire_duration(d).filter { v => v > std.time.seconds(0) }
+}
+
+/// The failure of an activity that raised `c` though nobody asked it to stop.
+/// The server refuses to record that as canceled.
+priv fn unrequested(c: Canceled) -> Failure {
+    Failure.with_details("UnrequestedCancellation", "the activity raised temporal.Canceled, but nobody asked it to stop", c.details)
 }
 
 /// Runs a polled task from `queue` and returns the answer to send. A failed
@@ -132,9 +153,25 @@ pub fn handle_activity_task(task: temporal.api.workflowservice.v1.PollActivityTa
     let attempt = info.attempt
     let job = std.tasks.job_id()
     Activity.open(job, info, from_wire_args(task.heartbeat_details))
-    let r: Result<Payload, Failure> = try Activities.execute(ty, from_wire_args(task.input), attempt)
+    let stopped: Option<Canceled> = .None
+    let r: Result<Payload, Failure> = try {
+        Activities.execute(ty, from_wire_args(task.input), attempt) catch {
+            Canceled { reason, details } => {
+                let c = Canceled { reason: reason.clone(), details: details.clone() }
+                stopped = .Some(c.clone())
+                fail unrequested(c)
+            },
+            _ => ?,
+        }
+    }
+    let asked = Activity.is_canceled()
     let unsent = Activity.take_heartbeat(job)
     Activity.close(job)
+    if asked && stopped is .Some(c) {
+        return .Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
+            task_token: task.task_token.clone(), details: to_wire_args(c.details), identity: identity.clone(),
+        })
+    }
     match r {
         .Ok(p) => .Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
             task_token: task.task_token.clone(), result: p.to_wire_result(), identity: identity.clone(),
@@ -163,8 +200,11 @@ pub fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Durati
 }
 
 /// Sends the heartbeats job `job` records while it runs `task`, until
-/// `done` opens or the server no longer wants them. A heartbeat the server
-/// was too busy for is sent again, unless there is a newer one.
+/// `done` opens or the server no longer knows the task: the workflow has
+/// closed, or this attempt has timed out. The job is told to stop then, or
+/// when a reply asks for that. After such a reply heartbeats go on, since the
+/// job may take a while to clean up. A heartbeat the server was too busy for
+/// is sent again, unless there is a newer one.
 priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, identity: str, done: std.sync.Latch) needs { Frontend, Activity } {
     let throttle = heartbeat_throttle(set_duration(task.heartbeat_timeout))
     let look = std.num.min(throttle, std.time.millis(LOOK_MS.to_i64()))
@@ -176,8 +216,18 @@ priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQu
             match try Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
                 task_token: task.task_token.clone(), details: to_wire_args(details), identity: identity.clone(),
             }) {
-                .Ok(_) => { held = .None; wait = throttle },
-                .Err(e) => if !e.is_transient() { return },
+                .Ok(r) => {
+                    if r.cancel_requested { Activity.cancel(job) }
+                    held = .None
+                    wait = throttle
+                },
+                .Err(e) => {
+                    if e.kind == .NotFound {
+                        Activity.cancel(job)
+                        return
+                    }
+                    if !e.is_transient() { held = .None; wait = throttle }
+                },
             }
         }
         if done.wait_timeout(wait) { break }

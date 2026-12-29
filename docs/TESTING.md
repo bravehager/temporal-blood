@@ -101,12 +101,37 @@ A run fails with `temporal.Failure` if the workflow fails, never finishes, or do
 
 Not simulated yet: signals and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
+## Try every order of signals
+
+A workflow with handlers can fail because of when a signal arrives. `each_order` runs a test once for every order in which the client's calls, workflow tasks and activities can fall:
+
+```blood
+test "no guest is lost" {
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
+            let h = temporal.start_workflow(PartyWorkflow.definition(), true, id: "p", task_queue: "q")?
+            orders.meanwhile(w)?      // the worker may do any number of tasks here
+            h.invite("Cy")?
+            orders.meanwhile(w)?
+            h.close()?
+            orders.finish(w, "p")?    // does the rest, then checks that it replays
+            assert h.result()? == "<Cy>"
+        }
+    }
+}
+```
+
+With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
+
 ## Which test to write
 
 | To check | Use |
 |---|---|
 | An activity on its own | Provide its layer and call it |
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
+| What a workflow with handlers does in every order of signals | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
 | What must hold when several do, in any order | `simulate` |
 | What must hold when Temporal is slow or down | `simulate` with `during` |
@@ -129,12 +154,14 @@ We only inject what a real Temporal deployment can do. Otherwise the simulator w
 Every run is checked for these:
 
 - Every workflow finishes once the faults stop, with the result it would have had without them.
+- A workflow closes as Canceled only if a client asked, and only once it has cleaned up.
 - Client calls succeed if retried, and never fail in a way a caller can't handle.
 - History event IDs have no gaps, and there is exactly one close event.
 - Timers never fire early, and activity retries wait out their backoff.
 - An activity's result is recorded once, for the attempt that produced it.
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
+- An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
 
@@ -156,6 +183,7 @@ Every run is checked for these:
 - A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute.
 - A worker never runs more activities than its limit, and never polls for one without a free slot.
 - Faults and outages don't stop a worker, and its report counts every task it took.
+- An activity finds out that it should stop once a heartbeat's reply has said so, and not otherwise. If it then stops, it is reported as canceled, and no other is.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
 
 As above, one test requires the rare situations to come up, and another makes mistakes on a worker's behalf and requires each to be caught.
@@ -176,7 +204,7 @@ It doesn't cover a worker that dies in the middle of a task, which the larger si
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The cancellation scenarios have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`).
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`).
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 

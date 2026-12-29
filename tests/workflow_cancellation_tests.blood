@@ -1,0 +1,533 @@
+/// What a cancel does to workflow code.
+namespace temporal.workflow_cancellation_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Shop {
+    fn charge(order: str) -> str;
+    fn ship(order: str) -> str;
+    fn refund(order: str) -> str;
+}
+priv layer Shop.Live: Shop {
+    fn charge(order: str) -> str { "charged $order" }
+    fn ship(order: str) -> str { "shipped $order" }
+    fn refund(order: str) -> str { "refunded $order" }
+}
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(60) } }
+priv fn with(cancellation: temporal.ActivityCancellationType) -> temporal.ActivityOptions { temporal.ActivityOptions { cancellation, ..quick() } }
+
+/// The history of workflow `id`, without the workflow tasks: `cancel` is a
+/// client's request.
+priv fn story(id: str) -> str needs { temporal.server.Store } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let names: Map<i64, str> = Map.new()
+    for e in temporal.server.whole_history(id)? { match e.attributes {
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => {
+            let name = if a.activity_type is .Some(t) { t.name.clone() } else { "" }
+            names.insert(e.event_id, name.clone())
+            out.push(name)
+        },
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => out.push("${names.get_cloned(a.scheduled_event_id) ?? ""} done"),
+        .Some(.ActivityTaskCancelRequestedEventAttributes(a)) => out.push("stop ${names.get_cloned(a.scheduled_event_id) ?? ""}"),
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => out.push("${names.get_cloned(a.scheduled_event_id) ?? ""} stopped"),
+        .Some(.TimerStartedEventAttributes(a)) => out.push("timer ${a.timer_id}"),
+        .Some(.TimerFiredEventAttributes(a)) => out.push("fire ${a.timer_id}"),
+        .Some(.TimerCanceledEventAttributes(a)) => out.push("stop timer ${a.timer_id}"),
+        .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => out.push("cancel"),
+        .Some(.WorkflowExecutionCanceledEventAttributes(_)) => out.push("canceled"),
+        .Some(.WorkflowExecutionCompletedEventAttributes(_)) => out.push("completed"),
+        .Some(.WorkflowExecutionFailedEventAttributes(_)) => out.push("failed"),
+        _ => {},
+    } }
+    std.text.join(out, ", ")
+}
+
+/// How a workflow ended, for the client.
+priv fn ended<W>(h: temporal.WorkflowHandle<str, W>) -> str needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    h.result() catch {
+        temporal.Canceled { details, .. } => if details.is_empty() { "canceled" } else { "canceled: ${details[0].json}" },
+        temporal.Failure { kind, message, .. } => "$kind: $message",
+        _ => ?,
+    }
+}
+
+/// Runs `w` once for each point at which a client can cancel it, and gives
+/// each different story with its result.
+priv fn stories<W: temporal.WorkflowSet + temporal.Implemented + Clone>(def: temporal.WorkflowDef<str, temporal.WorkflowHandle<str, W>, W>) -> Vec<str> needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks } fails { temporal.Error, temporal.Failure } {
+    let out: Vec<str> = []
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        let w = temporal.Worker.new("q").register_workflow(def.clone()).register_activities(Shop.activities())
+        let id = "${def.name}-${orders.count()}"
+        let h = temporal.start_workflow(def.clone(), "tea", id: id.clone(), task_queue: "q")?
+        orders.meanwhile(w)?
+        h.cancel("changed my mind")?
+        orders.finish(w, id)?
+        let line = "${story(id)?} -> ${ended(h)?}"
+        if !out.contains(line) { out.push(line) }
+    }
+    out
+}
+
+/// `line` is one of `all`.
+priv fn assert_among(what: str, all: Vec<str>, line: str) needs { std.test.Asserts } {
+    if !all.contains(line) { std.test.fail_msg("$what: no story is\n  $line\nthere are\n  ${std.text.join(all, "\n  ")}") }
+}
+
+// ---------------------------------------------------------------------------
+// Cleaning up
+
+/// Can't fail, as an `errdefer` needs. If it has to wait, whatever is
+/// leaving goes on leaving, and the workflow task ends with that wait.
+priv fn give_back(order: str) needs { temporal.Workflow } {
+    provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick()) ?? "" }
+}
+
+/// Cleans up in a `catch`, and raises again.
+@derive(temporal.WorkflowFunction)
+pub fn by_hand(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    Shop.execute_ship(order, quick()) catch {
+        temporal.Canceled { reason, .. } => {
+            provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick())? }
+            fail temporal.Canceled { reason: reason.clone(), details: [temporal.text("$reason, refunded")] }
+        },
+        _ => ?,
+    }
+}
+/// The same in an `errdefer`.
+@derive(temporal.WorkflowFunction)
+pub fn deferred(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    errdefer give_back(order)
+    Shop.execute_ship(order, quick())?
+}
+
+test "a canceled workflow cleans up, wherever the cancel comes" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let cleaned = "charge, charge done, ship, cancel, stop ship, refund, ship stopped, refund done, canceled -> canceled"
+        let hand = stories(by_hand_workflow)?
+        let defers = stories(deferred_workflow)?
+        assert_among("in a catch", hand, "$cleaned: \"changed my mind, refunded\"")
+        assert_among("in an errdefer", defers, cleaned)
+        std.test.assert_eq("the same stories", std.text.join([l.replace(": \"changed my mind, refunded\"", "") for l in hand], "\n"), std.text.join(defers, "\n"))
+        // Nobody is charged without a delivery or a refund.
+        for line in defers {
+            if line.contains("charge done") && line.contains("canceled ->") && !line.contains("ship done") && line.contains("ship") { std.test.assert_eq(line, line.contains("refund done"), true) }
+        }
+        assert_among("before it starts", defers, "cancel, canceled -> canceled")
+        std.test.assert_eq("too late", defers.any({ l => l.ends_with("completed -> shipped tea") }), true)
+    }
+}
+
+/// Cleanup that isn't detached.
+@derive(temporal.WorkflowFunction)
+pub fn attached(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    errdefer { let _ = Shop.execute_refund(order, quick()) ?? "" }
+    Shop.execute_ship(order, quick())?
+}
+test "cleanup outside Detached doesn't happen" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        for line in stories(attached_workflow)? { std.test.assert_eq(line, line.contains("refund"), false) }
+    }
+}
+
+/// A default hides a cancel, but not from the next wait.
+@derive(temporal.WorkflowFunction)
+pub fn with_default(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let said = Shop.execute_ship(order, quick()) ?? "no answer"
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    said
+}
+test "a cancel lasts, so the next wait raises it too" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let all = stories(with_default_workflow)?
+        assert_among("hidden once", all, "ship, cancel, stop ship, canceled -> canceled")
+        assert_among("in the sleep", all, "ship, ship done, timer 1, cancel, stop timer 1, canceled -> canceled")
+    }
+}
+
+/// Everything that runs is stopped, also what nothing waits for.
+@derive(temporal.WorkflowFunction)
+pub fn busy(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let _ = Shop.start_ship(order, quick())?
+    let _ = Shop.start_charge(order, with(.Abandon))?
+    let _ = provide { temporal.Workflow.Detached } { Shop.start_refund(order, quick())? }
+    let _ = temporal.Workflow.start_timer(std.time.seconds(5))?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    "slept"
+}
+test "a cancel stops all that was started, except what is abandoned or detached" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        assert_among("nothing had ended", stories(busy_workflow)?, "ship, charge, refund, timer 1, timer 2, cancel, stop ship, stop timer 1, stop timer 2, canceled -> canceled")
+    }
+}
+
+/// Raises `Canceled` though no client asked.
+@derive(temporal.WorkflowFunction)
+pub fn gives_up(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let timer = temporal.Workflow.start_timer(std.time.seconds(5))?
+    timer.cancel()
+    let _ = temporal.Workflow.wait(timer)?
+    order.clone()
+}
+/// Runs `def` to its end, with no cancel.
+priv fn alone<W: temporal.WorkflowSet + temporal.Implemented + Clone>(def: temporal.WorkflowDef<str, temporal.WorkflowHandle<str, W>, W>) -> str needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks } fails { temporal.Error, temporal.Failure } {
+    let w = temporal.Worker.new("q").register_workflow(def.clone()).register_activities(Shop.activities())
+    let h = temporal.start_workflow(def.clone(), "tea", id: "o", task_queue: "q")?
+    temporal.testing.each_order().finish(w, "o")?
+    "${story("o")?} -> ${ended(h)?}"
+}
+test "a workflow that cancels only its own work, and lets that through, has failed" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        std.test.assert_eq("failed", alone(gives_up_workflow)?, "failed -> CanceledFailure: the workflow raised temporal.Canceled, but no client canceled it")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scopes and handles
+
+/// Ships, but not for longer than ten seconds.
+@derive(temporal.WorkflowFunction)
+pub fn scoped(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let part = temporal.CancellationScope.new()
+    let (slow, inner) = provide { temporal.Workflow.In(part) } { (Shop.start_ship(order, quick())?, temporal.CancellationScope.new()) }
+    let deep = provide { temporal.Workflow.In(inner) } { temporal.Workflow.start_timer(std.time.seconds(90))? }
+    let outside = Shop.start_charge(order, quick())?
+    temporal.Workflow.sleep(std.time.seconds(10))?
+    part.cancel("took too long")
+    let late = provide { temporal.Workflow.In(part) } { Shop.execute_refund(order, quick()) catch { temporal.Canceled { reason, .. } => "refund: $reason", _ => ? } }
+    let first = Shop.wait_ship(slow) catch { temporal.Canceled { reason, .. } => "ship: $reason", _ => ? }
+    let second = temporal.Workflow.wait(deep) catch { temporal.Canceled { reason, .. } => temporal.text("timer: $reason"), _ => ? }
+    "$first; ${second.text()?}; $late; ${Shop.wait_charge(outside)?}"
+}
+
+/// A workflow run by hand: the test decides when an activity's worker
+/// answers.
+@derive(Copy) priv struct ByHand<W> { priv def: W }
+priv fn ByHand.workflow_task<W: temporal.WorkflowSet>(b: ByHand<W>) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { return "no task" }
+    match temporal.handle_workflow_task(b.def, task, "w") {
+        .Completed(r) => {
+            let said = std.text.join([temporal.describe_command(c) for c in r.commands], ", ")
+            temporal.Frontend.respond_workflow_task_completed(r)?
+            said
+        },
+        .Failed(r) => "task failed: ${(r.failure ?? temporal.api.failure.v1.Failure {}).message}",
+        .Query(_) => "query",
+    }
+}
+/// Takes the next activity and doesn't answer.
+priv fn take() -> Vec<u8> needs { temporal.Frontend } fails { temporal.Error } {
+    let .Some(task) = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { return [] }
+    task.task_token.clone()
+}
+priv fn done(token: Vec<u8>, text: str) needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: token.clone(), result: temporal.text(text).to_wire_result(), identity: "w" })?
+}
+priv fn stopped(token: Vec<u8>, text: str) needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.respond_activity_task_canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest { task_token: token.clone(), details: temporal.to_wire_args([temporal.text(text)]), identity: "w" })?
+}
+priv fn pass(s: i64) needs { std.sys.Clock, std.sys.Clock.TestControl, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch } fails { temporal.Error } {
+    std.sys.Clock.TestControl.advance(std.time.seconds(s))
+    temporal.server.tick(std.sys.Clock.wall())?
+}
+
+test "canceling a scope stops what is in it, and what is in scopes inside it" {
+    provide { temporal.testing.AnyOrder } {
+        provide { temporal.testing.AnyOrder } {
+            let h = temporal.start_workflow(scoped_workflow, "tea", id: "o", task_queue: "q")?
+            let b = ByHand { def: scoped_workflow }
+            std.test.assert_eq("starts", b.workflow_task()?, "ScheduleActivityTask(1, ship), StartTimer(1), ScheduleActivityTask(2, charge), StartTimer(2)")
+            let _ = take()?
+            let charge = take()?
+            pass(10)?
+            std.test.assert_eq("cancels", b.workflow_task()?, "RequestCancelActivityTask(event 5), CancelTimer(1)")
+            done(charge, "charged")?
+            std.test.assert_eq("ends", b.workflow_task()?, "CompleteWorkflowExecution")
+            std.test.assert_eq("result", ended(h)?, "ship: took too long; timer: took too long; refund: took too long; charged")
+            assert temporal.replay(scoped_workflow, temporal.server.whole_history("o")?) == .None
+        }
+    }
+}
+
+/// Cancels a running activity after ten seconds, in the way `how` says.
+@derive(temporal.WorkflowFunction)
+pub fn one_handle(how: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let ship = Shop.start_ship("tea", with(match how { "wait" => .WaitCompleted, "abandon" => .Abandon, _ => .TryCancel }))?
+    temporal.Workflow.sleep(std.time.seconds(10))?
+    ship.cancel()
+    ship.cancel()
+    let said = Shop.wait_ship(ship) catch { temporal.Canceled { reason, details } => "canceled$reason ${if details.is_empty() { "" } else { details[0].json.clone() }}", _ => ? }
+    temporal.Workflow.sleep(std.time.seconds(10))?
+    said
+}
+/// What `one_handle` does when it cancels, and what it returns if the
+/// activity then ends with `how_it_ends`.
+priv fn cancel_one(how: str, how_it_ends: str) -> (str, str) needs { temporal.Frontend, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks } fails { temporal.Error } {
+    let id = "$how-$how_it_ends"
+    let h = temporal.start_workflow(one_handle_workflow, how, id: id.clone(), task_queue: "q")?
+    let b = ByHand { def: one_handle_workflow }
+    let _ = b.workflow_task()?
+    let ship = take()?
+    pass(10)?
+    let then = b.workflow_task()?
+    if how_it_ends == "stops" { stopped(ship, "clean")? } else { done(ship, "shipped")? }
+    let _ = b.workflow_task()?
+    pass(10)?
+    let _ = b.workflow_task()?
+    let result = ended(h)?
+    if temporal.replay(one_handle_workflow, temporal.server.whole_history(id)?) is .Some(why) { return (then, why) }
+    (then, result)
+}
+test "how an activity is canceled is an option of it" {
+    provide { temporal.testing.AnyOrder } {
+        std.test.assert_eq("TryCancel", cancel_one("try", "stops")?, ("RequestCancelActivityTask(event 5), StartTimer(2)", "canceled "))
+        std.test.assert_eq("TryCancel, completes", cancel_one("try", "completes")?, ("RequestCancelActivityTask(event 5), StartTimer(2)", "canceled "))
+        std.test.assert_eq("WaitCompleted", cancel_one("wait", "stops")?, ("RequestCancelActivityTask(event 5)", "canceled \"clean\""))
+        std.test.assert_eq("WaitCompleted, completes", cancel_one("wait", "completes")?, ("RequestCancelActivityTask(event 5)", "shipped"))
+        std.test.assert_eq("Abandon", cancel_one("abandon", "completes")?, ("StartTimer(2)", "canceled "))
+    }
+}
+
+/// Starts work and cancels it at once, then starts more.
+@derive(temporal.WorkflowFunction)
+pub fn at_once(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let said: Vec<str> = []
+    for how in [temporal.ActivityCancellationType.TryCancel, .WaitCompleted, .Abandon] {
+        let ship = Shop.start_ship(order, with(how))?
+        ship.cancel()
+        said.push(Shop.wait_ship(ship) catch { temporal.Canceled { .. } => "canceled", _ => ? })
+    }
+    let timer = temporal.Workflow.start_timer(std.time.seconds(5))?
+    timer.cancel()
+    said.push(Shop.execute_ship(order, quick())?)
+    temporal.Workflow.sleep(std.time.seconds(10))?
+    std.text.join(said, ", ")
+}
+test "what is canceled in the workflow task that started it is never sent" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        std.test.assert_eq("sent", alone(at_once_workflow)?, "ship, ship done, timer 1, fire 1, completed -> canceled, canceled, canceled, shipped tea")
+    }
+}
+
+/// Cancels a timer and an activity that have both ended.
+@derive(temporal.WorkflowFunction)
+pub fn too_late(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let ship = Shop.start_ship(order, quick())?
+    let first = temporal.Workflow.start_timer(std.time.seconds(5))?
+    let second = temporal.Workflow.start_timer(std.time.seconds(5))?
+    let _ = temporal.Workflow.wait(first)?
+    second.cancel()
+    ship.cancel()
+    let _ = temporal.Workflow.wait(second)?
+    Shop.wait_ship(ship)?
+}
+test "canceling what has ended does nothing" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        std.test.assert_eq("both", alone(too_late_workflow)?, "ship, timer 1, timer 2, ship done, fire 1, fire 2, completed -> shipped tea")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Branches
+
+priv fn deliver(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    errdefer give_back(order)
+    Shop.execute_ship(order, quick())?
+}
+@derive(temporal.WorkflowFunction)
+pub fn two_orders(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let said = temporal.all([order.clone(), "cake"]) { o => deliver(o)? }?
+    std.text.join(said, ", ")
+}
+priv fn times(line: str, what: str) -> u64 { std.text.split(line, what).len() - 1 }
+test "each branch is canceled where it waits, and cleans up for itself" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let all = stories(two_orders_workflow)?
+        assert all.len() > 5
+        for line in all {
+            if !line.contains("canceled ->") { continue }
+            std.test.assert_eq(line, times(line, "refund done"), times(line, "charge done") - times(line, "ship done"))
+        }
+    }
+}
+
+/// Each branch cancels its own timer. `whose` says which one the second
+/// cancels.
+@derive(temporal.WorkflowFunction)
+pub fn meddling(whose: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let before = temporal.Workflow.start_timer(std.time.seconds(50))?
+    let said = temporal.all(["a", "b"]) { me =>
+        let mine = temporal.Workflow.start_timer(std.time.seconds(50))?
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        (if whose == "mine" || me == "a" { mine } else { before }).cancel()
+        let _ = temporal.Workflow.wait(mine) catch { temporal.Canceled { .. } => temporal.text(""), _ => ? }
+        me.clone()
+    }?
+    before.cancel()
+    std.text.join(said, "")
+}
+priv fn meddle(whose: str) -> str needs { temporal.Frontend, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.Error } {
+    let _ = temporal.start_workflow(meddling_workflow, whose, id: whose.clone(), task_queue: "q")?
+    let b = ByHand { def: meddling_workflow }
+    let _ = b.workflow_task()?
+    pass(1)?
+    b.workflow_task()?
+}
+test "a branch can cancel only what it started" {
+    provide { temporal.testing.AnyOrder } {
+        std.test.assert_eq("its own", meddle("mine")?, "CancelTimer(2), CancelTimer(4), CancelTimer(1), CompleteWorkflowExecution")
+        std.test.assert_eq("another's", meddle("the other")?, "task failed: a branch canceled something it didn't start: cancel it after temporal.all, or start it in the branch")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+pub struct Desk {
+    pub notes: Vec<str> = []
+    pub open: u64 = 0
+    pub part: Option<temporal.CancellationScope> = .None
+}
+@derive(temporal.WorkflowDefinition)
+pub service DeskWorkflow {
+    @temporal.run    fn run(state: temporal.State<Desk>) -> str fails { temporal.Suspend, temporal.Canceled };
+    /// Asks the shop, notes what it says, and rests.
+    @temporal.signal fn ask(state: temporal.State<Desk>, what: str) fails { temporal.Suspend };
+    /// Waits for as many notes, and asks for a refund if it is canceled.
+    @temporal.signal fn watch(state: temporal.State<Desk>, notes: u64) fails { temporal.Suspend };
+    /// Cancels the wait of the main function.
+    @temporal.signal fn hurry(mut s: Desk, why: str);
+    /// The same, as soon as there is a wait to cancel.
+    @temporal.signal fn rush(state: temporal.State<Desk>, why: str) fails { temporal.Suspend };
+}
+priv fn ask_shop(state: temporal.State<Desk>, what: str) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let said = Shop.execute_ship(what, quick())?
+    state.update { mut s => s.notes.push(said.clone()) }
+    temporal.Workflow.sleep(std.time.seconds(20))?
+    state.update { mut s => s.notes.push("rested") }
+}
+pub layer DeskWorkflow.Live: DeskWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Desk>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        let part = temporal.CancellationScope.new()
+        state.update { mut s => s.part = .Some(part) }
+        let _ = provide { temporal.Workflow.In(part) } {
+            try { temporal.Workflow.sleep(std.time.seconds(600))?; "" } catch { temporal.Canceled { reason, .. } => reason.clone(), _ => ? }
+        }
+        // Its handlers finish first, whatever canceled it.
+        provide { temporal.Workflow.Detached } { state.wait_until { s => s.open == 0 }? }
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        state.read { s => std.text.join(s.notes, ", ") }
+    }
+    fn ask(state: temporal.State<Desk>, what: str) fails { temporal.Suspend } {
+        state.update { mut s => s.open += 1 }
+        let note = try { ask_shop(state, what)?; "$what fine" } catch {
+            temporal.Canceled { reason, .. } => "$what canceled: $reason",
+            temporal.Failure { .. } => "$what failed",
+            _ => ?,
+        }
+        state.update { mut s => s.notes.push(note.clone()); s.open -= 1 }
+    }
+    fn watch(state: temporal.State<Desk>, notes: u64) fails { temporal.Suspend } {
+        state.update { mut s => s.open += 1 }
+        let canceled = try { state.wait_until { s => s.notes.len() >= notes }?; false } catch { temporal.Canceled { .. } => true, _ => ? }
+        if canceled {
+            state.update { mut s => s.notes.push("canceled") }
+            let said = provide { temporal.Workflow.Detached } { Shop.execute_refund("watch", quick()) catch { temporal.Failure { .. } => "no refund", temporal.Canceled { .. } => "canceled again", _ => ? } }
+            state.update { mut s => s.notes.push(said.clone()) }
+        }
+        state.update { mut s => s.open -= 1 }
+    }
+    fn hurry(mut s: Desk, why: str) { if s.part is .Some(p) { p.cancel(why) } }
+    fn rush(state: temporal.State<Desk>, why: str) fails { temporal.Suspend } {
+        state.wait_until { s => s.part.is_some() } catch { temporal.Canceled { .. } => return, _ => ? }
+        if state.read({ s => s.part }) is .Some(p) { p.cancel(why) }
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn desk(state: temporal.State<Desk>) -> temporal.Served<DeskWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { provide { DeskWorkflow.Live } { DeskWorkflow.serve(state)? } }
+
+test "a waiting handler is canceled too, and doesn't close the workflow" {
+    let seen: Vec<str> = []
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(desk_workflow).register_activities(Shop.activities())
+            let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+            orders.meanwhile(w)?
+            h.ask("tea")?
+            orders.meanwhile(w)?
+            h.cancel("closing")?
+            orders.finish(w, "o")?
+            let line = "${story("o")?}"
+            assert line.ends_with(", canceled") || line == "cancel, canceled"
+            if !seen.contains(line) { seen.push(line) }
+        }
+    }
+    assert_among("asked, then canceled", seen, "timer 1, ship, cancel, stop timer 1, stop ship, canceled")
+    assert_among("canceled while it rests", seen, "timer 1, ship, ship done, timer 2, cancel, stop timer 1, stop timer 2, canceled")
+}
+test "a handler cancels the scope the main function waits in" {
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(desk_workflow).register_activities(Shop.activities())
+            let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+            orders.meanwhile(w)?
+            h.ask("tea")?
+            orders.meanwhile(w)?
+            h.hurry("now")?
+            orders.finish(w, "o")?
+            std.test.assert_eq("what the handler noted", h.result()?, "shipped tea, rested, tea fine")
+        }
+    }
+    assert orders.count() > 1
+}
+test "a handler cancels what the main function started in the same workflow task" {
+    let seen: Vec<str> = []
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(desk_workflow).register_activities(Shop.activities())
+            let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+            orders.meanwhile(w)?
+            h.rush("now")?
+            orders.finish(w, "o")?
+            let line = story("o")?
+            if !seen.contains(line) { seen.push(line) }
+        }
+    }
+    assert_among("the long sleep was never started", seen, "timer 2, fire 2, completed")
+}
+
+/// Closes only once its handlers are done, and says what they noted.
+pub layer DeskWorkflow.Patient: DeskWorkflow needs { temporal.Workflow, DeskWorkflow } {
+    fn run(state: temporal.State<Desk>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        let _ = try { temporal.Workflow.sleep(std.time.seconds(600))?; false } catch { temporal.Canceled { .. } => true, _ => ? }
+        provide { temporal.Workflow.Detached } { state.wait_until { s => s.open == 0 }? }
+        fail temporal.Canceled { details: [temporal.text(state.read { s => std.text.join(s.notes, ", ") })] }
+    }
+    ..
+}
+@derive(temporal.WorkflowWorker)
+pub fn patient_desk(state: temporal.State<Desk>) -> temporal.Served<DeskWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { provide { DeskWorkflow.Live, DeskWorkflow.Patient } { DeskWorkflow.serve(state)? } }
+test "a canceled handler can clean up, and gets the same cancel each time it runs" {
+    let seen: Vec<str> = []
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(patient_desk_workflow).register_activities(Shop.activities())
+            let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+            orders.meanwhile(w)?
+            h.watch(5)?
+            orders.meanwhile(w)?
+            h.cancel("closing")?
+            orders.finish(w, "o")?
+            let noted = h.result() catch { temporal.Canceled { details, .. } => details[0].text()?, _ => ? }
+            let line = "${story("o")?} -> $noted"
+            if !seen.contains(line) { seen.push(line) }
+        }
+    }
+    assert_among("canceled where it waits", seen, "timer 1, cancel, stop timer 1, refund, refund done, canceled -> canceled, refunded watch")
+}

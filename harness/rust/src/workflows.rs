@@ -9,7 +9,7 @@ use std::{
 use temporalio_common::{RetryPolicy, data_converters::MultiArgs2};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityOptions, ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowResult,
+    ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowResult,
     activities::{ActivityContext, ActivityError},
     workflows::{join, select},
 };
@@ -267,5 +267,28 @@ impl Repeat {
         input: MultiArgs2<String, u64>,
     ) -> WorkflowResult<String> {
         Ok(ctx.execute_activity(Demo::greet_times, input, options()).await?)
+    }
+}
+
+/// Between them, its activities set every timeout.
+#[workflow]
+#[derive(Default)]
+pub struct ActivityTimeouts;
+
+#[workflow_methods]
+impl ActivityTimeouts {
+    #[run(name = "activity_timeouts")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        let whole = Duration::from_secs(30);
+        let options = ActivityOptions::schedule_to_close_timeout(whole);
+        ctx.execute_activity(Demo::greet, input.clone(), options).await?;
+        let options = ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+            schedule_to_close: whole,
+            start_to_close: Duration::from_secs(10),
+        })
+        .schedule_to_start_timeout(Duration::from_secs(20))
+        .heartbeat_timeout(Duration::from_secs(5))
+        .build();
+        Ok(ctx.execute_activity(Demo::greet, input, options).await?)
     }
 }

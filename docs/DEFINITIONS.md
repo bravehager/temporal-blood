@@ -23,14 +23,14 @@ The model is ahead of the code.
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
 | `temporal.Worker`, `register_workflow`, `register_activity` | built |
-| `temporal.all`, `temporal.both` | prototyped |
+| `temporal.all`, `temporal.both` | built |
 | Updates, validators, state from the input | designed only in outline |
-| Cancellation | designed; built in the server, not the SDK |
+| Canceling a workflow from a client, and activities that stop | built |
+| Cancellation in workflow code | built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
-Prototyped means that it ran in a trial version, which isn't in this
-repository. [handlers_tests.blood](../tests/handlers_tests.blood) has the
-example below and more workflows with handlers.
+[handlers_tests.blood](../tests/handlers_tests.blood) has the example below
+and more workflows with handlers.
 
 ## Example
 
@@ -51,25 +51,25 @@ pub layer Greetings.Live: Greetings {
 // Workflow
 @derive(temporal.WorkflowDefinition)
 pub service ApprovalWorkflow {
-    @temporal.run    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure };
-    @temporal.signal fn approve(by: str);
-    @temporal.query  fn approver() -> Option<str>;
+    @temporal.run    fn run(state: temporal.State<ApprovalState>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn approve(mut s: ApprovalState, by: str);
+    @temporal.query  fn approver(s: ApprovalState) -> Option<str>;
 }
 
 pub struct ApprovalState { pub approver: Option<str> = .None }
 
-pub layer ApprovalWorkflow.Live(state: temporal.State<ApprovalState>): ApprovalWorkflow needs { temporal.Workflow } {
-    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure } {
+pub layer ApprovalWorkflow.Live: ApprovalWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<ApprovalState>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
         state.wait_until { s => s.approver.is_some() }?
         Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
     }
-    fn approve(by: str) { state.update { mut s => s.approver = .Some(by.clone()) } }
-    fn approver() -> Option<str> { state.read { s => s.approver.clone() } }
+    fn approve(mut s: ApprovalState, by: str) { s.approver = .Some(by.clone()) }
+    fn approver(s: ApprovalState) -> Option<str> { s.approver.clone() }
 }
 
 @derive(temporal.WorkflowWorker)
-pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
-    provide { ApprovalWorkflow.Live(state) } { ApprovalWorkflow.serve()? }
+pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { ApprovalWorkflow.Live } { ApprovalWorkflow.serve(state)? }
 }
 
 // Worker
@@ -128,6 +128,19 @@ Passing the wrong input, or reading the result as the wrong type, is a
 compile error. Options (timeouts and the retry policy) go on each call, as
 in Rust, Python and .NET.
 
+`temporal.ActivityOptions` has Temporal's four timeouts:
+
+| Option | Limits |
+|---|---|
+| `start_to_close_timeout` | One attempt |
+| `schedule_to_close_timeout` | All attempts and the waits between them |
+| `schedule_to_start_timeout` | An attempt's wait for a worker. Not retried |
+| `heartbeat_timeout` | The time between heartbeats ([below](#the-running-attempt)) |
+
+Set one of the first two. With only `schedule_to_close_timeout`, one attempt
+may take all of it. With neither, an attempt gets ten seconds. Rust has no
+such default and requires one of the two.
+
 An activity's name defaults to its operation's name, and
 `@temporal.ActivityDefinitions(name: "...")` on the operation overrides it. The SDKs default to the function or method name
 (Java capitalizes it, .NET drops a trailing `Async`, Rust uses
@@ -167,9 +180,43 @@ the activity forks has no slot, and asking from there stops the program.
 Set `heartbeat_timeout` in the activity's options to have an attempt that
 goes silent retried. The worker sends the first heartbeat at once and then
 the latest one every 0.8 of the timeout, as the other SDKs do. If the
-attempt fails, its answer carries any details not sent yet. The SDK ignores
-a reply that says the activity was canceled, since
-[cancellation](#cancellation) isn't built in it yet.
+attempt fails, its answer carries any details not sent yet.
+
+### Stopping when asked
+
+The reply to a heartbeat can say that the workflow wants the activity to stop.
+`Activity.is_canceled()` is true from then on. To stop, clean up and raise
+`temporal.Canceled`, which the operation lists in its `fails` row beside any
+failures of its own:
+
+```blood
+fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
+    for i in 0..rows {
+        if temporal.Activity.is_canceled() {
+            Db.roll_back()
+            fail temporal.Canceled { details: [temporal.Payload.encode(i)] }
+        }
+        Db.copy(i)
+        temporal.heartbeat(i + 1)
+    }
+    rows
+}
+```
+
+- The activity decides, as in Rust and Go. If it goes on and completes or
+  fails, that is what the workflow gets. A failure isn't retried then.
+- An activity that sends no heartbeats never finds out. The answer comes with
+  the next heartbeat sent, so set a `heartbeat_timeout` that suits how soon it
+  should stop.
+- Heartbeats go on after the request. Cleanup that takes longer than the
+  heartbeat timeout has to send some.
+- `is_canceled()` is also true once the server no longer knows the task: the
+  workflow has closed, or the attempt has timed out. Whatever the activity then
+  answers is dropped.
+- `details` reach the workflow. `reason` doesn't: Temporal has no place for it.
+- Raised when nobody asked, `temporal.Canceled` is an application failure of
+  type `UnrequestedCancellation`, retried like any other. The server would
+  refuse to record it as canceled.
 
 ## Workflows
 
@@ -192,7 +239,7 @@ A function is enough, as in Go and TypeScript:
 
 ```blood
 @derive(temporal.WorkflowFunction)
-pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
 }
 ```
@@ -214,13 +261,15 @@ can be in another program or written in another language.
   to receive them. The compiler refuses one that lists a failure other than
   `temporal.Suspend`.
 - `@temporal.query` marks one that reads the state and returns an answer. It
-  can't wait or fail, which the compiler checks. If it changes the state or
-  starts an activity or a timer, the workflow task fails.
+  can't change the state, wait or fail, which the compiler checks. If it
+  starts an activity or a timer and drops the failure, the workflow task
+  fails.
 - `@temporal.update` marks one that may change the state and returns an
   answer. A validator runs first, and can reject the update before anything
   is written to history.
 
-A handler takes at most one input, for the same reason a workflow does. One
+A handler takes the [state](#state) if it wants it, and at most one input,
+for the same reason a workflow does. One
 that can wait, for an activity or a timer, lists `temporal.Suspend` in its
 `fails` row. This is the difference between `def` and `async def` in Python.
 
@@ -236,30 +285,44 @@ function or a handler can receive it with [`recv`](#receiving-signals-in-order).
 
 ### State
 
-Handlers and the main function share a plain struct through
-`temporal.State`:
+Handlers and the main function share a plain struct. Each operation takes it
+first, in a form that says what it may do:
+
+| Parameter | For | May |
+|---|---|---|
+| `s: S` | queries | read |
+| `mut s: S` | handlers that can't wait | read and change |
+| `state: temporal.State<S>` | the main function, and handlers that can wait | use it between waits |
+
+An operation that doesn't need the state leaves it out. Clients never pass
+it: `h.approve("Bob")` is still the call. The service does show them the
+state's type.
+
+Code that can wait doesn't hold the struct itself, because others change it
+during a wait. It goes through closures, like Rust's async handlers with
+`ctx.state(|s| ..)`:
 
 | Call | Does |
 |---|---|
 | `state.read { s => .. }` | gives what the closure returns |
 | `state.update { mut s => .. }` | changes the state, and gives what the closure returns |
 | `state.wait_until { s => .. }?` | waits until the closure is true |
+| `state.wait_until_within(d) { s => .. }?` | the same, for at most `d`: `true` if it came true in time |
 
-The struct starts from its fields' defaults. The other SDKs can also set it
-from the workflow's input (`@WorkflowInit`, `#[init]`), before any handler
-runs. That form isn't settled here.
-
-Most SDKs let a method use fields directly. Ours can't: a handler that waited
-runs again from its start, so the engine has to see each access and give it
-the state it saw the first time. Rust's async handlers reach state through
-closures too, `ctx.state(|s| ..)`.
+A closure can't wait. The compiler doesn't refuse it, so the workflow task
+fails with a message that says so. What was true before a wait may not be
+after it, so read the state again.
 
 `wait_until` can serve as a lock between handlers: wait until nobody has it,
 then take it in an `update`. Nothing else runs in between.
 
-Don't change the state in a `defer`. It also runs each time a wait stops the
-function, and the engine then fails the workflow task. Undo such a change
-after the wait, and in a `catch`.
+`wait_until_within` starts a timer, and stops it once the condition is true.
+If both come in the same workflow task, the condition wins, as in Go's
+`AwaitWithTimeout`. Nothing warns you if you ignore what it returns.
+
+The struct starts from its fields' defaults. The other SDKs can also set it
+from the workflow's input (`@WorkflowInit`, `#[init]`), before any handler
+runs. That form isn't settled here.
 
 ### The function that picks the layer
 
@@ -323,13 +386,79 @@ Branches can be nested, can fail with typed failures of their own, and run
 while handlers do. If one fails, the rest still finish, and then the first
 failure in item order is raised.
 
-A branch can't use the workflow's state. It takes what it needs and returns a
-result. The other SDKs allow it, but our engine runs one branch far ahead of
-the next, so a branch would see changes too early. The compiler can't refuse
-it, so the workflow task fails with a message that says what to do.
+A branch can't use the workflow's state, wait for it, or receive a signal. It
+takes what it needs and returns a result. The other SDKs allow all three, but
+our engine runs one branch as far as it gets before the next, so a branch
+would see changes too early or take a signal meant for another. The compiler
+can't refuse it, so the workflow task fails with a message that says what to
+do instead:
 
-[concurrency.md](survey/concurrency.md) explains how this works in an engine
-that can't pause a function, and what it costs.
+```
+a branch received signal note: receive it before temporal.all, or handle it with @temporal.signal
+a branch used the workflow's state: give it what it needs, and use what it returns
+```
+
+Blood 0.0.26 doesn't accept `temporal.all { .. }` directly in a layer's
+operation that returns `str`. It says "unsupported closure". Put the call in a
+function of its own.
+
+[concurrency.md](survey/concurrency.md) compares the SDKs.
+
+## What a wait does to your code
+
+The other SDKs pause a function at a wait. Blood can't, so ours leaves it: a
+wait that has no result yet raises `temporal.Suspend`, and the workflow runs
+again from its start when there is something new. Results it already has come
+back at once ([DESIGN.md](DESIGN.md#how-a-workflow-runs)).
+
+From that wait until the code leaves, nothing it does counts. Calls that start
+something or wait raise `Suspend` again, no command is sent, and changes to
+the state are thrown away. However the code leaves, by returning, failing or
+suspending, it is still waiting. So these mean what they say:
+
+```blood
+let label = Shop.execute_print_label(order, options()) ?? "no label"   // the default only if it fails
+defer    { let _ = Shop.execute_unlock(order, options())? }            // once, when the workflow really leaves
+errdefer { let _ = Shop.execute_refund(order, options()) ?? "" }       // once, and only if it fails
+```
+
+Both kinds of cleanup may wait. `errdefer` can't use `?`, so a refund that
+fails needs an answer there, and `?? ""` hides that it failed.
+
+There are a few things to know:
+
+**A default is used for a moment while the code waits.** Here `n` is 0 until
+the count is known, and dividing by it stops the whole worker, not only this
+workflow:
+
+```blood
+let n = Shop.execute_count(order, options()) ?? 0
+"${100 / n}"
+```
+
+If the code after it can't take the default, catch only what you mean:
+
+```blood
+let n = Shop.execute_count(order, options()) catch { temporal.Failure { .. } => 1, _ => ? }
+```
+
+**A loop has to let a wait through.** This one catches every wait, so it never
+leaves:
+
+```blood
+loop { if (Shop.execute_ship(order, options()) ?? "") != "" { break } }
+```
+
+The worker notices, fails that workflow's task with a message that says so,
+and goes on with the others. The workflow makes no progress until a worker
+with fixed code runs it. The loop can't be stopped from outside, so each one
+keeps a thread. If one is still going when the worker stops, the program ends
+with a trap (`stopped_with_workflows_that_never_end`). In a test, the test stops at once
+instead (`a_loop_catches_every_wait`). A wait with `?` in the loop fixes it,
+such as a sleep between tries.
+
+**`dbg` prints from code that doesn't count**, so a line can appear several
+times, or with a default in it.
 
 ## Failures
 
@@ -407,12 +536,13 @@ for an `ActivityDef` written by hand, fails with `temporal.Failure`.
 
 A client asks a workflow to stop with `h.cancel("changed my mind")?`. From
 then on every wait in the workflow raises `temporal.Canceled`: a sleep, an
-activity, a signal or a state. If the workflow lets it through, it closes as
-Canceled, and the client's `h.result()` raises `temporal.Canceled` too. A workflow that waits lists it:
+activity, a signal or a state. So does starting an activity or a timer. If the
+workflow lets it through, it closes as Canceled, and the client's `h.result()`
+raises `temporal.Canceled` too. A workflow that waits lists it:
 
 ```blood
 @derive(temporal.WorkflowFunction)
-pub fn fulfill(order: str) -> str needs { temporal.Workflow } fails { ShipError, temporal.Suspend, temporal.Canceled, temporal.Failure } {
+pub fn fulfill(order: str) -> str needs { temporal.Workflow } fails { ShipError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
     let _ = Shop.execute_charge(order, quick())?
     Shop.execute_ship(order, stoppable()) catch {
         temporal.Canceled { reason, details } => {
@@ -424,14 +554,22 @@ pub fn fulfill(order: str) -> str needs { temporal.Workflow } fails { ShipError,
 }
 ```
 
-The other examples here leave `temporal.Canceled` out, because today's code
-doesn't have it.
+An `errdefer` does the same for every failure after it, a cancel included. It
+can't fail itself, so what it runs needs a default:
+
+```blood
+let _ = Shop.execute_charge(order, quick())?
+errdefer { provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick()) ?? "" } }
+Shop.execute_ship(order, stoppable())?
+```
 
 - It is a failure of its own. Code that handles a failed activity by catching
-  `temporal.Failure` can't swallow a cancellation by accident.
-- It lasts. Cleanup that waits goes in `provide { temporal.Workflow.Detached }`,
-  which nothing cancels. Don't put it in a `defer`: that also runs each time
-  the workflow stops to wait, and the engine then fails the workflow task.
+  `temporal.Failure` can't swallow a cancellation by accident. A `??` or a
+  `_ =>` that returns a value does swallow it, until the next wait.
+- It lasts. Every later wait raises it again, so cleanup that waits goes in
+  `provide { temporal.Workflow.Detached }`, which nothing cancels.
+- What has already ended keeps its result, also when it ended in the same
+  workflow task as the cancel. So an order that has shipped isn't refunded.
 - A workflow closes as Canceled only if a client asked. Raised without that,
   `temporal.Canceled` fails the workflow.
 
@@ -447,9 +585,26 @@ doesn't have it.
 refund an order that ships anyway. An activity finds out from its
 heartbeats, so one that doesn't send any never does.
 
-A workflow can also cancel part of its own work: one timer or activity with
-`cancel` on its handle, or everything started inside
-`provide { temporal.Workflow.In(scope) }` by canceling the scope. A branch of
+A workflow can also cancel part of its own work. `cancel` on a handle stops
+one timer or activity:
+
+```blood
+let ship = Shop.start_ship(order, quick())?
+temporal.Workflow.sleep(std.time.seconds(3600))?
+ship.cancel()
+```
+
+A scope stops everything that was started in it, and in scopes made inside it:
+
+```blood
+let quotes = temporal.CancellationScope.new()
+let (a, b) = provide { temporal.Workflow.In(quotes) } { (Shop.start_quote("a", quick())?, Shop.start_quote("b", quick())?) }
+let first = temporal.Workflow.wait_any([a.handle, b.handle])?
+quotes.cancel("one is enough")
+```
+
+Canceling what has ended does nothing. What is canceled in the workflow task
+that started it is never sent to the server, as in the other SDKs. A branch of
 `temporal.all` can cancel only what it started itself.
 
 A handler that is waiting gets `temporal.Canceled` as well, as in Rust. A
@@ -553,12 +708,20 @@ the derive on its service writes. The other SDKs pass the class or its main
 function, but a Blood function can't be passed as a value that knows its
 workflow.
 
-The handle's `result()` waits for the result. The handle of a workflow with
+The handle's `result()` waits for the result. `h.cancel("changed my mind")?`
+asks the workflow to stop. It returns once the server has the request, without
+waiting for the workflow. Only the first request counts, and one to a workflow
+that has closed does nothing. If the workflow then closes as Canceled,
+`result()` fails with `temporal.Canceled`. Its `details` are the workflow's, and
+its `reason` is empty, since the event that closes the workflow doesn't have it.
+
+The handle of a workflow with
 handlers also has a function for each of them, as in Java: `h.approve("Bob")`
-sends the signal and `h.approver()` asks the query. So a handler can't be
-named `result` or `cancel`. A wrong input, or a signal the workflow doesn't
-have, is a compile error. The main function's own name, `h.run()`, does the
-same as `h.result()`, because a derive can't leave one operation out.
+sends the signal and `h.approver()` asks the query. So a handler can't be named
+`result` or `cancel`, nor the main function `cancel`. A wrong input, or a
+signal the workflow doesn't have, is a compile error. The main function's own
+name, `h.run()`, does the same as `h.result()`, because a derive can't leave
+one operation out.
 
 `temporal.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
 gives the handle of a workflow that is already started. A workflow whose main

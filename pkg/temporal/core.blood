@@ -12,7 +12,7 @@ namespace temporal
 /// the engine only through the `Workflow` service, which `run` provides:
 ///
 /// ```blood
-/// fn run(w: App, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+/// fn run(w: App, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
 ///     provide { temporal.Workflow.On(engine) } {
 ///         temporal.Payload.encode(hello_world(temporal.arg(args, 0)?.decode<str>()?)?)
 ///     }
@@ -25,19 +25,75 @@ pub trait WorkflowSet {
     fn handles(w: Self, workflow_type: str) -> bool;
     /// Runs workflow type `workflow_type` under `Workflow.On(engine)`.
     /// `args` are the workflow's arguments, one payload each.
-    fn run(w: Self, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure };
+    fn run(w: Self, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure, Canceled };
 }
 
 /// The engine's state for one workflow task, handed to `WorkflowSet.run`.
 pub linear struct Engine {
     priv ctx: std.sync.Mutex<Context>
+    /// Who to tell that the workflow's code never ends.
+    priv listener: Option<Listener>
 }
 
-priv fn Engine.new(move c: Context) -> Engine { Engine { ctx: std.sync.Mutex.new(move c) } }
+priv fn Engine.new(move c: Context, move listener: Option<Listener>) -> Engine {
+    Engine { ctx: std.sync.Mutex.new(move c), listener: move listener }
+}
 
 priv fn Engine.into_context(move e: Engine) -> Context {
-    let Engine { ctx } = move e
+    let Engine { ctx, listener } = move e
+    release(move listener)
     std.sync.Mutex.into_inner(move ctx)
+}
+
+/// How running a workflow task ended, for a worker that runs it on a thread
+/// of its own.
+pub enum TaskEnd {
+    Replied(WorkflowReply)
+    /// It doesn't look as if it will: the code goes round a loop that catches
+    /// every wait. Its thread sleeps until the worker stops, as Blood can't
+    /// stop one from outside.
+    Endless
+}
+
+/// Whom an engine tells that its workflow never ends.
+pub linear struct Listener {
+    pub ends: std.sync.Sink<TaskEnd>
+    /// Not 0 once the worker stops. The threads that sleep then wake up, to
+    /// see if their code ends after all.
+    pub stopping: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+/// What an endless workflow's failed tasks say.
+pub fn endless_message(workflow_type: str) -> str {
+    "$workflow_type has a loop that catches every wait, so it never ends: let temporal.Suspend pass, for example by catching only temporal.Failure"
+}
+
+/// How many calls code may make after a wait has stopped it. Code that is on
+/// its way out makes a few; a loop that catches each `Suspend` makes any
+/// number.
+priv const MAX_VOID_CALLS: u64 = 100_000
+
+/// Doesn't return if the code has made too many calls since a wait stopped it.
+priv fn Engine.check_ends(e: Engine) {
+    let calls = e.ctx.with { c => c.void_calls }
+    if calls < MAX_VOID_CALLS { return }
+    let .Some(l) = e.listener else { a_loop_catches_every_wait(calls); return }
+    if l.is_stopping() { return }
+    let _ = l.ends.try_send(.Endless)
+    let pause = std.sync.WaitFlag.new()
+    while !l.is_stopping() { let _ = pause.wait_timeout(100_000_000) }
+    std.sync.WaitFlag.close(move pause)
+}
+priv fn Listener.is_stopping(l: Listener) -> bool { l.stopping.with { s => s.load(.Acquire) } != 0 }
+/// With nobody to tell, as in tests, the program stops here, with this name.
+priv fn a_loop_catches_every_wait(calls: u64) requires calls < MAX_VOID_CALLS {}
+
+priv fn release(move listener: Option<Listener>) {
+    if move listener is .Some(l) {
+        let Listener { ends, stopping } = move l
+        std.sync.Sink.release(move ends)
+        std.sync.Shared.release_atomic(move stopping)
+    }
 }
 
 /// What workflow code can ask of the engine. Every call is recorded in, or
@@ -46,17 +102,20 @@ pub service Workflow {
     /// Workflow time: when the current workflow task started.
     fn now() -> std.time.Timestamp;
     /// Waits for `d` of workflow time, on a durable timer.
-    fn sleep(d: std.time.Duration) fails { Suspend };
-    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend };
+    fn sleep(d: std.time.Duration) fails { Suspend, Canceled };
+    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend, Canceled };
+    /// Cancels timer or activity `h`, if it hasn't ended. See `Handle.cancel`.
+    fn cancel(h: Handle);
     /// Schedules activity `activity_type` without waiting for it.
-    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend };
-    /// Waits for a timer or activity. Activity failures raise `Failure`.
-    fn wait(h: Handle) -> Payload fails { Suspend, Failure };
+    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled };
+    /// Waits for a timer or activity. Activity failures raise `Failure`, and
+    /// one that was canceled raises `Canceled`.
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled };
     /// Waits until one of `hs` resolves and returns its index. Among handles
     /// that resolved by then, the first in argument order wins, as in a live run.
-    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend };
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend, Canceled };
     /// Receives the next signal named `name`, in delivery order, and returns its arguments.
-    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend };
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend, Canceled };
     /// The queries named `name` that this run is answering: usually none.
     /// Also notes that the workflow answers `name`. `Workflow.answer` uses it.
     fn asked(name: str) -> Vec<AskedQuery>;
@@ -66,17 +125,38 @@ pub service Workflow {
     // The rest is for `State` and the code the derives write. Workflow code
     // doesn't call it.
 
+    /// Begins a group of branches, which all start from this point.
+    fn group() fails { Suspend };
+    /// The branch before this one has left, one way or another; begin the next.
+    fn branch();
+    /// Every branch has left. Stops if one of them did.
+    fn group_done() fails { Suspend };
     /// Lets the handlers of what came before the workflow started run.
     fn begin() fails { Suspend };
     /// Waits for anything at all to happen.
-    fn step() fails { Suspend };
+    fn step() fails { Suspend, Canceled };
     /// How to read the state, or change it, now.
     fn state_access(changes: bool) -> StateAccess;
+    /// The code holds the state, in a closure, and must not wait. `false`
+    /// ends it.
+    fn hold(on: bool);
     /// Whether this handler already got past the wait it has come to, on an
-    /// earlier run.
-    fn was_past() -> bool;
+    /// earlier run. Raises `Canceled` if it was canceled there.
+    fn was_past() -> bool fails { Canceled };
     /// This handler gets past the wait it has come to.
     fn now_past();
+    /// `was_past`, for a wait with a time limit: whether it ended in time.
+    fn was_in_time() -> Option<bool> fails { Canceled };
+    fn now_in_time(yes: bool);
+    /// Whether timer `h` has fired by now.
+    fn has_fired(h: Handle) -> bool;
+    /// Makes a scope in the one the code is in.
+    fn new_scope() -> CancellationScope;
+    fn cancel_scope(scope: CancellationScope, reason: str);
+    /// What the code does until `leave` is in scope `id`, or with `.None` in
+    /// none. The innermost `provide` asks first, and wins.
+    fn enter(id: Option<u64>);
+    fn leave();
     /// What the worker wants of the workflow.
     fn call() -> Call;
     /// The result of the call.
@@ -100,6 +180,9 @@ pub service Workflow {
 @derive(Copy) pub struct StateAccess {
     pub copy: Option<u64>
     pub first: bool
+    /// The code has stopped to wait, in this run. It gets a state of its
+    /// own, which is thrown away.
+    pub void: Option<u64> = .None
 }
 
 /// A query a run is answering.
@@ -119,21 +202,33 @@ pub service Workflow {
 /// The `Workflow` the worker provides while it runs a workflow task.
 pub layer Workflow.On(engine: Engine): Workflow {
     fn now() -> std.time.Timestamp { engine.ctx.with { c => c.now() } }
-    fn sleep(d: std.time.Duration) fails { Suspend } { engine.ctx.with { c => c.sleep(d)? } }
-    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend } { engine.ctx.with { c => c.start_timer(d)? } }
-    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend } {
-        engine.ctx.with { c => c.start_activity(activity_type, args.view_of(), options)? }
+    fn sleep(d: std.time.Duration) fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.sleep(d)? } }
+    fn start_timer(d: std.time.Duration) -> Handle fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.start_timer(d)? } }
+    fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled } {
+        engine.check_ends(); engine.ctx.with { c => c.start_activity(activity_type, args.view_of(), options)? }
     }
-    fn wait(h: Handle) -> Payload fails { Suspend, Failure } { engine.ctx.with { c => c.wait(h)? } }
-    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend } { engine.ctx.with { c => c.wait_any(hs.view_of())? } }
-    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } { engine.ctx.with { c => c.recv_signal(name)? } }
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait(h)? } }
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait_any(hs.view_of())? } }
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.recv_signal(name)? } }
     fn asked(name: str) -> Vec<AskedQuery> { engine.ctx.with { c => c.asked(name) } }
-    fn reply(id: str, answer: QueryAnswer) { engine.ctx.with { c => c.answers.insert(id.clone(), answer.clone()) } }
+    fn reply(id: str, answer: QueryAnswer) { engine.ctx.with { c => if !c.has_stopped() { let _ = c.answers.insert(id.clone(), answer.clone()) } } }
     fn begin() fails { Suspend } {}
-    fn step() fails { Suspend } { engine.ctx.with { c => c.step()? } }
+    fn group() fails { Suspend } { engine.check_ends(); engine.ctx.with { c => { c.halted()?; if c.running is .Some(i) { c.group_in_handler(i) } else { c.group() } } } }
+    fn branch() { engine.ctx.with { c => c.branch() } }
+    fn group_done() fails { Suspend } { engine.check_ends(); engine.ctx.with { c => c.group_done()? } }
+    fn step() fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.step()? } }
     fn state_access(changes: bool) -> StateAccess { engine.ctx.with { c => c.state_access(changes) } }
-    fn was_past() -> bool { engine.ctx.with { c => c.recall() is .Some(.Past) } }
+    fn hold(on: bool) { engine.ctx.with { c => if on { c.holds += 1 } else { c.holds -= 1 } } }
+    fn was_past() -> bool fails { Canceled } { engine.ctx.with { c => { c.canceled_before()?; c.recall() is .Some(.Past) } } }
     fn now_past() { engine.ctx.with { c => c.record(.Past) } }
+    fn was_in_time() -> Option<bool> fails { Canceled } { engine.ctx.with { c => { c.canceled_before()?; match c.recall() { .Some(.InTime(yes)) => .Some(yes), _ => .None } } } }
+    fn now_in_time(yes: bool) { engine.ctx.with { c => c.record(.InTime(yes)) } }
+    fn has_fired(h: Handle) -> bool { engine.ctx.with { c => !c.has_stopped() && c.has_ended(h) } }
+    fn cancel(h: Handle) { engine.ctx.with { c => c.cancel(h) } }
+    fn new_scope() -> CancellationScope { engine.ctx.with { c => c.new_scope() } }
+    fn cancel_scope(scope: CancellationScope, reason: str) { engine.ctx.with { c => c.cancel_scope(scope.id, reason) } }
+    fn enter(id: Option<u64>) { engine.ctx.with { c => { if c.entered == 0 { c.scope = id }; c.entered += 1 } } }
+    fn leave() { engine.ctx.with { c => { c.entered -= 1; if c.entered == 0 { c.scope = .Some(0) } } } }
     fn call() -> Call { engine.ctx.with { c => c.call.clone() } }
     fn call_done(result: Payload) { engine.ctx.with { c => c.call_done(result) } }
     fn call_refused(message: str) { engine.ctx.with { c => c.call_refused(message) } }
@@ -142,10 +237,12 @@ pub layer Workflow.On(engine: Engine): Workflow {
 
 @derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
 
-/// A started timer or activity. Its `seq` is also its timer or activity ID.
-@derive(Copy, Eq, Hash, Show) pub struct Handle {
+/// A started timer or activity. They are numbered as the code starts them,
+/// which needn't be the ID that history has: a later run of the same code can
+/// start them in another order, if it has branches.
+@derive(Copy, Eq, Hash) pub struct Handle {
     pub kind: Handle.Kind
-    pub seq: u64
+    priv seq: u64
 }
 
 /// The handle a history event's timer or activity ID names, if this SDK issued it.
@@ -158,6 +255,7 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
     Fired
     Completed(Payload)
     Failed(Failure)
+    Canceled(Canceled)
 }
 
 @derive(Eq, Show) pub struct Resolution {
@@ -181,6 +279,31 @@ priv struct Task {
     priv commands: Vec<temporal.api.history.v1.HistoryEvent>
     /// How many of `commands` the code has re-issued so far.
     priv consumed: u64 = 0
+    /// What the code has issued in this task. The first `checked` have been
+    /// compared with `commands`.
+    priv issued: Vec<Issued> = []
+    priv checked: u64 = 0
+}
+
+/// A command from the code. It isn't final until the code has left the
+/// workflow task: what is canceled by then was never started.
+priv struct Issued {
+    priv command: temporal.api.command.v1.Command
+    /// The timer or activity it starts, in `Context.work`.
+    priv starts: Option<u64> = .None
+    priv withdrawn: bool = false
+}
+
+/// Branches that run side by side. Each is run straight through, from the
+/// workflow task `start`; the group ends in the last one any of them reached.
+priv struct Group {
+    priv start: u64
+    priv end: u64
+    priv stopped: bool = false
+    /// Where in the code it began, and its own place.
+    priv from: str
+    priv place: str
+    priv branches: u64 = 0
 }
 
 /// What a workflow sees while it runs one workflow task.
@@ -193,17 +316,23 @@ pub struct Context {
     /// Workflow tasks that completed, in history: the first `completed` of `tasks`.
     priv completed: u64
     priv tasks: Vec<Task>
+    /// How each timer and activity ended, by the number history gives it.
     priv resolutions: Map<Handle, Resolution>
     priv signals: Vec<Received>
     /// How many timers and activities the workflow has started. Each kind is
     /// numbered from 1, as other SDKs do, so their histories replay here.
     priv timers: u64
     priv activities: u64
-    priv new_commands: Vec<temporal.api.command.v1.Command>
+    /// What the code has issued in the task in flight.
+    priv new_commands: Vec<Issued>
     priv error: Option<str>
     /// What kind of failure `error` is.
     priv cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .NonDeterministicError
     priv suspended: bool
+    /// The groups of branches the code is in, outermost first.
+    priv groups: Vec<Group> = []
+    /// Calls made since a wait stopped the code that runs now.
+    priv void_calls: u64 = 0
     /// The queries to answer, and each one's latest answer by ID.
     priv queries: Vec<AskedQuery> = []
     priv answers: Map<str, QueryAnswer>
@@ -220,6 +349,27 @@ pub struct Context {
     priv moved: bool = false
     /// How many copies of the state handlers have made.
     priv copies: u64 = 0
+    /// How many closures the code is in that hold the state.
+    priv holds: u64 = 0
+    /// Counts runs of handlers, to tell their thrown-away states apart.
+    priv runs: u64 = 0
+    /// The timers and activities it has started, in order.
+    priv work: Vec<Work> = []
+    /// Its scopes. The first is the workflow's own.
+    priv scopes: Vec<Scope>
+    /// The scope the code is in, if any, and how many `provide`s say so.
+    priv scope: Option<u64> = .Some(0)
+    priv entered: u64 = 0
+    /// Those of the main function, while a handler runs.
+    priv main_scope: Option<u64> = .Some(0)
+    priv main_entered: u64 = 0
+    /// The event that scheduled each activity, by the number history gives it.
+    priv scheduled_ids: Map<Handle, i64>
+    /// Why each canceled wait of a handler was canceled.
+    priv cancellations: Vec<Canceled> = []
+    /// The branch the main function is in, and how many groups it has begun.
+    priv place: str = ""
+    priv groups_begun: u64 = 0
     priv call: Call
     priv result: Payload
     /// The query being answered. The state must not change then.
@@ -244,6 +394,9 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
                 tasks[last].commands.push(e.clone())
                 continue
             }
+            // An activity no worker has ends as soon as it is asked to stop,
+            // among the events of the commands.
+            if e.attributes is .Some(.ActivityTaskCanceledEventAttributes(_)) { continue }
             collecting = false
         }
         match e.attributes {
@@ -271,13 +424,25 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
         tasks.push(Task { started_time: p.1, commands: [] })
     }
 
+    let timers: u64 = 0
+    let activities: u64 = 0
+    for t in tasks { for e in t.commands { match e.attributes {
+        .Some(.TimerStartedEventAttributes(a)) => { if Handle.from_id(.Timer, a.timer_id) is .Some(h) { timers = std.num.max(timers, h.seq) } },
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => { if Handle.from_id(.Activity, a.activity_id) is .Some(h) { activities = std.num.max(activities, h.seq) } },
+        _ => {},
+    } } }
     let resolutions: Map<Handle, Resolution> = Map.new()
     let signals: Vec<Received> = []
     let scheduled: Map<i64, Scheduled> = Map.new()
+    let scheduled_ids: Map<Handle, i64> = Map.new()
+    let whole = Scope {}
     for e in history {
         let visible = visibility(started_ids.view_of(), e.event_id.to_u64())
         match e.attributes {
-            .Some(.ActivityTaskScheduledEventAttributes(a)) => scheduled.insert(e.event_id, Scheduled { activity_id: a.activity_id.clone(), activity_type: if a.activity_type is .Some(t) { t.name.clone() } else { "" } }),
+            .Some(.ActivityTaskScheduledEventAttributes(a)) => {
+                if Handle.from_id(.Activity, a.activity_id) is .Some(h) { scheduled_ids.insert(h, e.event_id) }
+                scheduled.insert(e.event_id, Scheduled { activity_id: a.activity_id.clone(), activity_type: if a.activity_type is .Some(t) { t.name.clone() } else { "" } })
+            },
             .Some(.TimerFiredEventAttributes(a)) => resolve_in(mut resolutions, visible, Handle.from_id(.Timer, a.timer_id), .Fired),
             .Some(.ActivityTaskCompletedEventAttributes(a)) =>
                 resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Completed(Payload.from_wire_result(a.result))),
@@ -289,6 +454,10 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
                 resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Failed(activity_failure(scheduled, "Activity task timed out", a.failure, temporal.api.failure.v1.ActivityFailureInfo {
                     scheduled_event_id: a.scheduled_event_id, started_event_id: a.started_event_id, retry_state: a.retry_state,
                 }))),
+            .Some(.ActivityTaskCanceledEventAttributes(a)) =>
+                resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Canceled(Canceled { details: from_wire_args(a.details) })),
+            // The server keeps the first request only.
+            .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => if whole.canceled_in.is_none() { whole = Scope { canceled_in: visible, reason: a.cause.clone() } },
             .Some(.WorkflowExecutionSignaledEventAttributes(a)) => {
                 if visible is .Some(v) { signals.push(Received { name: a.signal_name.clone(), args: from_wire_args(a.input), visible_in: v, taken: false }) }
             },
@@ -298,7 +467,7 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
     Context {
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
-        resolutions, signals, timers: 0, activities: 0, new_commands: [], error: .None, suspended: false, answers: Map.new(),
+        resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
         call: Call { key: "", args: [] }, result: Payload.empty(),
     }
 }
@@ -346,6 +515,7 @@ priv fn visibility(started_ids: [u64], event_id: u64) -> Option<u64> {
 /// Events that `RespondWorkflowTaskCompleted` writes from commands.
 pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
     e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_)) | .Some(.TimerStartedEventAttributes(_))
+        | .Some(.TimerCanceledEventAttributes(_)) | .Some(.ActivityTaskCancelRequestedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
         | .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
 }
 
@@ -353,11 +523,14 @@ pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
 pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.history.v1.HistoryEvent) -> bool {
     match (cmd.attributes, e.attributes) {
         (.Some(.StartTimerCommandAttributes(c)), .Some(.TimerStartedEventAttributes(a))) => c.timer_id == a.timer_id,
+        (.Some(.CancelTimerCommandAttributes(c)), .Some(.TimerCanceledEventAttributes(a))) => c.timer_id == a.timer_id,
+        (.Some(.RequestCancelActivityTaskCommandAttributes(c)), .Some(.ActivityTaskCancelRequestedEventAttributes(a))) => c.scheduled_event_id == a.scheduled_event_id,
         (.Some(.ScheduleActivityTaskCommandAttributes(c)), .Some(.ActivityTaskScheduledEventAttributes(a))) =>
             c.activity_id == a.activity_id
                 && (c.activity_type ?? temporal.api.common.v1.ActivityType {}).name == (a.activity_type ?? temporal.api.common.v1.ActivityType {}).name,
         (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
         (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
+        (.Some(.CancelWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCanceledEventAttributes(_))) => true,
         _ => false,
     }
 }
@@ -365,9 +538,12 @@ pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.his
 pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
     match cmd.attributes {
         .Some(.StartTimerCommandAttributes(c)) => "StartTimer(${c.timer_id})",
+        .Some(.CancelTimerCommandAttributes(c)) => "CancelTimer(${c.timer_id})",
+        .Some(.RequestCancelActivityTaskCommandAttributes(c)) => "RequestCancelActivityTask(event ${c.scheduled_event_id})",
         .Some(.ScheduleActivityTaskCommandAttributes(c)) => "ScheduleActivityTask(${c.activity_id}, ${(c.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
         .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "CompleteWorkflowExecution",
         .Some(.FailWorkflowExecutionCommandAttributes(_)) => "FailWorkflowExecution",
+        .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "CancelWorkflowExecution",
         _ => "Command",
     }
 }
@@ -375,9 +551,12 @@ pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
 pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
     match e.attributes {
         .Some(.TimerStartedEventAttributes(a)) => "TimerStarted(${a.timer_id})",
+        .Some(.TimerCanceledEventAttributes(a)) => "TimerCanceled(${a.timer_id})",
+        .Some(.ActivityTaskCancelRequestedEventAttributes(a)) => "ActivityTaskCancelRequested(event ${a.scheduled_event_id})",
         .Some(.ActivityTaskScheduledEventAttributes(a)) => "ActivityTaskScheduled(${a.activity_id}, ${(a.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
         .Some(.WorkflowExecutionCompletedEventAttributes(_)) => "WorkflowExecutionCompleted",
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
+        .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
         _ => "event ${e.event_id}",
     }
 }
@@ -393,54 +572,52 @@ priv fn Context.now(mut c: Context) -> std.time.Timestamp {
     t
 }
 
-priv fn Context.start_timer(mut c: Context, d: std.time.Duration) -> Handle fails { Suspend } {
+priv fn Context.start_timer(mut c: Context, d: std.time.Duration) -> Handle fails { Suspend, Canceled } {
+    c.may_start()?
     if c.recall() is .Some(.Started(h)) { return h }
-    c.timers += 1
-    let seq = c.timers
-    c.emit(temporal.api.command.v1.Command {
+    let id = c.next_number(.Timer)
+    c.start(.Timer, .TryCancel, id, temporal.api.command.v1.Command {
         command_type: .StartTimer,
         attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes {
-            timer_id: "$seq",
+            timer_id: "$id",
             start_to_fire_timeout: .Some(to_wire_duration(d)),
         })),
     })?
-    c.record(.Started(Handle { kind: .Timer, seq }))
-    Handle { kind: .Timer, seq }
 }
 
-priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Handle fails { Suspend } {
+priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Handle fails { Suspend, Canceled } {
+    c.may_start()?
     if c.recall() is .Some(.Started(h)) { return h }
-    c.activities += 1
-    let seq = c.activities
-    c.emit(temporal.api.command.v1.Command {
+    let id = c.next_number(.Activity)
+    c.start(.Activity, options.cancellation, id, temporal.api.command.v1.Command {
         command_type: .ScheduleActivityTask,
         attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
-            activity_id: "$seq",
+            activity_id: "$id",
             activity_type: .Some(temporal.api.common.v1.ActivityType { name: activity_type.clone() }),
             task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: c.task_queue.clone(), kind: .Normal }),
             input: to_wire_args(args),
-            start_to_close_timeout: .Some(to_wire_duration(options.start_to_close_timeout)),
+            schedule_to_close_timeout: if options.schedule_to_close_timeout is .Some(d) { .Some(to_wire_duration(d)) } else { .None },
+            schedule_to_start_timeout: if options.schedule_to_start_timeout is .Some(d) { .Some(to_wire_duration(d)) } else { .None },
+            start_to_close_timeout: if options.attempt_timeout() is .Some(d) { .Some(to_wire_duration(d)) } else { .None },
             heartbeat_timeout: if options.heartbeat_timeout is .Some(d) { .Some(to_wire_duration(d)) } else { .None },
             retry_policy: .Some(options.retry.to_wire()),
         })),
     })?
-    c.record(.Started(Handle { kind: .Activity, seq }))
-    Handle { kind: .Activity, seq }
 }
 
-priv fn Context.sleep(mut c: Context, d: std.time.Duration) fails { Suspend } {
+priv fn Context.sleep(mut c: Context, d: std.time.Duration) fails { Suspend, Canceled } {
     let h = c.start_timer(d)?
-    let _ = c.resolve(h)?
+    c.slept(h)?
 }
-
-/// Runs an activity and waits for it.
-priv fn Context.activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Payload fails { Suspend, Failure } {
-    let h = c.start_activity(activity_type, args, options)?
-    c.wait(h)?
+/// Waits for the timer of a sleep.
+priv fn Context.slept(mut c: Context, h: Handle) fails { Suspend, Canceled } {
+    c.reach(.Work(h))?
+    if c.resolve(h)? is .Canceled(why) { fail why }
 }
 
 /// Waits for a timer or activity. Activity failures raise `Failure`.
-priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Failure } {
+priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Failure, Canceled } {
+    c.reach(.Work(h))?
     match c.resolve(h)? {
         .Fired => Payload.empty(),
         .Completed(p) => p,
@@ -448,37 +625,32 @@ priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Fail
             if c.running.is_none() { c.delivered.push(f.clone()) }
             fail f
         },
+        .Canceled(why) => fail why,
     }
 }
 
 priv fn Context.visible_in(c: Context, h: Handle) -> Option<u64> {
-    if c.resolutions.get_view(h) is .Some(r) { .Some(r.visible_in) } else { .None }
+    if c.recorded(h) is .Some(k) && c.resolutions.get_view(k) is .Some(r) { .Some(r.visible_in) } else { .None }
 }
 
-/// Waits until one of `hs` resolves and returns its index. Among handles that
-/// resolved by then, the first in argument order wins, as in a live run.
-priv fn Context.wait_any(mut c: Context, hs: [Handle]) -> u64 fails { Suspend } {
-    if c.running.is_some() {
-        if c.recall() is .Some(.Picked(i)) { return i }
-        for i in 0..hs.len() { if c.has_resolved(hs[i]) { c.record(.Picked(i)); return i } }
-        c.stop_handler(.None)?
-    }
-    let .Some(to) = c.first_visible(hs) else {
-        c.block()?
-        return 0
-    }
-    c.advance(to)?
-    loop (i: u64 = 0) {
-        if i >= hs.len() { break 0 }
-        if c.visible_in(hs[i]) is .Some(v) {
-            if v <= c.horizon { break i }
-        }
-        continue(i + 1)
-    }
+/// Waits until one of `hs` ends and returns its index. Among handles that
+/// ended by then, the first in argument order wins, as in a live run.
+priv fn Context.wait_any(mut c: Context, hs: [Handle]) -> u64 fails { Suspend, Canceled } {
+    c.reach(.Any(hs.to_vec()))?
+    if c.recall() is .Some(.Picked(i)) { return i }
+    for i in 0..hs.len() { if c.has_ended(hs[i]) { c.record(.Picked(i)); return i } }
+    if c.running.is_some() { c.stop_handler(.None)? }
+    c.block()?
+    0
 }
 
 /// Receives the next signal named `name`, in arrival order, and returns its arguments.
-priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { Suspend } {
+priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { Suspend, Canceled } {
+    c.halted()?
+    // One branch runs ahead of the next, and could take a signal that was
+    // the other's.
+    if c.in_branch() { c.refuse("a branch received signal $name: receive it before temporal.all, or handle it with @temporal.signal")? }
+    c.reach(.Signal(name.clone()))?
     if c.running.is_some() {
         if c.recall() is .Some(.Received(i)) { return c.signals[i].args.clone() }
         for i in 0..c.signals.len() {
@@ -515,34 +687,98 @@ priv fn Context.answer_to(c: Context, q: AskedQuery) -> QueryAnswer {
 // ---------------------------------------------------------------------------
 // Engine internals
 
+/// The workflow task fails, with `msg`.
+priv fn Context.refuse(mut c: Context, msg: str) fails { Suspend } {
+    c.broken(msg)
+    fail Suspend { reason: "refused" }
+}
+/// Whether the code running now is inside a branch.
+priv fn Context.in_branch(c: Context) -> bool { match c.running { .Some(i) => !c.handlers[i].groups.is_empty(), .None => !c.groups.is_empty() } }
+
+/// Once a wait has stopped this code, everything it does until it leaves is
+/// void: it runs again from its start when it can go on. So each call that
+/// can stop stops again, whatever the code did with the first `Suspend`.
+priv fn Context.halted(mut c: Context) fails { Suspend } {
+    if c.holds > 0 && !c.has_stopped() && c.answering.is_none() { c.refuse("the workflow waited, or started something, inside state.read or state.update: do that outside, and use what they return")? }
+    if c.answering.is_some() || !(c.has_stopped() || c.error.is_some()) { return }
+    c.void_calls += 1
+    fail Suspend { reason: "stopped" }
+}
+
+/// How `h` ended, which `reach` has got to if it can be.
 priv fn Context.resolve(mut c: Context, h: Handle) -> Outcome fails { Suspend } {
-    if c.running.is_some() && !c.has_resolved(h) { c.stop_handler(.Some(h))? }
-    let .Some(r) = c.resolutions.get_cloned(h) else {
+    if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) && t <= c.horizon { return .Canceled(Canceled { reason: c.work[i].reason.clone() }) }
+    if c.running.is_some() && !c.has_ended(h) { c.stop_handler(.Some(h))? }
+    let found: Option<Resolution> = if c.recorded(h) is .Some(k) { c.resolutions.get_cloned(k) } else { .None }
+    let .Some(r) = found else {
         c.block()?
         return .Fired
     }
     c.advance(r.visible_in)?
+    if r.outcome is .Canceled(why) && c.work_of(h) is .Some(i) { return .Canceled(Canceled { reason: c.work[i].reason.clone(), details: why.details.clone() }) }
     r.outcome
+}
+
+priv fn Context.group(mut c: Context) {
+    let at = c.horizon
+    c.groups.push(Group { start: at, end: at, from: c.place.clone(), place: "${c.place}/${c.groups_begun}" })
+    c.groups_begun += 1
+}
+priv fn Context.leave_branch(mut c: Context) {
+    let g = c.groups.len() - 1
+    c.groups[g].end = std.num.max(c.groups[g].end, c.horizon)
+    if c.suspended { c.groups[g].stopped = true }
+}
+priv fn Context.branch(mut c: Context) {
+    if c.running is .Some(i) { c.branch_in_handler(i); return }
+    if c.groups.is_empty() { return }
+    c.leave_branch()
+    c.suspended = false
+    c.void_calls = 0
+    let g = c.groups.len() - 1
+    c.horizon = c.groups[g].start
+    c.place = "${c.groups[g].place}.${c.groups[g].branches}"
+    c.groups[g].branches += 1
+}
+priv fn Context.group_done(mut c: Context) fails { Suspend } {
+    if c.running is .Some(i) { c.group_done_in_handler(i)?; return }
+    if c.groups.is_empty() { return }
+    c.leave_branch()
+    let .Some(g) = c.groups.try_remove(c.groups.len() - 1) else { return }
+    c.place = g.from.clone()
+    c.suspended = false
+    if c.error.is_some() { c.horizon = g.end; fail Suspend { reason: "error" } }
+    // Goes through the tasks again: a branch that ended early may have left
+    // work that is canceled in one of them.
+    c.horizon = g.start
+    if g.stopped { c.block()? }
+    c.advance(g.end)?
 }
 
 /// The original run blocked here and nothing resolved since: we're at the frontier.
 priv fn Context.block(mut c: Context) fails { Suspend } {
-    c.check_consumed(c.horizon, c.completed)?
     // The in-flight task, if any, is where new commands go.
-    if c.tasks.len() > c.horizon { c.horizon = c.tasks.len() }
+    c.advance(c.tasks.len())?
+    c.check_issued(c.horizon)?
+    c.check_consumed(c.horizon, c.completed)?
     c.suspended = true
     fail Suspend { reason: "blocked" }
 }
 
 /// Moves the horizon forward: the original run was blocked until task `to`.
 priv fn Context.advance(mut c: Context, to: u64) fails { Suspend } {
-    if to <= c.horizon { return }
-    c.check_consumed(c.horizon, to - 1)?
-    c.horizon = to
+    while c.horizon < to {
+        c.check_issued(c.horizon)?
+        c.check_consumed(c.horizon, c.horizon)?
+        c.horizon += 1
+        c.arrive()?
+    }
 }
 
 /// Every history command of tasks `from..=to` must have been re-issued.
 priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspend } {
+    // The other branches' commands may still come.
+    if !c.groups.is_empty() { return }
     for k in from..=std.num.min(to, c.completed) {
         if k == 0 { continue }
         let task = c.tasks[k - 1].clone()
@@ -553,27 +789,73 @@ priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspe
     }
 }
 
-priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
+/// Compares what the code issued in task `k`, which it leaves, with history.
+/// Branches leave one task after another, so more may come.
+priv fn Context.check_issued(mut c: Context, k: u64) fails { Suspend } {
+    if k == 0 || k > c.completed { return }
+    while c.tasks[k - 1].checked < c.tasks[k - 1].issued.len() {
+        let i = c.tasks[k - 1].checked
+        c.tasks[k - 1].checked = i + 1
+        if c.tasks[k - 1].issued[i].withdrawn { continue }
+        let cmd = c.tasks[k - 1].issued[i].command.clone()
+        let at = c.tasks[k - 1].consumed
+        let event: Option<temporal.api.history.v1.HistoryEvent> = if at < c.tasks[k - 1].commands.len() { .Some(c.tasks[k - 1].commands[at].clone()) } else { .None }
+        if c.tasks[k - 1].issued[i].starts is .Some(w) {
+            // It has the number the original run gave it. Branches took turns
+            // there and don't here, so counting would differ.
+            let kind = c.work[w].handle.kind
+            let number = match c.number_in(kind, event) { .Some(n) => n, .None => c.count(kind) }
+            c.work[w].recorded = .Some(Handle { kind, seq: number })
+            cmd = numbered(cmd, number)
+        }
+        let .Some(e) = event else {
+            c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $k, which history does not have")?
+            return
+        }
+        if !command_matches(cmd, e) { c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $k, but history has ${describe_event(e)}")? }
+        c.tasks[k - 1].consumed = at + 1
+    }
+}
+
+/// The number `e` gives a timer or activity it starts, if it is of `kind`.
+priv fn Context.number_in(c: Context, kind: Handle.Kind, e: Option<temporal.api.history.v1.HistoryEvent>) -> Option<u64> {
+    let .Some(started) = e else { return .None }
+    let id = match started.attributes {
+        .Some(.TimerStartedEventAttributes(a)) if kind == .Timer => a.timer_id.clone(),
+        .Some(.ActivityTaskScheduledEventAttributes(a)) if kind == .Activity => a.activity_id.clone(),
+        _ => return .None,
+    }
+    if Handle.from_id(kind, id) is .Some(h) { .Some(h.seq) } else { .None }
+}
+priv fn Context.count(mut c: Context, kind: Handle.Kind) -> u64 {
+    if kind == .Timer { c.timers += 1; c.timers } else { c.activities += 1; c.activities }
+}
+/// The number of a timer or activity started now. In a task that history has,
+/// `check_issued` finds it.
+priv fn Context.next_number(mut c: Context, kind: Handle.Kind) -> u64 { if c.horizon > c.completed { c.count(kind) } else { 0 } }
+
+/// `cmd`, starting a timer or activity with this number.
+priv fn numbered(cmd: temporal.api.command.v1.Command, n: u64) -> temporal.api.command.v1.Command {
+    let attributes: Option<temporal.api.command.v1.Command_Attributes> = match cmd.attributes {
+        .Some(.StartTimerCommandAttributes(a)) => .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "$n", ..a.clone() })),
+        .Some(.ScheduleActivityTaskCommandAttributes(a)) => .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { activity_id: "$n", ..a.clone() })),
+        _ => cmd.attributes.clone(),
+    }
+    temporal.api.command.v1.Command { attributes, ..cmd.clone() }
+}
+
+/// What goes to the server.
+priv fn Context.to_send(c: Context) -> Vec<temporal.api.command.v1.Command> { [i.command.clone() for i in c.new_commands if !i.withdrawn] }
+
+priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, starts: Option<u64> = .None) fails { Suspend } {
     // A `defer` also runs when a wait stops the workflow, which is no time
     // for cleanup: the workflow isn't leaving that code.
     if c.answering is .Some(_) { c.broken("a query handler issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "query" } }
     if c.has_stopped() {
-        c.nondeterminism("workflow issued ${describe_command(cmd)} after it had stopped to wait: don't start timers or activities in a `defer`, and pass temporal.Suspend on when you catch it")?
+        fail Suspend { reason: "stopped" }
     }
-    let h = c.horizon
-    if h > c.completed {
-        c.new_commands.push(move cmd)
-        return
-    }
-    let idx = c.tasks[h - 1].consumed
-    if idx >= c.tasks[h - 1].commands.len() {
-        c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $h, which history does not have")?
-    }
-    if !command_matches(cmd, c.tasks[h - 1].commands[idx]) {
-        let want = describe_event(c.tasks[h - 1].commands[idx])
-        c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $h, but history has $want")?
-    }
-    c.tasks[h - 1].consumed = idx + 1
+    let issued = Issued { command: move cmd, starts }
+    if c.horizon > c.completed { c.new_commands.push(move issued) } else { c.tasks[c.horizon - 1].issued.push(move issued) }
 }
 
 /// The workflow's code did something it must not, other than differ from
@@ -593,12 +875,14 @@ priv fn Context.nondeterminism(mut c: Context, msg: str) fails { Suspend } {
 /// Emits the closing command; history must have nothing after it.
 priv fn Context.finish(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
     c.emit(move cmd)?
+    c.check_issued(c.horizon)?
     c.check_consumed(c.horizon, c.completed)?
 }
 
 @derive(Eq, Show) priv enum Exit {
     Returned(Payload)
     Raised(Failure)
+    Canceled(Canceled)
     Suspended
 }
 
@@ -617,17 +901,25 @@ pub fn activate<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryE
 /// The answers are in the order of `queries`. If the task fails, so does
 /// every query.
 pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], queries: [AskedQuery]) -> (Completion, Vec<QueryAnswer>) {
+    activate_heard(w, history, queries, .None)
+}
+
+/// `activate_with_queries`, telling `listener` if the workflow's code never
+/// ends. Then this doesn't return.
+pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], queries: [AskedQuery], move listener: Option<Listener>) -> (Completion, Vec<QueryAnswer>) {
     let start = Context.from_history(history)
     start.queries = queries.to_vec()
     let ty = start.workflow_type.clone()
     if !w.handles(ty) {
+        release(move listener)
         let message = "workflow type $ty is not registered on this worker"
         return (.Failed { cause: .WorkflowWorkerUnhandledFailure, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries])
     }
     let args = start.args.clone()
-    let engine = Engine.new(move start)
+    let engine = Engine.new(move start, move listener)
     let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
         Suspend { .. } => .Suspended,
+        Canceled { reason, details } => .Canceled(Canceled { reason: reason.clone(), details: details.clone() }),
         Failure { message, kind, non_retryable, details, activity } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
     }
     let c = engine.into_context()
@@ -656,9 +948,8 @@ pub fn raised<E: FailureType>(v: E) -> Failure needs { Workflow } {
 
 /// What the task comes to after the workflow's code left with `exit`.
 priv fn finished(mut c: Context, exit: Exit) -> Completion {
-    if c.suspended && !(exit is .Suspended) && c.error.is_none() {
-        return .Failed { cause: .NonDeterministicError, message: "workflow code caught a temporal.Suspend and kept going" }
-    }
+    // However the code left, it had stopped to wait: it runs again.
+    if c.suspended && c.error.is_none() { return .Commands(c.to_send()) }
     // A `Suspend` from `finish` means nondeterminism, which `c.error` holds.
     let closed = try {
         match exit {
@@ -674,6 +965,22 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
                     failure: .Some(f.to_wire()),
                 })),
             })?,
+            .Canceled(why) => if c.scopes[0].canceled_in is .Some(t) && t <= c.horizon {
+                c.finish(temporal.api.command.v1.Command {
+                    command_type: .CancelWorkflowExecution,
+                    attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes { details: to_wire_args(why.details) })),
+                })?
+            } else {
+                c.finish(temporal.api.command.v1.Command {
+                    command_type: .FailWorkflowExecution,
+                    attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes {
+                        failure: .Some(temporal.api.failure.v1.Failure {
+                            message: "the workflow raised temporal.Canceled, but no client canceled it",
+                            failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo { details: to_wire_args(why.details) })),
+                        }),
+                    })),
+                })?
+            },
             .Suspended => {},
         }
     }
@@ -681,7 +988,7 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
     if c.error is .Some(msg) {
         return .Failed { cause: c.cause, message: msg.clone() }
     }
-    .Commands(c.new_commands.clone())
+    .Commands(c.to_send())
 }
 
 /// Replays a whole history (no task in flight). `.None` means the workflow
@@ -689,11 +996,294 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
 /// itself must also produce nothing new; one that was cut short (terminated,
 /// timed out, still running) may, like Core's replayer.
 pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent]) -> Option<str> {
-    let closed_by_workflow = history.len() > 0 && (history[history.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)))
+    let closed_by_workflow = history.len() > 0 && (history[history.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_)))
     match activate(w, history) {
         .Failed { message, .. } => .Some(message.clone()),
         .Commands(cmds) => if cmds.is_empty() || !closed_by_workflow { .None } else { .Some("replay produced new commands: ${describe_command(cmds[0])}") },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Cancellation
+//
+// Everything has a workflow task it ends in, and a scope one it is canceled
+// in. A wait compares the two.
+
+/// Which code did something: a handler or the main function, and the branch.
+priv struct Owner {
+    priv handler: Option<u64> = .None
+    priv place: str = ""
+}
+
+/// A timer or activity the workflow has started.
+priv struct Work {
+    priv handle: Handle
+    /// The same, with the number history gives it. `.None` until the code has
+    /// left the workflow task that started it.
+    priv recorded: Option<Handle> = .None
+    priv scope: Option<u64>
+    priv cancellation: ActivityCancellationType
+    priv owner: Owner
+    /// The workflow task that started it.
+    priv started_in: u64
+    /// The one that canceled it.
+    priv canceled_in: Option<u64> = .None
+    /// It was canceled in the task that started it, so the server never
+    /// heard of it.
+    priv withdrawn: bool = false
+    priv reason: str = ""
+}
+
+priv struct Scope {
+    priv parent: Option<u64> = .None
+    priv owner: Owner = Owner {}
+    /// The workflow task that cancels it, or sees that a client did.
+    priv canceled_in: Option<u64> = .None
+    priv reason: str = ""
+}
+
+/// What code waits for.
+priv enum Awaited {
+    Work(Handle)
+    Any(Vec<Handle>)
+    Signal(str)
+    /// Anything at all.
+    Step
+}
+
+/// Where a wait stands.
+priv enum Turn {
+    Ends
+    Canceled(Canceled)
+    /// The next workflow task that may change that, if there is one.
+    GoesOn(Option<u64>)
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else { if a.is_some() { a } else { b } } }
+
+/// Whether waiting for it ends when it is canceled.
+priv fn Work.ends_when_canceled(w: Work) -> bool { w.withdrawn || w.cancellation != .WaitCompleted }
+
+/// Where in `work` `h` is.
+priv fn Context.work_of(c: Context, h: Handle) -> Option<u64> { if h.seq >= 1 && h.seq <= c.work.len() { .Some(h.seq - 1) } else { .None } }
+
+/// `h` with the number history gives it, once that is known.
+priv fn Context.recorded(c: Context, h: Handle) -> Option<Handle> { if c.work_of(h) is .Some(i) { c.work[i].recorded } else { .None } }
+
+/// The workflow task in which waiting for `h` ends, as far as is known.
+priv fn Context.end_of(c: Context, h: Handle) -> Option<u64> {
+    if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) { return .Some(t) }
+    c.visible_in(h)
+}
+
+priv fn Context.end_of_wait(c: Context, what: Awaited) -> Option<u64> {
+    match what {
+        .Work(h) => c.end_of(h),
+        .Any(hs) => {
+            let first: Option<u64> = .None
+            for h in hs { first = sooner(first, c.end_of(h)) }
+            first
+        },
+        .Signal(name) => if c.signals.find_index({ s => !s.taken && s.name == name }) is .Some(i) { .Some(c.signals[i].visible_in) } else { .None },
+        .Step => .None,
+    }
+}
+
+/// The first cancellation of scope `id` or one around it.
+priv fn Context.cancellation_of(c: Context, id: Option<u64>) -> Option<(u64, str)> {
+    let first: Option<(u64, str)> = .None
+    let at = id
+    while at is .Some(i) {
+        if c.scopes[i].canceled_in is .Some(t) { if !(first is .Some(f) && f.0 <= t) { first = .Some((t, c.scopes[i].reason.clone())) } }
+        at = c.scopes[i].parent
+    }
+    first
+}
+
+priv fn Context.turn(c: Context, what: Awaited) -> Turn {
+    let end = c.end_of_wait(what)
+    if end is .Some(e) && e <= c.horizon { return .Ends }
+    let by = c.cancellation_of(c.scope)
+    if by is .Some(x) && x.0 <= c.horizon && !c.sees_it_out(what) { return .Canceled(Canceled { reason: x.1.clone() }) }
+    // What was started in this task ends in a later one. Which is known once
+    // the code has left this one.
+    let started_now = c.horizon < c.tasks.len() && match what {
+        .Work(h) => c.recorded(h).is_none(),
+        .Any(hs) => hs.any { h => c.recorded(h).is_none() },
+        _ => false,
+    }
+    if started_now { return .GoesOn(.Some(c.horizon + 1)) }
+    let next = sooner(end, sooner(if by is .Some(x) { .Some(x.0) } else { .None }, c.scopes[0].canceled_in))
+    .GoesOn(next.filter { t => t > c.horizon })
+}
+/// Whether the wait is for an activity that was canceled and is to be waited for.
+priv fn Context.sees_it_out(c: Context, what: Awaited) -> bool {
+    if what is .Work(h) && c.work_of(h) is .Some(i) { c.work[i].canceled_in.is_some() && !c.work[i].ends_when_canceled() } else { false }
+}
+
+/// Goes to where the wait for `what` ends, as far as history has it. Raises
+/// `Canceled` if it is canceled first. A handler gets no further than now.
+priv fn Context.reach(mut c: Context, what: Awaited) fails { Suspend, Canceled } {
+    c.halted()?
+    c.canceled_before()?
+    if c.running is .Some(i) {
+        if c.handlers[i].at < c.handlers[i].did.len() {
+            if c.handlers[i].did[c.handlers[i].at] is .Waited { let _ = c.recall() }
+            return
+        }
+        match c.turn(what) {
+            .Ends => if what is .Work(_) { c.record(.Waited) },
+            .Canceled(why) => c.raise(why)?,
+            .GoesOn(_) => {},
+        }
+        return
+    }
+    loop {
+        match c.turn(what) {
+            .Ends => break,
+            .Canceled(why) => c.raise(why)?,
+            .GoesOn(next) => { let .Some(to) = next else { break }; c.advance(to)? },
+        }
+    }
+}
+
+/// Raises `why`, and in a handler makes sure that it does so again there.
+priv fn Context.raise(mut c: Context, why: Canceled) fails { Canceled } {
+    if c.running.is_some() {
+        c.record(.Canceled(c.cancellations.len()))
+        c.cancellations.push(why.clone())
+    }
+    fail why.clone()
+}
+/// Raises what the running handler was given at this point before, if that
+/// was `Canceled`.
+priv fn Context.canceled_before(mut c: Context) fails { Canceled } {
+    let .Some(i) = c.running else { return }
+    let at = c.handlers[i].at
+    if c.handlers[i].stopped || at >= c.handlers[i].did.len() { return }
+    if c.handlers[i].did[at] is .Canceled(n) { c.handlers[i].at = at + 1; fail c.cancellations[n].clone() }
+}
+
+/// Nothing starts in a canceled scope.
+priv fn Context.may_start(mut c: Context) fails { Suspend, Canceled } {
+    c.halted()?
+    c.canceled_before()?
+    if c.running is .Some(i) && c.handlers[i].at < c.handlers[i].did.len() { return }
+    if c.cancellation_of(c.scope) is .Some(x) && x.0 <= c.horizon { c.raise(Canceled { reason: x.1.clone() })? }
+}
+
+priv fn Context.here(c: Context) -> Owner { Owner { handler: c.running, place: if c.running is .Some(i) { c.handlers[i].place.clone() } else { c.place.clone() } } }
+
+/// Issues `cmd`, which starts a timer or activity with this number. The
+/// handles are numbered as the code starts them.
+priv fn Context.start(mut c: Context, kind: Handle.Kind, cancellation: ActivityCancellationType, number: u64, move cmd: temporal.api.command.v1.Command) -> Handle fails { Suspend } {
+    let i = c.work.len()
+    c.emit(move cmd, .Some(i))?
+    let h = Handle { kind, seq: i + 1 }
+    c.record(.Started(h))
+    c.work.push(Work { handle: h, recorded: if number > 0 { .Some(Handle { kind, seq: number }) } else { .None }, scope: c.scope, cancellation, owner: c.here(), started_in: c.horizon })
+    h
+}
+
+/// Whether the code may cancel what `owner` made. A branch runs ahead of the
+/// next, which would learn of it too late.
+priv fn Context.may_cancel(mut c: Context, owner: Owner) -> bool {
+    let me = c.here()
+    if me.place == "" || (owner.handler == me.handler && (owner.place == me.place || owner.place.starts_with("${me.place}/"))) { return true }
+    c.broken("a branch canceled something it didn't start: cancel it after temporal.all, or start it in the branch")
+    false
+}
+
+priv fn Context.cancel(mut c: Context, h: Handle) {
+    if c.has_stopped() || c.error.is_some() || c.recall() is .Some(.Stopped) { return }
+    if c.work_of(h) is .Some(i) && c.may_cancel(c.work[i].owner.clone()) {
+        // `c.error` has why, if history doesn't have it.
+        if (try c.stop(i, "")).is_err() { return }
+    }
+    c.moved = true
+    c.record(.Stopped)
+}
+
+priv fn Context.new_scope(mut c: Context) -> CancellationScope {
+    if c.recall() is .Some(.Scoped(id)) { return CancellationScope { id } }
+    let id = c.scopes.len()
+    c.scopes.push(Scope { parent: c.scope, owner: c.here() })
+    c.record(.Scoped(id))
+    CancellationScope { id }
+}
+
+priv fn Context.cancel_scope(mut c: Context, id: u64, reason: str) {
+    if c.has_stopped() || c.error.is_some() || c.recall() is .Some(.Stopped) { return }
+    if c.scopes[id].canceled_in.is_none() && c.may_cancel(c.scopes[id].owner.clone()) {
+        c.scopes[id].canceled_in = .Some(c.horizon)
+        c.scopes[id].reason = reason.clone()
+        if (try c.stop_all(id)).is_err() { return }
+    }
+    c.moved = true
+    c.record(.Stopped)
+}
+
+/// Whether anything has been canceled by now.
+priv fn Context.is_canceling(c: Context) -> bool { c.scopes.any { s => s.canceled_in is .Some(t) && t <= c.horizon } }
+
+/// Whether scope `inner` is `outer` or in it.
+priv fn Context.is_within(c: Context, inner: Option<u64>, outer: u64) -> bool {
+    let at = inner
+    while at is .Some(i) { if i == outer { return true }; at = c.scopes[i].parent }
+    false
+}
+
+/// Cancels the work of scope `id`.
+priv fn Context.stop_all(mut c: Context, id: u64) fails { Suspend } {
+    for i in 0..c.work.len() { if c.is_within(c.work[i].scope, id) && c.work[i].started_in <= c.horizon { c.stop(i, c.scopes[id].reason.clone())? } }
+}
+
+/// Cancels work `i`, unless it has ended or was canceled before.
+priv fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
+    let h = c.work[i].handle
+    if c.work[i].canceled_in.is_some() || (c.visible_in(h) is .Some(v) && v <= c.horizon) { return }
+    c.work[i].canceled_in = .Some(c.horizon)
+    c.work[i].reason = reason.clone()
+    if c.work[i].started_in == c.horizon && c.withdraw(i) { return }
+    let .Some(known) = c.work[i].recorded else { return }
+    if h.kind == .Timer {
+        c.emit(temporal.api.command.v1.Command {
+            command_type: .CancelTimer,
+            attributes: .Some(.CancelTimerCommandAttributes(temporal.api.command.v1.CancelTimerCommandAttributes { timer_id: "${known.seq}" })),
+        })?
+        return
+    }
+    if c.work[i].cancellation == .Abandon { return }
+    let .Some(scheduled_event_id) = c.scheduled_ids.get_cloned(known) else { return }
+    c.emit(temporal.api.command.v1.Command {
+        command_type: .RequestCancelActivityTask,
+        attributes: .Some(.RequestCancelActivityTaskCommandAttributes(temporal.api.command.v1.RequestCancelActivityTaskCommandAttributes { scheduled_event_id })),
+    })?
+}
+
+/// Takes back the command that starts work `i`, which the server hasn't been
+/// sent, or in a replay hadn't. All SDKs do this, whatever the cancellation
+/// type is.
+priv fn Context.withdraw(mut c: Context, i: u64) -> bool {
+    let sent = c.horizon <= c.completed
+    if sent {
+        let k = c.horizon - 1
+        let .Some(at) = c.tasks[k].issued.find_index { x => x.starts == .Some(i) } else { return false }
+        if at < c.tasks[k].checked { return false }
+        c.tasks[k].issued[at].withdrawn = true
+    } else {
+        let .Some(at) = c.new_commands.find_index { x => x.starts == .Some(i) } else { return false }
+        c.new_commands[at].withdrawn = true
+    }
+    c.work[i].withdrawn = true
+    true
+}
+
+/// Cancels what is due to be in the workflow task just reached. It may be
+/// reached more than once, by one branch after another.
+priv fn Context.arrive(mut c: Context) fails { Suspend } {
+    let now = c.horizon
+    for id in 0..c.scopes.len() { if c.scopes[id].canceled_in == .Some(now) { c.stop_all(id)? } }
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +1306,18 @@ pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEve
     Received(u64)
     /// Got past a `State.wait_until`.
     Past
+    /// Got past a wait with a time limit, in time or not.
+    InTime(bool)
+    /// Got past a wait for a timer or activity.
+    Waited
+    /// Got `Canceled`: this one of `Context.cancellations`.
+    Canceled(u64)
+    /// Canceled something.
+    Stopped
+    /// Made this scope.
+    Scoped(u64)
+    /// Began a group of branches.
+    Group
 }
 
 /// One signal's handler.
@@ -725,11 +1327,59 @@ priv struct Handler {
     priv did: Vec<Did> = []
     /// How much of `did` this run has repeated.
     priv at: u64 = 0
+    /// Each branch has a `did` of its own, by the branch's place. `did` is
+    /// the one of `place`, and `others` has the rest.
+    priv place: str = ""
+    priv others: Map<str, Vec<Did>>
+    priv groups: Vec<HandlerGroup> = []
     /// It has stopped to wait, in this run.
     priv stopped: bool = false
     /// What it waits for, if that is one timer or activity.
     priv waits_for: Option<Handle> = .None
     priv done: bool = false
+}
+
+/// Branches in a handler. They need no turning back, since a handler gets no
+/// further than what has come.
+priv struct HandlerGroup {
+    /// The code that began it, and how far that had got.
+    priv from: str
+    priv from_at: u64
+    priv place: str
+    priv branches: u64 = 0
+    priv stopped: bool = false
+}
+
+/// Goes on with the log of `place`, from `at`.
+priv fn Handler.go_to(mut h: Handler, place: str, at: u64) {
+    let did = std.mem.replace(mut h.did, [])
+    h.others.insert(h.place.clone(), move did)
+    h.did = h.others.get_cloned(place) ?? []
+    h.place = place.clone()
+    h.at = at
+}
+priv fn Context.group_in_handler(mut c: Context, i: u64) {
+    if !(c.recall() is .Some(.Group)) { c.record(.Group) }
+    let (from, at) = (c.handlers[i].place.clone(), c.handlers[i].at)
+    c.handlers[i].groups.push(HandlerGroup { from: from.clone(), from_at: at, place: "$from/$at" })
+}
+priv fn Context.branch_in_handler(mut c: Context, i: u64) {
+    if c.handlers[i].groups.is_empty() { return }
+    let g = c.handlers[i].groups.len() - 1
+    if c.handlers[i].stopped { c.handlers[i].groups[g].stopped = true }
+    c.handlers[i].stopped = false
+    let n = c.handlers[i].groups[g].branches
+    c.handlers[i].groups[g].branches = n + 1
+    let place = "${c.handlers[i].groups[g].place}.$n"
+    c.handlers[i].go_to(place, 0)
+}
+priv fn Context.group_done_in_handler(mut c: Context, i: u64) fails { Suspend } {
+    let .Ok(g) = try c.handlers[i].groups.pop() else { return }
+    let stopped = g.stopped || c.handlers[i].stopped
+    c.handlers[i].go_to(g.from, g.from_at)
+    c.handlers[i].stopped = false
+    if c.error.is_some() { fail Suspend { reason: "error" } }
+    if stopped { c.stop_handler(.None)? }
 }
 
 /// The next thing the running handler did, if it did it before.
@@ -755,8 +1405,8 @@ priv fn Context.has_stopped(c: Context) -> bool {
     match c.running { .Some(i) => c.handlers[i].stopped, .None => c.suspended }
 }
 
-priv fn Context.has_resolved(c: Context, h: Handle) -> bool {
-    if c.visible_in(h) is .Some(v) { v <= c.horizon } else { false }
+priv fn Context.has_ended(c: Context, h: Handle) -> bool {
+    if c.end_of(h) is .Some(v) { v <= c.horizon } else { false }
 }
 
 priv fn Context.stop_handler(mut c: Context, waits_for: Option<Handle>) fails { Suspend } {
@@ -773,10 +1423,8 @@ priv fn Context.state_access(mut c: Context, changes: bool) -> StateAccess {
         if changes { c.broken("a query handler changed the workflow's state: it can only read it") }
         return as_it_is
     }
-    if c.has_stopped() {
-        if changes { c.broken("workflow changed its state after it had stopped to wait: don't change it in a `defer`, and pass temporal.Suspend on when you catch it") }
-        return as_it_is
-    }
+    if c.has_stopped() { return StateAccess { copy: .None, first: false, void: .Some(c.runs) } }
+    if c.in_branch() { c.broken("a branch used the workflow's state: give it what it needs, and use what it returns"); return as_it_is }
     if c.recall() is .Some(.Used(n)) { return StateAccess { copy: .Some(n), first: false } }
     if changes { c.moved = true }
     if c.running.is_none() { return as_it_is }
@@ -786,7 +1434,10 @@ priv fn Context.state_access(mut c: Context, changes: bool) -> StateAccess {
     StateAccess { copy: .Some(n), first: true }
 }
 
-priv fn Context.step(mut c: Context) fails { Suspend } {
+priv fn Context.step(mut c: Context) fails { Suspend, Canceled } {
+    c.halted()?
+    if c.in_branch() { c.refuse("a branch waited for the workflow's state: wait before temporal.all")? }
+    if c.turn(.Step) is .Canceled(why) { c.raise(why)? }
     if c.running.is_some() { c.stop_handler(.None)? }
     if c.horizon >= c.tasks.len() { c.block()? }
     c.advance(c.horizon + 1)?
@@ -804,7 +1455,7 @@ priv fn Context.call_refused(mut c: Context, message: str) {
 /// the layer.
 pub service Handlers {
     fn handles(name: str) -> bool;
-    fn handle(engine: Engine, name: str, args: Vec<Payload>) fails { Suspend, Failure };
+    fn handle(engine: Engine, name: str, args: Vec<Payload>) fails { Suspend, Failure, Canceled };
 }
 
 /// Gives each signal that has come by now to its handler, if it has one.
@@ -812,27 +1463,34 @@ priv fn Context.take_signals(mut c: Context, handled: (str) -> bool) {
     for i in 0..c.signals.len() {
         if c.signals[i].taken || c.signals[i].visible_in > c.horizon || !handled(c.signals[i].name) { continue }
         c.signals[i].taken = true
-        c.handlers.push(Handler { name: c.signals[i].name.clone(), args: c.signals[i].args.clone() })
+        c.handlers.push(Handler { name: c.signals[i].name.clone(), args: c.signals[i].args.clone(), others: Map.new() })
     }
 }
 
 /// Makes handler `i` the one that runs. `.None` if it can't get further.
 priv fn Context.resume(mut c: Context, i: u64) -> Option<Call> {
     if c.handlers[i].done || c.error.is_some() { return .None }
-    if c.handlers[i].waits_for is .Some(h) && !c.has_resolved(h) { return .None }
-    c.handlers[i].at = 0
+    if c.handlers[i].waits_for is .Some(h) && !c.has_ended(h) && !c.is_canceling() { return .None }
+    c.runs += 1
+    c.void_calls = 0
+    c.handlers[i].go_to("", 0)
+    c.handlers[i].groups = []
     c.handlers[i].stopped = false
     c.handlers[i].waits_for = .None
     c.running = .Some(i)
+    c.main_scope = c.scope
+    c.main_entered = c.entered
+    c.scope = .Some(0)
+    c.entered = 0
     .Some(Call { key: c.handlers[i].name.clone(), args: c.handlers[i].args.clone() })
 }
 
 /// Handler `i` left, by returning or not.
 priv fn Context.left(mut c: Context, i: u64, returned: bool) {
     c.running = .None
-    if !returned { return }
-    c.handlers[i].done = true
-    if c.handlers[i].stopped { c.broken("the handler of ${c.handlers[i].name} caught a temporal.Suspend and kept going") }
+    c.scope = c.main_scope
+    c.entered = c.main_entered
+    if returned && !c.handlers[i].stopped { c.handlers[i].done = true }
 }
 
 /// Runs every handler that can go on, once, in the order their signals came.
@@ -845,7 +1503,8 @@ priv fn run_handlers(engine: Engine) -> bool needs { Handlers } fails { Suspend 
         let .Some(call) = engine.ctx.with({ c => c.resume(i) }) else { continue }
         let returned = try { Handlers.handle(engine, call.key, call.args)?; true } catch {
             Suspend { .. } => false,
-            Failure { message, .. } => { engine.ctx.with { c => c.broken("the handler of ${call.key} failed: $message") }; false },
+            Canceled { .. } => { engine.ctx.with { c => if !c.has_stopped() { c.broken("the handler of ${call.key} raised temporal.Canceled") } }; false },
+            Failure { message, .. } => { engine.ctx.with { c => if !c.has_stopped() { c.broken("the handler of ${call.key} failed: $message") } }; false },
         }
         engine.ctx.with { c => c.left(i, returned) }
     }
@@ -853,12 +1512,14 @@ priv fn run_handlers(engine: Engine) -> bool needs { Handlers } fails { Suspend 
     engine.ctx.with { c => c.moved }
 }
 
-/// Runs handlers while the main function waits: until workflow task `to`, or
-/// with `.None` until nothing more can happen.
-priv fn wait_through(engine: Engine, to: Option<u64>) needs { Handlers } fails { Suspend } {
+/// Runs handlers while the main function waits for `what`: until it ends or
+/// is canceled, or until nothing more can happen.
+priv fn wait_through(engine: Engine, what: Awaited) needs { Handlers } fails { Suspend } {
+    engine.check_ends()
+    engine.ctx.with { c => c.halted()? }
     loop {
-        let (now, last) = engine.ctx.with { c => (c.horizon, c.tasks.len()) }
-        if to is .Some(t) && t <= now { break }
+        let (now, last, waits) = engine.ctx.with { c => (c.horizon, c.tasks.len(), c.turn(what) is .GoesOn(_)) }
+        if !waits { break }
         if run_handlers(engine)? { continue }
         if now >= last { break }
         engine.ctx.with { c => c.advance(now + 1)? }
@@ -871,41 +1532,24 @@ priv fn wait_through(engine: Engine, to: Option<u64>) needs { Handlers } fails {
 /// each wait.
 pub layer Workflow.With(engine: Engine): Workflow needs { Workflow, Handlers } {
     fn begin() fails { Suspend } { let _ = run_handlers(engine)? }
-    fn step() fails { Suspend } {
+    fn step() fails { Suspend, Canceled } {
+        engine.check_ends()
+        engine.ctx.with { c => c.halted()? }
+        if engine.ctx.with({ c => c.in_branch() }) { engine.ctx.with { c => c.step()? } }
         if run_handlers(engine)? { return }
         engine.ctx.with { c => c.step()? }
         let _ = run_handlers(engine)?
     }
-    fn sleep(d: std.time.Duration) fails { Suspend } {
+    fn sleep(d: std.time.Duration) fails { Suspend, Canceled } {
+        engine.check_ends()
         let h = engine.ctx.with { c => c.start_timer(d)? }
-        wait_through(engine, engine.ctx.with { c => c.visible_in(h) })?
-        let _ = engine.ctx.with { c => c.resolve(h)? }
+        wait_through(engine, .Work(h))?
+        engine.ctx.with { c => c.slept(h)? }
     }
-    fn wait(h: Handle) -> Payload fails { Suspend, Failure } {
-        wait_through(engine, engine.ctx.with { c => c.visible_in(h) })?
-        engine.ctx.with { c => c.wait(h)? }
-    }
-    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend } {
-        wait_through(engine, engine.ctx.with { c => c.first_visible(hs) })?
-        engine.ctx.with { c => c.wait_any(hs.view_of())? }
-    }
-    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } {
-        wait_through(engine, engine.ctx.with { c => c.next_signal(name) })?
-        engine.ctx.with { c => c.recv_signal(name)? }
-    }
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled } { wait_through(engine, .Work(h))?; engine.ctx.with { c => c.wait(h)? } }
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend, Canceled } { wait_through(engine, .Any(hs.clone()))?; engine.ctx.with { c => c.wait_any(hs.view_of())? } }
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend, Canceled } { wait_through(engine, .Signal(name.clone()))?; engine.ctx.with { c => c.recv_signal(name)? } }
     ..
-}
-
-priv fn Context.first_visible(c: Context, hs: [Handle]) -> Option<u64> {
-    loop (i: u64 = 0, first: Option<u64> = .None) {
-        if i >= hs.len() { break first }
-        continue(i + 1, if c.visible_in(hs[i]) is .Some(v) { .Some(std.num.min(first ?? v, v)) } else { first })
-    }
-}
-
-priv fn Context.next_signal(c: Context, name: str) -> Option<u64> {
-    for s in c.signals { if !s.taken && s.name == name { return .Some(s.visible_in) } }
-    .None
 }
 
 // What the code `@derive(temporal.WorkflowWorker)` writes does with an engine.

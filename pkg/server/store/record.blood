@@ -20,6 +20,9 @@ priv fn duration_in(d: Option<google.protobuf.Duration>, what: str) -> std.time.
     temporal.from_wire_duration(d) ?? fail corrupt("$what is missing")
 }
 
+/// A timeout of zero is none, and isn't written.
+priv fn timeout_out(d: std.time.Duration) -> Option<google.protobuf.Duration> { if d.ns == 0 { .None } else { .Some(temporal.to_wire_duration(d)) } }
+
 /// Event IDs start at 1, so 0 is none.
 priv fn event_id(id: u64) -> Option<u64> { if id == 0 { .None } else { .Some(id) } }
 
@@ -151,6 +154,8 @@ priv fn PendingActivity.to_record(a: PendingActivity) -> temporal.persistence.v1
         input: a.input.clone(),
         scheduled_id: a.scheduled_id,
         start_to_close: .Some(temporal.to_wire_duration(a.start_to_close)),
+        schedule_to_start: timeout_out(a.schedule_to_start),
+        schedule_to_close: timeout_out(a.schedule_to_close),
         retry: .Some(a.retry.to_record()),
         attempt: a.attempt,
         phase: .Some(phase),
@@ -176,6 +181,8 @@ priv fn PendingActivity.from_record(r: temporal.persistence.v1.PendingActivity) 
         input: r.input.clone(),
         scheduled_id: r.scheduled_id,
         start_to_close: duration_in(r.start_to_close, "activity start_to_close")?,
+        schedule_to_start: temporal.from_wire_duration(r.schedule_to_start) ?? std.time.seconds(0),
+        schedule_to_close: temporal.from_wire_duration(r.schedule_to_close) ?? std.time.seconds(0),
         retry: temporal.RetryPolicy.from_record(r.retry)?,
         attempt: r.attempt,
         phase,
@@ -193,10 +200,11 @@ priv fn Buffered.to_record(b: Buffered) -> temporal.persistence.v1.Buffered {
         .Signal { name, input, identity, request_id, time } => .Signal(temporal.persistence.v1.Buffered_Signal {
             name: name.clone(), input: input.clone(), identity: identity.clone(), request_id: request_id.clone(), time: .Some(temporal.to_wire_timestamp(time)),
         }),
-        .ActivityClosed { scheduled_id, attempt, identity, request_id, worker_version, last_failure, kind, exhausted, cancel_requested_id, payload, time } => .ActivityClosed(temporal.persistence.v1.Buffered_ActivityClosed {
+        .ActivityClosed { scheduled_id, started, attempt, identity, request_id, worker_version, last_failure, kind, retry_stop, cancel_requested_id, payload, time } => .ActivityClosed(temporal.persistence.v1.Buffered_ActivityClosed {
             scheduled_id, attempt, identity: identity.clone(), request_id: request_id.clone(), worker_version: worker_version.clone(), last_failure: last_failure.clone(),
             kind: match kind { .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut, .Canceled => .Canceled },
-            exhausted, cancel_requested_id: cancel_requested_id ?? 0, payload: payload.clone(), time: .Some(temporal.to_wire_timestamp(time)),
+            retry_stop: match retry_stop { .None => .Unspecified, .Some(.AttemptsRanOut) => .AttemptsRanOut, .Some(.OutOfTime) => .OutOfTime, .Some(.NotRetryable) => .NotRetryable },
+            never_started: !started, cancel_requested_id: cancel_requested_id ?? 0, payload: payload.clone(), time: .Some(temporal.to_wire_timestamp(time)),
         }),
         .TimerFired { timer_id, started_id, time } => .TimerFired(temporal.persistence.v1.Buffered_TimerFired {
             timer_id: timer_id.clone(), started_id, time: .Some(temporal.to_wire_timestamp(time)),
@@ -219,7 +227,11 @@ priv fn Buffered.from_record(r: temporal.persistence.v1.Buffered) -> Buffered fa
                 .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut, .Canceled => .Canceled,
                 .Unspecified | .Unknown(_) => fail corrupt("close kind ${a.kind}"),
             }
-            .ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: a.identity.clone(), request_id: a.request_id.clone(), worker_version: a.worker_version.clone(), last_failure: a.last_failure.clone(), kind, exhausted: a.exhausted, cancel_requested_id: event_id(a.cancel_requested_id), payload: a.payload.clone(), time: timestamp_in(a.time, "activity close time")? }
+            let retry_stop: Option<RetryStop> = match a.retry_stop {
+                .Unspecified => .None, .AttemptsRanOut => .Some(.AttemptsRanOut), .OutOfTime => .Some(.OutOfTime), .NotRetryable => .Some(.NotRetryable),
+                .Unknown(_) => fail corrupt("retry stop ${a.retry_stop}"),
+            }
+            .ActivityClosed { scheduled_id: a.scheduled_id, started: !a.never_started, attempt: a.attempt, identity: a.identity.clone(), request_id: a.request_id.clone(), worker_version: a.worker_version.clone(), last_failure: a.last_failure.clone(), kind, retry_stop, cancel_requested_id: event_id(a.cancel_requested_id), payload: a.payload.clone(), time: timestamp_in(a.time, "activity close time")? }
         },
         .Some(.TimerFired(t)) => .TimerFired { timer_id: t.timer_id.clone(), started_id: t.started_id, time: timestamp_in(t.time, "timer fired time")? },
         .Some(.CancelRequested(c)) => .CancelRequested { reason: c.reason.clone(), identity: c.identity.clone(), time: timestamp_in(c.time, "cancel request time")? },
@@ -237,4 +249,28 @@ test "a retry policy survives the persistence record" {
     }
     let back = temporal.RetryPolicy.from_record(.Some(p.to_record())) catch { e => { std.test.fail_msg("$e"); return } }
     assert back == p
+}
+
+test "an activity's timeouts survive the persistence record" {
+    let at = temporal.epoch()
+    let waiting = PendingActivity {
+        activity_id: "a", activity_type: "greet", task_queue: "q", input: [], scheduled_id: 5, retry: temporal.RetryPolicy {}.filled(),
+        schedule_to_start: std.time.seconds(20), schedule_to_close: std.time.seconds(100), start_to_close: std.time.seconds(30), heartbeat_timeout: std.time.seconds(5),
+        phase: .Scheduled { ready_at: at, placement: Placement {} }, first_scheduled_at: at,
+    }
+    let unlimited = PendingActivity { schedule_to_start: std.time.seconds(0), schedule_to_close: std.time.seconds(0), ..waiting.clone() }
+    for a in [waiting, unlimited] {
+        let back = PendingActivity.from_record(a.to_record()) catch { e => { std.test.fail_msg("$e"); return } }
+        assert back == a
+    }
+    let stops: [Option<RetryStop>; 4] = [.None, .Some(.NotRetryable), .Some(.AttemptsRanOut), .Some(.OutOfTime)]
+    for retry_stop in stops {
+        for started in [true, false] {
+            let b: Buffered = .ActivityClosed {
+                scheduled_id: 5, started, attempt: 2, identity: "w", request_id: "r", worker_version: [], last_failure: [], kind: .TimedOut, retry_stop, cancel_requested_id: .None, payload: [1u8], time: at,
+            }
+            let back = Buffered.from_record(b.to_record()) catch { e => { std.test.fail_msg("$e"); return } }
+            assert back == b
+        }
+    }
 }

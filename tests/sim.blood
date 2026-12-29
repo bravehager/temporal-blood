@@ -28,9 +28,16 @@ namespace temporal.tests.sim
     HeartbeatDetailsKept
     /// An attempt that misses its heartbeat can't report afterwards.
     HeartbeatTimeoutsFire
+    /// An attempt that waited too long for a worker isn't handed out.
+    ScheduleToStartTimeoutsFire
+    /// No attempt starts or reports once the activity should be over.
+    ScheduleToCloseTimeoutsFire
     /// A completed workflow returns what the fault-free run returns.
     ResultsMatch
     NoWorkflowFails
+    /// A workflow closes as Canceled only if a client asked, and `undo` then
+    /// has cleaned up.
+    CanceledWhenAsked
     NoNondeterminism
     /// No signal is applied twice, and none the server acknowledged goes missing.
     SignalsExactlyOnce
@@ -46,11 +53,11 @@ namespace temporal.tests.sim
     AnswersAreCurrent
 }
 
-pub fn all_invariants() -> [Invariant; 20] {
+pub fn all_invariants() -> [Invariant; 23] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
-     .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ResultsMatch,
-     .NoWorkflowFails, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
+     .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
+     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -62,11 +69,16 @@ pub fn all_invariants() -> [Invariant; 20] {
     ActivityRetried
     WorkflowTaskTimedOut
     ActivityTimedOut
+    ScheduleToStartTimedOut
+    ScheduleToCloseTimedOut
     /// An attempt was given details an earlier one sent.
     HeartbeatResumed
     UnhandledCommand
     StaleCompletionRejected
     WorkflowTerminated
+    WorkflowCanceled
+    /// A canceled `undo` cleaned up.
+    CleanedUp
     /// What `Bug.TerminateDropsBuffered` needs: a termination while signals wait in the buffer.
     TerminatedWithBufferedEvents
     RetriedCallDeduped
@@ -79,9 +91,9 @@ pub fn all_invariants() -> [Invariant; 20] {
     QueryAfterClose
 }
 
-pub fn all_coverage() -> [Coverage; 14] {
-    [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .HeartbeatResumed, .UnhandledCommand,
-     .StaleCompletionRejected, .WorkflowTerminated, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
+pub fn all_coverage() -> [Coverage; 18] {
+    [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
+     .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
      .PollMissedTaskInAnotherPartition]
 }
 
@@ -159,6 +171,8 @@ priv struct Sim {
     /// When the server accepted a retryable failure, and for which attempt.
     priv failed_at: Map<ActivityKey, (std.time.Timestamp, u64)>
     priv beats: Map<ActivityKey, Beats>
+    /// When each of `deadline`'s activities must be over.
+    priv close_due: Map<ActivityKey, std.time.Timestamp> = Map.new()
     /// Queries without an answer yet, and those with one.
     priv asked: Vec<Question> = []
     priv answered: Vec<Question> = []
@@ -273,7 +287,7 @@ priv fn Sim.start(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflow
 }
 
 priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
-    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat"]
+    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo"]
     for i in 0..n {
         let ty = types[i % types.len()]
         let id = "wf-$i-$ty"
@@ -290,10 +304,10 @@ priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.te
         for k in 1..=2 {
             s.pending.push(Pending { due: early(150_000), what: .Signal(signal(id, "ping", "$id-ping-$k")) })
         }
-        // And two requests to cancel it, which it ignores too.
-        for k in 1..=2 {
+        // And half of them get two requests to cancel.
+        if temporal.testing.Chaos.pick(2) == 1 { for k in 1..=2 {
             s.pending.push(Pending { due: early(150_000), what: .Cancel { workflow_id: id.clone(), reason: "$id-cancel-$k" } })
-        }
+        } }
         if ty == "signals" {
             let dues: Vec<std.time.Timestamp> = [early(120_000), early(120_000), early(120_000)]
             dues.sort()
@@ -494,6 +508,7 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
                         let due = temporal.later(b.alive_at, temporal.tests.demo.heartbeat_limit())
                         if due <= s.ticked_at { s.violate(.HeartbeatTimeoutsFire, "$key: attempt ${t.attempt} completed, but its heartbeat was due ${temporal.testing.seconds_text(std.time.between(due, now()))} ago") }
                     }
+                    s.check_close_due(key, "completed attempt ${t.attempt}")
                     s.accepted.insert(key, t.attempt)
                 }
                 .None
@@ -508,10 +523,20 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
             },
             .Err(e) => .Some(("RespondActivityTaskFailed", e)),
         },
+        // No workflow here cancels an activity.
+        .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err().map { move e => ("RespondActivityTaskCanceled", e) },
         .Signal(_) | .Query(_) | .Cancel { .. } => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move retry) }
+    }
+}
+
+/// `key` just did `what`, which it can't do after its schedule-to-close
+/// timeout. Only what the server has had a chance to notice counts.
+priv fn Sim.check_close_due(mut s: Sim, key: ActivityKey, what: str) needs { std.sys.Clock } {
+    if s.close_due.get_cloned(key) is .Some(due) && due <= s.ticked_at {
+        s.violate(.ScheduleToCloseTimeoutsFire, "$key $what ${temporal.testing.seconds_text(std.time.between(due, now()))} after it should be over")
     }
 }
 
@@ -624,6 +649,12 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
             if now() < earliest { s.violate(.RetriesWaitForBackoff, "$key: attempt ${t.attempt} dispatched ${temporal.testing.seconds_text(std.time.between(now(), earliest))} before its backoff ends") }
         },
         _ => if t.attempt > 1 { s.cover(.ActivityTimedOut) },
+    }
+    if temporal.from_wire_duration(task.schedule_to_close_timeout) is .Some(limit) && limit == temporal.tests.demo.deadline_limit() {
+        s.close_due.insert(key.clone(), temporal.later(temporal.from_wire_timestamp(task.scheduled_time) ?? now(), limit))
+        s.check_close_due(key, "started attempt ${t.attempt}")
+        let start_due = temporal.later(temporal.from_wire_timestamp(task.current_attempt_scheduled_time) ?? now(), temporal.tests.demo.deadline_wait())
+        if start_due <= s.ticked_at { s.violate(.ScheduleToStartTimeoutsFire, "$key: attempt ${t.attempt} started ${temporal.testing.seconds_text(std.time.between(start_due, now()))} too late") }
     }
     if task.activity_type is .Some(ty) && ty.name == "resumable" { s.check_heartbeat_details(key, first_arg(task.heartbeat_details)) }
     if temporal.testing.Chaos.strikes(.WorkerCrashActivity) && temporal.testing.Chaos.pick(2) == 1 {
@@ -835,6 +866,10 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
                 let key = ActivityKey { run_id: run.clone(), scheduled_id: a.scheduled_event_id.to_u64() }
                 if !s.effects.contains(key) { s.violate(.CompletedActivitiesRan, "$id: activity $key completed but never ran") }
             },
+            .Some(.ActivityTaskTimedOutEventAttributes(a)) => if a.failure is .Some(f) && f.failure_info is .Some(.TimeoutFailureInfo(t)) {
+                if t.timeout_type == .ScheduleToStart { s.cover(.ScheduleToStartTimedOut) }
+                if t.timeout_type == .ScheduleToClose { s.cover(.ScheduleToCloseTimedOut) }
+            },
             .Some(.WorkflowTaskTimedOutEventAttributes(_)) => s.cover(.WorkflowTaskTimedOut),
             .Some(.WorkflowTaskFailedEventAttributes(a)) => if a.cause == .UnhandledCommand { s.cover(.UnhandledCommand) },
             .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => s.cover(.WorkflowTerminated),
@@ -859,13 +894,22 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
         },
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => s.violate(.NoWorkflowFails, "$id: workflow failed"),
         .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => {},
+        .Some(.WorkflowExecutionCanceledEventAttributes(_)) => {
+            s.cover(.WorkflowCanceled)
+            let asked: Option<i64> = .None
+            for e in events { if e.attributes is .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) { asked = .Some(e.event_id) } }
+            if asked is .Some(when) {
+                let cleaned_up = events.any { e => e.attributes is .Some(.ActivityTaskCompletedEventAttributes(a)) && a.scheduled_event_id > when }
+                if w.workflow_type == "undo" { if cleaned_up { s.cover(.CleanedUp) } else { s.violate(.CanceledWhenAsked, "$id: closed as canceled before it cleaned up") } }
+            } else { s.violate(.CanceledWhenAsked, "$id: closed as canceled, but nobody asked") }
+        },
         _ => s.violate(.Liveness, "$id: not closed (last: ${temporal.describe_event(last)})"),
     }
     // Every answer is the first few `add` signals in history, and at least
-    // those acknowledged before the query. What a terminated workflow had
-    // yet to be shown when it closed, it never sees.
+    // those acknowledged before the query. What a terminated or canceled
+    // workflow had yet to be shown when it closed, it never sees.
     let added: Vec<str> = []
-    let terminated = last.attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(_))
+    let cut_short = last.attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
     for e in events {
         if e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(a)) && a.signal_name == "add" {
             added.push(first_arg(a.input).replace("\"", ""))
@@ -874,7 +918,7 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
     for q in s.answered.clone() {
         if q.workflow_id != id { continue }
         let got = q.answer ?? ""
-        let fits = loop (n: u64 = if terminated { 0 } else { q.at_least }) {
+        let fits = loop (n: u64 = if cut_short { 0 } else { q.at_least }) {
             if n > added.len() { break false }
             if temporal.text(std.text.join([added[i].clone() for i in 0..n], ",")).json == got { break true }
             continue(n + 1)
@@ -885,7 +929,7 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
 }
 
 priv fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
-    e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_))
+    e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
 }
 
 priv fn Sim.digest(s: Sim) -> Vec<u8> needs { temporal.server.Store } {

@@ -1,0 +1,231 @@
+/// Conformance scenarios for how long an activity may take: what the server
+/// makes of its timeouts, and what happens when each runs out. Like
+/// the cancellation scenarios, they send commands written here.
+namespace temporal.tests
+
+pub fn timeout_types() -> [str; 15] {
+    ["timeouts_filled_in", "timeouts_refused", "start_too_late", "start_too_late_on_retry", "only_schedule_to_close", "close_too_late", "close_too_late_waiting",
+     "retry_too_late", "retry_too_late_after_timeout", "retry_too_late_after_heartbeat", "attempts_before_deadline", "timed_out_after_failure", "cancel_then_close_too_late", "timeouts_in_flight", "timeouts_together"]
+}
+
+priv struct Limits {
+    priv schedule_to_close: Option<google.protobuf.Duration> = .None
+    priv schedule_to_start: Option<google.protobuf.Duration> = .None
+    priv start_to_close: Option<google.protobuf.Duration> = .None
+    priv heartbeat: Option<google.protobuf.Duration> = .None
+    priv retry: Option<temporal.RetryPolicy> = .None
+}
+
+priv fn secs(n: i64) -> Option<google.protobuf.Duration> { .Some(google.protobuf.Duration { seconds: n }) }
+
+/// A retry policy whose every retry waits `wait` seconds.
+priv fn every(wait: i64) -> Option<temporal.RetryPolicy> { .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(wait), backoff_percent: 100 }) }
+
+/// Schedules activity `id`, of type `ty`.
+priv fn limited_as(queue: str, id: str, ty: str, l: Limits) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .ScheduleActivityTask,
+        attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+            activity_id: id.clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: ty.clone() }), task_queue: temporal.task_queue(queue),
+            schedule_to_close_timeout: l.schedule_to_close.clone(), schedule_to_start_timeout: l.schedule_to_start.clone(),
+            start_to_close_timeout: l.start_to_close.clone(), heartbeat_timeout: l.heartbeat.clone(),
+            retry_policy: if l.retry is .Some(r) { .Some(r.to_wire()) } else { .None },
+        })),
+    }
+}
+
+priv fn limited(queue: str, id: str, l: Limits) -> temporal.api.command.v1.Command { limited_as(queue, id, "greet", l) }
+
+/// Sends commands the server refuses. The signal makes the task that comes
+/// next a first attempt, so the server fails it at once.
+priv fn Script.refused(mut s: Script, n: u64, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    s.signal(n)?
+    s.step(commands)?
+}
+
+priv fn seconds_of(d: Option<google.protobuf.Duration>) -> str { if d is .Some(v) { "${v.seconds}s" } else { "unset" } }
+
+/// Takes the activity task, and notes the timeouts it came with.
+priv fn Script.take_noting(mut s: Script) -> Vec<u8> needs { temporal.Frontend } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(s.queue), identity: conformance_identity() }
+    let task = temporal.Frontend.poll_activity_task_queue(req)? ?? fail temporal.Error { kind: .Internal, message: "no activity task on ${s.queue}" }
+    s.replies.push("attempt ${task.attempt}: schedule to close ${seconds_of(task.schedule_to_close_timeout)}, start to close ${seconds_of(task.start_to_close_timeout)}, heartbeat ${seconds_of(task.heartbeat_timeout)}")
+    task.task_token.clone()
+}
+
+/// A heartbeat that says how far the activity got.
+priv fn Script.progress(s: Script, token: Vec<u8>) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+        task_token: token.clone(), details: temporal.to_wire_args([temporal.text("halfway")]), identity: conformance_identity(),
+    })?
+}
+
+/// The activity reports that it is done, after the server gave up on it.
+priv fn Script.report_late(mut s: Script, token: Vec<u8>) needs { temporal.Frontend } {
+    let got: Result<str, temporal.Error> = try {
+        s.report_completed(token)?
+        "accepted"
+    }
+    s.note("activity completed", got)
+}
+
+/// Plays scenario `ty` to its close. Returns what the server said on the way.
+pub fn play_timeouts(ty: str, id: str, queue: str) -> Vec<str> needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    let s = Script { id: id.clone(), queue: queue.clone() }
+    match ty {
+        // Every way to leave some out, then limits that are too long.
+        "timeouts_filled_in" => {
+            s.step([
+                limited(queue, "close", Limits { schedule_to_close: secs(100) }),
+                limited(queue, "attempt", Limits { start_to_close: secs(100) }),
+                limited(queue, "close and start", Limits { schedule_to_close: secs(100), schedule_to_start: secs(20) }),
+                limited(queue, "attempt and start", Limits { start_to_close: secs(100), schedule_to_start: secs(200) }),
+                limited(queue, "all", Limits { schedule_to_close: secs(100), schedule_to_start: secs(20), start_to_close: secs(30), heartbeat: secs(5) }),
+                limited(queue, "capped", Limits { schedule_to_close: secs(100), schedule_to_start: secs(200), start_to_close: secs(300), heartbeat: secs(400) }),
+                limited(queue, "heartbeat", Limits { start_to_close: secs(100), heartbeat: secs(200) }),
+                limited(queue, "zeros", Limits { schedule_to_close: secs(0), schedule_to_start: secs(0), start_to_close: secs(100), heartbeat: secs(0) }),
+                limited(queue, "centuries", Limits { schedule_to_close: secs(9_000_000_000), start_to_close: secs(100_000_000_000) }),
+            ])?
+            s.signal(1)?
+            s.step([complete()])?
+        },
+        "timeouts_refused" => {
+            let below = Limits { start_to_close: secs(10), schedule_to_close: secs(-1) }
+            let mixed: Option<google.protobuf.Duration> = .Some(google.protobuf.Duration { seconds: 1, nanos: -1 })
+            let bad_retry: Option<temporal.RetryPolicy> = .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(9), maximum_interval: .Some(std.time.seconds(1)) })
+            s.refused(1, [limited(queue, "a", Limits {})])?
+            s.refused(2, [limited(queue, "a", Limits { schedule_to_start: secs(10), heartbeat: secs(10) })])?
+            s.refused(3, [limited(queue, "a", below)])?
+            s.refused(4, [limited(queue, "a", Limits { start_to_close: secs(10), schedule_to_start: secs(-1) })])?
+            s.refused(5, [limited(queue, "a", Limits { schedule_to_close: secs(10), start_to_close: secs(-1) })])?
+            s.refused(6, [limited(queue, "a", Limits { start_to_close: secs(10), heartbeat: secs(-1) })])?
+            s.refused(7, [limited(queue, "a", Limits { start_to_close: mixed.clone() })])?
+            // Of several things wrong, which one is named.
+            s.refused(8, [limited(queue, "a", Limits { schedule_to_close: secs(-1), schedule_to_start: secs(-1), start_to_close: secs(-1), heartbeat: secs(-1) })])?
+            s.refused(9, [limited(queue, "a", Limits { retry: bad_retry })])?
+            s.refused(10, [limited_as(queue, "", "", Limits {})])?
+            s.refused(11, [limited_as(queue, "a", "", Limits {})])?
+            s.refused(12, [limited(queue, "a", Limits { start_to_close: secs(10) }), limited(queue, "a", Limits {})])?
+            s.signal(13)?
+            s.step([complete()])?
+        },
+        // No worker takes it. It has attempts left, but isn't retried.
+        "start_too_late" => {
+            s.step([limited(queue, "a", Limits { schedule_to_start: secs(1), start_to_close: secs(100), retry: every(1) })])?
+            Idle.pass(std.time.seconds(3))?
+            s.step([complete()])?
+        },
+        // Each attempt gets the whole time, from when its backoff ends.
+        "start_too_late_on_retry" => {
+            s.step([limited(queue, "a", Limits { schedule_to_start: secs(3), start_to_close: secs(100), retry: every(2) })])?
+            let first = s.take_noting()?
+            s.progress(first)?
+            s.report_failed(first)?
+            Idle.pass(std.time.seconds(4))?
+            s.report_failed(s.take_noting()?)?
+            Idle.pass(std.time.seconds(7))?
+            s.step([complete()])?
+        },
+        // It is also how long the activity may wait for a worker. Both are
+        // due at once, and that one wins.
+        "only_schedule_to_close" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(1) })])?
+            Idle.pass(std.time.seconds(3))?
+            s.step([complete()])?
+        },
+        // While its only attempt runs.
+        "close_too_late" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(3), retry: .Some(temporal.RetryPolicy { maximum_attempts: .Some(1) }) })])?
+            Idle.pass(std.time.seconds(1))?
+            let token = s.take_noting()?
+            Idle.pass(std.time.seconds(4))?
+            s.report_late(token)
+            s.step([complete()])?
+        },
+        // While its second attempt waits for a worker.
+        "close_too_late_waiting" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(3), start_to_close: secs(100), retry: every(1) })])?
+            s.report_failed(s.take_noting()?)?
+            Idle.pass(std.time.seconds(5))?
+            s.step([complete()])?
+        },
+        // It fails, and its retry would come after the deadline.
+        "retry_too_late" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(30), retry: every(60) })])?
+            s.report_failed(s.take_noting()?)?
+            s.step([complete()])?
+        },
+        // The same for a second attempt that times out, whose retry would
+        // wait 100 seconds. What it says it failed with is the first's.
+        "retry_too_late_after_timeout" => {
+            let slower: Option<temporal.RetryPolicy> = .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(1), backoff_percent: 10_000 })
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(60), start_to_close: secs(1), retry: slower })])?
+            s.report_failed(s.take_noting()?)?
+            Idle.pass(std.time.seconds(2))?
+            let _ = s.take_noting()?
+            Idle.pass(std.time.seconds(3))?
+            s.step([complete()])?
+        },
+        "retry_too_late_after_heartbeat" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(30), heartbeat: secs(1), retry: every(60) })])?
+            s.progress(s.take_noting()?)?
+            Idle.pass(std.time.seconds(3))?
+            s.step([complete()])?
+        },
+        // Out of attempts and out of time: the attempts are what it says.
+        "attempts_before_deadline" => {
+            let once: Option<temporal.RetryPolicy> = .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(60), maximum_attempts: .Some(1) })
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(30), start_to_close: secs(1), retry: once.clone() })])?
+            let _ = s.take_noting()?
+            Idle.pass(std.time.seconds(3))?
+            s.step([limited(queue, "b", Limits { schedule_to_close: secs(30), retry: once })])?
+            s.report_failed(s.take_noting()?)?
+            s.step([complete()])?
+        },
+        // A timeout's cause is what the attempt before it failed with.
+        "timed_out_after_failure" => {
+            let twice: Option<temporal.RetryPolicy> = .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(1), maximum_attempts: .Some(2) })
+            s.step([limited(queue, "a", Limits { start_to_close: secs(1), retry: twice })])?
+            s.report_failed(s.take_noting()?)?
+            Idle.pass(std.time.seconds(2))?
+            let _ = s.take_noting()?
+            Idle.pass(std.time.seconds(3))?
+            s.step([complete()])?
+        },
+        // It was asked to stop, and goes on past its deadline.
+        "cancel_then_close_too_late" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(3) })])?
+            Idle.pass(std.time.seconds(1))?
+            let token = s.take_noting()?
+            s.signal(1)?
+            s.step([cancel_activity(FIRST)])?
+            s.heartbeat(token)
+            Idle.pass(std.time.seconds(4))?
+            s.step([complete()])?
+        },
+        // One activity is running and one is waiting when a workflow task
+        // starts. Both time out, and the task cancels one of them.
+        "timeouts_in_flight" => {
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(3) })])?
+            Idle.pass(std.time.seconds(1))?
+            let _ = s.take_noting()?
+            s.signal(1)?
+            s.step([limited(queue, "b", Limits { schedule_to_start: secs(1), start_to_close: secs(100) })])?
+            s.signal(2)?
+            let task = held_task(queue)?
+            Idle.pass(std.time.seconds(4))?
+            s.signal(3)?
+            s.answer(task, [cancel_activity(FIRST)])
+            s.step([complete()])?
+        },
+        // Three time out at the same moment, two of them for the same reason.
+        "timeouts_together" => {
+            let wait = Limits { schedule_to_start: secs(2), start_to_close: secs(100) }
+            s.step([limited(queue, "a", Limits { schedule_to_close: secs(2) }), limited(queue, "b", wait), limited(queue, "c", wait)])?
+            Idle.pass(std.time.seconds(4))?
+            s.step([complete()])?
+        },
+        _ => {},
+    }
+    s.replies
+}

@@ -19,7 +19,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Run status | yes | `status: RunStatus` | `WorkflowExecutionState.status` |
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
-| Cancel requests | server only | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. The SDK can't ask, and workflow code isn't told | `WorkflowExecutionInfo.cancel_requested` |
+| Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
 | Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
@@ -58,17 +58,17 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | no | one at a time per worker | in the SDKs |
-| Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, because the SDK can't cancel activities | in the SDKs |
+| Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands
 
 | Command | Status | Notes |
 |---|---|---|
-| `ScheduleActivityTask` | partial | start-to-close and heartbeat timeouts only (see Activities) |
+| `ScheduleActivityTask` | yes | see Activities |
 | `StartTimer` | yes | |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
-| `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | server only | the SDK doesn't send them |
+| `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
 | `ContinueAsNewWorkflowExecution` | no | |
 | `RecordMarker` (side effects, versioning) | no | |
@@ -82,11 +82,14 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule, start, complete, fail | yes | `PendingActivity` | `ActivityInfo` |
 | Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts, non-retryable error types (matched against an application failure's type) | `ActivityInfo` retry fields |
 | Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
-| Why retries stopped (`retry_state`) | partial | attempts ran out, not retryable, or cancellation was requested | also timeouts |
-| Schedule-to-start, schedule-to-close timeouts | no | refused with `InvalidArgument` | `ActivityInfo` timeout fields |
-| Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested, which the SDK ignores | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
-| Cancellation | server only | `cancel_requested_id`, `respond_activity_task_canceled` | `ActivityInfo.cancel_requested` |
-| Last failure on retries | yes | `last_failure`, in the started event | `ActivityInfo.retry_last_failure` |
+| Schedule-to-start timeout | yes | `schedule_to_start`, counted again for each attempt; never retried | `ActivityInfo.schedule_to_start_timeout` |
+| Schedule-to-close timeout | yes | `schedule_to_close`, for all attempts together; no retry starts after it | `ActivityInfo.schedule_to_close_timeout`, `retry_expiration_time` |
+| Timeouts left unset, too long or invalid | yes | `activity_timeouts`: filled in, cut or refused as Temporal does | `chasm/lib/activity/validator.go` |
+| Timeouts in the retry policy's non-retryable types (`TemporalTimeout:StartToClose`) | no | accepted and ignored | `retrypolicy.IsRetryableFailure` |
+| Why retries stopped (`retry_state`) | yes | `RetryStop`, or cancellation was requested | `RetryState` |
+| Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
+| Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
+| Last failure on retries | yes | `last_failure`, in the started event and as the cause of a timeout | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | no | | markers (`RecordMarker`) |
 
@@ -95,7 +98,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Start and fire timers | yes | `PendingTimer` | `TimerInfo` |
-| Cancel timers | server only | `take_timer` | `TimerInfo` and `TimerCanceled` |
+| Cancel timers | yes | `take_timer` | `TimerInfo` and `TimerCanceled` |
 | Signals, buffered during a task | yes | `Buffered.Signal` | `buffered_events` |
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
 | Signal-with-start | no | | |
@@ -118,6 +121,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)); not in `temporal.testing.simulate` yet |
+| Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
+| Waiting for the state with a time limit | yes | `State.wait_until_within` |
 | Update handlers and validators | no | |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |

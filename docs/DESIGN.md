@@ -42,13 +42,17 @@ There is one gap: `std.perf.now_ns()` and `dbg` need no service, so the compiler
 Most SDKs keep a workflow suspended in memory between tasks. Blood has no async functions, so the SDK runs the workflow function **from the start on every task**. Calls that history has already answered return at once, and the run stops at the first one it hasn't.
 
 ```blood
-fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(60))?
     Greetings.execute_greet(name, temporal.ActivityOptions {})?
 }
 ```
 
-Stopping is an ordinary failure, `temporal.Suspend`, which `?` passes up. If a workflow catches it and carries on, the engine reports an error. A `defer` also runs when a wait stops the workflow, so the engine fails the task if one starts a timer or an activity then. Put such cleanup in a `catch`.
+Stopping is an ordinary failure, `temporal.Suspend`, which `?` passes up. Code can also catch it, and a `defer` runs on the way out. So from the wait that stopped it until the workflow's code leaves, nothing it does counts: every call that starts something or waits raises `Suspend` again, no command is recorded, and the state it changes is a copy. However the code then leaves, the task ends as "still waiting". This is safe because workflow code is pure. [DEFINITIONS.md](DEFINITIONS.md#what-a-wait-does-to-your-code) shows what it means for a workflow.
+
+A loop that catches every `Suspend` never leaves. After 100,000 such calls the engine gives up on it. Blood can't stop a thread from outside, so the engine tells the worker and puts the thread to sleep. When the worker stops, it wakes the thread, in case the loop is only very long, and stops the program with a trap if the code is still going a second later. To be able to go on, a worker runs each workflow task on a thread of its own. It doesn't run that workflow again, since each try would cost another thread. After ten such workflows it stops running their types.
+
+A worker reports only the first failure of a workflow task. The server sends a failed task again at once, so later attempts are left to time out, as in the Rust SDK.
 
 The hard part is timing. When the workflow first ran, a wait may have blocked for several tasks before its answer came. The rerun has every answer already, but must behave as if it didn't. So the engine tracks which workflow task the original run had reached:
 
@@ -57,19 +61,37 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 - `wait_any` moves to the earliest task at which any of its handles was ready, then picks the first ready one in argument order.
 - `Workflow.now()` is the start time of the current task.
 
-Every command the workflow issues before the end of history must match the recorded one: same kind, ID, activity type and timer length. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
+Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
 This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
 
 ### Handlers
 
-A workflow with handlers ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) has more than one function in progress. The main function runs once per task, as above. Each time it waits, and before it starts, the engine runs the handlers of the signals that have come by the current workflow task, in the order they came, until none can go on. Then the main function continues. The Rust SDK polls in the same order.
+A workflow with handlers ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) has more than one function in progress. The main function runs once per task, as above. Each time it waits, and before it starts, the engine runs the handlers of the signals that have come by the current workflow task, in the order they came, until none can go on. Then the main function continues.
 
-A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and a copy of the state before each `read` or `update`. The next run gets those back, and its updates change only the copy. A `wait_until` it got past isn't checked again.
+A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and a copy of the state before each use of it. The next run gets those back, and its updates change only the copy. A `wait_until` it got past isn't checked again.
 
 So a handler with many waits runs once for each, and the state is copied once for each use a handler makes of it. The main function uses the state directly, because it never runs again within a task.
 
 Queries run last, on the state as the main function and handlers left it.
+
+### Cancellation
+
+Every timer and activity belongs to a scope, and the workflow itself is the outermost one. The engine notes the workflow task in which a scope is canceled. For the workflow's own scope, that is the first task that sees the client's request in history. Each wait compares two tasks: the one in which what it waits for ends, and the one in which its scope is canceled. The earlier wins, and in the same task the result does.
+
+When the rerun reaches the task in which a scope is canceled, the engine cancels what is still running in it. That happens before any code runs there, so it doesn't depend on what the code waits for.
+
+A command isn't final until the code has left the workflow task. If a timer or activity is canceled in the task that started it, its command is taken back and the server never hears of it. That is why commands are compared with history when the code leaves a task, not one by one.
+
+A handler's list also has each `temporal.Canceled` it was given, so it gets the same one when it runs again.
+
+### Branches
+
+`temporal.all` runs its branches one after the other, in one pass. Each runs as far as it can, starting from the workflow task the group began in. A branch that stops or fails doesn't stop the next: a Blood function can't catch the failures of a closure it was given, but a `defer` runs whatever happens, so each branch runs the next one in a `defer`. That also makes the first failure in item order the one that is raised. The group ends in the latest task any branch reached, or stops if one did.
+
+The first run went differently: there, branches took turns as results came in. Commands were numbered in that order, so in a replay each command takes the number history gave it instead of the next one. History is checked for commands that nobody issued only once the whole group is done.
+
+In a handler, each branch has its own list of what it has done, by its place in the handler.
 
 ### Arguments
 
@@ -100,9 +122,9 @@ Each running activity takes two of Blood's threads, one for the activity and one
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
-A connection that is lost, as when the server restarts, is opened again by the next call. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. `Frontend.Grpc` does this for clients too, but sends nothing again by itself. Sending the same request again is safe: the server recognizes an answer by its task token, and a start or signal by its request ID. Calling `temporal.start_workflow` or `signal` a second time is a new request, with a new ID.
+A connection that is lost, as when the server restarts, is opened again by the next call. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. `Frontend.Grpc` does this for clients too, but sends nothing again by itself. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `temporal.start_workflow` or `signal` a second time is a new request, with a new ID.
 
-When `stop` is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can cancel activities after a grace period; we have no cancellation yet.
+When `stop` is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
 
 A poll that is waiting when the worker stops is cut short if `stop` belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
@@ -117,6 +139,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Invalid commands.** They fail the workflow task with Temporal's cause and message, and nothing else from that completion is applied.
 - **Cancellation.** The first request to cancel a workflow is recorded, and the workflow decides what to do. A canceled activity that no worker has ends at once. One that is running finds out from its next heartbeat, and isn't retried if it fails.
 - **Activity retries.** They happen inside the server. History shows one started event, for the last attempt.
+- **Activity timeouts.** Schedule-to-close covers all attempts. It limits the other timeouts, and fills in for schedule-to-start and start-to-close if they are unset. Once a retry would start after it, there are no more. An attempt that timed out then ends the activity as a schedule-to-close timeout, whichever timeout it hit. Schedule-to-start is how long an attempt may wait for a worker, not counting its backoff, and it isn't retried. If several are due together, the order is by time, then by activity, then start-to-close, schedule-to-start, schedule-to-close, heartbeat.
 - **Heartbeats.** A heartbeat puts off the activity's heartbeat timeout, and its details go to the next attempt.
 - **Queries.** They are held in memory and never written. While a workflow task is waiting or running, a query goes out with the next one, so its answer reflects every earlier event. Otherwise the next poll gets it with the whole history.
 - **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is.

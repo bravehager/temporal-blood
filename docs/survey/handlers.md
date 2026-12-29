@@ -2,8 +2,7 @@
 
 Why workflows with handlers are declared, and workflows and activities
 registered, the way [DEFINITIONS.md](../DEFINITIONS.md) describes.
-[concurrency.md](concurrency.md) covers how handlers run. All of this has run
-in a prototype, except where it says otherwise.
+[concurrency.md](concurrency.md) covers how handlers run.
 
 ## What the SDKs agree on
 
@@ -42,7 +41,7 @@ workflows and activities.
 | Calling a workflow implemented elsewhere | the service alone | it compiles |
 | Dynamic workflows, activities and handlers | | not designed |
 
-Not prototyped: updates and their validators, state from the input, names for
+Not tried: updates and their validators, state from the input, names for
 signals and queries, continue-as-new, and child
 workflows started through a service.
 

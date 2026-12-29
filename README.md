@@ -23,7 +23,7 @@ pub service Payments {
 }
 
 @derive(temporal.WorkflowFunction)
-pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(3600))?
     Payments.execute_charge(order, 500, temporal.ActivityOptions {})?
 }
@@ -86,7 +86,7 @@ It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
 
-[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works, and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) which of Temporal's own samples and tests can be written with it. Updates and child workflows don't yet, and only the server supports cancellation.
+[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works, and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) which of Temporal's own samples and tests can be written with it. Updates and child workflows don't yet.
 
 ## Use the SDK
 
@@ -103,7 +103,7 @@ pub layer Greetings.Live: Greetings {
 }
 
 @derive(temporal.WorkflowFunction)
-pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
 }
 ```

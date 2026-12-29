@@ -1,0 +1,123 @@
+/// What code may do with a wait that stops it: `defer`, `errdefer`, `??` and
+/// `catch` count only when the code really leaves.
+namespace temporal.suspend_tests
+
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum ShipError { Lost }
+@derive(temporal.ActivityDefinitions)
+pub service Shop {
+    fn charge(order: str) -> str;
+    fn print_label(order: str) -> str;
+    fn ship(order: str) -> str fails { ShipError };
+    fn refund(order: str) -> str;
+    fn count(order: str) -> u64;
+}
+pub layer Shop.Live: Shop {
+    fn charge(order: str) -> str { "charged" }
+    fn print_label(order: str) -> str { "label of $order" }
+    fn ship(order: str) -> str fails { ShipError } { if order == "bad" { fail .Lost }; "shipped" }
+    fn refund(order: str) -> str { "refunded" }
+    fn count(order: str) -> u64 { 4 }
+}
+fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { retry: temporal.RetryPolicy { maximum_attempts: .Some(1) } } }
+
+@derive(temporal.WorkflowFunction)
+pub fn fulfill(order: str) -> str needs { temporal.Workflow } fails { ShipError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    errdefer { let _ = Shop.execute_refund(order, quick()) ?? "" }
+    let label = Shop.execute_print_label(order, quick()) ?? "no label"
+    "${Shop.execute_ship(order, quick())?} with $label"
+}
+
+/// The commands of each workflow task, and how the workflow ended.
+priv fn tasks<W: temporal.WorkflowSet + temporal.Implemented + Clone>(def: temporal.WorkflowDef<str, temporal.WorkflowHandle<str, W>, W>, order: str) -> Vec<str>
+    needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Random, std.tasks.Tasks } fails { temporal.Error } {
+    let h = temporal.start_workflow(def, order, id: "o", task_queue: "q")?
+    let out: Vec<str> = []
+    loop {
+        if temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? is .Some(task) {
+            match temporal.handle_workflow_task(def, task, "w") {
+                .Completed(r) => { out.push(std.text.join([temporal.describe_command(c) for c in r.commands], ", ")); temporal.Frontend.respond_workflow_task_completed(r)? },
+                .Failed(r) => { out.push("task failed: ${(r.failure ?? temporal.api.failure.v1.Failure {}).message}"); break },
+                .Query(_) => {},
+            }
+            continue
+        }
+        let .Some(task) = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { break }
+        match temporal.handle_activity_task(task, "q", "w") { .Completed(r) => temporal.Frontend.respond_activity_task_completed(r)?, .Failed(r) => temporal.Frontend.respond_activity_task_failed(r)?, .Canceled(r) => temporal.Frontend.respond_activity_task_canceled(r)? }
+    }
+    out.push(h.result() catch { temporal.Failure { kind, .. } => "failed: $kind", temporal.Error { message, .. } => message.clone(), temporal.Canceled { .. } => "canceled" })
+    out
+}
+
+test "one workflow, task by task" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let good = tasks(fulfill_workflow, "good")?
+        assert good.len() == 5 && good[4] == "shipped with label of good"
+    }
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let bad = tasks(fulfill_workflow, "bad")?
+        assert bad.len() == 6 && bad[5] == "failed: Lost"
+    }
+}
+test "fulfill comes out the same whichever fault strikes" {
+    for order in ["good", "bad"] {
+        let faults = temporal.testing.each_fault()
+        while faults.next()? {
+            provide { temporal.testing.Simulated, Shop.Live, Shop.Worker } {
+                let got = try { faults.simulate(fulfill_workflow, order)? } catch { temporal.Failure { kind, .. } => kind.clone() }
+                assert ["shipped with label of good", "shipped with no label", "Lost", "TimeoutFailure"].any { x => x == got }
+            }
+        }
+    }
+}
+
+/// Catch-all arms.
+@derive(temporal.WorkflowFunction)
+pub fn catch_all(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let said = Shop.execute_ship(order, quick()) catch { _ => "not shipped" }
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    said
+}
+test "a catch-all arm" {
+    provide { temporal.Worker.Live, Shop.Live, Shop.Worker } {
+        assert temporal.testing.execute_locally(catch_all_workflow, "good")? == "shipped"
+        assert temporal.testing.execute_locally(catch_all_workflow, "bad")? == "not shipped"
+    }
+}
+
+/// Cleanup that issues an activity however the workflow leaves.
+@derive(temporal.WorkflowFunction)
+pub fn tidy(order: str) -> str needs { temporal.Workflow } fails { ShipError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    defer { let _ = Shop.execute_refund(order, quick())? }
+    Shop.execute_ship(order, quick())?
+}
+test "a defer that waits" {
+    provide { temporal.testing.AnyOrder, Shop.Live, Shop.Worker } {
+        let got = tasks(tidy_workflow, "good")?
+        std.test.assert_eq("tasks", std.text.join(got, " | "), "ScheduleActivityTask(1, ship) | ScheduleActivityTask(2, refund) | CompleteWorkflowExecution | shipped")
+    }
+}
+
+/// A default is used for a moment while the code waits, and `100 / 0` would
+/// stop the program. Catching only the failure keeps the wait.
+@derive(temporal.WorkflowFunction)
+pub fn share(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let n = Shop.execute_count(order, quick()) catch { temporal.Failure { .. } => 1, _ => ? }
+    "${100 / n}"
+}
+test "catching only Failure" {
+    provide { temporal.Worker.Live, Shop.Live, Shop.Worker } { assert temporal.testing.execute_locally(share_workflow, "good")? == "25" }
+}
+
+/// Tries until it works. The sleep lets the wait through, so it can stop.
+@derive(temporal.WorkflowFunction)
+pub fn patient(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    while true {
+        if (Shop.execute_ship(order, quick()) ?? "") != "" { break }
+        temporal.Workflow.sleep(std.time.seconds(10))?
+    }
+    "at last"
+}
+test "a retry loop that sleeps" {
+    provide { temporal.Worker.Live, Shop.Live, Shop.Worker } { assert temporal.testing.execute_locally(patient_workflow, "good")? == "at last" }
+}

@@ -127,6 +127,7 @@ async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) 
         "bad_command" => start!(BadCommand, input),
         "long" => start!(Long, input),
         "long_interval" => start!(LongInterval, input),
+        "activity_timeouts" => start!(ActivityTimeouts, input),
         _ => return Err(format!("no scenario named {scenario}").into()),
     }
     match scenario {
@@ -179,6 +180,7 @@ fn worker_options(queue: &str) -> Result<WorkerOptions, Failed> {
         .register_workflow::<BadCommand>()?
         .register_workflow::<Long>()?
         .register_workflow::<LongInterval>()?
+        .register_workflow::<ActivityTimeouts>()?
         .build())
 }
 
