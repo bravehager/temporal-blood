@@ -1,0 +1,97 @@
+/// The client of a simulated workflow: the signals and cancels a test sends.
+namespace temporal.testing
+
+/// A call the client makes, once the simulation says so.
+@derive(Eq) enum ClientCall {
+    Signal(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest)
+    Cancel(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest)
+}
+
+fn ClientCall.describe(c: ClientCall) -> str {
+    match c { .Signal(r) => "signal ${r.signal_name}", .Cancel(_) => "a request to cancel" }
+}
+
+priv struct Recording {
+    priv calls: Vec<ClientCall>
+    priv history: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+/// What a test's client asked for, and how its workflow went.
+pub service Recorder {
+    /// Keeps `c` for the simulation.
+    fn record(c: ClientCall);
+    /// The calls so far, which it forgets, with the last run's history.
+    fn take() -> Vec<ClientCall>;
+    fn finished(events: Vec<temporal.api.history.v1.HistoryEvent>);
+    fn history() -> Vec<temporal.api.history.v1.HistoryEvent>;
+}
+
+priv fn nothing_recorded() -> std.sync.Mutex<Recording> { std.sync.Mutex.new(Recording { calls: [], history: [] }) }
+
+pub layer Recorder.Memory: Recorder {
+    let kept: std.sync.Mutex<Recording> = nothing_recorded()
+    fn record(c: ClientCall) { kept.with { mut k => k.calls.push(c.clone()) } }
+    fn take() -> Vec<ClientCall> { kept.with { mut k => k.history = []; std.mem.replace(mut k.calls, []) } }
+    fn finished(events: Vec<temporal.api.history.v1.HistoryEvent>) { kept.with { mut k => k.history = events.clone() } }
+    fn history() -> Vec<temporal.api.history.v1.HistoryEvent> { kept.with { k => k.history.clone() } }
+}
+
+priv fn unsupported(what: str) -> temporal.Error {
+    temporal.Error { kind: .FailedPrecondition, message: "a simulated workflow's client can't $what: it can send signals and cancel, and ask for the result once the simulation is over" }
+}
+
+/// The client's side of a simulation. It records signals and cancels, which
+/// the simulation makes later, and has the history of the finished run.
+pub layer temporal.Frontend.Simulated: temporal.Frontend needs { Recorder } {
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { temporal.Error } { fail unsupported("start another workflow") }
+    fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { temporal.Error } { Recorder.record(.Signal(req.clone())) }
+    fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest) fails { temporal.Error } { Recorder.record(.Cancel(req.clone())) }
+    fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { temporal.Error } { fail unsupported("terminate it (each_termination does)") }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
+        let events = Recorder.history()
+        if events.is_empty() { fail unsupported("wait for the result while the workflow runs") }
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }) }
+    }
+    fn query_workflow(req: temporal.api.workflowservice.v1.QueryWorkflowRequest) -> temporal.QueryProgress fails { temporal.Error } { fail unsupported("query it") }
+    fn query_outcome(query_id: str) -> temporal.QueryProgress fails { temporal.Error } { fail unsupported("query it") }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { fail unsupported("poll for tasks") }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn respond_query_task_completed(req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { fail unsupported("poll for tasks") }
+    fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { temporal.Error } { fail unsupported("answer tasks") }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { temporal.Error } { fail unsupported("answer tasks") }
+}
+
+/// How often the client's next call goes ahead of what else could happen.
+/// Drawn once per run, and only for a run with calls. 0: once nothing else is
+/// ready, before time moves on. Otherwise one step in `n` has the call first.
+fn draw_pace(calls: Vec<ClientCall>) -> u64 needs { Chaos } {
+    if calls.is_empty() { return 0 }
+    let paces: [u64; 4] = [0, 2, 8, 32]
+    paces[Chaos.pick(4)]
+}
+
+/// Whether the client's next call comes before anything else.
+fn calls_first(pace: u64) -> bool needs { Chaos } { pace > 0 && Chaos.pick(pace) == pace - 1 }
+
+/// Makes the first of `calls`. A call that finds the server unavailable stays
+/// first, and is made again as the same request, as a real client does.
+fn make_call(mut calls: Vec<ClientCall>, mut log: Story) needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
+    let c = calls[0].clone()
+    let sent = match c {
+        .Signal(r) => (try temporal.Frontend.signal_workflow_execution(r)).err(),
+        .Cancel(r) => (try temporal.Frontend.request_cancel_workflow_execution(r)).err(),
+    }
+    match sent {
+        .None => log.say("the client sent ${c.describe()}"),
+        .Some(e) => {
+            if e.kind == .Unavailable { log.unavailable("sending ${c.describe()}", e); return }
+            if e.kind != .NotFound { fail e }
+            log.say("the client's ${c.describe()} came after the workflow closed")
+        },
+    }
+    let _ = calls.try_remove(0)
+}

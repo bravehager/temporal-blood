@@ -99,7 +99,70 @@ An outage starts at a different moment for each seed, and in some runs the workf
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
-Not simulated yet: signals, updates and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: updates and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+
+## Stop it at every moment
+
+A terminated workflow does nothing more: no `catch`, no `defer`, no cleanup. So some things have to hold at every moment, not only at the end. `each_termination` runs the workflow once to its end, then once for each moment at which it could be terminated: between any two steps, and while a worker holds a task.
+
+```blood
+test "nothing ships unpaid, wherever it is terminated" {
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+            terminations.simulate(checkout_workflow, "order-1")?
+            assert Ledger.shipped("order-1") <= Ledger.charged("order-1")
+        }
+    }
+}
+```
+
+An activity that a worker holds at that moment still runs, as it would on a real worker.
+
+Someone will often start the same workflow again afterwards. Add that inside the loop, with the same `Ledger`, to find a second charge:
+
+```blood
+let _ = temporal.testing.execute_locally(checkout_workflow, "order-1")?
+assert Ledger.charged("order-1") == 1
+```
+
+This is also most of what a reset does to your activities. Our server can't reset a workflow yet. In these tests an activity from the first run has finished before the second starts, which on a real worker it may not have.
+
+`each_cancellation` asks the workflow to cancel instead, so it can clean up:
+
+```blood
+test "a canceled order is refunded, wherever the cancel comes" {
+    let cancellations = temporal.testing.each_cancellation()
+    while cancellations.next()? {
+        provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+            let result = cancellations.simulate(checkout_workflow, "order-1") catch { temporal.Canceled { .. } => "canceled", _ => ? }
+            if result == "canceled" { assert Ledger.charged("order-1") == Ledger.refunded("order-1") }
+        }
+    }
+}
+```
+
+Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/testing/stops_tests.blood) has workflows that pass and ones that are caught.
+
+## With signals
+
+A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation` and `execute_locally` each have a form that takes one:
+
+```blood
+test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Desk.Live, Desk.Worker } {
+        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, PartyWorkflow.definition(), true, { h =>
+            h.invite("Cy")?
+            h.close()?
+        })?
+        assert h.result()? == "<Cy>"
+    }
+}
+```
+
+The calls stay in order. `simulate_with_client` makes each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
+
+The client only says which signals and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
 
 ## Try every order of signals and updates
 
@@ -137,13 +200,16 @@ With two invitations there are 56 orders. The number grows fast with each call a
 | What must hold when any one thing fails | `each_fault` |
 | What must hold when several do, in any order | `simulate` |
 | What must hold when Temporal is slow or down | `simulate` with `during` |
+| What must hold wherever the workflow is terminated | `each_termination` |
+| That a canceled workflow cleans up | `each_cancellation` |
+| Any of these for a workflow with handlers | the same with `_with_client` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
 ## How we test the server and SDK
 
 ### Simulation
 
-`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
