@@ -35,7 +35,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| child workflows | both | Starting, awaiting and canceling a child | 18 | 10 | 34 | 20 |
+| child workflows | both | Starting, awaiting and canceling a child | 18 | 13 | 34 | 20 |
 | local activities | both | Running them in the worker and recording markers | 17 | 14 | 74 | 62 |
 | payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 3 | 7 | 2 |
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
@@ -46,7 +46,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker` | 4 | 2 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
-| start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 2 |
 | headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 0 | 23 | 14 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
@@ -54,6 +53,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
+| start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
@@ -91,13 +91,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | child_workflow/cancel_wait_requested (specification only) | blocked | child workflows |
 | child_workflow/handle (specification only) | blocked | child workflows |
 | child_workflow/result | blocked | child workflows |
-| child_workflow/retry (specification only) | blocked | child workflows, start options |
+| child_workflow/retry (specification only) | blocked | child workflows |
 | child_workflow/signal | blocked | child workflows, external workflows |
 | child_workflow/start (specification only) | blocked | child workflows |
 | child_workflow/throws_on_execute | blocked | child workflows |
-| child_workflow/throws_on_start (specification only) | blocked | child workflows, start options |
+| child_workflow/throws_on_start (specification only) | blocked | child workflows |
 | child_workflow/throws_on_termination (specification only) | blocked | child workflows |
-| child_workflow/throws_on_timeout (specification only) | blocked | child workflows, start options |
+| child_workflow/throws_on_timeout (specification only) | blocked | child workflows |
 | client/http_proxy | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |

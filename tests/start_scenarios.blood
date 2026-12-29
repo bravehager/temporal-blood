@@ -1,0 +1,410 @@
+/// Conformance scenarios for what a client says when it starts a workflow:
+/// timeouts, retries, and what to do about an earlier run with its ID. A
+/// scenario may have several runs, whose histories are compared one after
+/// another. Like the cancellation scenarios, they send commands written here.
+namespace temporal.tests
+
+pub fn start_types() -> [str; 15] {
+    ["start_filled_in", "start_refused", "retried", "retry_by_failure", "retry_own_delay", "retry_out_of_time", "backoff_signaled", "backoff_canceled", "backoff_queried",
+     "run_times_out", "run_times_out_retried", "execution_times_out", "id_conflict", "id_reuse", "stop_by_first_run"]
+}
+
+/// A run of one of a scenario's workflows.
+@derive(Eq, Show) priv struct RunName {
+    priv workflow_id: str
+    priv run_id: str
+}
+
+priv struct StartScript {
+    priv id: str
+    priv queue: str
+    priv replies: Vec<str> = []
+    /// In the order they started.
+    priv runs: Vec<RunName> = []
+    priv requests: Vec<str> = []
+}
+
+priv fn start_answer<T>(got: Result<T, temporal.Error>) -> str {
+    match got {
+        .Ok(_) => "accepted",
+        .Err(e) => "${e.kind}: ${bare_message(e)}",
+    }
+}
+
+/// Starts workflow `id` with `set`'s options, and notes the answer.
+priv fn StartScript.start_as(mut s: StartScript, id: str, request_id: str, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> ()) needs { temporal.Frontend } {
+    let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "scripted" }), task_queue: temporal.task_queue(s.queue),
+        input: temporal.to_wire_args([temporal.text("input")]), request_id: request_id.clone(), identity: conformance_identity(),
+    }
+    set(mut req)
+    s.requests.push(request_id.clone())
+    let got = try temporal.Frontend.start_workflow_execution(req)
+    match got {
+        .Ok(r) => {
+            s.replies.push("start $request_id: ${r.run_id}, first ${r.first_execution_run_id}, started ${r.started}, ${r.status}")
+            let run = RunName { workflow_id: id.clone(), run_id: r.run_id.clone() }
+            if !s.runs.contains(run) { s.runs.push(run) }
+        },
+        .Err(e) => {
+            // The server makes up its own for a run it starts.
+            let by = if e.already_started is .Some(a) {
+                let whose = if s.requests.contains(a.start_request_id) { a.start_request_id.clone() } else { "of the server's" }
+                " (${a.run_id}, first ${a.first_execution_run_id}, request $whose)"
+            } else { "" }
+            s.replies.push("start $request_id: ${start_answer(got)}$by")
+        },
+    }
+}
+
+priv fn StartScript.start(mut s: StartScript, request_id: str, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> ()) needs { temporal.Frontend } {
+    let id = s.id.clone()
+    s.start_as(id, request_id, set)
+}
+
+/// Lets time pass, with the server doing what is due as it comes due.
+priv fn wait_ms(ms: i64) needs { Idle } fails { temporal.Error } { for _ in 0..(ms / 100) { Idle.pass(std.time.millis(100))? } }
+
+priv fn StartScript.answer(mut s: StartScript, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    let task = held_task(s.queue)?
+    s.respond(task, commands)
+}
+
+priv fn StartScript.respond(mut s: StartScript, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } {
+    s.replies.push("attempt ${attempt_of(task)}, ${commands.len()} commands: ${start_answer(try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: task.task_token.clone(), commands: commands.to_vec(), identity: conformance_identity(),
+    }))}")
+}
+
+/// Which attempt of the workflow a task is for.
+priv fn attempt_of(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> i32 {
+    if task.history is .Some(h) && h.events.get_view(0) is .Some(e) && e.attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { a.attempt } else { 0 }
+}
+
+priv fn fail_with(f: temporal.api.failure.v1.Failure) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .FailWorkflowExecution,
+        attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes { failure: .Some(f.clone()) })),
+    }
+}
+
+priv fn failure_info(info: temporal.api.failure.v1.Failure_FailureInfo) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure { message: "broken", failure_info: .Some(info.clone()) }
+}
+
+priv fn timed_out(t: temporal.api.enums.v1.TimeoutType) -> temporal.api.failure.v1.Failure {
+    failure_info(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type: t }))
+}
+
+priv fn broken(ty: str = "Broken", non_retryable: bool = false, delay: Option<google.protobuf.Duration> = .None) -> temporal.api.failure.v1.Failure {
+    failure_info(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: ty.clone(), non_retryable, next_retry_delay: delay.clone() }))
+}
+
+priv fn wire_retry(initial: i64, attempts: i32) -> Option<temporal.api.common.v1.RetryPolicy> {
+    .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(initial), maximum_attempts: attempts })
+}
+
+priv fn StartScript.kill(mut s: StartScript, id: str, first_run: str = "") needs { temporal.Frontend } {
+    let got = try temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }), first_execution_run_id: first_run.clone(),
+        reason: "over", details: temporal.to_wire_args([temporal.text("details")]), identity: conformance_identity(),
+    })
+    s.replies.push("terminate: ${start_answer(got)}")
+}
+
+priv fn StartScript.cancel(mut s: StartScript, run: str, first_run: str) needs { temporal.Frontend } {
+    let got = try temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: s.id.clone(), run_id: run.clone() }), first_execution_run_id: first_run.clone(),
+        reason: "stop", request_id: "cancel-$first_run", identity: conformance_identity(),
+    })
+    s.replies.push("cancel: ${start_answer(got)}")
+}
+
+priv fn continues_in(events: [temporal.api.history.v1.HistoryEvent]) -> str {
+    match events[events.len() - 1].attributes {
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => a.new_execution_run_id.clone(),
+        .Some(.WorkflowExecutionTimedOutEventAttributes(a)) => a.new_execution_run_id.clone(),
+        _ => "",
+    }
+}
+
+/// Every run's history, each followed by the runs that continue it. Run IDs
+/// in the replies, and in what the server writes as text, become the run's
+/// place in this order.
+priv fn StartScript.finish(mut s: StartScript, ty: str) -> ScenarioHistory needs { temporal.Frontend } fails { temporal.Error } {
+    let events: Vec<temporal.api.history.v1.HistoryEvent> = []
+    let names: Vec<str> = []
+    for started in s.runs {
+        let run = started.clone()
+        loop {
+            let h = run_history(run.workflow_id, run.run_id)?
+            names.push(run.run_id.clone())
+            for e in h { events.push(e.clone()) }
+            let next = continues_in(h.view_of())
+            if next.is_empty() { break }
+            run = RunName { workflow_id: run.workflow_id.clone(), run_id: next }
+        }
+    }
+    for i in 0..events.len() {
+        let e = events[i].clone()
+        if e.attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(a)) {
+            let details = [temporal.Payload { json: with_run_names(p.json, names.view_of()), ..p.clone() } for p in temporal.from_wire_args(a.details)]
+            events[i].attributes = .Some(.WorkflowExecutionTerminatedEventAttributes(temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes { details: temporal.to_wire_args(details), ..a.clone() }))
+        }
+    }
+    ScenarioHistory { workflow_type: ty.clone(), events, replies: [with_run_names(l, names.view_of()) for l in s.replies] }
+}
+
+priv fn with_run_names(text: str, runs: [str]) -> str {
+    let out = text.clone()
+    // From the last, so that no ID is the start of one still to come.
+    for i in 0..runs.len() {
+        let k = runs.len() - i
+        out = out.replace(runs[k - 1], "[run $k]")
+    }
+    out
+}
+
+/// Plays scenario `ty`. Every workflow it starts is closed at the end.
+pub fn play_start(ty: str, id: str) -> ScenarioHistory needs { temporal.Frontend, Idle, Asker } fails { temporal.Error } {
+    let s = StartScript { id: id.clone(), queue: "conformance-$id" }
+    let mixed: Option<google.protobuf.Duration> = .Some(google.protobuf.Duration { seconds: 1, nanos: -1 })
+    match ty {
+        // What each option is when it is left out, too long, or longer than another allows.
+        "start_filled_in" => {
+            s.start("nothing", { mut _r => })
+            s.kill(id)
+            s.start_as("$id-2", "whole", { mut r => r.workflow_execution_timeout = secs(100) })
+            s.kill("$id-2")
+            s.start_as("$id-3", "run", { mut r => r.workflow_run_timeout = secs(100) })
+            s.kill("$id-3")
+            s.start_as("$id-4", "run longer than whole", { mut r =>
+                r.workflow_execution_timeout = secs(50)
+                r.workflow_run_timeout = secs(100)
+            })
+            s.kill("$id-4")
+            s.start_as("$id-5", "task longer than run", { mut r =>
+                r.workflow_run_timeout = secs(5)
+                r.workflow_task_timeout = secs(7)
+            })
+            s.kill("$id-5")
+            s.start_as("$id-6", "default task longer than run", { mut r => r.workflow_run_timeout = secs(5) })
+            s.kill("$id-6")
+            s.start_as("$id-7", "long task", { mut r => r.workflow_task_timeout = secs(200) })
+            s.kill("$id-7")
+            s.start_as("$id-8", "zeros", { mut r =>
+                r.workflow_execution_timeout = secs(0)
+                r.workflow_run_timeout = secs(0)
+                r.workflow_task_timeout = secs(0)
+            })
+            s.kill("$id-8")
+            s.start_as("$id-9", "centuries", { mut r =>
+                r.workflow_execution_timeout = secs(9_000_000_000)
+                r.workflow_run_timeout = secs(100_000_000_000)
+            })
+            s.kill("$id-9")
+            s.start_as("$id-10", "empty retry policy", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy {}) })
+            s.kill("$id-10")
+            s.start_as("$id-11", "retry policy", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(3), backoff_coefficient: 1.5, non_retryable_error_types: ["Fatal"] }) })
+            s.kill("$id-11")
+            s.start_as("$id-12", "one attempt", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(9), maximum_interval: secs(1), maximum_attempts: 1 }) })
+            s.kill("$id-12")
+        },
+        "start_refused" => {
+            s.start("no workflow ID", { mut r => r.workflow_id = "" })
+            s.start("negative whole", { mut r => r.workflow_execution_timeout = secs(-1) })
+            s.start("negative run", { mut r => r.workflow_run_timeout = secs(-1) })
+            s.start("negative task", { mut r => r.workflow_task_timeout = secs(-1) })
+            s.start("mixed signs", { mut r => r.workflow_run_timeout = mixed.clone() })
+            s.start("negative initial interval", { mut r => r.retry_policy = wire_retry(-1, 0) })
+            s.start("coefficient below one", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { backoff_coefficient: 0.5 }) })
+            s.start("negative maximum interval", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { maximum_interval: secs(-1) }) })
+            s.start("maximum below initial", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(9), maximum_interval: secs(1) }) })
+            s.start("negative attempts", { mut r => r.retry_policy = wire_retry(1, -1) })
+            s.start("unknown timeout type", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { non_retryable_error_types: ["TemporalTimeout:Never"] }) })
+            s.start("reject and terminate", { mut r =>
+                r.workflow_id_reuse_policy = .RejectDuplicate
+                r.workflow_id_conflict_policy = .TerminateExisting
+            })
+            s.start("terminate if running and fail", { mut r =>
+                r.workflow_id_reuse_policy = .TerminateIfRunning
+                r.workflow_id_conflict_policy = .Fail
+            })
+            // Which of several things is named.
+            s.start("retry policy and timeout", { mut r =>
+                r.retry_policy = wire_retry(1, -1)
+                r.workflow_run_timeout = secs(-1)
+            })
+            s.start("timeout and policies", { mut r =>
+                r.workflow_run_timeout = secs(-1)
+                r.workflow_id_reuse_policy = .RejectDuplicate
+                r.workflow_id_conflict_policy = .TerminateExisting
+            })
+            s.start("fine", { mut _r => })
+            s.kill(id)
+        },
+        // Fails every attempt it has.
+        "retried" => {
+            s.start("a", { mut r =>
+                r.retry_policy = wire_retry(1, 3)
+                r.workflow_execution_timeout = secs(60)
+                r.workflow_run_timeout = secs(20)
+            })
+            s.answer([fail_with(broken())])?
+            s.start("b", { mut _r => })
+            s.start("a", { mut _r => })
+            wait_ms(1500)?
+            s.answer([fail_with(broken())])?
+            wait_ms(2500)?
+            s.answer([fail_with(broken())])?
+            s.start("c", { mut r => r.workflow_id_reuse_policy = .RejectDuplicate })
+        },
+        // Which failures a workflow is retried for.
+        "retry_by_failure" => {
+            let failures: Vec<temporal.api.failure.v1.Failure> = [
+                broken("Broken", true), broken("Fatal"), broken(),
+                timed_out(.StartToClose), timed_out(.ScheduleToStart), timed_out(.ScheduleToClose), timed_out(.Heartbeat),
+                failure_info(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {})),
+                failure_info(.TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo {})),
+                failure_info(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo {})),
+                failure_info(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo { non_retryable: true })),
+                temporal.api.failure.v1.Failure { message: "an activity", failure_info: .Some(.ActivityFailureInfo(temporal.api.failure.v1.ActivityFailureInfo { activity_id: "1", retry_state: .NonRetryableFailure })), cause: .Some(Box.new(broken("Fatal"))) },
+                temporal.api.failure.v1.Failure { message: "nothing" },
+            ]
+            for i in 0..failures.len() {
+                let nth = if i == 0 { "" } else { "-${i + 1}" }
+                let each = "$id$nth"
+                s.start_as(each, "failure ${i + 1}", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(60), non_retryable_error_types: ["Fatal", "TemporalTimeout:Heartbeat"] }) })
+                s.answer([fail_with(failures[i])])?
+                s.kill(each)
+            }
+        },
+        // The failure says how long to wait, but no longer than the policy allows.
+        "retry_own_delay" => {
+            s.start("a", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: secs(60), maximum_interval: secs(100) }) })
+            s.answer([fail_with(broken("Broken", false, secs(2)))])?
+            wait_ms(2500)?
+            s.answer([fail_with(broken("Broken", false, secs(500)))])?
+            s.kill(id)
+        },
+        // The backoff would end after the workflow's own timeout.
+        "retry_out_of_time" => {
+            s.start("a", { mut r =>
+                r.retry_policy = wire_retry(60, 0)
+                r.workflow_execution_timeout = secs(30)
+            })
+            s.answer([fail_with(broken())])?
+        },
+        "backoff_signaled" => {
+            s.start("a", { mut r => r.retry_policy = wire_retry(2, 0) })
+            s.answer([fail_with(broken())])?
+            signal_live(id, "early")?
+            wait_ms(2500)?
+            s.answer([complete()])?
+        },
+        // This one doesn't wait for the backoff to end.
+        "backoff_canceled" => {
+            s.start("a", { mut r => r.retry_policy = wire_retry(3, 0) })
+            s.answer([fail_with(broken())])?
+            signal_live(id, "early")?
+            s.cancel("", "")
+            s.answer([])?
+            wait_ms(3500)?
+            signal_live(id, "late")?
+            s.answer([complete()])?
+        },
+        "backoff_queried" => {
+            s.start("a", { mut r => r.retry_policy = wire_retry(60, 0) })
+            s.answer([fail_with(broken())])?
+            s.replies.push(ask_only(id, "seen", .None))
+            s.kill(id)
+        },
+        // While a worker holds the workflow task and a signal is buffered.
+        "run_times_out" => {
+            s.start("a", { mut r => r.workflow_run_timeout = secs(2) })
+            let task = held_task(s.queue)?
+            signal_live(id, "buffered")?
+            wait_ms(3000)?
+            s.respond(task, [complete()])
+        },
+        "run_times_out_retried" => {
+            s.start("a", { mut r =>
+                r.workflow_run_timeout = secs(2)
+                r.retry_policy = wire_retry(1, 2)
+            })
+            s.answer([])?
+            wait_ms(3500)?
+            s.answer([])?
+            wait_ms(3000)?
+        },
+        // The first run has a timeout of its own, and the second only what is left.
+        "execution_times_out" => {
+            s.start("a", { mut r =>
+                r.workflow_run_timeout = secs(2)
+                r.workflow_execution_timeout = secs(4)
+                r.retry_policy = wire_retry(1, 0)
+            })
+            s.answer([])?
+            wait_ms(3500)?
+            s.answer([])?
+            wait_ms(2000)?
+        },
+        "id_conflict" => {
+            s.start("a", { mut _r => })
+            s.start("a", { mut _r => })
+            s.start("b", { mut _r => })
+            s.start("c", { mut r => r.workflow_id_conflict_policy = .Fail })
+            s.start("d", { mut r => r.workflow_id_conflict_policy = .UseExisting })
+            // The open run is what counts, so the reuse policy doesn't.
+            s.start("e", { mut r =>
+                r.workflow_id_conflict_policy = .UseExisting
+                r.workflow_id_reuse_policy = .RejectDuplicate
+            })
+            s.start("f", { mut r => r.workflow_id_reuse_policy = .RejectDuplicate })
+            let task = held_task(s.queue)?
+            signal_live(id, "buffered")?
+            s.start("g", { mut r => r.workflow_id_conflict_policy = .TerminateExisting })
+            s.respond(task, [complete()])
+            s.start("h", { mut r => r.workflow_id_reuse_policy = .TerminateIfRunning })
+            s.answer([complete()])?
+        },
+        "id_reuse" => {
+            s.start("a", { mut _r => })
+            s.answer([complete()])?
+            s.start("a", { mut _r => })
+            s.start("b", { mut r => r.workflow_id_reuse_policy = .AllowDuplicateFailedOnly })
+            s.start("c", { mut r => r.workflow_id_reuse_policy = .RejectDuplicate })
+            s.start("d", { mut r => r.workflow_id_conflict_policy = .UseExisting })
+            s.answer([fail_with(broken())])?
+            s.start("e", { mut r => r.workflow_id_reuse_policy = .AllowDuplicateFailedOnly })
+            s.kill(id)
+            s.start("f", { mut r => r.workflow_id_reuse_policy = .RejectDuplicate })
+            s.start("g", { mut r => r.workflow_id_reuse_policy = .AllowDuplicateFailedOnly })
+            s.answer([cancel_workflow_command()])?
+            s.start("h", { mut r => r.workflow_id_reuse_policy = .AllowDuplicateFailedOnly })
+            s.answer([complete()])?
+            s.start("i", { mut _r => })
+            s.kill(id)
+        },
+        // A client that knows the first run stops whichever is current.
+        "stop_by_first_run" => {
+            s.start("a", { mut r => r.retry_policy = wire_retry(60, 0) })
+            let first = s.runs[0].run_id.clone()
+            s.answer([fail_with(broken())])?
+            s.cancel(first, "00000000-0000-0000-0000-000000000000")
+            s.cancel(first, "")
+            s.cancel(first, first)
+            s.kill(id, "00000000-0000-0000-0000-000000000000")
+            s.kill(id, first)
+            s.kill(id, first)
+            s.cancel(first, first)
+            s.cancel(first, "00000000-0000-0000-0000-000000000000")
+        },
+        _ => fail temporal.Error { kind: .Internal, message: "no scenario $ty" },
+    }
+    s.finish(ty)?
+}
+
+priv fn cancel_workflow_command() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {})) }
+}

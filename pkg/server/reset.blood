@@ -3,18 +3,11 @@
 /// makes it.
 namespace temporal.server
 
-/// Who writes the events a reset adds, and who terminates the run it replaces.
-priv const HISTORY_SERVICE: str = "history-service"
+/// Who terminates the run a reset replaces.
 priv const RESETTER: str = "history-resetter"
 
 /// The request ID Temporal gives a workflow task that no worker took.
 priv const NO_REQUEST: str = "emptyUuid"
-
-/// The run that `run_id`'s history began with: itself, unless a reset made it.
-fn first_run(run_id: str) -> str needs { Store } fails { temporal.Error } {
-    let events = Store.history(run_id) catch { e => fail error_from_store(e) }
-    if !events.is_empty() && events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { a.first_execution_run_id.clone() } else { run_id.clone() }
-}
 
 /// Why something a reset should do to the new run is refused, if it is.
 priv fn unsupported_operation(ops: [temporal.api.workflow.v1.PostResetOperation]) -> Option<str> {
@@ -55,7 +48,7 @@ fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest,
     let batches = Store.history_by_batch(base.state.run_id) catch { e => fail error_from_store(e) }
     let run_id = new_id()?
     let base_run_id = base.state.run_id.clone()
-    if current.state.status == .Running { current.terminate(req.reason, RESETTER) }
+    if current.state.status == .Running { current.terminate(req.reason, .None, RESETTER) }
     let closing = current.events.clone()
 
     // The history branch comes first, in a step of its own. If the rest
@@ -65,7 +58,8 @@ fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest,
     t.state.start_request_id = req.request_id.clone()
     t.fail_for_reset(base_run_id, req.reason, finish)?
     if reapplies_signals(req) && !Bugs.planted(.ResetDropsSignals) { t.reapply_signals(base_run_id, batches, finish.to_u64(), current.state.run_id, closing)? }
-    t.ensure_workflow_task()
+    // At once, also in a run that began with a backoff.
+    if t.state.workflow_task == .Idle { t.schedule_workflow_task(1) }
 
     // The base run keeps the ID of the run made from it.
     let updates: Vec<RunWrite> = []
@@ -90,10 +84,15 @@ priv fn Transaction.finished(move t: Transaction) -> RunWrite {
 /// The state of a run called `run_id` whose history is that of `base` before
 /// event `end`, as of `now`, when it starts. Fails unless a batch ends there.
 priv fn rebuilt(base: MutableState, run_id: str, batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>, end: u64, now: std.time.Timestamp) -> MutableState needs { Dispatch, Bugs } fails { temporal.Error } {
-    let state = MutableState {
-        workflow_id: base.workflow_id.clone(), run_id: run_id.clone(), workflow_type: base.workflow_type.clone(), task_queue: base.task_queue.clone(),
-        workflow_task_timeout: base.workflow_task_timeout,
-    }
+    if batches.is_empty() || batches[0].is_empty() { fail error(.Internal, "run ${base.run_id} has no start event") }
+    let .Some(.WorkflowExecutionStartedEventAttributes(start)) = batches[0][0].attributes else { fail error(.Internal, "run ${base.run_id} has no start event") }
+    let state = starting_state(base.workflow_id, run_id, "", start, now)
+    // Both timeouts start again, without the backoff.
+    let whole = capped(start.workflow_execution_timeout)
+    let run = capped(start.workflow_run_timeout)
+    let none = std.time.seconds(0)
+    if whole > none { state.workflow_execution_expiration_time = .Some(temporal.later(now, whole)) }
+    if run > none { state.workflow_run_expiration_time = .Some(temporal.later(now, if whole > none { std.num.min(run, whole) } else { run })) }
     let attempt: u64 = 1
     for batch in batches {
         if state.next_event_id >= end { break }
@@ -121,6 +120,8 @@ priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.histo
         .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
             state.workflow_task = .Idle
             attempt = 1
+            state.last_completed_workflow_task_started_event_id = a.started_event_id.to_u64()
+            state.add_reset_point(if a.worker_version is .Some(v) { v.build_id.clone() } else { "" }, a.binary_checksum, id, now)
             state.search_attributes = with_build_id(state.search_attributes.view_of(), a.worker_version)
         },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) =>

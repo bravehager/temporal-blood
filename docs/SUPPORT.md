@@ -23,9 +23,10 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
-| Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
-| Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
-| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
+| Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
+| Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all retries together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
+| Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
+| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of a retry | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. It isn't stored apart from the events, which have all of it. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
@@ -36,7 +37,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
-| ID reuse and conflict policies | partial | a new start is refused while the current run is open, allowed after it closes; a start that asks for another policy is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
+| ID reuse and conflict policies | yes | `IdPolicies` in `pkg/server/start_options.blood` and `pkg/server/runs.blood`. A start with `on_conflict_options` that uses the open run is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
 
 ## Workflow tasks
 
