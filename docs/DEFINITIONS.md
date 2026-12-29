@@ -61,7 +61,7 @@ pub struct ApprovalState { pub approver: Option<str> = .None }
 pub layer ApprovalWorkflow.Live: ApprovalWorkflow needs { temporal.Workflow } {
     fn run(state: temporal.State<ApprovalState>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
         state.wait_until { s => s.approver.is_some() }?
-        Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
+        Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
     }
     fn approve(mut s: ApprovalState, by: str) { s.approver = .Some(by.clone()) }
     fn approver(s: ApprovalState) -> Option<str> { s.approver.clone() }
@@ -128,18 +128,26 @@ Passing the wrong input, or reading the result as the wrong type, is a
 compile error. Options (timeouts and the retry policy) go on each call, as
 in Rust, Python and .NET.
 
-`temporal.ActivityOptions` has Temporal's four timeouts:
+`temporal.ActivityOptions` has Temporal's four timeouts. `close_timeouts` is
+required and takes one of the first two, or both:
 
 | Option | Limits |
 |---|---|
-| `start_to_close_timeout` | One attempt |
-| `schedule_to_close_timeout` | All attempts and the waits between them |
+| `.StartToClose(d)` | One attempt |
+| `.ScheduleToClose(d)` | All attempts and the waits between them. One attempt may take all of it |
 | `schedule_to_start_timeout` | An attempt's wait for a worker. Not retried |
 | `heartbeat_timeout` | The time between heartbeats ([below](#the-running-attempt)) |
 
-Set one of the first two. With only `schedule_to_close_timeout`, one attempt
-may take all of it. With neither, an attempt gets ten seconds. Rust has no
-such default and requires one of the two.
+```blood
+temporal.ActivityOptions {
+    close_timeouts: .ScheduleAndStartToClose { schedule_to_close: std.time.seconds(3600), start_to_close: std.time.seconds(60) },
+    heartbeat_timeout: .Some(std.time.seconds(5)),
+}
+```
+
+This is Rust's `ActivityCloseTimeouts`. Options without a close timeout don't
+compile, as in Rust. In Python and TypeScript that is an error when the
+workflow runs.
 
 An activity's name defaults to its operation's name, and
 `@temporal.ActivityDefinitions(name: "...")` on the operation overrides it. The SDKs default to the function or method name
@@ -240,7 +248,7 @@ A function is enough, as in Go and TypeScript:
 ```blood
 @derive(temporal.WorkflowFunction)
 pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
-    Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
+    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
 }
 ```
 

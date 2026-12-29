@@ -25,7 +25,7 @@ pub service Payments {
 @derive(temporal.WorkflowFunction)
 pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(3600))?
-    Payments.execute_charge(order, 500, temporal.ActivityOptions {})?
+    Payments.execute_charge(order, 500, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
 }
 ```
 
@@ -104,7 +104,7 @@ pub layer Greetings.Live: Greetings {
 
 @derive(temporal.WorkflowFunction)
 pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
-    Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
+    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
 }
 ```
 
