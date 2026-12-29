@@ -1062,7 +1062,8 @@ workflow with handlers. There are two ways to change it.
 
 For a name both sides should use, put it on the operation:
 `@temporal.ActivityDefinitions(name: "Greet")`. Workflows, signals, queries
-and updates need the same, which isn't settled.
+and updates need the same, which isn't settled. Until then
+`@temporal.signal(name: "Greet")` doesn't compile.
 
 For one registration, use `.named`, like Go's `RegisterOptions.Name`:
 
