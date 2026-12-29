@@ -1,27 +1,49 @@
-/// `Store` on SQLite (pure-Blood `bsqlite`), shaped like Temporal's SQL
-/// persistence: an `executions` row per run (its encoded persistence record,
-/// see record.blood) with a version-guarded update,
-/// `current_executions` per workflow ID, and `history` rows holding encoded
-/// `HistoryEvent` protos. It runs over `std.sys.Fs`, so under
+/// `Store` on SQLite (pure-Blood `bsqlite`). The tables are those that
+/// Temporal's SQL persistence has for a run (schema/sqlite/v3), with its
+/// records in them (see record.blood). IDs are text, not 16 bytes, and
+/// `task_placements` is ours. It runs over `std.sys.Fs`, so under
 /// `provide { std.sys.MemFs }` it is as deterministic as `Store.Memory`.
 namespace temporal.server
+
+/// We have one shard and one namespace.
+priv const SHARD_ID: i64 = 1
+priv const NAMESPACE_ID: str = "default"
+priv const ENCODING: str = "Proto3"
+
+/// What selects a run's rows.
+priv const RUN: str = "shard_id = ? AND namespace_id = ? AND workflow_id = ? AND run_id = ?"
 
 priv fn sql_err(e: bsqlite.Error) -> Store.Error { Store.Error.Unavailable { message: "sqlite: $e" } }
 
 priv fn schema() -> str {
     """
     CREATE TABLE IF NOT EXISTS executions (
-        run_id TEXT PRIMARY KEY,
-        workflow_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        db_version INTEGER NOT NULL,
-        next_event_id INTEGER NOT NULL,
-        running INTEGER NOT NULL,
-        state BLOB NOT NULL
+        shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        next_event_id INTEGER NOT NULL, last_write_version INTEGER NOT NULL,
+        data BLOB NOT NULL, data_encoding TEXT NOT NULL, state BLOB NOT NULL, state_encoding TEXT NOT NULL, db_record_version INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id)
     );
-    CREATE TABLE IF NOT EXISTS current_executions (workflow_id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS history (run_id TEXT NOT NULL, event_id INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (run_id, event_id));
-    CREATE TABLE IF NOT EXISTS history_batches (run_id TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY (run_id, event_id));
+    CREATE INDEX IF NOT EXISTS executions_by_run ON executions (run_id);
+    CREATE TABLE IF NOT EXISTS current_executions (
+        shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL,
+        create_request_id TEXT NOT NULL, state INTEGER NOT NULL, status INTEGER NOT NULL, start_time INTEGER, last_write_version INTEGER NOT NULL,
+        data BLOB NOT NULL, data_encoding TEXT NOT NULL,
+        PRIMARY KEY (shard_id, namespace_id, workflow_id)
+    );
+    CREATE TABLE IF NOT EXISTS activity_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, schedule_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, schedule_id));
+    CREATE TABLE IF NOT EXISTS timer_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, timer_id TEXT NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, timer_id));
+    CREATE TABLE IF NOT EXISTS signals_requested_sets (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, signal_id TEXT NOT NULL, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, signal_id));
+    CREATE TABLE IF NOT EXISTS buffered_events (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT NOT NULL, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, id));
+    CREATE TABLE IF NOT EXISTS task_placements (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, schedule_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, schedule_id));
+    CREATE TABLE IF NOT EXISTS history_node (
+        shard_id INTEGER NOT NULL, tree_id TEXT NOT NULL, branch_id TEXT NOT NULL, node_id INTEGER NOT NULL, txn_id INTEGER NOT NULL,
+        prev_txn_id INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, data_encoding TEXT NOT NULL,
+        PRIMARY KEY (shard_id, tree_id, branch_id, node_id, txn_id)
+    );
+    CREATE TABLE IF NOT EXISTS history_tree (
+        shard_id INTEGER NOT NULL, tree_id TEXT NOT NULL, branch_id TEXT NOT NULL, data BLOB NOT NULL, data_encoding TEXT NOT NULL,
+        PRIMARY KEY (shard_id, tree_id, branch_id)
+    );
     """
 }
 
@@ -80,52 +102,156 @@ priv fn rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
     let _ = try db.exec("ROLLBACK")
 }
 
-priv fn append_events(mut db: bsqlite.Database, run_id: str, events: [temporal.api.history.v1.HistoryEvent]) needs { std.sys.Fs } fails { Store.Error } {
-    for e in events {
-        let data = temporal.api.history.v1.HistoryEvent.encode(e)
-        let params: Vec<bsqlite.OwnedVal> = [txt(run_id), int(e.event_id), bsqlite.OwnedVal.blob(data.view_of())]
-        let _ = exec(mut db, "INSERT INTO history (run_id, event_id, data) VALUES (?, ?, ?)", move params)?
-    }
-    for id in batches_of(events) {
-        let params: Vec<bsqlite.OwnedVal> = [txt(run_id), int(id.to_i64())]
-        let _ = exec(mut db, "INSERT INTO history_batches (run_id, event_id) VALUES (?, ?)", move params)?
+priv fn blob(b: Vec<u8>) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(b.view_of()) }
+
+/// The values `RUN` and the first columns of a run's rows take, then `more`.
+priv fn of_run(workflow_id: str, run_id: str, move more: Vec<bsqlite.OwnedVal>) -> Vec<bsqlite.OwnedVal> {
+    let out: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(NAMESPACE_ID), txt(workflow_id), txt(run_id)]
+    for v in move more { out.push(move v) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// History
+
+/// Records that `branch` exists.
+priv fn insert_branch(mut db: bsqlite.Database, branch: temporal.server.api.persistence.v1.HistoryBranch, run_id: str) needs { std.sys.Fs } fails { Store.Error } {
+    let info = temporal.server.api.persistence.v1.HistoryTreeInfo { branch_info: .Some(branch.clone()), info: run_id.clone(), branch_token: branch.encode() }
+    let p: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(branch.tree_id), txt(branch.branch_id), blob(info.encode()), txt(ENCODING)]
+    let _ = exec(mut db, "INSERT INTO history_tree (shard_id, tree_id, branch_id, data, data_encoding) VALUES (?, ?, ?, ?, ?)", move p)?
+}
+
+/// Writes `events`, which `state` already counts, a node for each batch.
+priv fn append_events(mut db: bsqlite.Database, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) needs { std.sys.Fs } fails { Store.Error } {
+    let branch = state.history_branch()
+    let txn = state.last_first_event_txn_id.to_i64()
+    let prev = if txn > 0 { txn - 1 } else { 0 }
+    for batch in cut_batches(events) {
+        let node = batch[0].event_id
+        let p: Vec<bsqlite.OwnedVal> = [
+            int(SHARD_ID), txt(branch.tree_id), txt(branch.branch_id), int(node), int(txn), int(prev), blob(temporal.api.history.v1.History { events: batch.clone() }.encode()), txt(ENCODING),
+        ]
+        let _ = exec(mut db, "INSERT INTO history_node (shard_id, tree_id, branch_id, node_id, txn_id, prev_txn_id, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", move p)?
+        prev = txn
     }
 }
+
+/// The batches of `branch` that begin at `from` or later and before `upto`.
+priv fn read_batches(mut db: bsqlite.Database, branch: temporal.server.api.persistence.v1.HistoryBranch, from: i64, upto: i64) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { std.sys.Fs } fails { Store.Error } {
+    let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
+    for r in branch_ranges(branch) {
+        let lo = std.num.max(from, r.begin_node_id)
+        let hi = std.num.min(upto, r.end_node_id)
+        if lo >= hi { continue }
+        let p: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(branch.tree_id), txt(r.branch_id), int(lo), int(hi)]
+        let rows = query(mut db, "SELECT data FROM history_node WHERE shard_id = ? AND tree_id = ? AND branch_id = ? AND node_id >= ? AND node_id < ? ORDER BY node_id", move p)?
+        for i in 0..rows.len() {
+            let node = temporal.api.history.v1.History.decode(cell_blob(rows, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable history of ${branch.branch_id}") }
+            out.push(node.events.clone())
+        }
+    }
+    out
+}
+
+priv fn joined(batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>) -> Vec<temporal.api.history.v1.HistoryEvent> {
+    let out: Vec<temporal.api.history.v1.HistoryEvent> = []
+    for b in batches { for e in b { out.push(e.clone()) } }
+    out
+}
+
+pub fn sqlite_fork_events(mut db: bsqlite.Database, run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch needs { std.sys.Fs } fails { Store.Error } {
+    let branch = forked(sqlite_branch(mut db, run_id)?, fork_id.to_i64(), new_run_id)
+    insert_branch(mut db, branch, new_run_id)?
+    branch
+}
+
+pub fn sqlite_history_by_batch(mut db: bsqlite.Database, run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { std.sys.Fs } fails { Store.Error } {
+    let branch = sqlite_branch(mut db, run_id)?
+    read_batches(mut db, branch, 1, i64.MAX)?
+}
+
+pub fn sqlite_history(mut db: bsqlite.Database, run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { std.sys.Fs } fails { Store.Error } {
+    joined(sqlite_history_by_batch(mut db, run_id)?)
+}
+
+// ---------------------------------------------------------------------------
+// Runs
 
 pub fn sqlite_create(mut db: bsqlite.Database, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) needs { std.sys.Fs } fails { Store.Error } {
     let _ = exec(mut db, "BEGIN", [])?
     errdefer rollback(mut db)
-    let p1: Vec<bsqlite.OwnedVal> = [txt(state.workflow_id)]
-    let cur = query(mut db, "SELECT c.run_id, e.running FROM current_executions c JOIN executions e ON e.run_id = c.run_id WHERE c.workflow_id = ?", move p1)?
-    if cur.len() > 0 && cell_int(cur, 0, 1) == 1 {
+    let p: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(NAMESPACE_ID), txt(state.workflow_id)]
+    let cur = query(mut db, "SELECT run_id, status FROM current_executions WHERE shard_id = ? AND namespace_id = ? AND workflow_id = ?", move p)?
+    if cur.len() > 0 && cell_int(cur, 0, 1) == temporal.api.enums.v1.WorkflowExecutionStatus.Running.to_i32().to_i64() {
         fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: cell_text(cur, 0, 0) }
     }
-    insert_run(mut db, state)?
-    append_events(mut db, state.run_id, events.view_of())?
+    insert_run(mut db, state, events.view_of())?
     let _ = exec(mut db, "COMMIT", [])?
 }
 
-/// Adds a run without its history, and makes it the current one.
-priv fn insert_run(mut db: bsqlite.Database, state: MutableState) needs { std.sys.Fs } fails { Store.Error } {
-    let seq_rows = query(mut db, "SELECT COUNT(*) FROM executions", [])?
-    let p2: Vec<bsqlite.OwnedVal> = [
-        txt(state.run_id), txt(state.workflow_id), int(cell_int(seq_rows, 0, 0)), int(state.db_version.to_i64()),
-        int(state.next_event_id.to_i64()), int(if state.status == .Running { 1 } else { 0 }), bsqlite.OwnedVal.blob(state.encode().view_of()),
-    ]
-    let _ = exec(mut db, "INSERT INTO executions (run_id, workflow_id, seq, db_version, next_event_id, running, state) VALUES (?, ?, ?, ?, ?, ?, ?)", move p2)?
-    let p3: Vec<bsqlite.OwnedVal> = [txt(state.workflow_id), txt(state.run_id)]
-    let _ = exec(mut db, "INSERT OR REPLACE INTO current_executions (workflow_id, run_id) VALUES (?, ?)", move p3)?
+/// Adds a run and makes it the current one.
+priv fn insert_run(mut db: bsqlite.Database, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) needs { std.sys.Fs } fails { Store.Error } {
+    if begins_history(events) { insert_branch(mut db, state.history_branch(), state.run_id)? }
+    let r = state.to_record()
+    let p = of_run(state.workflow_id, state.run_id, [int(r.next_event_id), int(0), blob(r.info.encode()), txt(ENCODING), blob(r.state.encode()), txt(ENCODING), int(r.db_record_version)])
+    let _ = exec(mut db, "INSERT INTO executions (shard_id, namespace_id, workflow_id, run_id, next_event_id, last_write_version, data, data_encoding, state, state_encoding, db_record_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", move p)?
+    let none = MutableState { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), workflow_type: "", task_queue: "" }.to_record()
+    write_parts(mut db, state, none, r)?
+    set_current(mut db, state, r)?
+    append_events(mut db, state, events)?
 }
 
-pub fn sqlite_fork_events(mut db: bsqlite.Database, run_id: str, fork_id: u64, new_run_id: str) needs { std.sys.Fs } fails { Store.Error } {
-    let _ = exec(mut db, "BEGIN", [])?
-    errdefer rollback(mut db)
-    let _ = sqlite_load(mut db, run_id)?
-    for copy in ["INSERT INTO history (run_id, event_id, data) SELECT ?, event_id, data FROM history", "INSERT INTO history_batches (run_id, event_id) SELECT ?, event_id FROM history_batches"] {
-        let p: Vec<bsqlite.OwnedVal> = [txt(new_run_id), txt(run_id), int(fork_id.to_i64())]
-        let _ = exec(mut db, "$copy WHERE run_id = ? AND event_id < ?", move p)?
+/// Makes `state`'s run its workflow ID's current one, or notes its new state.
+priv fn set_current(mut db: bsqlite.Database, state: MutableState, r: RunRecord) needs { std.sys.Fs } fails { Store.Error } {
+    let p = of_run(state.workflow_id, state.run_id, [
+        txt(r.state.create_request_id), int(r.state.state.to_i32().to_i64()), int(r.state.status.to_i32().to_i64()), int(state.start_time.ns), int(0), blob(r.state.encode()), txt(ENCODING),
+    ])
+    let _ = exec(mut db, "INSERT OR REPLACE INTO current_executions (shard_id, namespace_id, workflow_id, run_id, create_request_id, state, status, start_time, last_write_version, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", move p)?
+}
+
+/// Makes the rows of `table`, one per scheduled event, those of `after`.
+priv fn write_numbered(mut db: bsqlite.Database, state: MutableState, table: str, before: Vec<(i64, Vec<u8>)>, after: Vec<(i64, Vec<u8>)>) needs { std.sys.Fs } fails { Store.Error } {
+    for (id, _) in before {
+        if !after.any({ x => x.0 == id }) { let _ = exec(mut db, "DELETE FROM $table WHERE $RUN AND schedule_id = ?", of_run(state.workflow_id, state.run_id, [int(id)]))? }
     }
-    let _ = exec(mut db, "COMMIT", [])?
+    for (id, data) in after {
+        if before.any({ x => x.0 == id && x.1 == data }) { continue }
+        let p = of_run(state.workflow_id, state.run_id, [int(id), blob(data), txt(ENCODING)])
+        let _ = exec(mut db, "INSERT OR REPLACE INTO $table (shard_id, namespace_id, workflow_id, run_id, schedule_id, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?)", move p)?
+    }
+}
+
+/// Writes the rows for parts of a run that differ between `old` and `new`.
+priv fn write_parts(mut db: bsqlite.Database, state: MutableState, old: RunRecord, new: RunRecord) needs { std.sys.Fs } fails { Store.Error } {
+    write_numbered(mut db, state, "activity_info_maps", [(a.scheduled_event_id, a.encode()) for a in old.activities], [(a.scheduled_event_id, a.encode()) for a in new.activities])?
+    write_numbered(mut db, state, "task_placements", [(id, x.encode()) for (id, x) in old.placements], [(id, x.encode()) for (id, x) in new.placements])?
+    for t in old.timers {
+        if !new.timers.any({ x => x.timer_id == t.timer_id }) { let _ = exec(mut db, "DELETE FROM timer_info_maps WHERE $RUN AND timer_id = ?", of_run(state.workflow_id, state.run_id, [txt(t.timer_id)]))? }
+    }
+    for t in new.timers {
+        if old.timers.any({ x => x == t }) { continue }
+        let p = of_run(state.workflow_id, state.run_id, [txt(t.timer_id), blob(t.encode()), txt(ENCODING)])
+        let _ = exec(mut db, "INSERT OR REPLACE INTO timer_info_maps (shard_id, namespace_id, workflow_id, run_id, timer_id, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?)", move p)?
+    }
+    // Signals are only ever added.
+    for i in old.signal_requested_ids.len()..new.signal_requested_ids.len() {
+        let _ = exec(mut db, "INSERT INTO signals_requested_sets (shard_id, namespace_id, workflow_id, run_id, signal_id) VALUES (?, ?, ?, ?, ?)", of_run(state.workflow_id, state.run_id, [txt(new.signal_requested_ids[i])]))?
+    }
+    let before = [e.encode() for e in old.buffered_events]
+    let after = [e.encode() for e in new.buffered_events]
+    // A row for the events of each write, until all are cleared.
+    let kept = before.len()
+    let grew = before.len() <= after.len()
+    if grew { for i in 0..before.len() { if before[i] != after[i] { grew = false } } }
+    if !grew {
+        let _ = exec(mut db, "DELETE FROM buffered_events WHERE $RUN", of_run(state.workflow_id, state.run_id, []))?
+        kept = 0
+    }
+    if after.len() > kept {
+        let added = temporal.api.history.v1.History { events: [new.buffered_events[i].clone() for i in kept..after.len()] }
+        let p = of_run(state.workflow_id, state.run_id, [int(kept.to_i64() + 1), blob(added.encode()), txt(ENCODING)])
+        let _ = exec(mut db, "INSERT INTO buffered_events (shard_id, namespace_id, workflow_id, run_id, id, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?)", move p)?
+    }
 }
 
 pub fn sqlite_update_with_new(mut db: bsqlite.Database, updates: Vec<RunWrite>, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) needs { std.sys.Fs } fails { Store.Error } {
@@ -133,10 +259,10 @@ pub fn sqlite_update_with_new(mut db: bsqlite.Database, updates: Vec<RunWrite>, 
     errdefer rollback(mut db)
     check_new(state, updates, sqlite_current(mut db, state.workflow_id)?)?
     for w in updates { update_run(mut db, w.state, w.events.view_of())? }
-    let p: Vec<bsqlite.OwnedVal> = [txt(state.run_id)]
-    if !begins_history(events) && query(mut db, "SELECT 1 FROM history WHERE run_id = ? LIMIT 1", move p)?.len() == 0 { fail .NotFound { run_id: state.run_id.clone() } }
-    insert_run(mut db, state)?
-    append_events(mut db, state.run_id, events.view_of())?
+    let branch = state.history_branch()
+    let p: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(branch.tree_id), txt(branch.branch_id)]
+    if !begins_history(events) && query(mut db, "SELECT 1 FROM history_tree WHERE shard_id = ? AND tree_id = ? AND branch_id = ?", move p)?.len() == 0 { fail .NotFound { run_id: state.run_id.clone() } }
+    insert_run(mut db, state, events.view_of())?
     let _ = exec(mut db, "COMMIT", [])?
 }
 
@@ -151,54 +277,71 @@ pub fn sqlite_update(mut db: bsqlite.Database, move state: MutableState, move ev
 priv fn update_run(mut db: bsqlite.Database, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) needs { std.sys.Fs } fails { Store.Error } {
     let stored = sqlite_load(mut db, state.run_id)?
     check_update(stored, state, events)?
+    let r = state.to_record()
     // The guard Temporal's SQL backends use: the update only lands if nobody
     // else moved the version.
-    let p: Vec<bsqlite.OwnedVal> = [
-        int(state.db_version.to_i64()), int(state.next_event_id.to_i64()), int(if state.status == .Running { 1 } else { 0 }),
-        bsqlite.OwnedVal.blob(state.encode().view_of()), txt(state.run_id), int(stored.db_version.to_i64()),
-    ]
-    let changed = exec(mut db, "UPDATE executions SET db_version = ?, next_event_id = ?, running = ?, state = ? WHERE run_id = ? AND db_version = ?", move p)?
-    if changed != 1 { fail .ConditionFailed { message: "db_version moved under us" } }
-    append_events(mut db, state.run_id, events)?
+    let p: Vec<bsqlite.OwnedVal> = [int(r.next_event_id), blob(r.info.encode()), blob(r.state.encode()), int(r.db_record_version)]
+    for v in move of_run(state.workflow_id, state.run_id, [int(stored.db_version.to_i64())]) { p.push(move v) }
+    let changed = exec(mut db, "UPDATE executions SET next_event_id = ?, data = ?, state = ?, db_record_version = ? WHERE $RUN AND db_record_version = ?", move p)?
+    if changed != 1 { fail .ConditionFailed { message: "db_record_version moved under us" } }
+    write_parts(mut db, state, stored.to_record(), r)?
+    if sqlite_current(mut db, state.workflow_id)? == .Some(state.run_id.clone()) { set_current(mut db, state, r)? }
+    append_events(mut db, state, events)?
+}
+
+priv fn info_in(b: Vec<u8>) -> temporal.server.api.persistence.v1.WorkflowExecutionInfo fails { Store.Error } {
+    temporal.server.api.persistence.v1.WorkflowExecutionInfo.decode(b.view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable execution info") }
+}
+
+/// Where the history of `run_id` is.
+priv fn sqlite_branch(mut db: bsqlite.Database, run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch needs { std.sys.Fs } fails { Store.Error } {
+    let p: Vec<bsqlite.OwnedVal> = [txt(run_id)]
+    let rows = query(mut db, "SELECT data FROM executions WHERE run_id = ?", move p)?
+    if rows.len() == 0 { fail .NotFound { run_id: run_id.clone() } }
+    branch_in(info_in(cell_blob(rows, 0, 0))?)? ?? new_branch(run_id)
 }
 
 pub fn sqlite_load(mut db: bsqlite.Database, run_id: str) -> MutableState needs { std.sys.Fs } fails { Store.Error } {
     let p: Vec<bsqlite.OwnedVal> = [txt(run_id)]
-    let rows = query(mut db, "SELECT state FROM executions WHERE run_id = ?", move p)?
+    let rows = query(mut db, "SELECT workflow_id, next_event_id, data, state, db_record_version FROM executions WHERE run_id = ?", move p)?
     if rows.len() == 0 { fail .NotFound { run_id: run_id.clone() } }
-    MutableState.decode(cell_blob(rows, 0, 0).view_of())?
-}
-
-pub fn sqlite_history(mut db: bsqlite.Database, run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { std.sys.Fs } fails { Store.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [txt(run_id)]
-    let exists = query(mut db, "SELECT 1 FROM executions WHERE run_id = ?", p.clone())?
-    if exists.len() == 0 { fail .NotFound { run_id: run_id.clone() } }
-    let rows = query(mut db, "SELECT data FROM history WHERE run_id = ? ORDER BY event_id", move p)?
-    let out: Vec<temporal.api.history.v1.HistoryEvent> = []
-    for i in 0..rows.len() {
-        let b = cell_blob(rows, i, 0)
-        let e = temporal.api.history.v1.HistoryEvent.decode(b.view_of(), proto.Options {}) catch { proto.Error { .. } => fail .Unavailable { message: "corrupt history for $run_id" } }
-        out.push(move e)
+    let workflow_id = cell_text(rows, 0, 0)
+    let r = RunRecord {
+        info: info_in(cell_blob(rows, 0, 2))?,
+        state: temporal.server.api.persistence.v1.WorkflowExecutionState.decode(cell_blob(rows, 0, 3).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable execution state") },
+        next_event_id: cell_int(rows, 0, 1), db_record_version: cell_int(rows, 0, 4),
     }
-    out
-}
-
-pub fn sqlite_history_by_batch(mut db: bsqlite.Database, run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { std.sys.Fs } fails { Store.Error } {
-    let events = sqlite_history(mut db, run_id)?
-    let p: Vec<bsqlite.OwnedVal> = [txt(run_id)]
-    let rows = query(mut db, "SELECT event_id FROM history_batches WHERE run_id = ? ORDER BY event_id", move p)?
-    let starts: Vec<u64> = [cell_int(rows, i, 0).to_u64() for i in 0..rows.len()]
-    cut_batches(events.view_of(), starts)
+    let activities = query(mut db, "SELECT data FROM activity_info_maps WHERE $RUN ORDER BY schedule_id", of_run(workflow_id, run_id, []))?
+    for i in 0..activities.len() {
+        r.activities.push(temporal.server.api.persistence.v1.ActivityInfo.decode(cell_blob(activities, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable activity") })
+    }
+    let timers = query(mut db, "SELECT data FROM timer_info_maps WHERE $RUN", of_run(workflow_id, run_id, []))?
+    for i in 0..timers.len() {
+        r.timers.push(temporal.server.api.persistence.v1.TimerInfo.decode(cell_blob(timers, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable timer") })
+    }
+    r.timers.sort_by { (a: temporal.server.api.persistence.v1.TimerInfo, b: temporal.server.api.persistence.v1.TimerInfo) -> Ordering => a.started_event_id.cmp(b.started_event_id) }
+    let signals = query(mut db, "SELECT signal_id FROM signals_requested_sets WHERE $RUN ORDER BY rowid", of_run(workflow_id, run_id, []))?
+    r.signal_requested_ids = [cell_text(signals, i, 0) for i in 0..signals.len()]
+    let buffered = query(mut db, "SELECT data FROM buffered_events WHERE $RUN ORDER BY id", of_run(workflow_id, run_id, []))?
+    for i in 0..buffered.len() {
+        let batch = temporal.api.history.v1.History.decode(cell_blob(buffered, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable buffered events") }
+        for e in batch.events { r.buffered_events.push(e.clone()) }
+    }
+    let placements = query(mut db, "SELECT schedule_id, data FROM task_placements WHERE $RUN", of_run(workflow_id, run_id, []))?
+    for i in 0..placements.len() {
+        r.placements.push((cell_int(placements, i, 0), temporal.persistence.v1.Placement.decode(cell_blob(placements, i, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable placement") }))
+    }
+    MutableState.from_record(r)?
 }
 
 pub fn sqlite_current(mut db: bsqlite.Database, workflow_id: str) -> Option<str> needs { std.sys.Fs } fails { Store.Error } {
-    let p: Vec<bsqlite.OwnedVal> = [txt(workflow_id)]
-    let rows = query(mut db, "SELECT run_id FROM current_executions WHERE workflow_id = ?", move p)?
+    let p: Vec<bsqlite.OwnedVal> = [int(SHARD_ID), txt(NAMESPACE_ID), txt(workflow_id)]
+    let rows = query(mut db, "SELECT run_id FROM current_executions WHERE shard_id = ? AND namespace_id = ? AND workflow_id = ?", move p)?
     if rows.len() == 0 { .None } else { .Some(cell_text(rows, 0, 0)) }
 }
 
 pub fn sqlite_runs(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { Store.Error } {
-    let rows = query(mut db, "SELECT run_id FROM executions ORDER BY seq", [])?
+    let rows = query(mut db, "SELECT run_id FROM executions ORDER BY rowid", [])?
     [cell_text(rows, i, 0) for i in 0..rows.len()]
 }
 
@@ -215,10 +358,11 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs } fails { Store.Erro
     fn update_with_new(updates: Vec<RunWrite>, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
         db.with { mut d => sqlite_update_with_new(mut d, updates, move state, move events)? }
     }
-    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) fails { Store.Error } { db.with { mut d => sqlite_fork_events(mut d, run_id, fork_id, new_run_id)? } }
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Store.Error } { db.with { mut d => sqlite_fork_events(mut d, run_id, fork_id, new_run_id)? } }
     fn load(run_id: str) -> MutableState fails { Store.Error } { db.with { mut d => sqlite_load(mut d, run_id)? } }
     fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error } { db.with { mut d => sqlite_history(mut d, run_id)? } }
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Store.Error } { db.with { mut d => sqlite_history_by_batch(mut d, run_id)? } }
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error } { db.with { mut d => joined(read_batches(mut d, branch, from.to_i64(), upto.to_i64())?) } }
     fn current_run(workflow_id: str) -> Option<str> fails { Store.Error } { db.with { mut d => sqlite_current(mut d, workflow_id)? } }
     fn runs() -> Vec<str> fails { Store.Error } { db.with { mut d => sqlite_runs(mut d)? } }
 }

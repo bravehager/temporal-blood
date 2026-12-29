@@ -53,8 +53,10 @@ fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest,
 
     // The history branch comes first, in a step of its own. If the rest
     // fails, no run has it.
-    Store.fork_events(base_run_id, finish.to_u64(), run_id) catch { e => fail error_from_store(e) }
+    let branch = Store.fork_events(base_run_id, finish.to_u64(), run_id) catch { e => fail error_from_store(e) }
     let t = Transaction { state: rebuilt(base.state, run_id, batches, finish.to_u64(), now)?, events: [], now }
+    t.state.branch = .Some(branch)
+    t.state.last_first_event_txn_id = base.state.last_first_event_txn_id
     t.state.start_request_id = req.request_id.clone()
     t.fail_for_reset(base_run_id, req.reason, finish)?
     if reapplies_signals(req) && !Bugs.planted(.ResetDropsSignals) { t.reapply_signals(base_run_id, batches, finish.to_u64(), current.state.run_id, closing)? }
@@ -76,8 +78,7 @@ fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest,
 /// What `commit` would write.
 priv fn Transaction.finished(move t: Transaction) -> RunWrite {
     let Transaction { state, events, .. } = t
-    state.db_version += 1
-    state.history_size += batch_size(mut events)
+    state.advance(mut events)
     RunWrite { state, events }
 }
 
@@ -97,7 +98,7 @@ priv fn rebuilt(base: MutableState, run_id: str, batches: Vec<Vec<temporal.api.h
     for batch in batches {
         if state.next_event_id >= end { break }
         state.history_size += batch_size(mut batch.clone())
-        for e in batch { state.replay_event(e, mut attempt, now) }
+        for e in batch { state.replay_event(e, batch[0].event_id.to_u64(), mut attempt, now) }
         state.next_event_id += batch.len()
     }
     if state.next_event_id != end {
@@ -106,8 +107,9 @@ priv fn rebuilt(base: MutableState, run_id: str, batches: Vec<Vec<temporal.api.h
     state
 }
 
-/// Applies `e` from another run's history. `attempt` is the workflow task's.
-priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.history.v1.HistoryEvent, mut attempt: u64, now: std.time.Timestamp) needs { Dispatch, Bugs } {
+/// Applies `e` from another run's history. `batch_id` is the first event of
+/// its batch, and `attempt` the workflow task's.
+priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.history.v1.HistoryEvent, batch_id: u64, mut attempt: u64, now: std.time.Timestamp) needs { Dispatch, Bugs } {
     let id = e.event_id.to_u64()
     let at = temporal.from_wire_timestamp(e.event_time) ?? now
     match e.attributes {
@@ -131,7 +133,8 @@ priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.histo
             attempt += 1
             state.workflow_task = .Scheduled { scheduled_id: id + 1, attempt, scheduled_at: now, placement: Placement {} }
         },
-        .Some(.ActivityTaskScheduledEventAttributes(a)) => state.activities.push(pending_again(state, id, a, now)),
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => state.activities.push(pending_again(state, id, batch_id, a, now)),
+        .Some(.WorkflowPropertiesModifiedEventAttributes(a)) => if a.upserted_memo is .Some(sent) { state.memo = merge_memo(state.memo, sent) },
         .Some(.ActivityTaskCancelRequestedEventAttributes(a)) =>
             if activity_index(state, a.scheduled_event_id.to_u64()) is .Some(i) { state.activities[i].cancel_requested_id = .Some(id) },
         .Some(.ActivityTaskCompletedEventAttributes(a)) => state.drop_activity(a.scheduled_event_id),
@@ -153,18 +156,19 @@ priv fn MutableState.drop_activity(mut state: MutableState, scheduled_id: i64) {
 
 /// The activity that event `id` scheduled, waiting for a worker as if it had
 /// just been scheduled.
-priv fn pending_again(state: MutableState, id: u64, a: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, now: std.time.Timestamp) -> PendingActivity needs { Dispatch } {
+priv fn pending_again(state: MutableState, id: u64, batch_id: u64, a: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, now: std.time.Timestamp) -> PendingActivity needs { Dispatch } {
     let none = std.time.seconds(0)
     PendingActivity {
         activity_id: a.activity_id.clone(),
         activity_type: if a.activity_type is .Some(ty) { ty.name.clone() } else { "" },
         task_queue: if a.task_queue is .Some(q) { q.name.clone() } else { state.task_queue.clone() },
-        input: encode_payloads(a.input),
         scheduled_id: id,
+        scheduled_batch_id: batch_id,
         schedule_to_start: temporal.from_wire_duration(a.schedule_to_start_timeout) ?? none,
         schedule_to_close: temporal.from_wire_duration(a.schedule_to_close_timeout) ?? none,
         start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? none,
         retry: temporal.RetryPolicy.from_wire(a.retry_policy),
+        scheduled_at: now,
         phase: .Scheduled { ready_at: now, placement: placement_for(ReadyTask { workflow_id: state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at: now }) },
         heartbeat_timeout: temporal.from_wire_duration(a.heartbeat_timeout) ?? none,
         first_scheduled_at: now,

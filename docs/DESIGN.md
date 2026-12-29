@@ -184,7 +184,9 @@ The server scans its open runs to find tasks and timers. Temporal has queues and
 
 A write names the version of the run it expects, and fails if the stored one differs. Both stores share that check, so they refuse the same writes.
 
-`Store.Sqlite` keeps the run's state as one encoded record, defined in `schema/temporal/persistence/v1/mutable_state.proto`, history as one row per event, and where each batch of events begins. A workflow can only be reset to the end of a batch. Temporal splits activities, timers and buffered events into their own tables. SQLite here is written in Blood, so tests can run it on a simulated disk.
+`Store.Sqlite` has the tables of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `pkg/server/store/record.blood` turns a run's state into those records and back. It only writes the rows that changed.
+
+History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
 ### Matching
 

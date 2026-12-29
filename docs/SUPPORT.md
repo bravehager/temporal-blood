@@ -27,7 +27,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all retries together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
 | Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of a retry | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo | yes | set by the start or the workflow, within Temporal's size limits. It isn't stored apart from the events, which have all of it. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
+| Memo | yes | set by the start or the workflow, within Temporal's size limits. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
@@ -161,9 +161,10 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 
 | Feature | Status | Notes |
 |---|---|---|
-| A run's state in one versioned record | yes | `executions` row with a `db_version` guard |
-| History as encoded `HistoryEvent`s | yes | one row per event; Temporal stores batches |
+| A run's state in Temporal's records and tables | yes | The records are Temporal's own definitions, unchanged. We don't set the fields of features we don't have, and store IDs as text |
+| History in batches, on branches | yes | `history_node` and `history_tree`. A reset's new run shares the events before that point. Temporal numbers writes per shard, ours count along a branch |
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
-| Per-item tables (activities, timers, ...) | no | we keep one record per run; Temporal splits them out |
+| Per-item tables | yes | activities, timers, signal request IDs and buffered events |
+| Where a task waits in matching | differs | Stored with the run, in `task_placements`, which Temporal doesn't have. See [SERVICES.md](SERVICES.md#differences-in-the-code) |
 | Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

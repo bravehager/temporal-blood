@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates pkg/api/gen/ from the vendored protos in proto/ (see proto/VERSION)
-# plus our own schema/ (the persistence record for Store.Sqlite).
+# plus our own schema/ (what Store.Sqlite writes that Temporal has no record for).
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
@@ -26,7 +26,7 @@ fi
 stage="$root/build/proto"
 rm -rf "$stage"
 mkdir -p "$stage"
-(cd "$root/proto" && find temporal/api google/protobuf -name '*.proto' ! -path 'temporal/api/protometa/*' ! -name descriptor.proto) |
+(cd "$root/proto" && find temporal/api temporal/server google/protobuf -name '*.proto' ! -path 'temporal/api/protometa/*' ! -name descriptor.proto) |
 while IFS= read -r f; do
   mkdir -p "$stage/$(dirname "$f")"
   python3 -I "$root/tools/strip_proto_options.py" < "$root/proto/$f" > "$stage/$f"
@@ -37,7 +37,7 @@ done
   cp "$root/schema/$f" "$stage/$f"
 done
 
-files=$(cd "$stage" && find temporal/api temporal/persistence google/protobuf -name '*.proto' | sort)
+files=$(cd "$stage" && find temporal/api temporal/server temporal/persistence google/protobuf -name '*.proto' | sort)
 mode=${1:-generate}
 # shellcheck disable=SC2086
 "$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg/api/gen}" $files

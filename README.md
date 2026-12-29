@@ -149,4 +149,4 @@ blood test --tag live --skip-tag record
 
 ## License
 
-[MIT](LICENSE). The vendored protos in `proto/` keep [their own license](proto/LICENSE-temporalio-api).
+[MIT](LICENSE). The vendored protos in `proto/` keep their own licenses ([API](proto/LICENSE-temporalio-api), [server](proto/LICENSE-temporalio-temporal)).

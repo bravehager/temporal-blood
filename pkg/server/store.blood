@@ -35,9 +35,10 @@ namespace temporal.server
     pub activity_id: str
     pub activity_type: str
     pub task_queue: str
-    /// Encoded `temporal.api.common.v1.Payloads`.
-    pub input: Vec<u8>
+    /// Its `ActivityTaskScheduled` event, which has the input, and the first
+    /// event of the batch that is in.
     pub scheduled_id: u64
+    pub scheduled_batch_id: u64
     /// How long an attempt may wait for a worker, and how long all attempts
     /// may take together. Zero: no such timeout.
     pub schedule_to_start: std.time.Duration = std.time.seconds(0)
@@ -45,6 +46,8 @@ namespace temporal.server
     pub start_to_close: std.time.Duration
     pub retry: temporal.RetryPolicy
     pub attempt: u64 = 1
+    /// When this attempt could first be handed to a worker.
+    pub scheduled_at: std.time.Timestamp
     pub phase: PendingActivity.Phase
     /// The previous attempt's encoded `temporal.api.failure.v1.Failure`,
     /// empty on the first attempt.
@@ -91,24 +94,21 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     pub fire_at: std.time.Timestamp
 }
 
-@derive(Copy, Eq, Show) pub enum CloseKind { Completed, Failed, TimedOut, Canceled }
-
 /// Why an activity that failed or timed out isn't tried again: what it
 /// failed with, its number of attempts, or its schedule-to-close timeout.
 @derive(Copy, Eq, Show) pub enum RetryStop { NotRetryable, AttemptsRanOut, OutOfTime }
 
-/// Events that arrived while a workflow task was in flight. The real history
-/// service buffers these and writes them after `WorkflowTaskCompleted`.
-/// `started` is false for an activity that timed out while no worker had it,
-/// `retry_stop` is `.None` if it didn't fail or was canceled first, and
-/// `cancel_requested_id` is as in `PendingActivity`.
-@derive(Eq, Show) pub enum Buffered {
-    Signal { name: str, input: Vec<u8>, identity: str, request_id: str, time: std.time.Timestamp }
-    ActivityClosed { scheduled_id: u64, started: bool, attempt: u64, identity: str, request_id: str, worker_version: Vec<u8>, last_failure: Vec<u8>, kind: CloseKind, retry_stop: Option<RetryStop>, cancel_requested_id: Option<u64>, payload: Vec<u8>, time: std.time.Timestamp }
-    /// An activity canceled while no worker had it.
-    ActivityCanceled { scheduled_id: u64, cancel_requested_id: u64, identity: str, time: std.time.Timestamp }
-    TimerFired { timer_id: str, started_id: u64, time: std.time.Timestamp }
-    CancelRequested { reason: str, identity: str, time: std.time.Timestamp }
+/// An event that arrived while a workflow task was in flight. Like Temporal's
+/// history service, we write it to history after `WorkflowTaskCompleted`. Only
+/// then does it get an ID, and an activity's end the ID of its start.
+pub struct BufferedEvent { pub event: temporal.api.history.v1.HistoryEvent }
+
+impl std.Eq for BufferedEvent {
+    fn eq(a: BufferedEvent, b: BufferedEvent) -> bool { a.event.encode() == b.event.encode() }
+}
+
+impl std.Show for BufferedEvent {
+    fn show(b: BufferedEvent, mut s: str) { s = "$s${b.event.event_type}" }
 }
 
 @derive(Eq, Show) pub struct MutableState {
@@ -125,13 +125,14 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     pub workflow_task: WorkflowTask = .Idle
     pub activities: Vec<PendingActivity> = []
     pub timers: Vec<PendingTimer> = []
-    pub buffered: Vec<Buffered> = []
+    pub buffered: Vec<BufferedEvent> = []
     /// Bytes of history written so far, as Temporal counts it: each
     /// batch's encoded size.
     pub history_size: u64 = 0
     /// A client has asked for the workflow to be canceled.
     pub cancel_requested: bool = false
     pub search_attributes: Vec<SearchAttribute> = []
+    pub memo: temporal.api.common.v1.Memo = temporal.api.common.v1.Memo {}
     /// The run that the last reset of this one made. Empty if there is none.
     pub reset_run_id: str = ""
     pub start_time: std.time.Timestamp = temporal.epoch()
@@ -140,6 +141,10 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     pub execution_time: std.time.Timestamp = temporal.epoch()
     /// 0: no workflow task has completed.
     pub last_completed_workflow_task_started_event_id: u64 = 0
+    /// How long the workflow and this run may take, as the start asked. Zero:
+    /// no such timeout.
+    pub workflow_execution_timeout: std.time.Duration = std.time.seconds(0)
+    pub workflow_run_timeout: std.time.Duration = std.time.seconds(0)
     /// When the run times out, if it does. Never after
     /// `workflow_execution_expiration_time`.
     pub workflow_run_expiration_time: Option<std.time.Timestamp> = .None
@@ -155,6 +160,25 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     /// Where each build of the workers first completed a workflow task, in
     /// this run or one it continues.
     pub auto_reset_points: Vec<temporal.api.workflow.v1.ResetPointInfo> = []
+    pub close_time: Option<std.time.Timestamp> = .None
+    /// The first event of the last batch written, and the number of the write
+    /// that it was in. The numbers go up along a branch, as readers need.
+    /// Temporal takes them from the shard.
+    pub last_first_event_id: u64 = 0
+    pub last_first_event_txn_id: u64 = 0
+    /// Where the run's history is. `.None`: in a branch of its own.
+    pub branch: Option<temporal.server.api.persistence.v1.HistoryBranch> = .None
+}
+
+/// Makes `m` the run's next version, for a write with `events`, which are
+/// `mut` only for `batch_size`.
+fn MutableState.advance(mut m: MutableState, mut events: Vec<temporal.api.history.v1.HistoryEvent>) {
+    m.db_version += 1
+    if events.is_empty() { return }
+    m.history_size += batch_size(mut events)
+    let batches = batches_of(events)
+    m.last_first_event_id = batches[batches.len() - 1]
+    m.last_first_event_txn_id += 1
 }
 
 /// Whether the run is waiting for its first workflow task to be due.
@@ -193,16 +217,20 @@ pub service Store {
     /// `ConflictResolveWorkflowExecution`, or `UpdateWorkflowExecution` with
     /// a new run when there is one update.
     fn update_with_new(updates: Vec<RunWrite>, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error };
-    /// Starts the history of a run that doesn't exist yet as a copy of
-    /// `run_id`'s, up to the batch that begins with event `fork_id`.
-    /// Temporal's `ForkHistoryBranch`. A branch whose run is then never
-    /// created is left behind, and nothing can see it.
-    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) fails { Store.Error };
+    /// Starts a history branch for a run that doesn't exist yet, with
+    /// `run_id`'s events up to the batch that begins with event `fork_id`.
+    /// The new run's state must name it. Temporal's `ForkHistoryBranch`. A
+    /// branch whose run is then never created is left behind, and nothing can
+    /// see it.
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Store.Error };
     fn load(run_id: str) -> MutableState fails { Store.Error };
     fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error };
     /// `history`, in the batches it was written in (see `batches_of`).
     /// Temporal's `ReadHistoryBranchByBatch`.
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Store.Error };
+    /// The events of `branch` in the batches that begin at `from` or later and
+    /// before `upto`. Temporal's `ReadHistoryBranch`.
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error };
     fn current_run(workflow_id: str) -> Option<str> fails { Store.Error };
     /// Every run ID, in creation order.
     fn runs() -> Vec<str> fails { Store.Error };
@@ -218,8 +246,9 @@ pub fn batches_of(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<u64> {
 /// Whether `events` are a run's first.
 pub fn begins_history(events: [temporal.api.history.v1.HistoryEvent]) -> bool { !events.is_empty() && events[0].event_id == 1 }
 
-/// `events` cut before each event in `starts`.
-pub fn cut_batches(events: [temporal.api.history.v1.HistoryEvent], starts: Vec<u64>) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> {
+/// `events`, one list per batch (see `batches_of`).
+pub fn cut_batches(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> {
+    let starts = batches_of(events)
     let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
     for e in events {
         if out.is_empty() || starts.contains(e.event_id.to_u64()) { out.push([]) }

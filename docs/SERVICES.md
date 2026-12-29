@@ -196,9 +196,9 @@ Many failures between services look to a worker like a lost reply to its poll, w
 | History gives tasks to matching | A poll looks through all open runs for tasks | A task that is late, repeated or out of date in matching |
 | Matching asks history to record a start | A poll picks a task and writes the start in one function | A failure between the two |
 | Each attempt to start a task has its own request ID | It is made from the run, the event and the attempt | A repeated request from matching, which can't be told from a second one |
-| Matching owns a task's partition | It is saved in the run's state (`Placement`) | Matching losing or repeating it |
+| Matching owns a task's partition | It is saved with the run (`task_placements`) | Matching losing or repeating it |
 | History has queues of tasks | `tick` and `next_wakeup` look through all runs | A timer that fires late or twice. It also costs more with every run |
-| Tasks, state and successor in one write | `Store.create` and `Store.update` write a run's state and events only | Nothing yet: nothing needs a successor |
+| Tasks, state and successor in one write | A run's state, events and successor are, but there are no tasks | A task that is lost or repeated |
 | Events are appended before the state | Both in one write | Events nobody refers to, which no reader sees |
 | Each store has one owner | One `Store` for everything | |
 | Frontend checks requests | History's functions do | |
