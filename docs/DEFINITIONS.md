@@ -290,8 +290,8 @@ can be in another program or written in another language.
   `temporal.Suspend`.
 - `@temporal.query` marks one that reads the state and returns an answer. It
   can't change the state, wait or fail, which the compiler checks. If it
-  starts an activity or a timer and drops the failure, the workflow task
-  fails.
+  starts an activity or a timer and drops the failure, the query fails. The
+  workflow goes on.
 - `@temporal.update` marks one that may change the state and returns an
   answer, or fails. What it fails with goes to the client, and the workflow
   goes on. See [Updates](#updates).
@@ -387,6 +387,9 @@ during a wait. It goes through closures, like Rust's async handlers with
 A closure can't wait. The compiler doesn't refuse it, so the workflow task
 fails with a message that says so. What was true before a wait may not be
 after it, so read the state again.
+
+A condition can also look at `Workflow.now()`, as it is checked in every
+workflow task. It must not change or start anything, which fails the task too.
 
 `wait_until` can serve as a lock between handlers: wait until nobody has it,
 then take it in an `update`. Nothing else runs in between.
