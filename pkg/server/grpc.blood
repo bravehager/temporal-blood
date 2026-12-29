@@ -3,8 +3,7 @@
 ///
 /// pkg/grpc's own server calls handlers through a pure trait, so a handler
 /// can't reach `Store` or the clock, or share state with another connection.
-/// So this is a pull-style loop instead, on `http.H2Socket`'s whole-message
-/// API: one task owns every connection and calls the server functions
+/// So this is a pull-style loop instead, on `http.H2Socket`: one task owns every connection and calls the server functions
 /// directly, under the caller's `Store` and `Bugs`. A poll with nothing ready
 /// is parked and answered when a task appears, or empty after a minute, as a
 /// real server's long poll is.
@@ -18,9 +17,19 @@ priv const LONG_POLL_NS: u64 = 60_000_000_000
 /// How long one pass waits on a connection with nothing to read.
 priv const READ_WAIT_NS: u64 = 1_000_000
 
-/// The most requests one connection gets answered in a pass, so a busy
-/// client can't starve the others.
-priv const PER_PASS: u64 = 16
+/// How long to wait for a client that doesn't read what it is sent, before
+/// the connection is dropped. It has to be much longer than a read waits: a
+/// write that is out of time isn't tried at all, and a busy machine can pause
+/// the server for some milliseconds at any point.
+priv const WRITE_WAIT_NS: u64 = 1_000_000_000
+
+/// The most frames read from one connection in a pass, so a busy client
+/// can't starve the others.
+priv const PER_PASS: u64 = 64
+
+/// The longest request taken, as in other gRPC servers, with the five bytes
+/// that go before it.
+priv const MAX_REQUEST: u64 = 4 * 1_024 * 1_024 + 5
 
 /// How often to look for new connections and fire timers when idle.
 priv const IDLE_NS: u64 = 5_000_000
@@ -56,14 +65,23 @@ priv fn Parked.stream(p: Parked) -> u32 {
     match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .History { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
 }
 
-/// One client connection and the polls parked on it.
+/// A request that hasn't come in full.
+priv struct Arriving {
+    stream: u32
+    headers: Vec<http.H2Field>
+    body: Vec<u8>
+}
+
+/// One client connection, the requests on their way and the polls parked on
+/// it.
 priv struct Conn {
     socket: http.H2Socket
-    parked: Vec<Parked>
+    arriving: Vec<Arriving> = []
+    parked: Vec<Parked> = []
 }
 
 priv fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Conn { socket, parked } = move c
+    let Conn { socket, .. } = move c
     socket.close()
 }
 
@@ -83,11 +101,9 @@ priv fn respond(mut socket: http.H2Socket, stream: u32, status: grpc.Status, pay
             .Err(too_large) => (too_large, []),
         }
     } else { (status.clone(), []) }
-    socket.respond(stream, http.H2Message {
-        headers: grpc.response_headers(.Identity, grpc.Metadata.new()),
-        body,
-        trailers: grpc.response_trailers(sent, grpc.Metadata.new()),
-    })?
+    socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)?
+    if !body.is_empty() { socket.send_data(stream, body.view_of(), false)? }
+    socket.send_trailers(stream, grpc.response_trailers(sent, grpc.Metadata.new()))?
 }
 
 /// Answers one request. Fails with the status to send back.
@@ -248,13 +264,14 @@ priv fn method_of(path: str) -> str fails { grpc.Status } {
 }
 
 /// Decodes and answers one request message; a parked poll goes on `parked`.
-priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, stream: u32, message: http.H2Message, mono_now: u64)
+priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64)
     needs { Store, Bugs, Dispatch, std.sys.Clock, std.sys.Random } fails { http.H2Error } {
+    let stream = request.stream
     let outcome: Result<Answer, grpc.Status> = try {
-        let head = grpc.parse_request_headers(message.headers)?
+        let head = grpc.parse_request_headers(request.headers)?
         let payloads: Vec<Vec<u8>> = []
         let d = grpc.Deframer.new(head.encoding, grpc.EnvelopeLimits.default())
-        d.feed(message.body.view_of(), mut payloads)?
+        d.feed(request.body.view_of(), mut payloads)?
         d.finish()?
         if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
         answer(mut queries, mut shutdowns, method_of(head.path)?, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", mono_now)?
@@ -316,36 +333,52 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
     c.parked = waiting
 }
 
-/// Reads and answers up to `PER_PASS` requests `c` has ready. False once
-/// the connection is gone.
-priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { Store, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.FetchError } {
+/// Takes the request on `stream`, if it hasn't been answered yet.
+priv fn Conn.arrived(mut c: Conn, stream: u32) -> Option<Arriving> {
+    if c.arriving.find_index({ a => a.stream == stream }) is .Some(i) { (try c.arriving.remove(i)).ok() } else { .None }
+}
+
+/// Reads what `c` has ready, up to `PER_PASS` frames, and answers it. False
+/// once the connection is gone.
+priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { Store, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.FetchError, http.H2Error } {
     for _ in 0..PER_PASS {
+        // All there is to send goes first, so the read has nothing to write.
+        c.socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
         let mono_now = std.sys.Clock.now()
-        // A read timeout just means nothing more is ready; transport and
-        // HTTP/2 failures end the connection, as a real server's would.
-        let event = c.socket.next(mono_now + READ_WAIT_NS) catch {
-            http.FetchError.Timeout {} => return true,
-            http.FetchError.Cancelled {} | http.FetchError.Network { .. } | http.FetchError.Tls { .. }
-                | http.FetchError.Reply { .. } | http.FetchError.TooLarge { .. } | http.FetchError.Short {} => return false,
-            http.H2Error { .. } => return false,
-            e => fail e,
+        let event = match c.socket.poll_stream(mono_now + READ_WAIT_NS)? {
+            .Event(e) => move e,
+            .Progress => continue,
+            .Timeout => return true,
+            .Eof => return false,
         }
-        let ok: bool = match event {
-            .Some(.Message { stream, message }) => (try handle(mut c, mut queries, mut shutdowns, stream, message, mono_now)).is_ok(),
-            .Some(.Reset { stream, .. }) => {
+        match move event {
+            .Headers { stream, headers, end_stream } => {
+                c.arriving.push(Arriving { stream, headers, body: [] })
+                if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now)? }
+            },
+            .Data { stream, bytes, end_stream } => {
+                // One refused already may still be on its way.
+                let .Some(i) = c.arriving.find_index { a => a.stream == stream } else { continue }
+                c.arriving[i].body.push_bytes(bytes.view_of())
+                if c.arriving[i].body.len() > MAX_REQUEST {
+                    let _ = c.arrived(stream)
+                    respond(mut c.socket, stream, grpc.Status.new(.ResourceExhausted, "grpc: received message larger than max ($MAX_REQUEST)"), [])?
+                } else if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now)? }
+            },
+            .Trailers { stream, .. } => if c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now)? },
+            .Reset { stream, .. } => {
                 // The client gave up. A query it was waiting on is dropped too.
                 // An update goes on, and only the wait ends.
+                let _ = c.arrived(stream)
                 for p in c.parked {
                     if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
                     if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
                 }
                 c.parked.retain { p => p.stream() != stream }
-                true
             },
-            .Some(.GoAway { .. }) | .None => false,
-            .Some(.Informational { .. }) => true,
+            .GoAway { .. } => return false,
+            .Informational { .. } => {},
         }
-        if !ok { return false }
     }
     true
 }
@@ -362,8 +395,8 @@ pub fn serve_grpc(listener: std.os.Fd, stop: std.tasks.CancelToken)
     while !stop.is_cancelled() {
         loop {
             let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
-            let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config {}) else { continue }
-            conns.push(Conn { socket, parked: [] })
+            let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else { continue }
+            conns.push(Conn { socket })
         }
         // A timer that can't fire now (the store is down) fires on a later pass.
         let _ = try queries.tick(std.sys.Clock.wall())
@@ -372,8 +405,8 @@ pub fn serve_grpc(listener: std.os.Fd, stop: std.tasks.CancelToken)
         let i: u64 = 0
         while i < conns.len() {
             // A connection that failed in a way a server can't answer is dropped.
-            let served = match try serve_conn(mut conns[i], mut queries, mut shutdowns) { .Ok(alive) => alive, .Err(_) => false }
-            let alive = served && (try retry_parked(mut conns[i], mut queries, shutdowns, std.sys.Clock.now())).is_ok()
+            let served: Option<bool> = try serve_conn(mut conns[i], mut queries, mut shutdowns)
+            let alive = (served ?? false) && (try retry_parked(mut conns[i], mut queries, shutdowns, std.sys.Clock.now())).is_ok()
             if alive { i += 1 } else {
                 match try conns.remove(i) { .Ok(gone) => gone.close(), .Err(_) => break }
             }
