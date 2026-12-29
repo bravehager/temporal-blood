@@ -149,7 +149,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Workflow type names | yes | the name as written; no case changes |
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
-| Workflow type name override | no | the variant name is the type name |
+| Names on the wire for workflows, signals, queries, updates and activities | yes | the name in Blood, unless given another ([DEFINITIONS.md](DEFINITIONS.md#names)). A variant of `temporal.WorkflowInput` can't have another |
 | Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |

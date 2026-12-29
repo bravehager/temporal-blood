@@ -1056,16 +1056,28 @@ Workflow code can't, and there are none for the calls to the server.
 
 ### Names
 
-A name on the wire defaults to the Blood name: a function's or operation's
-for activities, signals, queries and plain workflows, and the service's for a
-workflow with handlers. There are two ways to change it.
+On the wire, a thing has its Blood name: a function's or operation's for
+activities, signals, queries, updates and plain workflows, and the service's
+for a workflow with handlers. To work with code in another SDK that says it
+differently, or that Blood couldn't say, give it a name:
 
-For a name both sides should use, put it on the operation:
-`@temporal.ActivityDefinitions(name: "Greet")`. Workflows, signals, queries
-and updates need the same, which isn't settled. Until then
-`@temporal.signal(name: "Greet")` doesn't compile.
+| | |
+|---|---|
+| Workflow with handlers | `@temporal.run(name: "Approval")` |
+| Signal | `@temporal.signal(name: "add-item")` |
+| Query | `@temporal.query(name: "getStatus")` |
+| Update | `@temporal.update(name: "addItem")` |
+| Activity | `@temporal.ActivityDefinitions(name: "Greet")` on the operation |
+| Workflow that is a plain function | `.named("Hello")`, both where it is registered and where it is started |
 
-For one registration, use `.named`, like Go's `RegisterOptions.Name`:
+In Blood nothing changes its name: `handle.add(..)` sends `addItem`, and a
+validator is still `of: "add"`. Names have to differ among a workflow's signals,
+and so among its queries and its updates. Those that start with `__temporal_`
+are Temporal's. Blood has no attributes on functions for a derive to read, so a
+plain workflow is named as in Go.
+
+`.named` also gives one registration another name, like Go's
+`RegisterOptions.Name`:
 
 ```blood
 .register_workflow(hello_world_workflow)

@@ -31,7 +31,7 @@ workflows and activities.
 |---|---|---|
 | Several workflows on a worker | one `register_workflow` each | yes, also on Temporal's server |
 | One activity, or all of a service's | `register_activity(Greetings.activity_greet())`, `register_activities(Greetings.activities())` | yes |
-| Another name on the wire | `.named("...")` on either | yes |
+| Another name on the wire | `name:` in a mark, or `.named("...")` on either ([DEFINITIONS.md](../DEFINITIONS.md#names)) | yes |
 | One workflow under two names, as when renaming it | register it twice, once `.named` | yes |
 | Two implementations of one interface | a layer and function for each | yes |
 | Two services with an operation of the same name | `.named` on one | yes |
