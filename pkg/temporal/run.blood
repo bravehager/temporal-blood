@@ -3,6 +3,15 @@
 /// result. Used with `Frontend.Grpc` against a real server.
 namespace temporal
 
+/// How many polls for tasks a worker has waiting at once. A poll also needs a
+/// free slot, so there are fewer while most slots are taken.
+@derive(Copy, Eq, Show) pub enum PollerBehavior {
+    /// Up to this many, at least 1.
+    SimpleMaximum(u64)
+}
+
+pub fn PollerBehavior.polls(b: PollerBehavior) -> u64 { match b { .SimpleMaximum(n) => n } }
+
 /// How a worker runs. The defaults are the Rust SDK's.
 @derive(Copy, Eq, Show) pub struct WorkerOptions {
     /// How many activities run at once, at least 1. The worker doesn't poll
@@ -10,6 +19,13 @@ namespace temporal
     /// server, where another worker can take them. Each takes two of the
     /// process's threads (docs/DESIGN.md).
     pub max_concurrent_activities: u64 = 100
+    /// How many workflow tasks run at once, at least 1. The worker doesn't
+    /// poll for another while this many are running. Each takes one of the
+    /// process's threads.
+    pub max_outstanding_workflow_tasks: u64 = 100
+    /// How many polls for workflow tasks wait at once. Each takes one of the
+    /// process's threads, and two connections.
+    pub workflow_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
 }
 
 /// What a poll loop did, and saw that a worker can't act on.
@@ -49,7 +65,7 @@ priv fn is_fatal(e: Error) -> bool { e.kind == .NotFound || e.kind == .InvalidAr
 
 /// After a failed poll: records it unless it is routine, and waits. False
 /// if the poller should stop.
-priv fn PollerReport.poll_failed(mut r: PollerReport, mut b: Backoff, move e: Error) -> bool needs { std.tasks.Tasks } {
+priv fn poll_failed(mut r: PollerReport, mut b: Backoff, move e: Error) -> bool needs { std.tasks.Tasks } {
     let fatal = is_fatal(e)
     if !e.is_transient() { r.errors.push(e) }
     if fatal { r.stopped = true }
@@ -68,7 +84,7 @@ priv fn send_failed(unsent: std.sync.Mutex<Vec<Error>>, e: Error) {
 }
 
 /// `r`, with what went wrong sending answers. A fatal poll's error stays last.
-priv fn PollerReport.with_unsent(move r: PollerReport, move unsent: std.sync.Mutex<Vec<Error>>) -> PollerReport {
+priv fn with_unsent(move r: PollerReport, move unsent: std.sync.Mutex<Vec<Error>>) -> PollerReport {
     let errors = std.sync.Mutex.into_inner(move unsent)
     for e in r.errors { errors.push(e.clone()) }
     PollerReport { errors, tasks: r.tasks, stopped: r.stopped }
@@ -120,173 +136,14 @@ priv fn read_page(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHisto
     }
 }
 
-// A worker that is stopping still finishes and answers the tasks it has
-// taken, though the scope it runs in may be cancelled. Blood cancels nothing
-// in a `defer` from outside, nor in a scope opened there, so that is where
-// the next two functions work.
-
-/// Reads the rest of `task`'s history. `.None` if that failed.
-priv fn fetch_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, unsent: std.sync.Mutex<Vec<Error>>, mut full: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) needs { Frontend, std.tasks.Tasks } {
-    defer {
-        scope {
-            match try fetch_full_history(task) {
-                .Ok(t) => { full = .Some(t) },
-                .Err(e) => send_failed(unsent, e),
-            }
-        }
-    }
-}
-
-/// The next end, also while the worker is being canceled: `recv` doesn't
-/// wait then, and a task already taken is still answered.
-priv fn next_end(ends: std.sync.Channel<TaskEnd>) -> TaskEnd {
-    let got = try ends.recv()
-    if move got is .Ok(end) { return end }
-    let never = std.sync.WaitFlag.new()
-    defer std.sync.WaitFlag.close(move never)
-    loop {
-        let got = ends.try_recv()
-        if move got is .Ok(end) { break end }
-        let _ = never.wait_timeout(5_000_000)
-    }
-}
-
-/// Waits for how `task` ended and answers it.
-priv fn answer_workflow_task(ends: std.sync.Channel<TaskEnd>, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, unsent: std.sync.Mutex<Vec<Error>>, mut endless: bool) needs { Frontend, std.tasks.Tasks } {
-    defer {
-        scope {
-            let reply = match next_end(ends) {
-                .Replied(r) => r,
-                .Endless => { endless = true; endless_reply(task, identity) },
-            }
-            // Only a task's first failure is told, as in the Rust SDK. The
-            // server sends a failed task again at once, so the next ones are
-            // left to time out, or the two would go back and forth.
-            let again = reply is .Failed(_) && task.attempt > 1
-            if !again { if (try send_workflow_reply(reply)) is .Err(e) { send_failed(unsent, e) } }
-        }
-    }
-}
-
-/// The workflows that never end (`TaskEnd.Endless`). Each has a thread, so a
-/// run that is here isn't run again: the server sends its task again and
-/// again, and it would only take another. Once there are many, no run of
-/// their types is.
-priv struct EndlessRuns {
-    runs: Vec<str> = []
-    types: Vec<str> = []
-}
-priv const MANY_ENDLESS_RUNS: u64 = 10
-
-priv fn run_of(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str { match task.workflow_execution { .Some(e) => e.run_id.clone(), .None => "" } }
-priv fn type_of(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str { match task.workflow_type { .Some(t) => t.name.clone(), .None => "" } }
-
-priv fn EndlessRuns.has(e: EndlessRuns, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool {
-    e.runs.contains(run_of(task)) || (e.runs.len() >= MANY_ENDLESS_RUNS && e.types.contains(type_of(task)))
-}
-priv fn EndlessRuns.add(mut e: EndlessRuns, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) {
-    e.runs.push(run_of(task))
-    if !e.types.contains(type_of(task)) { e.types.push(type_of(task)) }
-}
-
-/// Threads that never end can't be joined, so the program stops here, with
-/// this name.
-priv fn stopped_with_workflows_that_never_end(count: u64) requires count == 0 {}
-
-/// Runs the activity `task` asks for and sends its result.
+/// Runs the activity `task` asks for and sends its result, also while the
+/// worker is being canceled (see `fetch_workflow_task`).
 priv fn finish_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, unsent: std.sync.Mutex<Vec<Error>>) needs { Frontend, Activities, Activity, std.tasks.Tasks } {
     defer {
         scope {
             if (try send_activity_reply(run_activity_task(task, queue, identity))) is .Err(e) { send_failed(unsent, e) }
         }
     }
-}
-
-/// Polls `queue` for workflow tasks and answers them with `w`, one at a
-/// time, until `stop` is cancelled or a poll fails for good. If `stop`
-/// belongs to a scope this runs in, a poll already waiting on the server is
-/// cut short. A task already taken is answered first.
-///
-/// A workflow whose code never ends, because a loop catches every wait, fails
-/// its own tasks and no others. But it can't be stopped, so if it is still at
-/// it a second after everything else is done, the program stops with a trap.
-pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { Frontend, std.tasks.Tasks } {
-    let nothing_else = std.sync.WaitFlag.new()
-    nothing_else.notify_all()
-    let r = poll_workflow_tasks_beside(w, queue, identity, stop, nothing_else)
-    std.sync.WaitFlag.close(move nothing_else)
-    r
-}
-
-/// `poll_workflow_tasks`, which lets the rest of the worker finish, and set
-/// `rest_done`, before it stops the program.
-priv fn poll_workflow_tasks_beside<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) -> PollerReport needs { Frontend, std.tasks.Tasks } {
-    let r = PollerReport {}
-    let unsent = no_errors()
-    let b = Backoff {}
-    let ends: std.sync.Channel<TaskEnd> = std.sync.Channel.new(0)
-    // The channel closes when its last sink goes, and each task has one only
-    // while it runs.
-    let open = ends.sink()
-    let stopping: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0)
-    // A task on its way to the thread that runs it.
-    let taken: std.sync.Mutex<Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> = std.sync.Mutex.new([])
-    let endless = EndlessRuns {}
-    // Where forks run inline, as in the simulator, an endless workflow stops
-    // the program at once.
-    let has_threads = std.tasks.Tasks.width() > 1
-    scope {
-        let asleep: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        loop {
-            if stop.is_cancelled() { break }
-            let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
-            let polled = match try Frontend.poll_workflow_task_queue(req) {
-                .Ok(p) => p,
-                .Err(e) => {
-                    if stop.is_cancelled() || !r.poll_failed(mut b, move e) { break }
-                    continue
-                },
-            }
-            b = Backoff {}
-            let .Some(task) = polled else { continue }
-            r.tasks += 1
-            let ended = false
-            if endless.has(task) {
-                let _ = ends.try_send(.Endless)
-                answer_workflow_task(ends, task, identity, unsent, mut ended)
-                continue
-            }
-            let fetched: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
-            fetch_workflow_task(task, unsent, mut fetched)
-            let .Some(full) = fetched else { continue }
-            if !has_threads {
-                let _ = ends.try_send(.Replied(handle_workflow_task(w, full, identity)))
-                answer_workflow_task(ends, task, identity, unsent, mut ended)
-                continue
-            }
-            taken.with { mut all => all.push(full) }
-            let running = fork {
-                if taken.with({ mut all => all.try_remove(0) }) is .Some(t) { let _ = ends.try_send(.Replied(handle_heard(w, t, identity, .Some(Listener { ends: ends.sink(), stopping: stopping.share() })))) }
-            }
-            answer_workflow_task(ends, task, identity, unsent, mut ended)
-            if ended { endless.add(task); asleep.push(move running) } else { running.join_ok() }
-        }
-        if !asleep.is_empty() {
-            while !rest_done.is_set() { let _ = rest_done.wait_timeout(1_000_000_000) }
-            // One that is only very long gets a second to end after all.
-            stopping.with { s => s.store(1, .Release) }
-            let pause = std.sync.WaitFlag.new()
-            for _ in 0..100u64 { if asleep.any({ t => !t.is_finished() }) { let _ = pause.wait_timeout(10_000_000) } }
-            std.sync.WaitFlag.close(move pause)
-            stopped_with_workflows_that_never_end([1u64 for t in asleep if !t.is_finished()].len())
-        }
-        for t in move asleep { t.join_ok() }
-    }
-    let _ = std.sync.Mutex.into_inner(move taken)
-    std.sync.Sink.release(move open)
-    std.sync.Channel.release(move ends)
-    std.sync.Shared.release_atomic(move stopping)
-    r.with_unsent(move unsent)
 }
 
 /// Polls `queue` until there is an activity task. `.None` once `stop` is
@@ -302,7 +159,7 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
                 break .Some(task)
             },
             .Ok(.None) => b = Backoff {},
-            .Err(e) => if stop.is_cancelled() || !r.poll_failed(mut b, move e) { break .None },
+            .Err(e) => if stop.is_cancelled() || !poll_failed(mut r, mut b, move e) { break .None },
         }
     }
 }
@@ -338,20 +195,13 @@ pub fn poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToke
         for t in move running { t.join_ok() }
     }
     let _ = std.sync.Mutex.into_inner(move taken)
-    r.with_unsent(move unsent)
+    with_unsent(move r, move unsent)
 }
 
-/// What a worker's two pollers saw.
+/// What a worker's pollers saw, for each kind of task.
 pub struct WorkerReport {
     pub workflow: PollerReport
     pub activity: PollerReport
-}
-
-priv fn workflow_poller<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) -> PollerReport
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
-    let host = at.host.clone()
-    let ns = at.temporal_namespace.clone()
-    provide { Frontend.Grpc(host, at.port, ns) } { poll_workflow_tasks_beside(w, queue, identity, stop, rest_done) }
 }
 
 priv fn activity_poller(at: Endpoint, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport
@@ -367,7 +217,7 @@ priv fn activity_poller(at: Endpoint, queue: str, identity: str, stop: std.tasks
     activities: bool
 }
 
-/// Runs the worker at `at` until `stop` is canceled: a poller for workflow
+/// Runs the worker at `at` until `stop` is canceled: pollers for workflow
 /// tasks if it has workflows and one for activity tasks if it has
 /// activities, each on its own connections. Then it stops polling, and
 /// returns once the tasks it has taken are finished and answered. Fails
@@ -391,10 +241,12 @@ pub fn run_worker<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str,
 priv fn run_pollers<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
     needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
     if options.max_concurrent_activities == 0 { fail error(.InvalidArgument, "max_concurrent_activities must be at least 1") }
+    if options.max_outstanding_workflow_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_workflow_tasks must be at least 1") }
+    if options.workflow_task_poller_behavior.polls() == 0 { fail error(.InvalidArgument, "SimpleMaximum poller behavior must be at least 1") }
     let activities_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move activities_done)
     scope {
-        let wf = fork { if polls.workflows { workflow_poller(at, w, queue, identity, stop, activities_done)? } else { PollerReport {} } }
+        let wf = fork { if polls.workflows { workflow_pollers(at, w, queue, identity, stop, options, activities_done)? } else { PollerReport {} } }
         let act = fork { defer activities_done.notify_all(); if polls.activities { activity_poller(at, queue, identity, stop, options)? } else { PollerReport {} } }
         let wf_done = wf.join()
         let act_done = act.join()

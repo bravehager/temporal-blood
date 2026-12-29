@@ -1,0 +1,313 @@
+/// A worker doing several workflow tasks at once: its real loop, on virtual
+/// time, against a stand-in for the server that hands out a list of tasks
+/// and writes down what the worker does. And, on real threads, that workflow
+/// code runs in parallel and no run notices the others.
+namespace temporal.concurrent_workflow_tasks_tests
+
+/// What the worker did, seen from the server.
+@derive(Eq, Show) priv struct Desk {
+    pub given: u64 = 0
+    /// Tasks handed out and not answered, now and at most.
+    pub open: u64 = 0
+    pub most_open: u64 = 0
+    /// Polls waiting, now and at most.
+    pub polls: u64 = 0
+    pub most_polls: u64 = 0
+    /// Polls that came with no slot left for what they might bring.
+    pub polls_when_full: u64 = 0
+    /// `task@second`, as the answers came in, with `?` for a query.
+    pub answers: Vec<str> = []
+}
+
+priv service Desks { fn with(change: |mut Desk| -> ()); fn seen() -> Desk; }
+
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+
+priv layer Desks.Memory: Desks {
+    let desk: std.sync.Mutex<Desk> = new_desk()
+    fn with(change: |mut Desk| -> ()) { desk.with { mut d => change(mut d) } }
+    fn seen() -> Desk { desk.with { d => d.clone() } }
+}
+
+priv fn second() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn answer(token: Vec<u8>, mark: str) needs { Desks, std.sys.Clock } {
+    let line = "${std.text.from_utf8_lossy(token.view_of())}@${second()}$mark"
+    Desks.with { mut d => d.answers.push(line.clone()); d.open -= 1 }
+}
+
+/// Hands out one task for each word of `tasks`: a run's letter, how many
+/// seconds it takes to read the rest of its history, and `?` for a query.
+/// The third is named `3a` if it is run a's. `limit` is how many the worker
+/// may have.
+priv layer temporal.Frontend.Dealing(tasks: str, limit: u64): temporal.Frontend needs { temporal.Frontend, Desks, std.tasks.Tasks, std.sys.Clock } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let all = tasks.split(" ")
+        Desks.with { mut d =>
+            if d.open + d.polls >= limit { d.polls_when_full += 1 }
+            d.polls += 1
+            d.most_polls = std.num.max(d.most_polls, d.polls)
+        }
+        // They come a millisecond apart, so that their order is certain.
+        let _ = (try std.tasks.sleep(std.time.millis(1))).is_ok()
+        let next = all.len()
+        Desks.with { mut d =>
+            if d.given < all.len() {
+                next = d.given
+                d.given += 1
+                d.open += 1
+                d.most_open = std.num.max(d.most_open, d.open)
+                d.polls -= 1
+            }
+        }
+        if next == all.len() {
+            let _ = (try std.tasks.sleep(std.time.millis(500))).is_ok()
+            Desks.with { mut d => d.polls -= 1 }
+            return .None
+        }
+        let task = all[next].clone()
+        let run = task[0..1].clone()
+        let query: Option<temporal.api.query.v1.WorkflowQuery> = if task.ends_with("?") { .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) } else { .None }
+        .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+            task_token: std.bytes.of_str("${next + 1}$run"), attempt: 1, query, next_page_token: std.bytes.of_str(task.split("?")[0][1..task.split("?")[0].len()].clone()),
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: run.clone(), run_id: run }),
+        })
+    }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
+        let seconds = std.text.parse_u64(std.text.from_utf8_lossy(req.next_page_token.view_of())) ?? 0
+        if (try std.tasks.sleep(std.time.seconds(seconds.to_i64()))).is_err() { fail temporal.Error { kind: .Internal, message: "cut short" } }
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {}
+    }
+    // The tasks are of no workflow the worker knows, so it fails them.
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } { answer(req.task_token, "") }
+    fn respond_query_task_completed(req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) fails { temporal.Error } { answer(req.task_token, "?") }
+    ..
+}
+
+/// Runs a worker over `tasks`, stops it after `run_for` and waits for it to
+/// return. Gives what the server saw, and the second at which it returned.
+priv fn work_through(tasks: str, limit: u64, polls: u64, run_for: std.time.Duration) -> (Desk, i64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    provide { Desks.Memory, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.Dealing(tasks, limit) } {
+        let stop = std.tasks.CancelSource.new()
+        let options = temporal.WorkerOptions { max_outstanding_workflow_tasks: limit, workflow_task_poller_behavior: .SimpleMaximum(polls) }
+        let report = scope {
+            let worker = fork { temporal.poll_workflow_tasks(temporal.NoWorkflows {}, "q", "w", stop.token(), options) }
+            let _ = (try std.tasks.sleep(run_for)).is_ok()
+            stop.cancel()
+            worker.join_ok()
+        }
+        stop.close()
+        assert report.tasks == Desks.seen().given
+        assert report.errors.is_empty()
+        (Desks.seen(), second())
+    }
+}
+
+test "a slow workflow task holds up no other run's" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        let (desk, _) = work_through("a60 b0 c10 d0", 100, 5, std.time.seconds(100))
+        std.test.assert_eq("answers", std.text.join(desk.answers, " "), "2b@0 4d@0 3c@10 1a@60")
+        // One at a time, all wait for the first.
+        let (alone, _) = work_through("a60 b0 c10 d0", 1, 5, std.time.seconds(100))
+        let from = second() - 100
+        std.test.assert_eq("one at a time", std.text.join(alone.answers, " "), "1a@${from + 60} 2b@${from + 60} 3c@${from + 70} 4d@${from + 70}")
+    }
+}
+
+test "a worker takes no workflow task it has no slot for" (seed: u64) {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        std.tasks.fiber_seed(seed)
+        let (desk, _) = work_through("a10 b10 c10 d10 e10 f10 g10", 3, 2, std.time.seconds(100))
+        std.test.assert_eq("most at once", desk.most_open, 3u64)
+        std.test.assert_eq("most polls", desk.most_polls, 2u64)
+        std.test.assert_eq("polls without a slot", desk.polls_when_full, 0u64)
+        std.test.assert_eq("answers", desk.answers.len(), 7u64)
+    }
+}
+
+test "polls for workflow tasks wait together, up to their limit" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        let (few, _) = work_through("a0", 100, 4, std.time.seconds(1))
+        std.test.assert_eq("polls", few.most_polls, 4u64)
+        // A poll needs a slot too.
+        let (fewer, _) = work_through("a0", 2, 4, std.time.seconds(1))
+        std.test.assert_eq("polls with two slots", fewer.most_polls, 2u64)
+    }
+}
+
+/// Run a's first task takes 10 seconds. What comes for it meanwhile waits: a
+/// query, a workflow task and a query after that. A newer workflow task
+/// replaces the last two, which nobody waits for by then.
+test "tasks of one run are done one after the other" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        let (desk, _) = work_through("a10 a3? b1", 100, 1, std.time.seconds(100))
+        std.test.assert_eq("a query waits", std.text.join(desk.answers, " "), "3b@1 1a@10 2a@13?")
+        let from = second()
+        let (more, _) = work_through("a10 a1? a1 a1? a2 b1 a1?", 100, 1, std.time.seconds(100))
+        std.test.assert_eq("and the newest task", std.text.join(more.answers, " "), "6b@${from + 1} 1a@${from + 10} 2a@${from + 11}? 7a@${from + 12}? 5a@${from + 14}")
+    }
+}
+
+/// Two slots, and two tasks replaced: they give theirs back, or the worker
+/// would stop polling.
+test "a workflow task that was replaced gives back its slot" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        let (desk, _) = work_through("a10 a0 a0 a0 b0", 3, 1, std.time.seconds(100))
+        std.test.assert_eq("answers", std.text.join(desk.answers, " "), "5b@0 1a@10 4a@10")
+    }
+}
+
+test "a worker that stops finishes its workflow tasks, and those that wait" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom } {
+        let (desk, returned) = work_through("a20 b30 a5? c0", 3, 2, std.time.seconds(5))
+        std.test.assert_eq("answers", std.text.join(desk.answers, " "), "1a@20 3a@25? 2b@30")
+        std.test.assert_eq("returned at", returned, 30i64)
+    }
+}
+
+/// Refuses every poll, a while after it came.
+priv layer temporal.Frontend.Refusing: temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let _ = (try std.tasks.sleep(std.time.seconds(1))).is_ok()
+        fail temporal.Error { kind: .NotFound, message: "no such namespace" }
+    }
+    ..
+}
+
+test "a poll that is refused for good stops the worker, with one error" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.Refusing } {
+        let report = scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.poll_workflow_tasks(temporal.NoWorkflows {}, "q", "w", stop) }
+            worker.join_ok()
+        }
+        assert report.stopped
+        std.test.assert_eq("errors", [e.message.clone() for e in report.errors], ["no such namespace"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On real threads
+
+/// Two workflows whose code hands a number back and forth without ever
+/// waiting for it in a way that lets another task run. Only code that runs at the
+/// same time gets to the end. Workflow code can't do this: it takes a
+/// `WorkflowSet` written by hand that keeps something its runs share.
+priv struct Rally { count: std.sync.Atomic<u64> }
+
+priv const RALLY: u64 = 10_000
+
+impl temporal.WorkflowSet for Rally {
+    fn handles(w: Rally, workflow_type: str) -> bool { true }
+    fn run(w: Rally, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let mine: u64 = if workflow_type == "even" { 0 } else { 1 }
+        let tries: u64 = 0
+        loop {
+            let n = w.count.load(.Acquire)
+            if n >= RALLY { break }
+            if n % 2 == mine { let _ = w.count.fetch_add(1, .AcqRel) }
+            tries += 1
+            if tries > 2_000_000_000 { fail temporal.Failure.application("nobody to play with") }
+        }
+        temporal.text("played")
+    }
+}
+
+/// The in-memory server answers a poll at once, so an idle worker waits here.
+priv layer temporal.Frontend.Idling: temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_workflow_task_queue(req)?
+        if r.is_none() { let _ = (try std.tasks.sleep(std.time.millis(5))).is_ok() }
+        r
+    }
+    ..
+}
+
+priv fn start(id: str, workflow_type: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type.clone() }), task_queue: temporal.task_queue("q"),
+        input: temporal.to_wire_args(temporal.tests.sim.start_args(workflow_type, id).view_of()), request_id: "start-$id",
+    })?
+}
+
+test "workflow code of different runs runs in parallel" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, temporal.testing.SeededRandom, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess } {
+        if std.tasks.Tasks.width() < 2 { return }
+        for ty in ["even", "odd"] { start(ty, ty)? }
+        let rally = Rally { count: std.sync.Atomic.new(0) }
+        scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { provide { temporal.Frontend.Idling } { temporal.poll_workflow_tasks(rally, "q", "w", stop) } }
+            let ends = try { [temporal.wait_closed(id)? for id in ["even", "odd"]] }
+            stop.cancel()
+            let _ = worker.join_ok()
+            for end in ends? { assert end == .Completed(temporal.text("played")) }
+        }
+    }
+}
+
+/// Keeps every workflow task that is handed out.
+priv service Taken { fn keep(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse); fn all() -> Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>; }
+priv fn none_taken() -> std.sync.Mutex<Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> { std.sync.Mutex.new([]) }
+priv layer Taken.Memory: Taken {
+    let tasks: std.sync.Mutex<Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> = none_taken()
+    fn keep(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) { tasks.with { mut all => all.push(task.clone()) } }
+    fn all() -> Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> { tasks.with { all => all.clone() } }
+}
+priv layer temporal.Frontend.Keeping: temporal.Frontend needs { temporal.Frontend, Taken } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_workflow_task_queue(req)?
+        if r is .Some(task) { Taken.keep(task) }
+        r
+    }
+    ..
+}
+
+/// The answer to `task`, byte for byte.
+priv fn reply_to(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> Vec<u8> {
+    match temporal.handle_workflow_task(temporal.tests.demo.Workflows {}, task, "w") {
+        .Completed(r) => temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.encode(r),
+        .Failed(r) => temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.encode(r),
+        .Query(r) => temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.encode(r),
+    }
+}
+
+/// Every task of several workflows, done alone and then many times over on
+/// all threads at once, in another order each time.
+test "what a run does never depends on the runs beside it" (seed: u64) {
+    let tasks = provide { std.sys.Clock.Test, temporal.Activity.Live, temporal.Activities.Demo, temporal.testing.SeededRandom, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, Taken.Memory, temporal.Frontend.Keeping, temporal.tests.Idle.InProcess } {
+        for ty in ["hello", "parallel", "signals", "race", "repeat", "undo", "GuestsWorkflow"] {
+            start(ty, ty)?
+            for (id, name) in [("signals", "add"), ("GuestsWorkflow", "invite")] {
+                if id == ty { for k in 0..3u64 { temporal.Frontend.signal_workflow_execution(temporal.tests.sim.signal(id, name, "$id-$k"))? } }
+            }
+            temporal.tests.drive(ty, "q")?
+        }
+        Taken.all()
+    }
+    assert tasks.len() > 12
+    let alone = [reply_to(t) for t in tasks]
+    let step = [5u64, 7, 11, 13][seed % 4]
+    provide { std.tasks.PoolTasks } {
+        let order = [(i * step + seed) % tasks.len() for i in 0..tasks.len() * 16]
+        let together = std.tasks.par_map_dynamic(order.view_of(), 1) { i => reply_to(tasks[i]) }
+        for k in 0..order.len() { assert together[k] == alone[order[k]] }
+    }
+}
+
+/// They are refused before anything is connected to.
+test "a worker needs room for a workflow task and a poll" {
+    provide { temporal.Activity.Live, temporal.Activities.Demo, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.Endpoint { host: "127.0.0.1", port: 1, temporal_namespace: "default" }
+        for (options, why) in [
+            (temporal.WorkerOptions { max_outstanding_workflow_tasks: 0 }, "max_outstanding_workflow_tasks must be at least 1"),
+            (temporal.WorkerOptions { workflow_task_poller_behavior: .SimpleMaximum(0) }, "SimpleMaximum poller behavior must be at least 1"),
+        ] {
+            let r = scope {
+                let stop = std.tasks.scope_token()
+                try { temporal.run_worker(at, temporal.NoWorkflows {}, "q", "w", stop, options)? }
+            }
+            assert r is .Err(e) && e.kind == .InvalidArgument && e.message == why
+        }
+    }
+}

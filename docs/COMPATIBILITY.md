@@ -44,7 +44,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
 | workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 4 |
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
-| worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, more than one workflow task at a time | 4 | 2 | 16 | 8 |
+| worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker` | 4 | 2 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
 | start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
 | search attributes | both | Setting at start, upserting and reading | 3 | 0 | 6 | 2 |
