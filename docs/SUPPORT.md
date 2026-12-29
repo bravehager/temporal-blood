@@ -155,6 +155,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
+| `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |

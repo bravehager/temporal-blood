@@ -445,6 +445,21 @@ A workflow that is a plain function answers a query with
 `temporal.Workflow.answer(bill.status) { _ => .. }`, for a `temporal.Query`
 constant. It calls it again when the answer changes.
 
+### What a workflow waits for
+
+`temporal workflow stack`, and the stack trace in Temporal's UI, ask the
+workflow the query `__stack_trace`. Other SDKs answer with the lines of code
+that wait. Blood doesn't keep those, so the answer has one line for the main
+function, each of its branches and each handler that hasn't ended:
+
+```
+order, branch 0: waits for activity pack (ID 1), scheduled at 2026-05-04T10:00:00Z
+order, branch 1.0: waits for timer 2, which fires at 2026-05-04T10:00:30Z
+update check (ID u): waits for a condition on the state
+```
+
+`branch 1.0` is the first branch in the second one.
+
 ### Memo
 
 A memo is a set of named values that goes with a run, such as what to show for
