@@ -26,7 +26,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo, search attributes at start | no | a start that sets either is refused | `WorkflowExecutionInfo.memo`, `search_attributes` |
+| Memo | yes | set by the start or the workflow, within Temporal's size limits. It isn't stored apart from the events, which have all of it. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
+| Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Eager start, links, user metadata | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
@@ -78,7 +79,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `ContinueAsNewWorkflowExecution` | no | |
 | `RecordMarker` | yes | the SDK sends it for patches only |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
-| `ModifyWorkflowProperties` | no | |
+| `ModifyWorkflowProperties` | yes | changes the memo, the only property it has. The SDK sends it for `Workflow.upsert_memo` |
 | `ProtocolMessage` (updates) | no | |
 
 ## Activities
@@ -121,7 +122,8 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
 | Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
-| Memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `UpdateScheduleRequest`, `SchedulePolicies` |
+| A memo for the workflows it starts | SDK only | `StartWorkflowOptions.memo`, in the action | `NewWorkflowExecutionInfo.memo` |
+| The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |
 
 ## Arguments and payloads
 

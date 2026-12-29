@@ -28,6 +28,7 @@ The model is ahead of the code.
 | Canceling a workflow from a client, and activities that stop | built |
 | Cancellation in workflow code | built |
 | Patches, for changing a workflow with open runs | built |
+| A workflow's memo | built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -389,6 +390,26 @@ A workflow that is a plain function answers a query with
 `temporal.Workflow.answer(bill.status) { _ => .. }`, for a `temporal.Query`
 constant. It calls it again when the answer changes.
 
+### Memo
+
+A memo is a set of named values that goes with a run, such as what to show for
+it in a list. A client sets it at the start ([Clients](#clients)), and the
+workflow can read and change it:
+
+```blood
+let owner = temporal.Workflow.memo().get<str>("owner")? ?? "nobody"
+temporal.Workflow.upsert_memo([("stage", .Some(temporal.Payload.encode("paid"))), ("due", .None)])
+```
+
+`upsert_memo` sets the keys that have a value, takes away those with `.None`
+and leaves the rest. It raises nothing, also in a canceled scope. The server
+refuses a change without any key. A change of over 2 MiB, or one that makes
+the memo larger than that, terminates the workflow.
+
+A replay checks that the memo changed at this point, and not to what. A query
+handler can read it but not change it, and a branch of `temporal.all` can
+change it but not read it.
+
 ## Several things at once
 
 To run one activity for each item, start them all and wait for each:
@@ -408,8 +429,9 @@ Branches can be nested, can fail with typed failures of their own, and run
 while handlers do. If one fails, the rest still finish, and then the first
 failure in item order is raised.
 
-A branch can't use the workflow's state, wait for it, or receive a signal. It
-takes what it needs and returns a result. The other SDKs allow all three, but
+A branch can't use the workflow's state, wait for it, receive a signal, or
+read the memo. It takes what it needs and returns a result. The other SDKs
+allow all of these, but
 our engine runs one branch as far as it gets before the next, so a branch
 would see changes too early or take a signal meant for another. The compiler
 can't refuse it, so the workflow task fails with a message that says what to
@@ -418,7 +440,11 @@ do instead:
 ```
 a branch received signal note: receive it before temporal.all, or handle it with @temporal.signal
 a branch used the workflow's state: give it what it needs, and use what it returns
+a branch read the memo: read it before temporal.all, and give the branch what it needs
 ```
+
+For the same reason, the task fails if a branch changes the memo and a signal
+handler reads it at a later time, before all branches are done.
 
 Blood 0.0.26 doesn't accept `temporal.all { .. }` directly in a layer's
 operation that returns `str`. It says "unsupported closure". Put the call in a
@@ -783,6 +809,16 @@ queue, as in Rust and Python:
 ```blood
 let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
 let g = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
+```
+
+`memo` gives the workflow a [memo](#memo), whose values can each be of a type
+of their own. Those that are null, or an empty list, are left out:
+
+```blood
+let memo = temporal.Memo.new()
+memo.insert("owner", "Ann")
+memo.insert("items", 3u64)
+let h = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", memo: memo)?
 ```
 
 A workflow with handlers is given as `ApprovalWorkflow.definition()`, which

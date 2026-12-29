@@ -111,6 +111,14 @@ pub service Workflow {
     /// that, when no run has the marker of `patched`, the call can go too.
     /// Gives what `patched` would.
     fn deprecate_patch(id: str) -> bool;
+    /// The run's memo, with the changes made up to this point. A branch of
+    /// `temporal.all` can change it and not read it.
+    fn memo() -> Memo;
+    /// Sets the keys of the memo that have a value here, takes away those
+    /// that have `.None`, and leaves the others:
+    ///
+    ///     temporal.Workflow.upsert_memo([("stage", .Some(temporal.Payload.encode("paid"))), ("due", .None)])
+    fn upsert_memo(updates: Vec<(str, Option<Payload>)>);
     /// Schedules activity `activity_type` without waiting for it.
     fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled };
     /// Waits for a timer or activity. Activity failures raise `Failure`, and
@@ -232,6 +240,8 @@ pub layer Workflow.On(engine: Engine): Workflow {
     fn cancel(h: Handle) { engine.ctx.with { c => c.cancel(h) } }
     fn patched(id: str) -> bool { engine.ctx.with { c => c.patched(id, false) } }
     fn deprecate_patch(id: str) -> bool { engine.ctx.with { c => c.patched(id, true) } }
+    fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
+    fn upsert_memo(updates: Vec<(str, Option<Payload>)>) { engine.ctx.with { c => c.upsert_memo(updates.view_of()) } }
     fn new_scope() -> CancellationScope { engine.ctx.with { c => c.new_scope() } }
     fn cancel_scope(scope: CancellationScope, reason: str) { engine.ctx.with { c => c.cancel_scope(scope.id, reason) } }
     fn enter(id: Option<u64>) { engine.ctx.with { c => { if c.entered == 0 { c.scope = id }; c.entered += 1 } } }
@@ -382,6 +392,7 @@ pub struct Context {
     /// The query being answered. The state must not change then.
     priv answering: Option<str> = .None
     priv patches: Patches
+    priv memo: MemoState = MemoState {}
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -393,6 +404,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     let workflow_type = ""
     let task_queue = ""
     let args: Vec<Payload> = []
+    let memo = Memo {}
     let tasks: Vec<Task> = []
     // The started event of each effective task, for visibility.
     let started_ids: Vec<u64> = []
@@ -415,6 +427,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
                 if a.workflow_type is .Some(t) { workflow_type = t.name.clone() }
                 if a.task_queue is .Some(q) { task_queue = q.name.clone() }
                 args = from_wire_args(a.input)
+                memo = Memo.from_wire(a.memo)
             },
             .Some(.WorkflowTaskStartedEventAttributes(_)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch())) },
             .Some(.WorkflowTaskCompletedEventAttributes(_)) => {
@@ -480,6 +493,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
         horizon: 1, completed, tasks,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
         call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), denied),
+        memo: MemoState { started: memo },
     }
 }
 
@@ -529,6 +543,7 @@ pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
         | .Some(.TimerCanceledEventAttributes(_)) | .Some(.ActivityTaskCancelRequestedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
         | .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
         | .Some(.MarkerRecordedEventAttributes(_)) | .Some(.UpsertWorkflowSearchAttributesEventAttributes(_))
+        | .Some(.WorkflowPropertiesModifiedEventAttributes(_))
 }
 
 /// Whether `cmd` is what wrote `e`, judged like Core: command type plus key fields.
@@ -543,6 +558,7 @@ pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.his
         (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
         (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
         (.Some(.CancelWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCanceledEventAttributes(_))) => true,
+        (.Some(.ModifyWorkflowPropertiesCommandAttributes(_)), .Some(.WorkflowPropertiesModifiedEventAttributes(_))) => true,
         _ => false,
     }
 }
@@ -558,6 +574,7 @@ pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
         .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "CancelWorkflowExecution",
         .Some(.RecordMarkerCommandAttributes(c)) => if patch_of(cmd) is .Some(p) { "RecordMarker(patch ${p.id})" } else { "RecordMarker(${c.marker_name})" },
         .Some(.UpsertWorkflowSearchAttributesCommandAttributes(_)) => "UpsertWorkflowSearchAttributes",
+        .Some(.ModifyWorkflowPropertiesCommandAttributes(_)) => "ModifyWorkflowProperties",
         _ => "Command",
     }
 }
@@ -573,6 +590,7 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
         .Some(.MarkerRecordedEventAttributes(a)) => if patch_in(e) is .Some(p) { "MarkerRecorded(patch ${p.id})" } else { "MarkerRecorded(${a.marker_name})" },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(_)) => "UpsertWorkflowSearchAttributes",
+        .Some(.WorkflowPropertiesModifiedEventAttributes(_)) => "WorkflowPropertiesModified",
         _ => "event ${e.event_id}",
     }
 }
@@ -709,7 +727,7 @@ priv fn Context.refuse(mut c: Context, msg: str) fails { Suspend } {
     fail Suspend { reason: "refused" }
 }
 /// Whether the code running now is inside a branch.
-priv fn Context.in_branch(c: Context) -> bool { match c.running { .Some(i) => !c.handlers[i].groups.is_empty(), .None => !c.groups.is_empty() } }
+fn Context.in_branch(c: Context) -> bool { match c.running { .Some(i) => !c.handlers[i].groups.is_empty(), .None => !c.groups.is_empty() } }
 
 /// Once a wait has stopped this code, everything it does until it leaves is
 /// void: it runs again from its start when it can go on. So each call that
@@ -866,7 +884,7 @@ priv fn numbered(cmd: temporal.api.command.v1.Command, n: u64) -> temporal.api.c
 /// What goes to the server.
 priv fn Context.to_send(c: Context) -> Vec<temporal.api.command.v1.Command> { c.with_change_versions(c.new_commands.view_of()) }
 
-priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, starts: Option<u64> = .None) fails { Suspend } {
+fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, starts: Option<u64> = .None) fails { Suspend } {
     // A `defer` also runs when a wait stops the workflow, which is no time
     // for cleanup: the workflow isn't leaving that code.
     if c.answering is .Some(_) { c.broken("a query handler issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "query" } }
@@ -1351,6 +1369,9 @@ priv fn Context.arrive(mut c: Context) fails { Suspend } {
     Group
     /// Got this answer from `patched`.
     Patched(bool)
+    /// Got this one of `MemoState.reads`.
+    ReadMemo(u64)
+    ChangedMemo
 }
 
 /// One signal's handler.

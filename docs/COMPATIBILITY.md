@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 23 | 0 | 111 | 7 |
 | Python hello samples | 22 | 13 | 0 | 8 | 1 |
-| Rust tests, in groups | 117 | 28 | 4 | 85 | 0 |
-| Rust tests, one by one | 285 | 72 | 7 | 206 | 0 |
+| Rust tests, in groups | 118 | 29 | 4 | 85 | 0 |
+| Rust tests, one by one | 285 | 73 | 7 | 205 | 0 |
 
 ## Blockers
 
@@ -40,7 +40,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 3 | 6 | 2 |
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
-| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 3 | 0 |
+| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 4 | 1 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
 | workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 5 |
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
@@ -48,12 +48,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
 | start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 2 |
-| memo and user metadata | both | Memo, static summary and details, current details, event group markers | 2 | 0 | 28 | 10 |
 | headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 0 | 23 | 14 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
 | async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
 | signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
+| memo and user metadata | both | Static summary and details, summaries of timers and activities, current details, event group markers | 1 | 0 | 26 | 8 |
 | activity options | both | Task queue, activity ID, priority and summary. The server honors the task queue, but the SDK can't set it | 1 | 0 | 3 | 1 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
@@ -102,7 +102,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
 | client/http_proxy_nativeconn_auth | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
-| continue_as_new/continue_as_same | blocked | continue-as-new, workflow context, memo and user metadata, describe and list |
+| continue_as_new/continue_as_same | blocked | continue-as-new, workflow context, describe and list |
 | continue_as_new/signals_block_continue_as_new (specification only) | blocked | continue-as-new |
 | continue_as_new/updates_do_not_block_continue_as_new | blocked | continue-as-new, updates, workflow context |
 | data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
@@ -323,7 +323,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Replay of local activity markers | blocked | local activities | `replay_after_heartbeat_keeps_local_activity_origin`, `repro_nondeterminism_with_timer_bug`, `weird_la_nondeterminism_repro`, `second_weird_la_nondeterminism_repro`, `third_weird_la_nondeterminism_repro`, `eviction_while_la_result_held_executes_la_again`, `zero_cache_doesnt_evict_before_wft_is_answered`, `eviction_with_buffered_la_marker_replays_only_completed_la`, `old_batched_local_activity_history_replays`, `replay_out_of_order_local_activity_markers_is_deterministic` |
 | local_activities.rs: Delivery during shutdown, and after the workflow closes | blocked | local activities, worker execution and options | `local_activities_can_be_delivered_during_shutdown`, `local_activity_after_wf_complete_is_discarded` |
 | local_activities.rs: Run local activities, in series, in parallel and between timers | blocked | local activities | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
-| modify_wf_properties.rs: Change the memo from a workflow | blocked | memo and user metadata | `sends_modify_wf_props`, `workflow_modify_props` |
+| modify_wf_properties.rs: Change the memo from a workflow | works | "a workflow reads and changes its memo" | `workflow_modify_props` |
+| modify_wf_properties.rs: Read the changed memo as a client | blocked | describe and list | `sends_modify_wf_props` |
 | nexus.rs: Nexus operation cancellation | blocked | Nexus | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
 | nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
