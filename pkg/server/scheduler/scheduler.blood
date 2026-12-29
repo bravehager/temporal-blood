@@ -1,0 +1,494 @@
+/// What a schedule decides, given the time and what has become of the
+/// workflows it started. A port of the decisions in Temporal's scheduler
+/// workflow (`service/worker/scheduler/workflow.go`, version 12 of its
+/// behavior). It starts nothing and keeps nothing itself.
+namespace temporal.server.scheduler
+
+/// The most starts, and backfills, that may wait.
+priv const MAX_BUFFER: u64 = 1_000
+/// How many backfilled starts are taken at a time.
+priv const BACKFILLS_AT_ONCE: u64 = 10
+priv const RECENT_ACTIONS: u64 = 10
+priv const FUTURE_ACTIONS: u64 = 10
+priv const LISTED_FUTURE_ACTIONS: u64 = 5
+priv const LISTED_RECENT_ACTIONS: u64 = 5
+priv const LISTED_SPECS: u64 = 10
+priv const CACHED_TIMES: u64 = 14
+
+priv fn default_catchup_window() -> std.time.Duration { std.time.seconds(365 * 86_400) }
+
+priv fn min_catchup_window() -> std.time.Duration { std.time.seconds(10) }
+
+/// How long a schedule with nothing left to do is kept.
+priv fn retention() -> std.time.Duration { std.time.seconds(7 * 86_400) }
+
+/// At most the last `n` of `xs`.
+priv fn last_of<T: Clone>(xs: [T], n: u64) -> Vec<T> { [xs[i].clone() for i in xs.len() - std.num.min(n, xs.len())..xs.len()] }
+
+/// Times found in advance: all those after `start`, up to the last of them.
+/// Once found, a time stands, even if its nominal time has passed by when it
+/// is asked for.
+priv struct TimeCache {
+    priv start: std.time.Timestamp
+    priv times: Vec<NextTime>
+    /// There are no more after these.
+    priv complete: bool
+}
+
+/// The fields are those of Temporal's `StartScheduleArgs`, which its
+/// scheduler workflow carries from run to run.
+pub struct Scheduler {
+    pub namespace_name: str
+    pub namespace_id: str
+    pub schedule_id: str
+    pub schedule: temporal.api.schedule.v1.Schedule
+    pub info: temporal.api.schedule.v1.ScheduleInfo
+    pub last_processed: std.time.Timestamp
+    pub buffered: Vec<BufferedStart> = []
+    pub backfills: Vec<temporal.api.schedule.v1.BackfillRequest> = []
+    pub last_completion_result: Option<temporal.api.common.v1.Payloads> = .None
+    pub continued_failure: Option<temporal.api.failure.v1.Failure> = .None
+    /// Goes up with each change to the schedule, a used-up action included.
+    pub conflict_token: i64 = 1
+    /// Starts were added, so ask again how the running workflows are before
+    /// taking any.
+    pub need_refresh: bool = false
+    /// `.None` if the spec is invalid, as when its time zone is gone.
+    priv spec: Option<CompiledSpec>
+    priv cache: Option<TimeCache> = .None
+}
+
+/// What names a schedule. The namespace's ID is part of the seed of its jitter.
+pub struct ScheduleName { pub namespace_name: str, pub namespace_id: str, pub schedule_id: str }
+
+/// A schedule made at `now`.
+pub fn Scheduler.new(name: ScheduleName, schedule: temporal.api.schedule.v1.Schedule, now: std.time.Timestamp) -> Scheduler needs { TimeZones } {
+    let s = Scheduler {
+        namespace_name: name.namespace_name.clone(), namespace_id: name.namespace_id.clone(), schedule_id: name.schedule_id.clone(),
+        schedule: with_defaults(schedule), info: temporal.api.schedule.v1.ScheduleInfo { create_time: .Some(wire_time(now)) }, last_processed: now, spec: .None,
+    }
+    s.compile()
+    s
+}
+
+/// `schedule` with every part present, and the policies that apply filled in.
+priv fn with_defaults(schedule: temporal.api.schedule.v1.Schedule) -> temporal.api.schedule.v1.Schedule {
+    let policies = schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {}
+    policies.overlap_policy = resolve_policy(.Unspecified, policies.overlap_policy)
+    let window = if policies.catchup_window.is_some() { std.num.max(duration_of(policies.catchup_window), min_catchup_window()) } else { default_catchup_window() }
+    policies.catchup_window = .Some(temporal.to_wire_duration(window))
+    temporal.api.schedule.v1.Schedule {
+        spec: .Some(schedule.spec.clone() ?? temporal.api.schedule.v1.ScheduleSpec {}),
+        action: .Some(schedule.action.clone() ?? temporal.api.schedule.v1.ScheduleAction {}),
+        policies: .Some(policies),
+        state: .Some(schedule.state.clone() ?? temporal.api.schedule.v1.ScheduleState {}),
+    }
+}
+
+fn Scheduler.compile(mut s: Scheduler) needs { TimeZones } {
+    s.cache = .None
+    s.info.invalid_schedule_error = ""
+    match try compile_spec(s.schedule.spec ?? temporal.api.schedule.v1.ScheduleSpec {}) {
+        .Ok(c) => s.spec = .Some(c),
+        .Err(e) => {
+            s.info.invalid_schedule_error = e.message.clone()
+            s.spec = .None
+        },
+    }
+}
+
+fn Scheduler.policies(s: Scheduler) -> temporal.api.schedule.v1.SchedulePolicies { s.schedule.policies.clone() ?? temporal.api.schedule.v1.SchedulePolicies {} }
+
+fn Scheduler.state(s: Scheduler) -> temporal.api.schedule.v1.ScheduleState { s.schedule.state.clone() ?? temporal.api.schedule.v1.ScheduleState {} }
+
+priv fn Scheduler.set_state(mut s: Scheduler, move state: temporal.api.schedule.v1.ScheduleState) {
+    s.schedule.state = .Some(state)
+    s.conflict_token += 1
+}
+
+priv fn Scheduler.set_paused(mut s: Scheduler, paused: bool, notes: str) {
+    let state = s.state()
+    state.paused = paused
+    state.notes = notes.clone()
+    s.set_state(state)
+}
+
+/// What decides this schedule's jitter.
+pub fn Scheduler.jitter_seed(s: Scheduler) -> str { "${s.namespace_id}-${s.schedule_id}" }
+
+// ---------------------------------------------------------------------------
+// Which times to act on
+
+/// The first time to act after `after`. If there isn't, or too many are
+/// excluded to say, `.None`.
+priv fn Scheduler.find_time(s: Scheduler, after: std.time.Timestamp) -> Option<NextTime> {
+    let .Some(spec) = s.spec else { return .None }
+    spec.next_time(s.jitter_seed(), after) catch { TooManyExclusions {} => .None }
+}
+
+priv fn Scheduler.fill_cache(mut s: Scheduler, start: std.time.Timestamp) {
+    let times: Vec<NextTime> = []
+    let complete = loop (after: std.time.Timestamp = start) {
+        if times.len() >= CACHED_TIMES { break false }
+        let .Some(t) = s.find_time(after) else { break true }
+        times.push(t)
+        continue(t.next)
+    }
+    s.cache = .Some(TimeCache { start, times, complete })
+}
+
+/// `find_time` from the cache, which is refilled from `base` if it must be.
+priv fn Scheduler.next_after(mut s: Scheduler, base: std.time.Timestamp, after: std.time.Timestamp) -> Option<NextTime> {
+    let from = std.num.min(base, after)
+    let stale = if s.cache is .Some(c) { after < c.start } else { true }
+    if stale { s.fill_cache(from) }
+    // `from` may be so long ago that a cache filled from it ends before
+    // `after`, so the last try fills it from `after` itself.
+    for _ in 0..3 {
+        if s.cache is .Some(c) {
+            if (c.times.find { t => t.next > after }) is .Some(t) { return .Some(t) }
+            if c.complete { return .None }
+        }
+        s.fill_cache(from)
+        from = after
+    }
+    .None
+}
+
+/// True if an action may be taken. One asked for by hand always may.
+fn Scheduler.may_act(s: Scheduler, manual: bool) -> bool {
+    let state = s.state()
+    manual || (!state.paused && (!state.limited_actions || state.remaining_actions > 0))
+}
+
+/// `may_act`, for an action that then is: uses up one of a limited number.
+priv fn Scheduler.use_action(mut s: Scheduler, manual: bool) -> bool {
+    if !s.may_act(manual) { return false }
+    let state = s.state()
+    if !manual && state.limited_actions {
+        state.remaining_actions -= 1
+        s.set_state(state)
+    }
+    true
+}
+
+/// Part of a schedule's time, and how its starts are to be made.
+@derive(Copy) priv struct TimeRange {
+    start: std.time.Timestamp
+    end: std.time.Timestamp
+    overlap_policy: temporal.api.enums.v1.ScheduleOverlapPolicy = .Unspecified
+    manual: bool = false
+    /// How many starts to make at most.
+    limit: u64 = 18_446_744_073_709_551_615
+}
+
+@derive(Copy) priv struct Processed {
+    /// The first time to act that wasn't dealt with.
+    next: Option<std.time.Timestamp>
+    /// The last one that was.
+    last: std.time.Timestamp
+    starts: u64
+}
+
+/// Buffers a start for each time to act in `r`, except those missed by more
+/// than the catchup window.
+priv fn Scheduler.process_range(mut s: Scheduler, r: TimeRange) -> Processed {
+    if s.spec.is_none() { return Processed { next: .None, last: r.end, starts: 0 } }
+    if !s.may_act(r.manual) {
+        // Time spent paused is over, and nothing in it was missed.
+        let next: Option<std.time.Timestamp> = if s.next_after(r.end, r.end) is .Some(t) { .Some(t.next) } else { .None }
+        return Processed { next, last: r.end, starts: 0 }
+    }
+    let window = duration_of(s.policies().catchup_window)
+    let updated = time_of(s.info.update_time)
+    loop (after: std.time.Timestamp = r.start, last: std.time.Timestamp = r.start, starts: u64 = 0) {
+        let .Some(t) = s.next_after(after, after) else { break Processed { next: .None, last, starts } }
+        if t.next > r.end { break Processed { next: .Some(t.next), last, starts } }
+        // The spec was different then.
+        if !r.manual && updated > t.next { continue(t.next, last, starts) }
+        if !r.manual && std.time.between(t.next, r.end) > window {
+            s.info.missed_catchup_window += 1
+            continue(t.next, last, starts)
+        }
+        s.add_start(BufferedStart { nominal: t.nominal, actual: t.next, overlap_policy: r.overlap_policy, manual: r.manual })
+        if starts + 1 >= r.limit { break Processed { next: .Some(t.next), last: t.next, starts: starts + 1 } }
+        continue(t.next, t.next, starts + 1)
+    }
+}
+
+priv fn Scheduler.add_start(mut s: Scheduler, start: BufferedStart) {
+    if s.buffered.len() >= MAX_BUFFER {
+        s.info.buffer_dropped += 1
+        return
+    }
+    s.buffered.push(start)
+    s.need_refresh = true
+}
+
+/// What has been asked of a schedule since its last turn.
+pub struct Requests {
+    pub patch: Option<temporal.api.schedule.v1.SchedulePatch> = .None
+    pub update: Option<Update> = .None
+}
+
+/// A new schedule to have instead, unless `conflict_token` is neither 0 nor
+/// the current one.
+pub struct Update { pub schedule: temporal.api.schedule.v1.Schedule, pub conflict_token: i64 = 0 }
+
+/// Buffers starts for the times to act up to `now`, then does as asked.
+/// Returns the next time to act. A time that jitter has put off until after
+/// `now` isn't passed over.
+pub fn Scheduler.turn(mut s: Scheduler, r: Requests, now: std.time.Timestamp) -> Option<std.time.Timestamp> needs { TimeZones } {
+    // Clocks may go backward.
+    let end = std.num.max(now, s.last_processed)
+    let p = s.process_range(TimeRange { start: s.last_processed, end })
+    s.last_processed = p.last
+    let next = p.next
+    if r.patch is .Some(patch) { s.apply_patch(patch, now) }
+    if r.update is .Some(u) {
+        s.apply_update(u, now)
+        next = s.process_range(TimeRange { start: s.last_processed, end }).next
+    }
+    s.process_backfills()
+    next
+}
+
+/// Buffers starts for some of the times being backfilled.
+priv fn Scheduler.process_backfills(mut s: Scheduler) {
+    loop (limit: u64 = BACKFILLS_AT_ONCE) {
+        // Backfills may use only half the buffer.
+        if s.backfills.is_empty() || limit == 0 || s.buffered.len() >= MAX_BUFFER / 2 { break }
+        let b = s.backfills[0].clone()
+        let end = time_of(b.end_time)
+        let p = s.process_range(TimeRange { start: time_of(b.start_time), end, overlap_policy: b.overlap_policy, manual: true, limit })
+        if p.next is .Some(next) && next <= end { s.backfills[0].start_time = .Some(wire_time(next)) } else { s.backfills = last_of(s.backfills, s.backfills.len() - 1) }
+        continue(limit - p.starts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Changes from outside
+
+/// Triggers, backfills, pauses or resumes the schedule.
+priv fn Scheduler.apply_patch(mut s: Scheduler, p: temporal.api.schedule.v1.SchedulePatch, now: std.time.Timestamp) {
+    if p.trigger_immediately is .Some(t) {
+        let at = if t.scheduled_time.is_some() { time_of(t.scheduled_time) } else { now }
+        s.add_start(BufferedStart { nominal: at, actual: at, overlap_policy: t.overlap_policy, manual: true })
+    }
+    for b in p.backfill_request {
+        if s.backfills.len() >= MAX_BUFFER {
+            s.info.buffer_dropped += 1
+            continue
+        }
+        // Times found are after the start, and a backfill includes its own.
+        let start = std.time.Timestamp { ns: std.num.max(time_of(b.start_time).ns, std.i64.MIN + NS) - 1_000_000 }
+        s.backfills.push(temporal.api.schedule.v1.BackfillRequest { start_time: .Some(wire_time(start)), ..b.clone() })
+    }
+    if !p.pause.is_empty() { s.set_paused(true, p.pause) }
+    if !p.unpause.is_empty() { s.set_paused(false, p.unpause) }
+}
+
+/// As on Temporal's server, nobody is told if the conflict token was wrong.
+priv fn Scheduler.apply_update(mut s: Scheduler, u: Update, now: std.time.Timestamp) needs { TimeZones } {
+    if u.conflict_token != 0 && u.conflict_token != s.conflict_token { return }
+    s.schedule = with_defaults(u.schedule)
+    s.compile()
+    s.info.update_time = .Some(wire_time(now))
+    s.conflict_token += 1
+}
+
+// ---------------------------------------------------------------------------
+// Workflows
+
+/// Workflows to start, and whether to stop the one that is running.
+@derive(Eq, Show) pub struct Actions {
+    pub overlapping: Vec<BufferedStart> = []
+    pub alone: Option<BufferedStart> = .None
+    pub cancel: bool = false
+    pub terminate: bool = false
+    /// Some of the buffer was dropped because the schedule is paused or out
+    /// of actions, so there may be more to take now.
+    pub again: bool = false
+}
+
+/// Takes what is to happen now out of the buffer.
+pub fn Scheduler.take_actions(mut s: Scheduler) -> Actions {
+    if s.action_info().is_none() {
+        s.buffered = []
+        return Actions {}
+    }
+    let d = process_buffer(s.buffered.view_of(), !s.info.running_workflows.is_empty(), s.policies().overlap_policy)
+    s.buffered = d.waiting.clone()
+    s.info.overlap_skipped += d.skipped.to_i64()
+    let out = Actions { cancel: d.cancel && !d.terminate, terminate: d.terminate }
+    for start in d.overlapping { if s.use_action(start.manual) { out.overlapping.push(start) } else { out.again = true } }
+    if d.alone is .Some(start) { if s.use_action(start.manual) { out.alone = .Some(start) } else { out.again = true } }
+    out
+}
+
+/// The workflow this schedule starts, if it has one.
+priv fn Scheduler.action_info(s: Scheduler) -> Option<temporal.api.workflow.v1.NewWorkflowExecutionInfo> {
+    let .Some(action) = s.schedule.action else { return .None }
+    if action.action is .Some(.StartWorkflow(w)) { .Some(w.clone()) } else { .None }
+}
+
+/// How long to go on trying to make `start` if it fails: until its catchup
+/// window ends, within limits.
+pub fn Scheduler.start_timeout(s: Scheduler, start: BufferedStart, now: std.time.Timestamp) -> std.time.Duration {
+    if start.manual { return std.time.seconds(60) }
+    let deadline = temporal.later(start.actual, duration_of(s.policies().catchup_window))
+    std.num.clamp(std.time.between(now, deadline), std.time.seconds(5), std.time.seconds(3_600))
+}
+
+pub fn Scheduler.identity(s: Scheduler) -> str { "temporal-scheduler-${s.namespace_name}-${s.schedule_id}" }
+
+/// The request that carries out `start`. Each scheduled time has a workflow
+/// ID of its own, which may be used once, so no time is acted on twice. A
+/// manual one may use it again.
+pub fn Scheduler.start_request(s: Scheduler, start: BufferedStart, request_id: str) -> Option<temporal.api.workflowservice.v1.StartWorkflowExecutionRequest> {
+    let .Some(w) = s.action_info() else { return .None }
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: std.i64.div_floor(start.nominal.ns, NS) * NS })
+    let attributes = w.search_attributes.clone() ?? temporal.api.common.v1.SearchAttributes {}
+    for (key, value) in [("TemporalScheduledStartTime", at.clone()), ("TemporalScheduledById", s.schedule_id.clone())] {
+        attributes.indexed_fields = attributes.indexed_fields.filter { f => f.key != key }
+        attributes.indexed_fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: key.clone(), value: .Some(temporal.text(value).to_wire()) })
+    }
+    // Those that may overlap don't follow on from one another.
+    let follows = !(start.overlap_policy is .AllowAll)
+    .Some(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        r#namespace: s.namespace_name.clone(), workflow_id: "${w.workflow_id}-$at", workflow_type: w.workflow_type.clone(), task_queue: w.task_queue.clone(), input: w.input.clone(),
+        workflow_execution_timeout: w.workflow_execution_timeout.clone(), workflow_run_timeout: w.workflow_run_timeout.clone(), workflow_task_timeout: w.workflow_task_timeout.clone(),
+        identity: s.identity(), request_id: request_id.clone(), workflow_id_reuse_policy: if start.manual { .AllowDuplicate } else { .RejectDuplicate },
+        retry_policy: w.retry_policy.clone(), memo: w.memo.clone(), search_attributes: .Some(attributes), header: w.header.clone(),
+        last_completion_result: if follows { s.last_completion_result.clone() } else { .None },
+        continued_failure: if follows { s.continued_failure.clone() } else { .None },
+        user_metadata: w.user_metadata.clone(), priority: w.priority.clone(), versioning_override: w.versioning_override.clone(),
+    })
+}
+
+/// Records that `start` became `run` at `at`. Later starts wait for it to
+/// close, unless it is one that may `overlap`.
+pub fn Scheduler.started(mut s: Scheduler, start: BufferedStart, run: temporal.api.common.v1.WorkflowExecution, overlap: bool, at: std.time.Timestamp) {
+    s.info.action_count += 1
+    s.info.recent_actions.push(temporal.api.schedule.v1.ScheduleActionResult {
+        schedule_time: .Some(wire_time(start.actual)), actual_time: .Some(wire_time(at)), start_workflow_result: .Some(run.clone()), start_workflow_status: .Running,
+    })
+    s.info.recent_actions = last_of(s.info.recent_actions, RECENT_ACTIONS)
+    if !overlap { s.info.running_workflows.push(run.clone()) }
+}
+
+/// How a workflow that was started ended.
+pub struct Closed {
+    pub status: temporal.api.enums.v1.WorkflowExecutionStatus
+    pub result: Option<temporal.api.common.v1.Payloads> = .None
+    pub failure: Option<temporal.api.failure.v1.Failure> = .None
+}
+
+/// Records that the workflow with this ID has closed. If it failed or timed
+/// out, the schedule may pause.
+pub fn Scheduler.closed(mut s: Scheduler, workflow_id: str, how: Closed) {
+    if (s.info.running_workflows.find_index { w => w.workflow_id == workflow_id }) is .Some(i) { s.info.running_workflows = [s.info.running_workflows[j].clone() for j in 0..s.info.running_workflows.len() if j != i] }
+    for a in mut s.info.recent_actions {
+        if a.start_workflow_result is .Some(w) && w.workflow_id == workflow_id {
+            a.start_workflow_status = how.status
+            break
+        }
+    }
+    if s.policies().pause_on_failure && !s.state().paused {
+        if how.status is .Failed {
+            let message = if how.failure is .Some(f) { f.message.clone() } else { "" }
+            s.set_paused(true, "paused due to workflow failure: $workflow_id: $message")
+        } else if how.status is .TimedOut {
+            s.set_paused(true, "paused due to workflow timeout: $workflow_id")
+        }
+    }
+    if how.result.is_some() {
+        s.last_completion_result = how.result.clone()
+        s.continued_failure = .None
+    } else if how.failure.is_some() {
+        // The last result stays, from the run before.
+        s.continued_failure = how.failure.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What comes next
+
+/// More backfilled starts can go at once, rather than when a workflow closes.
+priv fn Scheduler.backfills_overlap(s: Scheduler) -> bool {
+    s.backfills.get_view(0) is .Some(b) && resolve_policy(b.overlap_policy, s.policies().overlap_policy) is .AllowAll
+}
+
+/// When this schedule, having nothing left to do, is to be forgotten: a
+/// while after the last thing that happened to it. `.None` if it has more to do.
+pub fn Scheduler.expires(s: Scheduler, next: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    if s.state().paused || (next.is_some() && s.may_act(false)) || s.backfills_overlap() { return .None }
+    let last = std.num.max(time_of(s.info.create_time), time_of(s.info.update_time))
+    let n = s.info.recent_actions.len()
+    if n > 0 { last = std.num.max(last, time_of(s.info.recent_actions[n - 1].actual_time)) }
+    .Some(temporal.later(last, retention()))
+}
+
+/// When to look at this schedule again, if nothing happens before. `next` is
+/// from `turn`.
+pub fn Scheduler.wakes(s: Scheduler, next: Option<std.time.Timestamp>, now: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    if s.backfills_overlap() { return .Some(temporal.later(now, std.time.seconds(1))) }
+    let at = if s.may_act(false) { next } else { Option<std.time.Timestamp>.None }
+    if s.expires(at) is .Some(t) { .Some(t) } else { at }
+}
+
+/// The next times to act, as a description of the schedule gives them.
+priv fn Scheduler.future_actions(s: Scheduler) -> Vec<std.time.Timestamp> {
+    let updated = time_of(s.info.update_time)
+    let most = s.future_count(FUTURE_ACTIONS)
+    let out: Vec<std.time.Timestamp> = []
+    loop (after: std.time.Timestamp = s.last_processed) {
+        if out.len() >= most { break }
+        let .Some(t) = s.find_time(after) else { break }
+        if updated <= t.next { out.push(t.next) }
+        continue(t.next)
+    }
+    out
+}
+
+/// The same for a list of schedules, which has fewer.
+priv fn Scheduler.listed_future_actions(mut s: Scheduler) -> Vec<std.time.Timestamp> {
+    let updated = time_of(s.info.update_time)
+    let most = s.future_count(LISTED_FUTURE_ACTIONS)
+    let out: Vec<std.time.Timestamp> = []
+    loop (after: std.time.Timestamp = s.last_processed) {
+        if out.len() >= most { break }
+        let .Some(t) = s.next_after(s.last_processed, after) else { break }
+        if updated <= t.next { out.push(t.next) }
+        continue(t.next)
+    }
+    out
+}
+
+priv fn Scheduler.future_count(s: Scheduler, most: u64) -> u64 {
+    let state = s.state()
+    if state.limited_actions { std.num.min(std.num.max(state.remaining_actions, 0).to_u64(), most) } else { most }
+}
+
+/// What a description of the schedule says has happened and will.
+pub fn Scheduler.described_info(s: Scheduler) -> temporal.api.schedule.v1.ScheduleInfo {
+    let info = s.info.clone()
+    info.future_action_times = [wire_time(t) for t in s.future_actions()]
+    info.buffer_size = s.buffered.len().to_i64()
+    info
+}
+
+/// What a list of schedules says of this one.
+pub fn Scheduler.list_info(mut s: Scheduler) -> temporal.api.schedule.v1.ScheduleListInfo {
+    let spec = s.schedule.spec.clone() ?? temporal.api.schedule.v1.ScheduleSpec {}
+    spec.timezone_data = []
+    spec.interval.truncate(LISTED_SPECS)
+    spec.structured_calendar.truncate(LISTED_SPECS)
+    spec.exclude_structured_calendar.truncate(LISTED_SPECS)
+    let state = s.state()
+    temporal.api.schedule.v1.ScheduleListInfo {
+        spec: .Some(spec), workflow_type: if s.action_info() is .Some(w) { w.workflow_type.clone() } else { .None },
+        notes: state.notes.clone(), paused: state.paused, recent_actions: last_of(s.info.recent_actions, LISTED_RECENT_ACTIONS),
+        future_action_times: [wire_time(t) for t in s.listed_future_actions()],
+    }
+}

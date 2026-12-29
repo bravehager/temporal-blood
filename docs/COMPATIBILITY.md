@@ -41,7 +41,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 3 | 0 |
-| schedules and cron | both | The schedule RPCs and cron schedules | 7 | 6 | 0 | 0 |
+| schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
 | workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 4 |
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, more than one workflow task at a time | 4 | 2 | 16 | 8 |

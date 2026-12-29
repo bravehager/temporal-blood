@@ -785,6 +785,34 @@ sends one payload per element. `temporal.start_workflow` refuses a tuple.
 `temporal.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 
+### Schedules
+
+A schedule starts a workflow at set times. It needs a Temporal server, as ours
+doesn't run schedules ([SUPPORT.md](SUPPORT.md#schedules)), so its calls are in
+a service of their own, `temporal.Schedules`:
+
+```blood
+provide { temporal.Schedules.Grpc("127.0.0.1", 7233, "default") } {
+    let nightly = temporal.create_schedule("nightly-report", temporal.CreateScheduleOptions {
+        action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports"),
+        spec: temporal.ScheduleSpec { cron_strings: ["0 3 * * *"], timezone_name: "Europe/London" },
+        overlap_policy: .BufferOne,
+    })?
+    nightly.trigger()?
+    nightly.pause("until the database is back")?
+    nightly.update { mut u => u.set_catchup_window(std.time.seconds(3600)) }?
+}
+```
+
+The names are the Rust SDK's. `temporal.get_schedule_handle(id)` gives the
+handle of a schedule that exists, and `temporal.list_schedules()` a list that
+fetches a page when `next` needs one. The server adds the time to each
+workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
+moment after the call returns.
+
+`CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
+`remaining_actions`, which the Rust SDK can only set with an update.
+
 ## Compared with the other SDKs
 
 Which mistakes are caught at compile time:

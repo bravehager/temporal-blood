@@ -5,6 +5,8 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 - **yes**: modeled, and covered by the simulation or a test.
 - **partial**: modeled, within the limits noted.
 - **server only**: our server does it, tested against a real one, but the SDK has no way to use it.
+- **SDK only**: the SDK does it, tested against a real server, but our server doesn't.
+- **not used yet**: written and tested, but no part of our server calls it.
 - **no**: not modeled. A command that needs it is refused with `InvalidArgument`.
 
 A start option that asks for something not modeled is refused the same way (`unsupported_start_option` in `pkg/server/handlers.blood`). Unset, empty and default values are accepted.
@@ -106,6 +108,18 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Signal-with-start | no | | |
 | Queries | yes | `Queries` (`pkg/server/queries.blood`), in memory: sent directly, or with the next workflow task while one is pending. One buffered query per run, as Temporal's default is. The failure behind a failed query keeps only its message | not persisted |
 | Updates | no | | `UpdateInfo` |
+
+## Schedules
+
+Our server doesn't answer the schedule RPCs. The parts that decide what a schedule does are there, in `pkg/server/scheduler`, and the client works with a Temporal server.
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
+| Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
+| Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
+| Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
+| Memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `UpdateScheduleRequest`, `SchedulePolicies` |
 
 ## Arguments and payloads
 

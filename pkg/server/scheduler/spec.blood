@@ -1,0 +1,201 @@
+/// When a schedule acts: a `ScheduleSpec`'s canonical form, and the times
+/// that match it. A port of `service/worker/scheduler/spec.go` in Temporal's
+/// server, so the same spec and seed give the same times.
+namespace temporal.server.scheduler
+
+/// The first second after `MAX_CALENDAR_YEAR`.
+priv const CALENDAR_END: i64 = 4_133_980_800
+/// How many excluded times in a row to look at before giving up
+/// (`SchedulerSpecMaxIterations`).
+priv const MAX_SPEC_ITERATIONS: u64 = 1_209_600
+
+// ---------------------------------------------------------------------------
+// The canonical form, which is what a schedule keeps
+
+priv fn check_ranges(mut errors: Vec<str>, ranges: [temporal.api.schedule.v1.Range], field: str, min: i32, max: i32) {
+    for r in ranges {
+        if r.start < min || r.start > max { errors.push("$field Start is not in range [$min-$max]") }
+        if r.end != 0 && (r.end < r.start || r.end > max) { errors.push("$field End is before Start or not in range [$min-$max]") }
+        if r.step < 0 { errors.push("$field has invalid Step") }
+    }
+}
+
+priv fn validate_calendar(c: temporal.api.schedule.v1.StructuredCalendarSpec) fails { SpecError } {
+    let errors: Vec<str> = []
+    check_ranges(mut errors, c.second.view_of(), "Second", 0, 59)
+    check_ranges(mut errors, c.minute.view_of(), "Minute", 0, 59)
+    check_ranges(mut errors, c.hour.view_of(), "Hour", 0, 23)
+    check_ranges(mut errors, c.day_of_month.view_of(), "DayOfMonth", 1, 31)
+    check_ranges(mut errors, c.month.view_of(), "Month", 1, 12)
+    check_ranges(mut errors, c.year.view_of(), "Year", MIN_CALENDAR_YEAR.to_i32(), MAX_CALENDAR_YEAR.to_i32())
+    check_ranges(mut errors, c.day_of_week.view_of(), "DayOfWeek", 0, 6)
+    if c.comment.len() > MAX_COMMENT_LEN { errors.push("comment is too long") }
+    if !errors.is_empty() {
+        let all = std.text.join(errors, ", ")
+        fail spec_error("invalid calendar spec: $all")
+    }
+}
+
+priv fn validate_interval(i: temporal.api.schedule.v1.IntervalSpec) fails { SpecError } {
+    let every = duration_of(i.interval)
+    let phase = duration_of(i.phase)
+    if every < std.time.seconds(1) { fail spec_error("interval is too small") }
+    if phase < std.time.seconds(0) { fail spec_error("phase is negative") }
+    if phase >= every { fail spec_error("phase cannot be greater than Interval") }
+}
+
+/// `spec` with its calendars and cron strings turned into structured
+/// calendars and intervals, or why it is invalid. As on Temporal's server,
+/// structured exclusions aren't checked.
+pub fn canonical_spec(spec: temporal.api.schedule.v1.ScheduleSpec) -> temporal.api.schedule.v1.ScheduleSpec fails { SpecError } {
+    let s = spec.clone()
+    for c in spec.calendar { s.structured_calendar.push(structured_calendar(c)?) }
+    s.calendar = []
+    for c in spec.exclude_calendar { s.exclude_structured_calendar.push(structured_calendar(c)?) }
+    s.exclude_calendar = []
+    // The cron strings must all name the same time zone, or none name any.
+    let zone: Option<str> = .None
+    for c in spec.cron_string {
+        let line = parse_cron_string(c)?
+        if zone is .Some(z) && z != line.timezone_name { fail spec_error("conflicting timezone names") }
+        zone = .Some(line.timezone_name.clone())
+        if line.calendar is .Some(x) { s.structured_calendar.push(x.clone()) }
+        if line.interval is .Some(x) { s.interval.push(x.clone()) }
+    }
+    s.cron_string = []
+    if zone is .Some(z) && !z.is_empty() {
+        if (!s.timezone_name.is_empty() && s.timezone_name != z) || !s.timezone_data.is_empty() { fail spec_error("conflicting timezone names") }
+        s.timezone_name = z.clone()
+    }
+    for c in s.structured_calendar { validate_calendar(c)? }
+    for i in s.interval { validate_interval(i)? }
+    s
+}
+
+priv fn clean_ranges(mut ranges: Vec<temporal.api.schedule.v1.Range>) {
+    for r in mut ranges {
+        if r.end < r.start { r.end = r.start }
+        if r.step == 0 { r.step = 1 }
+    }
+}
+
+priv fn clean_calendars(mut calendars: Vec<temporal.api.schedule.v1.StructuredCalendarSpec>) {
+    for c in mut calendars {
+        clean_ranges(mut c.second)
+        clean_ranges(mut c.minute)
+        clean_ranges(mut c.hour)
+        clean_ranges(mut c.day_of_month)
+        clean_ranges(mut c.month)
+        clean_ranges(mut c.year)
+        clean_ranges(mut c.day_of_week)
+    }
+}
+
+/// `spec` with the defaults of its ranges filled in, as clients are shown it.
+pub fn clean_spec(spec: temporal.api.schedule.v1.ScheduleSpec) -> temporal.api.schedule.v1.ScheduleSpec {
+    let s = spec.clone()
+    clean_calendars(mut s.structured_calendar)
+    clean_calendars(mut s.exclude_structured_calendar)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Finding times
+
+/// A time to act: `nominal` matches the spec, and `next` is that plus jitter.
+@derive(Copy, Eq, Show) pub struct NextTime {
+    pub nominal: std.time.Timestamp
+    pub next: std.time.Timestamp
+}
+
+/// So many times in a row are excluded that the search was given up.
+@derive(Copy, Eq, Show) pub struct TooManyExclusions {}
+
+@derive(Copy) priv struct Interval { every: i64, phase: i64 }
+
+/// A spec that is ready to find times. Matches are whole seconds.
+pub struct CompiledSpec {
+    priv calendars: Vec<Calendar>
+    priv exclusions: Vec<Calendar>
+    priv intervals: Vec<Interval>
+    priv start: std.time.Timestamp
+    priv end: Option<std.time.Timestamp>
+    priv jitter: std.time.Duration
+    priv zone: Option<time.TimeZone>
+}
+
+/// Compiles any valid spec, looking up its time zone.
+pub fn compile_spec(spec: temporal.api.schedule.v1.ScheduleSpec) -> CompiledSpec needs { TimeZones } fails { SpecError } {
+    let s = canonical_spec(spec)?
+    let zone = zone_of(s)?
+    CompiledSpec {
+        calendars: [Calendar.new(c) for c in s.structured_calendar],
+        exclusions: [Calendar.new(c) for c in s.exclude_structured_calendar],
+        intervals: [Interval { every: std.num.max(duration_of(i.interval).ns / NS, 1), phase: std.num.max(duration_of(i.phase).ns / NS, 0) } for i in s.interval],
+        start: time_of(s.start_time),
+        end: if s.end_time.is_some() { .Some(time_of(s.end_time)) } else { .None },
+        jitter: duration_of(s.jitter),
+        zone,
+    }
+}
+
+/// The first second after `unix` that matches, excluded or not.
+priv fn CompiledSpec.next_match(c: CompiledSpec, unix: i64) -> Option<i64> {
+    let best = std.i64.MAX
+    for cal in c.calendars { if cal.next(c.zone, unix) is .Some(t) { best = std.num.min(best, t) } }
+    for i in c.intervals { best = std.num.min(best, ((unix - i.phase) / i.every + 1) * i.every + i.phase) }
+    if best == std.i64.MAX { .None } else { .Some(best) }
+}
+
+/// The first time to act after `after`, if there is one. The same time gets
+/// the same jitter whenever `seed` is the same.
+pub fn CompiledSpec.next_time(c: CompiledSpec, seed: str, after: std.time.Timestamp) -> Option<NextTime> fails { TooManyExclusions } {
+    let before_start = std.num.max(c.start.ns, std.i64.MIN + NS) - NS
+    let from = std.i64.div_floor(std.num.max(after.ns, before_start), NS)
+    let nominal = loop (from: i64 = from, tries: u64 = 0) {
+        if tries >= MAX_SPEC_ITERATIONS { fail TooManyExclusions {} }
+        let .Some(t) = c.next_match(from) else { return .None }
+        if t >= CALENDAR_END { return .None }
+        if c.end is .Some(end) && t * NS > end.ns { return .None }
+        let excluded = c.exclusions.any { x => x.matches(c.zone, t) }
+        if !excluded { break t }
+        continue(t, tries + 1)
+    }
+    // Jitter never goes past the next match.
+    let most = c.jitter.ns / 1_000_000
+    if c.next_match(nominal) is .Some(following) { most = std.num.min(most, (following - nominal) * 1_000) }
+    let range = std.num.clamp(most, 0, 4_294_967_295).to_u64()
+    let jitter = (fingerprint32(jitter_key(nominal, seed).view_of()) * range) >> 32
+    let at = std.time.Timestamp { ns: nominal * NS }
+    .Some(NextTime { nominal: at, next: temporal.later(at, std.time.millis(jitter.to_i64())) })
+}
+
+/// What jitter is a hash of: `nominal` as Go's `time.Time.MarshalBinary`
+/// writes it, then the seed.
+priv fn jitter_key(nominal: i64, seed: str) -> Vec<u8> {
+    // A version, seconds since the year 1, nanoseconds, and -1 for UTC.
+    let out: Vec<u8> = [1]
+    let seconds = (nominal + 62_135_596_800).to_u64()
+    for i in 0..8 { out.push(((seconds >> (56 - 8 * i)) & 255).to_u8()) }
+    let rest: [u8; 6] = [0, 0, 0, 0, 255, 255]
+    for b in rest { out.push(b) }
+    for b in std.bytes.of_str(seed) { out.push(b) }
+    out
+}
+
+/// How many times `matching_times` gives at most.
+priv const MAX_MATCHING_TIMES: u64 = 1_000
+
+/// The times to act after `from` and up to `to`: the first
+/// `MAX_MATCHING_TIMES` of them.
+pub fn CompiledSpec.matching_times(c: CompiledSpec, seed: str, from: std.time.Timestamp, to: std.time.Timestamp) -> Vec<std.time.Timestamp> fails { TooManyExclusions } {
+    let out: Vec<std.time.Timestamp> = []
+    loop (after: std.time.Timestamp = from) {
+        if out.len() >= MAX_MATCHING_TIMES { break }
+        let .Some(t) = c.next_time(seed, after)? else { break }
+        if t.next > to { break }
+        out.push(t.next)
+        continue(t.next)
+    }
+    out
+}

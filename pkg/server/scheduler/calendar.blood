@@ -1,0 +1,383 @@
+/// Calendars and cron strings: reading them, and the times they match. A
+/// port of `service/worker/scheduler/calendar.go` in Temporal's server, down
+/// to its error messages.
+namespace temporal.server.scheduler
+
+/// Why a spec was refused, in the words Temporal's server uses.
+@derive(Eq, Show) pub struct SpecError { pub message: str }
+
+priv const MIN_CALENDAR_YEAR: i64 = 2000
+/// No time after this year matches.
+priv const MAX_CALENDAR_YEAR: i64 = 2100
+priv const MAX_COMMENT_LEN: u64 = 200
+
+priv fn spec_error(message: str) -> SpecError { SpecError { message: message.clone() } }
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// Go's `strconv.Atoi`.
+priv fn atoi(s: str) -> i64 fails { SpecError } {
+    let digits = if s.starts_with("+") || s.starts_with("-") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() || after_digits(digits, 0) != digits.len() { fail spec_error("strconv.Atoi: parsing \"$s\": invalid syntax") }
+    let n = std.num.parse_i64(digits) catch { _ => fail spec_error("strconv.Atoi: parsing \"$s\": value out of range") }
+    if s.starts_with("-") { -n } else { n }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The index after the digits of `s` that start at `from`.
+priv fn after_digits(s: str, from: u64) -> u64 { std.text.skip_bytes(s, from, is_digit) }
+
+@derive(Copy, Eq) priv enum ParseMode {
+    Int
+    /// "*" is no ranges, which means every year.
+    Year
+    /// Also takes month names, or at least three letters of one.
+    Month
+    /// Also takes the names of days, or at least two letters of one.
+    DayOfWeek
+}
+
+priv fn month_names() -> [str; 12] { ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"] }
+
+priv fn day_names() -> [str; 7] { ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] }
+
+/// Which of `names` starts with `s`, counting from `first`.
+priv fn named_value(s: str, names: [str], least: u64, first: i64) -> Option<i64> {
+    if s.len() < least { return .None }
+    let lower = std.text.ascii_lower_str(s)
+    for i in 0..names.len() { if names[i].starts_with(lower) { return .Some(first + i.to_i64()) } }
+    .None
+}
+
+/// One value: a number, or a name if `mode` takes them. `.None` if it isn't
+/// one from `min` to `max`.
+priv fn parse_value(s: str, min: i64, max: i64, mode: ParseMode) -> Option<i64> {
+    let named: Option<i64> = match mode {
+        .Month => named_value(s, month_names(), 3, 1),
+        .DayOfWeek => named_value(s, day_names(), 2, 0),
+        .Int | .Year => .None,
+    }
+    let v = if named is .Some(n) { n } else { atoi(s) catch { SpecError { .. } => return .None } }
+    if v < min || v > max { .None } else { .Some(v) }
+}
+
+/// A calendar field: its name in errors, what it is when empty, and its values.
+priv struct Field { name: str, default: str, min: i64, max: i64, mode: ParseMode = .Int }
+
+/// The ranges a field's text stands for: `*`, `x`, `x-z`, any of those with
+/// `/step`, and lists of them.
+priv fn make_range(text: str, f: Field) -> Vec<temporal.api.schedule.v1.Range> fails { SpecError } {
+    let trimmed = text.trim()
+    let s = if trimmed.is_empty() { f.default.clone() } else { trimmed }
+    if s == "*" && f.mode == .Year { return [] }
+    let ranges: Vec<temporal.api.schedule.v1.Range> = []
+    for whole in s.split(",") {
+        let slashes = whole.split("/")
+        if slashes.len() > 2 { fail spec_error("${f.name} has too many slashes") }
+        let part = slashes[0].clone()
+        let has_step = slashes.len() == 2
+        if has_step && slashes[1].is_empty() { fail spec_error("${f.name} missing step value") }
+        let step = if has_step { atoi(slashes[1])? } else { 1 }
+        if step < 1 { fail spec_error("${f.name} has invalid Step") }
+        let start = f.min
+        let end = f.max
+        if part != "*" {
+            let ends = part.split("-")
+            if ends.len() > 2 { fail spec_error("${f.name} has too many dashes") }
+            if ends.len() == 2 {
+                start = parse_value(ends[0], f.min, f.max, f.mode) ?? fail spec_error("${f.name} Start is not in range [${f.min}-${f.max}]")
+                end = parse_value(ends[1], start, f.max, f.mode) ?? fail spec_error("${f.name} End is before Start or not in range [${f.min}-${f.max}]")
+            } else {
+                start = parse_value(part, f.min, f.max, f.mode) ?? fail spec_error("${f.name} is not in range [${f.min}-${f.max}]")
+                // With a step, a single value goes on to the last one.
+                if !has_step { end = start }
+            }
+        }
+        // Sunday may be 7. It becomes 0, in a range of its own unless the
+        // range takes in 0 already or steps over 7.
+        if f.mode == .DayOfWeek && end == 7 {
+            if (7 - start) % step == 0 && (step > 1 || start > 1) {
+                ranges.push(temporal.api.schedule.v1.Range {})
+                if start == 7 { continue }
+            }
+            end = 6
+        }
+        ranges.push(temporal.api.schedule.v1.Range {
+            start: start.to_i32(),
+            end: if start == end { 0 } else { end.to_i32() },
+            step: if step == 1 { 0 } else { std.num.min(step, 2_147_483_647).to_i32() },
+        })
+    }
+    ranges
+}
+
+/// A `CalendarSpec`, whose fields are text, as ranges.
+priv fn structured_calendar(cal: temporal.api.schedule.v1.CalendarSpec) -> temporal.api.schedule.v1.StructuredCalendarSpec fails { SpecError } {
+    let errors: Vec<str> = []
+    let out = temporal.api.schedule.v1.StructuredCalendarSpec {
+        second: range_or_error(mut errors, cal.second, Field { name: "Second", default: "0", min: 0, max: 59 }),
+        minute: range_or_error(mut errors, cal.minute, Field { name: "Minute", default: "0", min: 0, max: 59 }),
+        hour: range_or_error(mut errors, cal.hour, Field { name: "Hour", default: "0", min: 0, max: 23 }),
+        day_of_week: range_or_error(mut errors, cal.day_of_week, Field { name: "DayOfWeek", default: "*", min: 0, max: 7, mode: .DayOfWeek }),
+        day_of_month: range_or_error(mut errors, cal.day_of_month, Field { name: "DayOfMonth", default: "*", min: 1, max: 31 }),
+        month: range_or_error(mut errors, cal.month, Field { name: "Month", default: "*", min: 1, max: 12, mode: .Month }),
+        year: range_or_error(mut errors, cal.year, Field { name: "Year", default: "*", min: MIN_CALENDAR_YEAR, max: MAX_CALENDAR_YEAR, mode: .Year }),
+        comment: cal.comment.clone(),
+    }
+    if !errors.is_empty() { fail spec_error(std.text.join(errors, ", ")) }
+    out
+}
+
+priv fn range_or_error(mut errors: Vec<str>, text: str, f: Field) -> Vec<temporal.api.schedule.v1.Range> {
+    match try make_range(text, f) {
+        .Ok(r) => r,
+        .Err(e) => {
+            errors.push(e.message.clone())
+            []
+        },
+    }
+}
+
+/// What one cron string stands for: a calendar or an interval.
+@derive(Eq, Show) pub struct CronLine {
+    pub calendar: Option<temporal.api.schedule.v1.StructuredCalendarSpec> = .None
+    pub interval: Option<temporal.api.schedule.v1.IntervalSpec> = .None
+    pub timezone_name: str = ""
+}
+
+priv fn words(s: str) -> Vec<str> { [w.clone() for w in s.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ") if !w.is_empty()] }
+
+/// `s` before and after the first `sep`, if it has one.
+priv fn cut(s: str, sep: str) -> Option<(str, str)> {
+    let .Ok(at) = try s.find(sep) else { return .None }
+    .Some((s[0..at].clone(), s[at + sep.len()..s.len()].clone()))
+}
+
+/// A cron string: 5 fields, 6 with a year, or 7 with seconds first; one of
+/// `@hourly` and the like; or `@every <interval>[/<offset>]`. It may start
+/// with `CRON_TZ=<zone>` or `TZ=<zone>`, and end with `# <comment>`.
+pub fn parse_cron_string(text: str) -> CronLine fails { SpecError } {
+    let c = text.trim()
+    let zone = ""
+    if c.starts_with("TZ=") || c.starts_with("CRON_TZ=") {
+        let .Some((tz, rest)) = cut(c, " ") else { fail spec_error("CronString has time zone but missing fields") }
+        c = rest
+        if cut(tz, "=") is .Some((_, name)) { zone = name.clone() }
+    }
+    let comment = ""
+    if cut(c, "#") is .Some((before, after)) {
+        c = before.clone()
+        comment = after.trim()
+    }
+    c = c.trim()
+    if c.starts_with("@every") {
+        let .Some((_, rest)) = cut(c, " ") else { fail spec_error("CronString does not have interval after @every") }
+        let (every, phase) = cut(rest, "/") ?? (rest.clone(), "")
+        let interval = temporal.api.schedule.v1.IntervalSpec { interval: .Some(temporal.to_wire_duration(parse_duration(every)?)) }
+        if !phase.is_empty() { interval.phase = .Some(temporal.to_wire_duration(parse_duration(phase)?)) }
+        // The time zone is dropped, as an interval has no use for one.
+        return CronLine { interval: .Some(interval) }
+    }
+    c = match c {
+        "@yearly" | "@annually" => "0 0 1 1 *",
+        "@monthly" => "0 0 1 * *",
+        "@weekly" => "0 0 * * 0",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@hourly" => "0 * * * *",
+        _ => c,
+    }
+    let f = words(c)
+    if f.len() < 5 || f.len() > 7 { fail spec_error("CronString does not have 5-7 fields") }
+    let at: u64 = if f.len() == 7 { 1 } else { 0 }
+    let cal = temporal.api.schedule.v1.CalendarSpec {
+        second: if f.len() == 7 { f[0].clone() } else { "" },
+        minute: f[at].clone(), hour: f[at + 1].clone(), day_of_month: f[at + 2].clone(), month: f[at + 3].clone(), day_of_week: f[at + 4].clone(),
+        year: if f.len() > 5 { f[at + 5].clone() } else { "" },
+        comment,
+    }
+    CronLine { calendar: .Some(structured_calendar(cal)?), timezone_name: zone }
+}
+
+// ---------------------------------------------------------------------------
+// Local time
+
+/// What clocks show at some moment. Sunday is weekday 0.
+@derive(Copy, Eq, Show) priv struct Civil { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, weekday: i64 }
+
+/// How far ahead of UTC `zone` is at `unix`, in seconds. No zone is UTC.
+priv fn offset_at(zone: Option<time.TimeZone>, unix: i64) -> i64 {
+    if zone is .Some(z) { z.offset_at(unix).offset_secs.to_i64() } else { 0 }
+}
+
+priv fn civil_at(zone: Option<time.TimeZone>, unix: i64) -> Civil {
+    let local = unix + offset_at(zone, unix)
+    let days = std.i64.div_floor(local, 86_400)
+    let s = local - days * 86_400
+    let d = std.time.civil_from_days(days)
+    // Day 0, the Unix epoch, was a Thursday.
+    let weekday = days + 4 - std.i64.div_floor(days + 4, 7) * 7
+    Civil { year: d.year.to_i64(), month: d.month.to_i64(), day: d.day.to_i64(), hour: s / 3_600, minute: s / 60 % 60, second: s % 60, weekday }
+}
+
+/// When clocks in `zone` show this. As Go's `time.Date`: the first time, if
+/// they show it twice, and an hour off if they skip it. `hour` may be 24.
+priv fn unix_at(zone: Option<time.TimeZone>, year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    let date = std.time.Date { year: year.to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(day.to_u8()) }
+    let local = std.time.days_from_civil(date) * 86_400 + hour * 3_600 + minute * 60 + second
+    let guess = offset_at(zone, local)
+    if guess == 0 { local } else { local - offset_at(zone, local - guess) }
+}
+
+priv fn last_day(month: i64, year: i64) -> i64 { std.time.days_in_month(year.to_i32(), std.time.Month(month.to_u8())).to_i64() }
+
+// ---------------------------------------------------------------------------
+// Matching
+
+/// A calendar to match times against. Each field but the year is a set of
+/// small numbers, as bits. No years means every year.
+struct Calendar {
+    priv year: Vec<temporal.api.schedule.v1.Range>
+    priv month: u64
+    priv day_of_month: u64
+    priv day_of_week: u64
+    priv hour: u64
+    priv minute: u64
+    priv second: u64
+}
+
+/// True if `v` is in `r`, counting its defaults: an end before the start is
+/// the start, and a step of 0 is 1.
+priv fn in_range(r: temporal.api.schedule.v1.Range, v: i64) -> bool {
+    let start = r.start.to_i64()
+    let end = std.num.max(start, r.end.to_i64())
+    let step = if r.step == 0 { 1 } else { r.step.to_i64() }
+    // Exclusions aren't validated, so the step may be negative.
+    v == start || (v > start && v <= end && step > 0 && (v - start) % step == 0)
+}
+
+priv fn bits(ranges: [temporal.api.schedule.v1.Range]) -> u64 {
+    let out: u64 = 0
+    for v in 0..60 { for r in ranges { if in_range(r, v.to_i64()) { out = out | (1 << v) } } }
+    out
+}
+
+priv fn has(set: u64, v: i64) -> bool { (set >> v.to_u64()) & 1 == 1 }
+
+fn Calendar.new(c: temporal.api.schedule.v1.StructuredCalendarSpec) -> Calendar {
+    Calendar {
+        year: c.year.clone(), month: bits(c.month.view_of()), day_of_month: bits(c.day_of_month.view_of()), day_of_week: bits(c.day_of_week.view_of()),
+        hour: bits(c.hour.view_of()), minute: bits(c.minute.view_of()), second: bits(c.second.view_of()),
+    }
+}
+
+priv fn Calendar.has_year(c: Calendar, y: i64) -> bool { c.year.is_empty() || c.year.any { r => in_range(r, y) } }
+
+fn Calendar.matches(c: Calendar, zone: Option<time.TimeZone>, unix: i64) -> bool {
+    let t = civil_at(zone, unix)
+    c.has_year(t.year) && has(c.month, t.month) && has(c.day_of_month, t.day) && has(c.day_of_week, t.weekday)
+        && has(c.hour, t.hour) && has(c.minute, t.minute) && has(c.second, t.second)
+}
+
+/// The first second after `unix` that this calendar matches, if one does by
+/// the end of `MAX_CALENDAR_YEAR`. It looks at the year first and the second
+/// last. Moving a field on restarts the ones below it.
+fn Calendar.next(c: Calendar, zone: Option<time.TimeZone>, unix: i64) -> Option<i64> {
+    let from = civil_at(zone, unix)
+    let y = from.year
+    let mo = from.month
+    let d = from.day
+    let h = from.hour
+    let m = from.minute
+    let s = from.second + 1
+    // An hour if clocks show this hour for the second time, as they do when
+    // daylight saving ends.
+    let repeated: i64 = if zone.is_some() && civil_at(zone, unix - 3_600).hour == h { 3_600 } else { 0 }
+    while true {
+        if s >= 60 {
+            m += 1
+            s = 0
+        }
+        if m >= 60 {
+            let before = unix_at(zone, y, mo, d, h, 0, 0)
+            let after = unix_at(zone, y, mo, d, h + 1, 0, 0)
+            m = 0
+            if repeated == 0 && after - before > 3_600 {
+                // The next hour is two hours away: this one comes again first.
+                repeated = 3_600
+            } else {
+                h += 1
+                repeated = 0
+            }
+        }
+        if h >= 24 {
+            d += 1
+            h = 0
+        }
+        if d > last_day(mo, y) {
+            mo += 1
+            d = 1
+        }
+        if mo > 12 {
+            y += 1
+            mo = 1
+        }
+        if y > MAX_CALENDAR_YEAR { return .None }
+        if !c.has_year(y) {
+            y += 1
+            mo = 1
+            d = 1
+            h = 0
+            m = 0
+            s = 0
+            repeated = 0
+            continue
+        }
+        while mo <= 12 && !has(c.month, mo) {
+            mo += 1
+            d = 1
+            h = 0
+            m = 0
+            s = 0
+            repeated = 0
+        }
+        if mo > 12 {
+            y += 1
+            mo = 1
+            continue
+        }
+        while d <= last_day(mo, y) && !(has(c.day_of_month, d) && has(c.day_of_week, civil_at(zone, unix_at(zone, y, mo, d, h, m, s)).weekday)) {
+            d += 1
+            h = 0
+            m = 0
+            s = 0
+            repeated = 0
+        }
+        if d > last_day(mo, y) { continue }
+        while h < 24 && !has(c.hour, h) {
+            h += 1
+            m = 0
+            s = 0
+            repeated = 0
+        }
+        if h >= 24 { continue }
+        while m < 60 && !has(c.minute, m) {
+            m += 1
+            s = 0
+        }
+        if m >= 60 { continue }
+        while s < 60 && !has(c.second, s) { s += 1 }
+        if s >= 60 { continue }
+        let found = unix_at(zone, y, mo, d, h, m, s)
+        if civil_at(zone, found).hour != h {
+            // Clocks skip this time, as they do when daylight saving starts.
+            h += 1
+            m = 0
+            s = 0
+            continue
+        }
+        return .Some(found + repeated)
+    }
+    .None
+}
