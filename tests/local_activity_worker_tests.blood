@@ -1,0 +1,431 @@
+/// Local activities on a worker's real loop, in virtual time.
+namespace temporal.local_activity_worker_tests
+
+/// What the attempts and the server's answers did, with the second.
+priv service Diary { fn note(what: str); fn all() -> str; }
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv fn wall() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+priv layer Diary.Memory: Diary needs { std.sys.Clock } {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    let from: std.time.Timestamp = wall()
+    fn note(what: str) {
+        let at = std.time.between(from, std.sys.Clock.wall()).ns / 1_000_000_000
+        lines.with { mut l => l.push("$what@$at") }
+    }
+    fn all() -> str { lines.with { l => std.text.join(l, " ") } }
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Work {
+    /// Takes `seconds`.
+    fn wait(name: str, seconds: u64) -> str;
+    /// Like `wait`, but fails its first attempt.
+    fn again(name: str, seconds: u64) -> str fails { temporal.Failure };
+    /// Looks every second whether to stop.
+    fn listen(name: str) -> str fails { temporal.Canceled };
+}
+priv fn pause(seconds: u64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.seconds(seconds.to_i64()))).is_ok() }
+pub layer Work.Live: Work needs { Diary, temporal.Activity, std.tasks.Tasks } {
+    fn wait(name: str, seconds: u64) -> str { Diary.note("+$name"); pause(seconds); Diary.note("-$name"); name.clone() }
+    fn again(name: str, seconds: u64) -> str fails { temporal.Failure } {
+        let n = temporal.Activity.info().attempt
+        Diary.note("+$name$n")
+        pause(seconds)
+        Diary.note("-$name$n")
+        if n == 1 { fail temporal.Failure.application("once more") }
+        name.clone()
+    }
+    fn listen(name: str) -> str fails { temporal.Canceled } {
+        Diary.note("+$name")
+        for _ in 0..60u64 {
+            pause(1)
+            if temporal.Activity.is_canceled() { Diary.note("stopped $name"); fail temporal.Canceled {} }
+        }
+        "never told"
+    }
+}
+
+priv fn from_zero() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+/// Notes the answers to workflow tasks: `>` for one that asks for another.
+/// The first `lost` don't reach the server.
+priv layer temporal.Frontend.Noted(lost: u64): temporal.Frontend needs { temporal.Frontend, Diary, std.tasks.Tasks } {
+    let answers: std.sync.Atomic<u64> = from_zero()
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_workflow_task_queue(req)?
+        if r.is_none() { pause(1) }
+        r
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
+        Diary.note(if req.force_create_new_workflow_task { "answer>" } else { "answer" })
+        if answers.fetch_add(1, .AcqRel) < lost { fail temporal.Error { kind: .Internal, message: "lost" } }
+        temporal.Frontend.respond_workflow_task_completed(req)?
+    }
+    ..
+}
+
+priv fn within(seconds: i64) -> temporal.LocalActivityOptions { temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(seconds)) } }
+
+/// Runs what `plan` says, such as `a5 b3`: activities `a` and `b` at once, of
+/// 5 and 3 seconds.
+@derive(temporal.WorkflowFunction)
+pub fn parallel(plan: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let started: Vec<temporal.ActivityHandle<str>> = []
+    for word in std.text.split(plan, " ") {
+        started.push(Work.start_local_wait(word[0..1], std.text.parse_u64(word[1..word.len()]) ?? 0u64, within(40))?)
+    }
+    let got: Vec<str> = []
+    for h in started { got.push(Work.wait_wait(h)?) }
+    std.text.join(got, " ")
+}
+@derive(temporal.WorkflowFunction)
+pub fn repeating(limit: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let options = temporal.LocalActivityOptions { retry: temporal.RetryPolicy { initial_interval: std.time.seconds(3), maximum_attempts: .Some(2) }, ..within(limit.to_i64()) }
+    let a = Work.start_local_again("a", 2, options)?
+    let b = Work.start_local_wait("b", 1, within(5))?
+    let _ = Work.wait_wait(b)?
+    Work.wait_again(a) catch { temporal.Failure { message, .. } => "$message", _ => ? }
+}
+@derive(temporal.WorkflowFunction)
+pub fn impatient(waits: bool) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let l = Work.start_local_listen("l", temporal.LocalActivityOptions { cancellation: if waits { .WaitCompleted } else { .TryCancel }, ..within(60) })?
+    let _ = Work.execute_local_wait("w", 2, within(5))?
+    l.handle.cancel()
+    Work.wait_listen(l) catch { temporal.Canceled { .. } => "canceled", _ => ? }
+}
+
+/// `b` gives up after three seconds, all in all. `a` takes five, and `d`
+/// takes twenty.
+@derive(temporal.WorkflowFunction)
+pub fn crowded(all: bool) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if !all { return Work.execute_local_wait("c", 1, within(40))? }
+    let a = Work.start_local_wait("a", 5, within(40))?
+    let d = Work.start_local_wait("d", 20, within(40))?
+    let b = Work.execute_local_wait("b", 1, temporal.LocalActivityOptions { close_timeouts: .ScheduleToClose(std.time.seconds(3)) }) catch { temporal.Failure { message, .. } => "$message", _ => ? }
+    "$b, ${Work.wait_wait(a)?}, ${Work.wait_wait(d)?}"
+}
+
+/// Its one activity has a second to spare.
+@derive(temporal.WorkflowFunction)
+pub fn tight(seconds: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Work.execute_local_wait("a", seconds, within(seconds.to_i64() + 1))? }
+
+/// Sends each answer to a workflow task, and then takes `seconds` to say so.
+priv layer temporal.Frontend.SlowReplies(seconds: u64): temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
+        let r = temporal.Frontend.respond_workflow_task_completed(req)?
+        pause(seconds)
+        r
+    }
+    ..
+}
+
+/// Starts `count` of the workflow with `input` on one worker, stops the worker
+/// `run_for` seconds in, or else once all have closed, and gives their results.
+priv fn serve<I: std.Json, W: temporal.WorkflowSet>(w: temporal.WorkflowDef<I, temporal.WorkflowHandle<str, W>, W>, inputs: Vec<I>, options: temporal.WorkerOptions = temporal.WorkerOptions {}, stop_after: Option<u64> = .None) -> str
+    needs { temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, Diary, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log, temporal.Metrics } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let handles = [temporal.start_workflow(w, inputs[i], id: "w$i", task_queue: "q")? for i in 0..inputs.len()]
+    let stop = std.tasks.CancelSource.new()
+    scope {
+        let worker = fork { let r = temporal.poll_workflow_tasks(w, "q", "w", stop.token(), options); Diary.note("returned"); r }
+        for i in 0..200u64 {
+            let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+            if stop_after == .Some(i) || (stop_after.is_none() && all_closed(inputs.len())) { break }
+            pause(1)
+        }
+        stop.cancel()
+        let _ = worker.join_ok()
+    }
+    stop.close()
+    let out: Vec<str> = []
+    if all_closed(inputs.len()) { for h in handles { out.push(h.result()?) } }
+    for i in 0..inputs.len() { assert temporal.replay(w, temporal.server.whole_history("w$i")?) == .None }
+    std.text.join(out, ", ")
+}
+priv fn all_closed(count: u64) -> bool needs { temporal.server.Store } {
+    for i in 0..count { if (try temporal.server.describe_run("w$i")) is .Ok(m) && m.status == .Running { return false } }
+    true
+}
+
+layer Bench = { std.Log.Null, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom, temporal.Worker.Live, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess }
+
+priv fn diary_is(want: str) needs { Diary, std.test.Asserts } { if Diary.all() != want { std.test.fail_msg("the diary says: ${Diary.all()}") } }
+
+test "a local activity longer than a workflow task is run once" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(parallel_workflow, ["a20 b1"])?, "a b")
+        diary_is("+a@0 +b@0 -b@1 answer>@8 answer>@16 -a@20 answer@20 returned@21")
+    }
+}
+test "a worker runs no more local activities at once than it may" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        let options = temporal.WorkerOptions { max_outstanding_local_activities: 2 }
+        std.test.assert_eq("result", serve(parallel_workflow, ["a3 b3 c1", "d2 e2"], options)?, "a b c, d e")
+        diary_is("+a@0 +b@0 -b@3 -a@3 +c@3 +d@3 -c@4 answer@4 +e@4 -d@5 -e@6 answer@6 returned@8")
+    }
+}
+test "one that waits to be tried again holds no slot" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(repeating_workflow, [5], temporal.WorkerOptions { max_outstanding_local_activities: 1 })?, "a")
+        diary_is("+a1@0 -a1@2 +b@2 -b@3 +a2@5 -a2@7 answer@7 returned@8")
+    }
+}
+test "an attempt that has timed out keeps its slot until it returns" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(repeating_workflow, [1], temporal.WorkerOptions { max_outstanding_local_activities: 1 })?, "Activity timed out")
+        diary_is("+a1@0 -a1@2 +b@2 -b@3 +a2@4 answer@5 -a2@6 returned@6")
+    }
+}
+test "a local activity's time runs out while it waits for a slot" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(crowded_workflow, [true, false], temporal.WorkerOptions { max_outstanding_local_activities: 2 })?, "Activity timed out, a, d, c")
+        // The slot that `a` leaves goes to the other workflow: `b` no longer waits.
+        diary_is("+a@0 +d@0 -a@5 +c@5 -c@6 answer@6 answer>@8 answer>@16 -d@20 answer@20 returned@22")
+    }
+}
+test "a local activity that ends while the worker sends an answer is on time" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0), temporal.Frontend.SlowReplies(5) } {
+        std.test.assert_eq("result", serve(tight_workflow, [9])?, "a")
+        diary_is("+a@0 answer>@8 -a@9 answer@13 returned@18")
+    }
+}
+test "a canceled local activity is told to stop" {
+    for waits in [true, false] {
+        provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+            std.test.assert_eq("result", serve(impatient_workflow, [waits])?, "canceled")
+            diary_is(if waits { "+l@0 +w@0 -w@2 stopped l@3 answer@3 returned@4" } else { "+l@0 +w@0 -w@2 answer@2 stopped l@3 returned@4" })
+        }
+    }
+}
+test "a worker that is told to stop finishes its local activities" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(parallel_workflow, ["a20 b1"], temporal.WorkerOptions {}, .Some(3))?, "a b")
+        diary_is("+a@0 +b@0 -b@1 answer>@8 answer>@16 -a@20 answer@20 returned@20")
+    }
+}
+test "the local activities of a lost workflow task run again" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(1) } {
+        std.test.assert_eq("result", serve(parallel_workflow, ["a20 b1"])?, "a b")
+        diary_is("+a@0 +b@0 -b@1 answer>@8 +a@10 +b@10 -b@11 answer>@18 -a@20 answer>@26 -a@30 answer@30 returned@31")
+    }
+}
+
+@derive(Copy, Eq, Show) pub struct Visits { pub signals: u64 = 0, pub updates: u64 = 0 }
+
+/// Logs before and after each of two local activities.
+@derive(temporal.WorkflowFunction)
+pub fn chatty(seconds: u64) -> str needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    std.Log.info("starts")
+    let a = Work.execute_local_wait("a", seconds, within(40))?
+    std.Log.info("has $a")
+    let b = Work.execute_local_wait("b", 1, within(40))?
+    std.Log.info("has $b")
+    "$a $b"
+}
+test "each line is logged once, however often the code runs" {
+    provide { Bench } { provide { temporal.logs_tests.Lines.From(.Debug), Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(chatty_workflow, [20])?, "a b")
+        let said = [std.text.split(l, " workflow_id=")[0].clone() for l in temporal.logs_tests.Lines.all()]
+        std.test.assert_eq("lines", std.text.join(said, "\n"), "debug temporal.worker: Running workflow task\ninfo temporal.workflow: starts\ndebug temporal.worker: Running local activity\ndebug temporal.worker: Running workflow task\ndebug temporal.worker: Running workflow task\ninfo temporal.workflow: has a\ndebug temporal.worker: Running local activity\ninfo temporal.workflow: has b")
+    } }
+}
+
+/// Activity code that logs and has a metric of its own.
+@derive(temporal.ActivityDefinitions)
+pub service Bell { fn ring(times: u64) -> str; }
+pub layer Bell.Live: Bell needs { std.Log, temporal.Metrics } {
+    fn ring(times: u64) -> str {
+        std.Log.info("ringing")
+        temporal.Metrics.count("rings", [], times)
+        "rung"
+    }
+}
+@derive(temporal.WorkflowFunction)
+pub fn ringer(times: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Bell.execute_local_ring(times, within(5))? }
+
+test "activity code that runs locally logs and measures like any other" {
+    provide { Bench } { provide { temporal.logs_tests.Lines.From(.Info), Diary.Memory, temporal.Metrics.Memory, temporal.Activity.Logs, Bell.Live, Bell.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", serve(ringer_workflow, [3])?, "rung")
+        let lines = temporal.logs_tests.Lines.all()
+        assert lines.len() == 1
+        assert lines[0].starts_with("info temporal.activity: ringing workflow_id=w0 run_id=")
+        assert lines[0].ends_with(" workflow_type=ringer activity_id=1 activity_type=ring attempt=1")
+        assert std.text.split(temporal.Metrics.prometheus(), "\n").contains("rings 3")
+    } }
+}
+
+/// The metrics must have `lines`, where `LABELS` stands for the types of
+/// activity `kind` and of its workflow.
+priv fn measured(kind: str, workflow_type: str, lines: [str]) needs { temporal.Metrics, std.test.Asserts } {
+    let text = temporal.Metrics.prometheus()
+    let all = std.text.split(text, "\n")
+    for l in lines {
+        let line = l.replace("LABELS", "activity_type=\"$kind\",workflow_type=\"$workflow_type\"")
+        if !all.contains(line) { std.test.fail_msg("no $line in:\n$text") }
+    }
+}
+
+test "a worker measures its local activities as the Rust SDK does" {
+    provide { Bench } {
+        provide { Diary.Memory, temporal.Metrics.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+            std.test.assert_eq("result", serve(parallel_workflow, ["a20 b1"])?, "a b")
+            measured("wait", "parallel", [
+                "temporal_local_activity_total{LABELS} 2", "temporal_local_activity_execution_latency_sum{LABELS} 21000", "temporal_local_activity_execution_latency_count{LABELS} 2",
+                "temporal_local_activity_succeed_endtoend_latency_sum{LABELS} 21000", "temporal_worker_task_slots_used{worker_type=\"LocalActivityWorker\"} 0",
+                // The three tasks took 8, 8 and 4 seconds.
+                "temporal_workflow_task_execution_latency_count{workflow_type=\"parallel\"} 3", "temporal_workflow_task_execution_latency_sum{workflow_type=\"parallel\"} 20000",
+                "temporal_workflow_endtoend_latency_count{workflow_type=\"parallel\"} 1",
+            ])
+        }
+        // The second try succeeds, seven seconds after the activity was scheduled.
+        provide { Diary.Memory, temporal.Metrics.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+            std.test.assert_eq("result", serve(repeating_workflow, [5])?, "a")
+            measured("again", "repeating", [
+                "temporal_local_activity_total{LABELS} 2", "temporal_local_activity_execution_latency_sum{LABELS} 4000",
+                "temporal_local_activity_succeed_endtoend_latency_sum{LABELS} 7000", "temporal_local_activity_execution_failed{LABELS,failure_reason=\"ActivityError\"} 1",
+            ])
+        }
+        // Both tries time out after a second. That they return later counts for nothing.
+        provide { Diary.Memory, temporal.Metrics.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+            std.test.assert_eq("result", serve(repeating_workflow, [1])?, "Activity timed out")
+            measured("again", "repeating", ["temporal_local_activity_execution_latency_sum{LABELS} 2000", "temporal_local_activity_execution_latency_count{LABELS} 2", "temporal_local_activity_execution_failed{LABELS,failure_reason=\"timeout\"} 2"])
+        }
+        // It stops when it is told to, whether or not the workflow waits for that.
+        for waits in [true, false] {
+            provide { Diary.Memory, temporal.Metrics.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+                std.test.assert_eq("result", serve(impatient_workflow, [waits])?, "canceled")
+                measured("listen", "impatient", ["temporal_local_activity_execution_cancelled{LABELS} 1"])
+            }
+        }
+    }
+}
+
+/// Waits for a local activity of `seconds`, and for one that is tried again
+/// after a timer.
+@derive(temporal.WorkflowFunction)
+pub fn stuck(seconds: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let later = temporal.LocalActivityOptions { retry: temporal.RetryPolicy { initial_interval: std.time.seconds(10) }, local_retry_threshold: std.time.seconds(1), ..within(5) }
+    let (a, b) = temporal.both({ => Work.execute_local_wait("a", seconds, within(40))? }, { => Work.execute_local_again("b", 1, later)? })?
+    "$a $b"
+}
+priv const stack_of_stuck: temporal.Query<stuck.Workflow, temporal.NoValue, str> = temporal.Query { name: "__stack_trace" }
+
+test "a stack trace names the local activities that the code waits for" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        let h = temporal.start_workflow(stuck_workflow, 20, id: "w0", task_queue: "q")?
+        let stop = std.tasks.CancelSource.new()
+        let said = scope {
+            let worker = fork { let _ = temporal.poll_workflow_tasks(stuck_workflow, "q", "w", stop.token()) }
+            pause(3)
+            let asked: Option<temporal.QueryHandle<str>> = try { h.start_query(stack_of_stuck, temporal.NoValue {})? }
+            for _ in 0..60u64 {
+                let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+                if all_closed(1) { break }
+                pause(1)
+            }
+            stop.cancel()
+            worker.join_ok()
+            let got: Option<str> = if asked is .Some(q) { try { q.answer()? ?? "no answer" } } else { .None }
+            got ?? "refused"
+        }
+        stop.close()
+        std.test.assert_eq("stack", said, "stuck, branch 0: waits for local activity wait (ID 1)\nstuck, branch 1: waits for local activity again (ID 2), tried again after timer 1, which fires at 1970-01-01T00:00:18Z")
+        std.test.assert_eq("result", h.result()?, "a b")
+    }
+}
+
+/// Has a local activity of `seconds`, and handlers that take calls meanwhile.
+@derive(temporal.WorkflowDefinition)
+pub service Attended {
+    @temporal.run    fn run(state: temporal.State<Visits>, seconds: u64) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn knock(mut s: Visits);
+    @temporal.update fn enter(state: temporal.State<Visits>, welcome: bool) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "enter") fn check_enter(s: Visits, welcome: bool) fails { temporal.Failure };
+    @temporal.query  fn visits(s: Visits) -> str;
+}
+pub layer Attended.Live: Attended needs { temporal.Workflow } {
+    fn run(state: temporal.State<Visits>, seconds: u64) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let a = Work.execute_local_wait("a", seconds, within(40))?
+        "$a ${state.read { s => "${s.signals} ${s.updates}" }}"
+    }
+    fn knock(mut s: Visits) { s.signals += 1 }
+    fn enter(state: temporal.State<Visits>, welcome: bool) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let _ = Work.execute_local_wait("u", 1, within(5))?
+        state.update { mut s => s.updates += 1; s.updates }
+    }
+    fn check_enter(s: Visits, welcome: bool) fails { temporal.Failure } { if !welcome { fail temporal.Failure.application("not welcome") } }
+    fn visits(s: Visits) -> str { "${s.signals} ${s.updates}" }
+}
+@derive(temporal.WorkflowWorker)
+pub fn attended(state: temporal.State<Visits>) -> temporal.Served<Attended.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Attended.Live } { Attended.serve(state)? } }
+
+/// Three seconds in, a client signals `attended`, asks it a query, and sends
+/// an update.
+priv fn visit(h: Attended.Handle, welcome: bool) needs { temporal.Frontend, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, Diary, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error, temporal.Failure, temporal.QueryError } {
+    let visits: temporal.Query<Attended.Workflow, temporal.NoValue, str> = temporal.Query { name: "visits" }
+    pause(3)
+    h.knock()?
+    let asked = h.handle.start_query(visits, temporal.NoValue {})?
+    let entered = h.handle.send_update(Attended.updates().enter, welcome)?
+    let (asks, waits) = (true, true)
+    for _ in 0..100u64 {
+        let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+        if asks && asked.answer()? is .Some(v) { asks = false; Diary.note("query($v)") }
+        if waits {
+            let end = try { if entered.outcome()? is .Some(n) { "$n" } else { "" } } catch { temporal.Failure { message, .. } => "$message", temporal.Error { message, .. } => "error: $message" }
+            if !end.is_empty() { waits = false; Diary.note("update($end)") }
+        }
+        if all_closed(1) { return }
+        pause(1)
+    }
+}
+priv fn attend(seconds: u64, welcome: bool) -> str
+    needs { std.test.Asserts, temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, Diary, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.Log, temporal.Metrics } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let h = temporal.start_workflow(Attended.definition(), seconds, id: "w0", task_queue: "q")?
+    let stop = std.tasks.CancelSource.new()
+    let went = scope {
+        let worker = fork { let _ = temporal.poll_workflow_tasks(attended_workflow, "q", "w", stop.token()) }
+        let went = try { visit(h, welcome)?; true } catch { temporal.Error { message, .. } => { Diary.note(message); false }, temporal.Failure { message, .. } => { Diary.note(message); false }, temporal.QueryError.Rejected { status } => { Diary.note("$status"); false }, temporal.QueryError.Failed { message } => { Diary.note(message); false } }
+        stop.cancel()
+        worker.join_ok()
+        went
+    }
+    stop.close()
+    if !went { std.test.fail_msg(Diary.all()) }
+    assert temporal.replay(attended_workflow, temporal.server.whole_history("w0")?) == .None
+    h.result()?
+}
+
+test "a signal, a query and an update that come while a local activity runs" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", attend(20, true)?, "a 1 1")
+        // The query is answered at once, from what the workflow knows by then.
+        // The update's own local activity shares the task with the long one.
+        diary_is("+a@0 answer>@8 answer>@8 query(1 0)@8 +u@8 -u@9 answer>@16 update(1)@16 -a@20 answer@20")
+    }
+}
+test "an update that is rejected while a local activity runs leaves nothing behind" {
+    provide { Bench, Diary.Memory, Work.Live, Work.Worker, temporal.Frontend.Noted(0) } {
+        std.test.assert_eq("result", attend(20, false)?, "a 1 0")
+        diary_is("+a@0 answer>@8 answer>@8 query(1 0)@8 update(not welcome)@8 answer>@16 -a@20 answer@20")
+    }
+}
+
+/// On real threads: each run's local activities share the slots with all the
+/// others'.
+test "many runs with local activities at once" {
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, temporal.testing.SeededRandom, temporal.Worker.Live, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, Diary.Memory, Work.Live, Work.Worker } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let handles = [temporal.start_workflow(parallel_workflow, "a0 b0 c0 d0", id: "w$i", task_queue: "q")? for i in 0..20u64]
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let worker = fork { provide { temporal.Frontend.Noted(0) } { temporal.poll_workflow_tasks(parallel_workflow, "q", "w", stop.token(), temporal.WorkerOptions { max_outstanding_local_activities: 3 }) } }
+            let ends: Vec<str> = []
+            for h in handles { let got: Option<str> = try { h.result()? }; ends.push(got ?? "failed") }
+            stop.cancel()
+            assert worker.join_ok().errors.is_empty()
+            assert ends.all({ e => e == "a b c d" })
+        }
+        stop.close()
+        // Once each: they start and end, and the workflow's one answer.
+        std.test.assert_eq("lines", std.text.split(Diary.all(), " ").len(), 180u64)
+    }
+}

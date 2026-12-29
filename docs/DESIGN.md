@@ -107,6 +107,18 @@ Branches don't ask in the order of time. One that runs first may ask in the task
 
 A marker is compared with history like any other command, by its ID. A deprecated one that nobody issues is skipped, with its search attribute. The attribute's value isn't compared.
 
+### Local activities
+
+A local activity ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) leaves one thing in history: a `RecordMarker` command with its result, in the workflow task in which it ended. The marker is the Rust SDK's, so each SDK can replay the other's histories.
+
+A result comes in the middle of a workflow task, and what the code does next depends on it. So the engine divides a task into steps. The first is where the task starts, and each later one is where results came in: it begins at a marker whose data names a later activation than the one before. Markers of older versions of the Rust SDK don't name one. Those that follow each other then came at once, unless one of them belongs to a local activity that another one's result started. "The first task that could have seen it", as above, is then really the first step, and `wait_any`, scopes and branches work the same way for both.
+
+The code runs again from its start for each step, also while the worker holds the task. It gives a list of the local activities it waits for, and the caller runs them and calls the engine again with the results. The engine itself runs nothing.
+
+Local and other activities share one sequence of numbers, and a marker names its activity by number alone. A branch that runs ahead can't know its number yet, because the next branch may have started an activity in an earlier step. Then the engine finishes the pass, sees what all branches started, and runs it again with the numbers.
+
+If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
+
 ### Arguments
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.
@@ -135,6 +147,7 @@ worker.run(at, identity, stop, max_outstanding_workflow_tasks: 20, workflow_task
 | `max_outstanding_workflow_tasks` | 100 | Rust's core |
 | `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
 | `max_concurrent_activities` | 100 | Python and .NET |
+| `max_outstanding_local_activities` | 100 | Rust's core |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out. The activities share one connection for their answers and heartbeats, one call at a time. A workflow task uses the connection of the poller that took it.
 
@@ -146,12 +159,21 @@ What activities use is shared by all that run, on every thread. Blood refuses a 
 
 A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
 
+### Local activities on the worker
+
+The thread that has a workflow task holds it while the code waits for local activities, and gives each attempt a thread of its own. [`local_jobs.blood`](../pkg/temporal/local_jobs.blood) decides what happens next: which attempts to make, when one has timed out or is to be tried again, and when to answer. It has no clock and no threads, and the test tools use it too.
+
+- When 80% of the workflow task's timeout has passed, the worker answers with what it has and asks for a new task in the reply. It goes on with the same attempts in that one. If the reply has none, the task was lost, or a reset came between. Then the worker tells the attempts to stop, and the next worker to get the workflow starts them over.
+- An attempt that has timed out keeps its slot until it returns, as Blood can't stop a thread. A retry can start meanwhile if there is another slot.
+- The slots are shared by all workflows of a worker. The run that has waited longest gets the next one.
+- A worker that is stopping finishes its local activities, with new tasks for them if need be, as Rust's core does.
+
 ### Threads
 
 A process has 254 threads for Blood's tasks on a machine with up to 16 cores, and 16 for each core on a larger one. As many run code at once as there are cores. A task that waits keeps its thread, so the threads limit how many tasks there can be:
 
 - A workflow task takes one, from when it is taken until it is answered.
-- An activity takes two, one of them for its heartbeats.
+- An activity takes two, one of them for its heartbeats. A local activity takes one.
 - Each poller takes one. The worker takes a few more, one of them to answer for workflows that never end.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.

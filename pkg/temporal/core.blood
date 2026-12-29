@@ -90,7 +90,7 @@ priv fn Listener.is_stopping(l: Listener) -> bool { l.stopping.with { s => s.loa
 /// With nobody to tell, as in tests, the program stops here, with this name.
 priv fn a_loop_catches_every_wait(calls: u64) requires calls < MAX_VOID_CALLS {}
 
-priv fn release(move listener: Option<Listener>) {
+fn release(move listener: Option<Listener>) {
     if move listener is .Some(l) {
         let Listener { ends, stopping, .. } = move l
         std.sync.Sink.release(move ends)
@@ -101,7 +101,8 @@ priv fn release(move listener: Option<Listener>) {
 /// What workflow code can ask of the engine. Every call is recorded in, or
 /// checked against, the workflow's history; see docs/DESIGN.md.
 pub service Workflow {
-    /// Workflow time: when the current workflow task started.
+    /// Workflow time: when the current workflow task started, or the last
+    /// result of a local activity in it came.
     fn now() -> std.time.Timestamp;
     /// Waits for `d` of workflow time, on a durable timer.
     fn sleep(d: std.time.Duration) fails { Suspend, Canceled };
@@ -134,6 +135,9 @@ pub service Workflow {
     fn continue_run(workflow_type: str, args: Vec<Payload>, options: ContinueAsNewOptions) -> Suspend;
     /// Schedules activity `activity_type` without waiting for it.
     fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled };
+    /// Has the worker that runs this workflow task run `activity_type` too,
+    /// without waiting for it. See `LocalActivityOptions`.
+    fn start_local_activity(activity_type: str, args: Vec<Payload>, options: LocalActivityOptions) -> Handle fails { Suspend, Canceled };
     /// Waits for a timer or activity. Activity failures raise `Failure`, and
     /// one that was canceled raises `Canceled`.
     fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled };
@@ -245,6 +249,9 @@ pub layer Workflow.On(engine: Engine): Workflow, std.Log {
     fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled } {
         engine.check_ends(); engine.ctx.with { c => c.start_activity(activity_type, args.view_of(), options)? }
     }
+    fn start_local_activity(activity_type: str, args: Vec<Payload>, options: LocalActivityOptions) -> Handle fails { Suspend, Canceled } {
+        engine.check_ends(); engine.ctx.with { c => c.start_local_activity(activity_type, args.view_of(), options)? }
+    }
     fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait(h)? } }
     fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait_any(hs.view_of())? } }
     fn recv_signal(name: str) -> Vec<Payload> fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.recv_signal(name)? } }
@@ -304,7 +311,7 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
 }
 
 @derive(Eq, Show) pub struct Resolution {
-    /// The first workflow task (1-based) that could see this.
+    /// The first step (1-based) that could see this.
     pub visible_in: u64
     pub outcome: Outcome
 }
@@ -312,21 +319,29 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
 @derive(Eq, Show) priv struct Received {
     pub name: str
     pub args: Vec<Payload>
-    /// The first workflow task (1-based) that could see this.
+    /// The first step (1-based) that could see this.
     pub visible_in: u64
     pub taken: bool
 }
 
-/// One effective workflow task: a completed one, or the trailing one in flight.
+/// One step of an effective workflow task: of a completed one, or of the
+/// trailing one in flight. A task has one step, and one more for each time
+/// that results of local activities came in (local_activities.blood).
 priv struct Task {
+    /// The workflow task it belongs to (1-based).
+    priv number: u64
+    /// Workflow time: when the task started, or when the results came.
     priv started_time: std.time.Timestamp
     /// Whether the server suggested to continue as new.
     priv suggests: bool
-    /// The command events its completion wrote (none for the task in flight).
+    /// The results that began it, in `Context.locals`.
+    priv results: Vec<u64> = []
+    /// The command events it wrote (none for the task in flight), without the
+    /// markers of `results`.
     priv commands: Vec<temporal.api.history.v1.HistoryEvent>
     /// How many of `commands` the code has re-issued so far.
     priv consumed: u64 = 0
-    /// What the code has issued in this task. The first `checked` have been
+    /// What the code has issued in this step. The first `checked` have been
     /// compared with `commands`.
     priv issued: Vec<Issued> = []
     priv checked: u64 = 0
@@ -338,11 +353,15 @@ priv struct Issued {
     priv command: temporal.api.command.v1.Command
     /// The timer or activity it starts, in `Context.work`.
     priv starts: Option<u64> = .None
+    /// The local activity it cancels, there too. The command is the marker.
+    priv ends: Option<u64> = .None
+    /// The step it was issued in, in the task in flight.
+    priv step: u64 = 0
     priv withdrawn: bool = false
 }
 
 /// Branches that run side by side. Each is run straight through, from the
-/// workflow task `start`; the group ends in the last one any of them reached.
+/// step `start`; the group ends in the last one any of them reached.
 priv struct Group {
     priv start: u64
     priv end: u64
@@ -358,9 +377,9 @@ pub struct Context {
     pub workflow_type: str
     pub task_queue: str
     pub args: Vec<Payload>
-    /// The workflow task the original execution was in at this point of the code (1-based).
+    /// The step the original execution was in at this point of the code (1-based).
     priv horizon: u64
-    /// Workflow tasks that completed, in history: the first `completed` of `tasks`.
+    /// Steps of the workflow tasks that completed, in history: the first `completed` of `tasks`.
     priv completed: u64
     priv tasks: Vec<Task>
     /// How each timer and activity ended, by the number history gives it.
@@ -436,6 +455,20 @@ pub struct Context {
     priv misread: Option<str> = .None
     /// What the worker tells the server about updates in this task.
     priv messages: Vec<temporal.api.protocol.v1.Message> = []
+    /// How local activities ended, in the order they did, and each one's
+    /// place there by its number.
+    priv locals: Vec<LocalResult>
+    priv local_results: Map<u64, u64>
+    /// How many each piece of code has started.
+    priv local_starts: Map<str, u64>
+    /// The numbers that an earlier run of the code found for them, by
+    /// `LocalWork.key`.
+    priv numbers: Map<str, u64>
+    /// The first step in which one started whose number isn't known.
+    priv unnumbered: Option<u64> = .None
+    /// The first result that came in the step that starts its local activity,
+    /// or before. Its marker doesn't say which step that is.
+    priv too_early: Option<u64> = .None
     /// The lowest level to log, if any is, and what the code logged.
     priv log_from: Option<std.log.Level> = .None
     priv logs: Vec<WorkflowLog> = []
@@ -443,24 +476,49 @@ pub struct Context {
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
 /// visibility tasks, history commands per completed task).
-pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> Context { context_of(history, []) }
+pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> Context { context_of(history, [], Hints.none()) }
 
-/// `Context.from_history`, with the answer `false` for the patches `denied`.
-priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str]) -> Context {
+/// What earlier runs of the code found out, for the same history.
+priv struct Hints {
+    /// The patches to answer `false` for.
+    denied: Vec<str>
+    /// The numbers that local activities have, by `LocalWork.key`.
+    numbers: Map<str, u64>
+    /// The numbers of those whose results begin a step, though their markers
+    /// don't say so.
+    apart: Vec<u64>
+}
+priv fn Hints.none() -> Hints { Hints { denied: [], numbers: Map.new(), apart: [] } }
+
+/// `Context.from_history`, with results of local activities that came in the
+/// task in flight, a list for each time some did.
+priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Vec<LocalEnd>], hints: Hints) -> Context {
     let workflow_type = ""
     let task_queue = ""
     let args: Vec<Payload> = []
     let memo = Memo {}
     let continuing = Continuing {}
     let tasks: Vec<Task> = []
-    // The started event of each effective task, for visibility.
+    let locals: Vec<LocalResult> = []
+    // The started event of each effective task, for visibility, and its first step.
     let started_ids: Vec<u64> = []
+    let first_steps: Vec<u64> = []
+    // The last `activation_index` in the task.
+    let activation: u64 = 0
     let pending: Option<(u64, std.time.Timestamp, bool)> = .None
     let collecting = false
     for e in history {
         if collecting {
             if is_command_event(e) {
                 let last = tasks.len() - 1
+                if local_end_in(e) is .Some((end, index)) && end.complete_time.is_some() {
+                    // Without an index, results that follow each other came at once.
+                    let begins = match index { .Some(i) => i > activation, .None => tasks[last].results.is_empty() || !tasks[last].commands.is_empty() || hints.apart.contains(end.seq) }
+                    if begins { next_step(mut tasks) }
+                    activation = std.num.max(activation, index ?? 0)
+                    add_local_result(mut tasks, mut locals, end.clone(), index.is_some())
+                    continue
+                }
                 tasks[last].commands.push(e.clone())
                 continue
             }
@@ -481,9 +539,11 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
             .Some(.WorkflowTaskCompletedEventAttributes(_)) => {
                 if pending is .Some(p) {
                     started_ids.push(p.0)
-                    tasks.push(Task { started_time: p.1, suggests: p.2, commands: [] })
+                    first_steps.push(tasks.len() + 1)
+                    tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, commands: [] })
                 }
                 pending = .None
+                activation = 0
                 collecting = true
             },
             .Some(.WorkflowTaskTimedOutEventAttributes(_)) | .Some(.WorkflowTaskFailedEventAttributes(_)) => { pending = .None },
@@ -493,7 +553,12 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     let completed = tasks.len()
     if pending is .Some(p) {
         started_ids.push(p.0)
-        tasks.push(Task { started_time: p.1, suggests: p.2, commands: [] })
+        first_steps.push(tasks.len() + 1)
+        tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, commands: [] })
+        for ends in settled {
+            next_step(mut tasks)
+            for end in ends { add_local_result(mut tasks, mut locals, end.clone(), true) }
+        }
     }
 
     let timers: u64 = 0
@@ -505,7 +570,14 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     } } }
     let resolutions: Map<Handle, Resolution> = Map.new()
     let signals: Vec<Received> = []
-    // Those that a worker accepted, with the task it did that in.
+    let local_results: Map<u64, u64> = Map.new()
+    for i in 0..locals.len() {
+        local_results.insert(locals[i].end.seq, i)
+        activities = std.num.max(activities, locals[i].end.seq)
+        // After a backoff there is another try.
+        if locals[i].end.backoff.is_none() { resolutions.insert(Handle { kind: .Activity, seq: locals[i].end.seq }, Resolution { visible_in: locals[i].step, outcome: locals[i].end.seen() }) }
+    }
+    // Those that a worker accepted, with the step it did that in.
     let updates: Vec<ReceivedUpdate> = []
     for k in 0..tasks.len() { for e in tasks[k].commands { if e.attributes is .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) { updates.push(ReceivedUpdate {
         id: a.protocol_instance_id.clone(), message_id: a.accepted_request_message_id.clone(), sequencing_id: a.accepted_request_sequencing_event_id,
@@ -515,7 +587,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     let scheduled_ids: Map<Handle, i64> = Map.new()
     let whole = Scope {}
     for e in history {
-        let visible = visibility(started_ids.view_of(), e.event_id.to_u64())
+        let visible = visibility(started_ids.view_of(), first_steps.view_of(), e.event_id.to_u64())
         match e.attributes {
             .Some(.ActivityTaskScheduledEventAttributes(a)) => {
                 if Handle.from_id(.Activity, a.activity_id) is .Some(h) { scheduled_ids.insert(h, e.event_id) }
@@ -546,8 +618,8 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
                 let request = a.request ?? temporal.api.update.v1.Request {}
                 let id = if request.meta is .Some(m) { m.update_id.clone() } else { "" }
                 if updates.find_index({ u => u.id == id }) is .Some(i) { updates[i].request = request.clone() }
-                else if visible == .Some(tasks.len()) && tasks.len() > completed {
-                    updates.push(ReceivedUpdate { message_id: "$id/request", id, sequencing_id: e.event_id, request: request.clone(), visible_in: tasks.len(), is_new: true })
+                else if visible == .Some(completed + 1) && tasks.len() > completed {
+                    updates.push(ReceivedUpdate { message_id: "$id/request", id, sequencing_id: e.event_id, request: request.clone(), visible_in: completed + 1, is_new: true })
                 }
             },
             _ => {},
@@ -557,8 +629,9 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
-        call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), denied),
+        call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), hints.denied.view_of()),
         memo: MemoState { started: memo }, continuing, updates,
+        locals, local_results, local_starts: Map.new(), numbers: hints.numbers.clone(),
     }
 }
 
@@ -571,7 +644,7 @@ priv fn Context.receive(mut c: Context, messages: [temporal.api.protocol.v1.Mess
         if body.type_url != update_type("Request") { continue }
         let request = temporal.api.update.v1.Request.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => { c.broken("can't read update ${m.protocol_instance_id}"); return } }
         let sequencing_id = if m.sequencing_id is .Some(.EventId(id)) { id } else { 0 }
-        c.updates.push(ReceivedUpdate { id: m.protocol_instance_id.clone(), message_id: m.id.clone(), sequencing_id, request, visible_in: c.tasks.len(), is_new: true })
+        c.updates.push(ReceivedUpdate { id: m.protocol_instance_id.clone(), message_id: m.id.clone(), sequencing_id, request, visible_in: std.num.min(c.completed + 1, c.tasks.len()), is_new: true })
     }
 }
 
@@ -605,12 +678,12 @@ priv fn resolve_in(mut resolutions: Map<Handle, Resolution>, visible: Option<u64
     }
 }
 
-/// The first effective task (1-based) whose `WorkflowTaskStarted` comes after
-/// `event_id`, if one has started.
-priv fn visibility(started_ids: [u64], event_id: u64) -> Option<u64> {
+/// The first step (1-based) of the first effective task whose
+/// `WorkflowTaskStarted` comes after `event_id`, if one has started.
+priv fn visibility(started_ids: [u64], first_steps: [u64], event_id: u64) -> Option<u64> {
     loop (k: u64 = 0) {
         if k >= started_ids.len() { break .None }
-        if started_ids[k] > event_id { break .Some(k + 1) }
+        if started_ids[k] > event_id { break .Some(first_steps[k]) }
         continue(k + 1)
     }
 }
@@ -675,7 +748,7 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
         .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_)) => "WorkflowExecutionContinuedAsNew",
-        .Some(.MarkerRecordedEventAttributes(a)) => if patch_in(e) is .Some(p) { "MarkerRecorded(patch ${p.id})" } else { "MarkerRecorded(${a.marker_name})" },
+        .Some(.MarkerRecordedEventAttributes(a)) => if patch_in(e) is .Some(p) { "MarkerRecorded(patch ${p.id})" } else if local_end_in(e) is .Some((end, _)) { "MarkerRecorded(local activity ${end.seq}, ${end.activity_type})" } else { "MarkerRecorded(${a.marker_name})" },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(_)) => "UpsertWorkflowSearchAttributes",
         .Some(.WorkflowPropertiesModifiedEventAttributes(_)) => "WorkflowPropertiesModified",
         .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => "WorkflowExecutionUpdateAccepted(${a.protocol_instance_id})",
@@ -687,7 +760,7 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
 // ---------------------------------------------------------------------------
 // Workflow-facing API
 
-/// Workflow time: when the current workflow task started.
+/// Workflow time: when the current step began.
 priv fn Context.now(mut c: Context) -> std.time.Timestamp {
     if c.recall() is .Some(.Now(t)) { return t }
     let t = if c.tasks.is_empty() { epoch() } else { c.tasks[c.horizon - 1].started_time }
@@ -699,14 +772,15 @@ priv fn Context.start_timer(mut c: Context, options: TimerOptions) -> Handle fai
     c.may_start()?
     if c.recall() is .Some(.Started(h)) { return h }
     let id = c.next_number(.Timer)
-    c.start(.Timer, .TryCancel, id, temporal.api.command.v1.Command {
+    c.start(.Timer, .TryCancel, id, timer_command(options))?
+}
+/// `start` numbers it.
+fn timer_command(options: TimerOptions) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
         command_type: .StartTimer,
-        attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes {
-            timer_id: "$id",
-            start_to_fire_timeout: .Some(to_wire_duration(options.duration)),
-        })),
+        attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { start_to_fire_timeout: .Some(to_wire_duration(options.duration)) })),
         user_metadata: user_metadata(options.summary, .None),
-    })?
+    }
 }
 
 priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Handle fails { Suspend, Canceled } {
@@ -754,7 +828,7 @@ priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Fail
     }
 }
 
-priv fn Context.visible_in(c: Context, h: Handle) -> Option<u64> {
+fn Context.visible_in(c: Context, h: Handle) -> Option<u64> {
     if c.recorded(h) is .Some(k) && c.resolutions.get_view(k) is .Some(r) { .Some(r.visible_in) } else { .None }
 }
 
@@ -836,7 +910,7 @@ priv fn Context.halted(mut c: Context) fails { Suspend } {
 priv fn Context.resolve(mut c: Context, h: Handle) -> Outcome fails { Suspend } {
     if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) && t <= c.horizon { return .Canceled(Canceled { reason: c.work[i].reason.clone() }) }
     if c.running.is_some() && !c.has_ended(h) { c.stop_handler(.Some(.Work(h)))? }
-    let found: Option<Resolution> = if c.recorded(h) is .Some(k) { c.resolutions.get_cloned(k) } else { .None }
+    let found: Option<Resolution> = if c.recorded(c.latest(h)) is .Some(k) { c.resolutions.get_cloned(k) } else { .None }
     let .Some(r) = found else {
         c.block(.Some(.Work(h)))?
         return .Fired
@@ -894,17 +968,27 @@ priv fn Context.block(mut c: Context, what: Option<Awaited>) fails { Suspend } {
     fail Suspend { reason: "blocked" }
 }
 
-/// Moves the horizon forward: the original run was blocked until task `to`.
+/// Moves the horizon forward: the original run was blocked until step `to`.
 priv fn Context.advance(mut c: Context, to: u64) fails { Suspend } {
     while c.horizon < to {
-        c.check_issued(c.horizon)?
-        c.check_consumed(c.horizon, c.horizon)?
+        // What the code issued is compared when it leaves the task: until
+        // then a later step can take it back.
+        let k = c.horizon
+        if k < c.tasks.len() && k >= 1 && c.tasks[k - 1].number != c.tasks[k].number {
+            c.check_issued(k)?
+            c.check_consumed(c.task_start(k), k)?
+        }
         c.horizon += 1
         c.arrive()?
     }
 }
 
-/// Every history command of tasks `from..=to` must have been re-issued.
+/// The first step of the workflow task that step `k` belongs to.
+priv fn Context.task_start(c: Context, k: u64) -> u64 {
+    loop (at: u64 = k) { if at > 1 && c.tasks[at - 2].number == c.tasks[k - 1].number { continue(at - 1) }; break at }
+}
+
+/// Every history command of steps `from..=to` must have been re-issued.
 priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspend } {
     // The other branches' commands may still come.
     if !c.groups.is_empty() { return }
@@ -914,21 +998,28 @@ priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspe
         let at = c.tasks[k - 1].consumed
         if at < c.tasks[k - 1].commands.len() {
             let missing = describe_event(c.tasks[k - 1].commands[at])
-            c.nondeterminism("history has $missing in workflow task $k, but the workflow code did not issue it")?
+            c.nondeterminism("history has $missing in workflow task ${c.tasks[k - 1].number}, but the workflow code did not issue it")?
         }
     }
+    if from >= 1 { c.check_claimed(from, std.num.min(to, c.completed))? }
 }
 
-/// Compares what the code issued in task `k`, which it leaves, with history.
-/// Branches leave one task after another, so more may come.
+/// Compares what the code issued in the steps of a workflow task up to `k`,
+/// where it leaves the task, with history. Branches leave one task after
+/// another, so more may come.
 priv fn Context.check_issued(mut c: Context, k: u64) fails { Suspend } {
     if k == 0 || k > c.completed { return }
+    for at in c.task_start(k)..=k { c.check_step(at)? }
+}
+priv fn Context.check_step(mut c: Context, k: u64) fails { Suspend } {
+    let task = c.tasks[k - 1].number
     while c.tasks[k - 1].checked < c.tasks[k - 1].issued.len() {
         let i = c.tasks[k - 1].checked
         c.tasks[k - 1].checked = i + 1
         if c.tasks[k - 1].issued[i].withdrawn { continue }
         if patch_of(c.tasks[k - 1].issued[i].command) is .Some(p) { c.check_patch(k, p)?; continue }
         c.skip_deprecated(k, .None)
+        if c.tasks[k - 1].issued[i].ends is .Some(w) { c.check_canceled_local(k, w)?; continue }
         // Each is looked at once, so both can be moved out.
         let cmd = std.mem.replace(mut c.tasks[k - 1].issued[i].command, temporal.api.command.v1.Command {})
         let at = c.tasks[k - 1].consumed
@@ -943,10 +1034,10 @@ priv fn Context.check_issued(mut c: Context, k: u64) fails { Suspend } {
             cmd = numbered(move cmd, number)
         }
         let .Some(e) = event else {
-            c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $k, which history does not have")?
+            c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $task, which history does not have")?
             return
         }
-        if !command_matches(cmd, e) { c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $k, but history has ${describe_event(e)}")? }
+        if !command_matches(cmd, e) { c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $task, but history has ${describe_event(e)}")? }
         c.tasks[k - 1].consumed = at + 1
     }
 }
@@ -966,10 +1057,10 @@ priv fn Context.count(mut c: Context, kind: Handle.Kind) -> u64 {
 }
 /// The number of a timer or activity started now. In a task that history has,
 /// `check_issued` finds it.
-priv fn Context.next_number(mut c: Context, kind: Handle.Kind) -> u64 { if c.horizon > c.completed { c.count(kind) } else { 0 } }
+fn Context.next_number(mut c: Context, kind: Handle.Kind) -> u64 { if c.horizon > c.completed { c.count(kind) } else { 0 } }
 
 /// `cmd`, starting a timer or activity with this number.
-priv fn numbered(move cmd: temporal.api.command.v1.Command, n: u64) -> temporal.api.command.v1.Command {
+fn numbered(move cmd: temporal.api.command.v1.Command, n: u64) -> temporal.api.command.v1.Command {
     let .Some(was) = std.mem.replace(mut cmd.attributes, .None) else { return cmd }
     let attributes: temporal.api.command.v1.Command_Attributes = match move was {
         .StartTimerCommandAttributes(a) => .StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "$n", ..a }),
@@ -981,11 +1072,12 @@ priv fn numbered(move cmd: temporal.api.command.v1.Command, n: u64) -> temporal.
 
 /// What goes to the server.
 priv fn Context.to_send(mut c: Context) -> Vec<temporal.api.command.v1.Command> {
-    let issued = std.mem.take(mut c.new_commands)
+    let taken = std.mem.take(mut c.new_commands)
+    let issued = c.in_order(move taken)
     c.with_change_versions(move issued)
 }
 
-fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, starts: Option<u64> = .None) fails { Suspend } {
+fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, starts: Option<u64> = .None, ends: Option<u64> = .None) fails { Suspend } {
     // A `defer` also runs when a wait stops the workflow, which is no time
     // for cleanup: the workflow isn't leaving that code.
     if c.answering is .Some(_) { c.broken("a query handler issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "query" } }
@@ -993,7 +1085,7 @@ fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, start
     if c.has_stopped() {
         fail Suspend { reason: "stopped" }
     }
-    let issued = Issued { command: move cmd, starts }
+    let issued = Issued { command: move cmd, starts, ends, step: c.horizon }
     if c.horizon > c.completed { c.new_commands.push(move issued) } else { c.tasks[c.horizon - 1].issued.push(move issued) }
 }
 
@@ -1056,6 +1148,9 @@ pub struct Activation {
     /// or done. Commands name those that become events.
     pub messages: Vec<temporal.api.protocol.v1.Message> = []
     pub answers: Vec<QueryAnswer>
+    /// The local activities that the code waits for or hasn't let go. None if
+    /// the task failed or closed the workflow.
+    pub locals: Vec<LocalStart> = []
     /// What the workflow logged for the first time.
     pub logs: Vec<WorkflowLog> = []
 }
@@ -1064,12 +1159,19 @@ pub struct Activation {
 /// telling `listener` if the workflow's code never ends. Then this doesn't
 /// return. It keeps what is logged at level `log_from` or above.
 pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>, log_from: Option<std.log.Level> = .None) -> Activation {
-    activate_denied(w, history, messages, queries, move listener, log_from, [])
+    activate_settled(w, history, messages, queries, [], move listener, log_from)
 }
 
-/// `activate_heard`, with the answer `false` for the patches `denied`.
-priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>, log_from: Option<std.log.Level>, denied: Vec<str>) -> Activation {
-    let start = context_of(history, denied.view_of())
+/// `activate_heard`, with the results that local activities have had in this
+/// task: a list for each time that some came in, since the last time the code
+/// ran.
+pub fn activate_settled<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>) -> Activation {
+    activate_hinted(w, history, messages, queries, settled, move listener, log_from, Hints.none())
+}
+
+/// `activate_settled`, once more if that is what this run shows it needs.
+priv fn activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>, hints: Hints) -> Activation {
+    let start = context_of(history, settled, hints)
     start.queries = queries.to_vec()
     start.log_from = log_from
     start.receive(messages)
@@ -1090,10 +1192,16 @@ priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.
     let heard = std.sync.Mutex.into_inner(move who)
     let c = std.sync.Mutex.into_inner(move ctx)
     if c.patches.denied is .Some(id) {
-        let more = denied.clone()
+        let more = hints.denied.clone()
         more.push(id.clone())
-        return activate_denied(w, history, messages, queries, move heard, log_from, more)
+        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: more, numbers: Map.new(), apart: hints.apart.clone() })
     }
+    if c.too_early is .Some(i) {
+        let apart = hints.apart.clone()
+        apart.push(c.locals[i].end.seq)
+        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: hints.denied.clone(), numbers: Map.new(), apart })
+    }
+    if c.learned() is .Some(numbers) { return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: hints.denied.clone(), numbers, apart: hints.apart.clone() }) }
     release(move heard)
     // Queries are answered before the workflow's own end is noted.
     c.answering = .None
@@ -1103,7 +1211,7 @@ priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.
             // A workflow without handlers takes no updates.
             for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
             let answers = [c.answer_to(q, history, cmds.view_of()) for q in queries]
-            Activation { completion: .Commands(cmds), messages: std.mem.take(mut c.messages), answers, logs }
+            Activation { completion: .Commands(cmds), messages: std.mem.take(mut c.messages), answers, locals: if c.suspended { c.outstanding() } else { [] }, logs }
         },
         .Failed { cause, message } => Activation { completion: .Failed { cause, message: message.clone() }, answers: [QueryAnswer.Failed { message: message.clone() } for _ in queries], logs },
     }
@@ -1185,8 +1293,7 @@ pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEve
 // ---------------------------------------------------------------------------
 // Cancellation
 //
-// Everything has a workflow task it ends in, and a scope one it is canceled
-// in. A wait compares the two.
+// Everything has a step it ends in, and a scope one it is canceled in. A wait compares the two.
 
 /// Which code did something: a handler or the main function, and the branch.
 priv struct Owner {
@@ -1195,28 +1302,34 @@ priv struct Owner {
 }
 
 /// A timer or activity the workflow has started.
-priv struct Work {
+struct Work {
     priv handle: Handle
     /// The same, with the number history gives it. `.None` until the code has
-    /// left the workflow task that started it.
+    /// left the workflow task that started it, except for a local activity.
     priv recorded: Option<Handle> = .None
     priv scope: Option<u64>
     priv cancellation: ActivityCancellationType
     priv owner: Owner
-    /// The workflow task that started it.
+    /// The step that started it.
     priv started_in: u64
     /// The one that canceled it.
     priv canceled_in: Option<u64> = .None
     /// It was canceled in the task that started it, so the server never
-    /// heard of it.
+    /// heard of it. Or it is a local activity canceled between two tries.
     priv withdrawn: bool = false
     priv reason: str = ""
+    /// For a local activity. It backs off with a timer, which is `next`, and
+    /// after that comes the next try.
+    priv local: Option<LocalWork> = .None
+    priv next: Option<u64> = .None
+    /// For such a timer: the try before it.
+    priv tries_again: Option<u64> = .None
 }
 
 priv struct Scope {
     priv parent: Option<u64> = .None
     priv owner: Owner = Owner {}
-    /// The workflow task that cancels it, or sees that a client did.
+    /// The step that cancels it, or sees that a client did.
     priv canceled_in: Option<u64> = .None
     priv reason: str = ""
 }
@@ -1234,14 +1347,14 @@ priv enum Awaited {
 priv enum Turn {
     Ends
     Canceled(Canceled)
-    /// The next workflow task that may change that, if there is one.
+    /// The next step that may change that, if there is one.
     GoesOn(Option<u64>)
 }
 
 priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else { if a.is_some() { a } else { b } } }
 
 /// Whether waiting for it ends when it is canceled.
-priv fn Work.ends_when_canceled(w: Work) -> bool { w.withdrawn || w.cancellation != .WaitCompleted }
+fn Work.ends_when_canceled(w: Work) -> bool { w.withdrawn || w.cancellation != .WaitCompleted }
 
 /// Where in `work` `h` is.
 fn Context.work_of(c: Context, h: Handle) -> Option<u64> { if h.seq >= 1 && h.seq <= c.work.len() { .Some(h.seq - 1) } else { .None } }
@@ -1249,10 +1362,11 @@ fn Context.work_of(c: Context, h: Handle) -> Option<u64> { if h.seq >= 1 && h.se
 /// `h` with the number history gives it, once that is known.
 priv fn Context.recorded(c: Context, h: Handle) -> Option<Handle> { if c.work_of(h) is .Some(i) { c.work[i].recorded } else { .None } }
 
-/// The workflow task in which waiting for `h` ends, as far as is known.
+/// The step in which waiting for `h` ends, as far as is known.
 priv fn Context.end_of(c: Context, h: Handle) -> Option<u64> {
     if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) { return .Some(t) }
-    c.visible_in(h)
+    if c.work_of(h) is .Some(i) && c.work[i].local.is_some() && c.work[c.latest_try(i)].local.is_none() { return .None }
+    c.visible_in(c.latest(h))
 }
 
 priv fn Context.end_of_wait(c: Context, what: Awaited) -> Option<u64> {
@@ -1287,11 +1401,13 @@ priv fn Context.turn(c: Context, what: Awaited) -> Turn {
     // What was started in this task ends in a later one. Which is known once
     // the code has left this one.
     let started_now = c.horizon < c.tasks.len() && match what {
-        .Work(h) => c.recorded(h).is_none(),
-        .Any(hs) => hs.any { h => c.recorded(h).is_none() },
+        .Work(h) => c.recorded(c.latest(h)).is_none(),
+        .Any(hs) => hs.any { h => c.recorded(c.latest(h)).is_none() },
         _ => false,
     }
     if started_now { return .GoesOn(.Some(c.horizon + 1)) }
+    if what is .Work(h) { end = sooner(end, c.changes_in(h)) }
+    if what is .Any(hs) { for h in hs { end = sooner(end, c.changes_in(h)) } }
     let next = sooner(end, sooner(if by is .Some(x) { .Some(x.0) } else { .None }, c.scopes[0].canceled_in))
     .GoesOn(next.filter { t => t > c.horizon })
 }
@@ -1344,7 +1460,7 @@ priv fn Context.canceled_before(mut c: Context) fails { Canceled } {
 }
 
 /// Nothing starts in a canceled scope.
-priv fn Context.may_start(mut c: Context) fails { Suspend, Canceled } {
+fn Context.may_start(mut c: Context) fails { Suspend, Canceled } {
     c.halted()?
     c.canceled_before()?
     if c.running is .Some(i) && c.handlers[i].at < c.handlers[i].did.len() { return }
@@ -1355,9 +1471,9 @@ fn Context.here(c: Context) -> Owner { Owner { handler: c.running, place: if c.r
 
 /// Issues `cmd`, which starts a timer or activity with this number. The
 /// handles are numbered as the code starts them.
-priv fn Context.start(mut c: Context, kind: Handle.Kind, cancellation: ActivityCancellationType, number: u64, move cmd: temporal.api.command.v1.Command) -> Handle fails { Suspend } {
+fn Context.start(mut c: Context, kind: Handle.Kind, cancellation: ActivityCancellationType, number: u64, move cmd: temporal.api.command.v1.Command) -> Handle fails { Suspend } {
     let i = c.work.len()
-    c.emit(move cmd, .Some(i))?
+    c.emit(if number > 0 { numbered(move cmd, number) } else { cmd }, .Some(i))?
     let h = Handle { kind, seq: i + 1 }
     c.record(.Started(h))
     c.work.push(Work { handle: h, recorded: if number > 0 { .Some(Handle { kind, seq: number }) } else { .None }, scope: c.scope, cancellation, owner: c.here(), started_in: c.horizon })
@@ -1418,12 +1534,13 @@ priv fn Context.stop_all(mut c: Context, id: u64) fails { Suspend } {
 }
 
 /// Cancels work `i`, unless it has ended or was canceled before.
-priv fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
+fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
+    if c.work[i].local.is_some() { c.stop_local(i, reason)?; return }
     let h = c.work[i].handle
     if c.work[i].canceled_in.is_some() || (c.visible_in(h) is .Some(v) && v <= c.horizon) { return }
     c.work[i].canceled_in = .Some(c.horizon)
     c.work[i].reason = reason.clone()
-    if c.work[i].started_in == c.horizon && c.withdraw(i) { return }
+    if c.withdraw(i) { return }
     let .Some(known) = c.work[i].recorded else { return }
     if h.kind == .Timer {
         c.emit(temporal.api.command.v1.Command {
@@ -1444,9 +1561,10 @@ priv fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
 /// sent, or in a replay hadn't. All SDKs do this, whatever the cancellation
 /// type is.
 priv fn Context.withdraw(mut c: Context, i: u64) -> bool {
+    let k = c.work[i].started_in - 1
+    if k != c.horizon - 1 && c.tasks[k].number != c.tasks[c.horizon - 1].number { return false }
     let sent = c.horizon <= c.completed
     if sent {
-        let k = c.horizon - 1
         let .Some(at) = c.tasks[k].issued.find_index { x => x.starts == .Some(i) } else { return false }
         if at < c.tasks[k].checked { return false }
         c.tasks[k].issued[at].withdrawn = true
@@ -1458,10 +1576,11 @@ priv fn Context.withdraw(mut c: Context, i: u64) -> bool {
     true
 }
 
-/// Cancels what is due to be in the workflow task just reached. It may be
-/// reached more than once, by one branch after another.
+/// Cancels what is due to be in the step just reached. It may be reached more
+/// than once, by one branch after another.
 priv fn Context.arrive(mut c: Context) fails { Suspend } {
     let now = c.horizon
+    c.retry_locals()?
     for id in 0..c.scopes.len() { if c.scopes[id].canceled_in == .Some(now) { c.stop_all(id)? } }
 }
 
@@ -1601,7 +1720,7 @@ fn Context.has_stopped(c: Context) -> bool {
     match c.running { .Some(i) => c.handlers[i].stopped, .None => c.suspended }
 }
 
-priv fn Context.has_ended(c: Context, h: Handle) -> bool {
+fn Context.has_ended(c: Context, h: Handle) -> bool {
     if c.end_of(h) is .Some(v) { v <= c.horizon } else { false }
 }
 
@@ -1699,7 +1818,7 @@ priv struct ReceivedUpdate {
     priv message_id: str
     priv sequencing_id: i64
     priv request: temporal.api.update.v1.Request
-    /// The workflow task it came with.
+    /// The first step of the workflow task it came with.
     priv visible_in: u64
     /// It came with the task in flight. History has accepted the others.
     priv is_new: bool

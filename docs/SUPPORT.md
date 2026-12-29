@@ -52,6 +52,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
+| A new task at once, in the reply to a completed one | yes | `force_create_new_workflow_task`, `return_new_workflow_task`, for local activities that take longer than a task. Once such answers without commands have followed each other for 30 minutes, Temporal times the task out, and we don't | `WorkflowExecutionInfo.workflow_task_original_scheduled_time` |
+| Counts of local activity retries (`metering_metadata`) | no | the SDK doesn't send them, and the server ignores them | `RespondWorkflowTaskCompletedRequest.metering_metadata` |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
@@ -64,7 +66,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks. Our SDK sends the Rust SDK's flag 2 with a run's first patch | same |
 | Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
-| Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
+| Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
 | Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
@@ -83,7 +85,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
-| `RecordMarker` | yes | the SDK sends it for patches only |
+| `RecordMarker` | yes | the SDK sends it for patches and local activities |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
 | `ModifyWorkflowProperties` | yes | changes the memo, the only property it has. The SDK sends it for `Workflow.upsert_memo` |
 | `ProtocolMessage` (updates) | yes | names a message that accepts or completes an update |
@@ -104,7 +106,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
 | Last failure on retries | yes | `last_failure`, in the started event and as the cause of a timeout | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
-| Local activities | no | the server takes their markers | markers (`RecordMarker`) |
+| Local activities | yes | in the SDK ([DEFINITIONS.md](DEFINITIONS.md#local-activities)), with the Rust SDK's markers and rules. The schedule-to-close timeout ends one when it falls due; Rust's core can run past it while one waits for a slot or a retry. Go and Java write other markers, which aren't read | markers (`RecordMarker`) |
 
 ## Timers and signals
 

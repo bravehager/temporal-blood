@@ -1,0 +1,124 @@
+/// A worker that holds a workflow task while it runs local activities, for
+/// tests that say what happens when: one thing at a time, in whatever order
+/// and at whatever pace the test wants. `temporal.HeldTask` decides the rest,
+/// as it does for a real worker.
+namespace temporal.testing
+
+/// An attempt that has run, and whose worker is still to hear how it went.
+priv struct SlowAttempt {
+    id: u64
+    end: temporal.AttemptEnd
+    due: std.time.Timestamp
+}
+
+/// The workflow task that a worker holds, if it holds one, and the local
+/// activities it has.
+pub struct Holder {
+    priv held: Option<temporal.HeldTask> = .None
+    priv jobs: temporal.LocalJobs = temporal.LocalJobs.new()
+    priv slow: Vec<SlowAttempt> = []
+}
+
+pub fn Holder.new() -> Holder { Holder {} }
+
+/// What a worker that holds a task does next.
+pub enum HolderStep {
+    /// It holds none.
+    Free
+    /// It ran the workflow's code again.
+    Went
+    /// Send this. The task isn't held any more. See `Holder.take`.
+    Answer(temporal.WorkflowReply)
+    /// Run one of this many local activities that wait: see `Holder.begin`.
+    Attempts(u64)
+    /// Nothing, until then.
+    Waits(std.time.Timestamp)
+}
+
+/// Gives it `task`, with its whole history, and runs the workflow's code.
+/// `with_answer` says that the task came with the answer to the last one: only
+/// then does it go on with the local activities that still ran.
+pub fn Holder.take<W: temporal.WorkflowSet>(mut h: Holder, w: W, move task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, with_answer: bool, now: std.time.Timestamp) {
+    if !with_answer { h.crash() }
+    let jobs = std.mem.replace(mut h.jobs, temporal.LocalJobs.new())
+    h.held = .Some(temporal.HeldTask.take(w, move task, identity, mut jobs, now))
+    h.jobs = jobs
+}
+
+/// The worker is gone, with all it had.
+pub fn Holder.crash(mut h: Holder) {
+    h.held = .None
+    h.jobs = temporal.LocalJobs.new()
+    h.slow = []
+}
+
+pub fn Holder.is_free(h: Holder) -> bool { h.held.is_none() }
+
+/// Whether an attempt has ended that the workflow's code hasn't heard of.
+pub fn Holder.has_news(h: Holder, now: std.time.Timestamp) -> bool { h.slow.any { s => s.due <= now } }
+
+/// How many attempts take up a slot at `now`.
+pub fn Holder.running(h: Holder, now: std.time.Timestamp) -> u64 { h.slow.count { s => s.due > now } }
+
+/// How many attempts wait for a slot.
+pub fn Holder.queued(h: Holder) -> u64 { h.jobs.queued() }
+
+/// What there is to do at `now`. A worker begins the attempts that wait before
+/// it looks at what has ended, unless it can't: `has_slot` is false.
+pub fn Holder.step<W: temporal.WorkflowSet>(mut h: Holder, w: W, now: std.time.Timestamp, has_slot: bool = true) -> HolderStep {
+    let .Some(held) = std.mem.replace(mut h.held, .None) else { return .Free }
+    let jobs = std.mem.replace(mut h.jobs, temporal.LocalJobs.new())
+    // In the order in which they ended.
+    h.slow.sort_by { (a: SlowAttempt, b: SlowAttempt) -> Ordering => a.due.cmp(b.due) }
+    while h.slow.len() > 0 && h.slow[0].due <= now && h.slow.try_remove(0) is .Some(s) { jobs.attempt_ended(s.id, s.end, s.due) }
+    jobs.tick(now)
+    let step: HolderStep = if has_slot && jobs.queued() > 0 && !held.is_done(jobs, now) { .Attempts(jobs.queued()) } else if held.has_news(jobs) {
+        held.go_on(w, mut jobs, now)
+        .Went
+    } else if held.is_done(jobs, now) { .Answer(held.answer()) } else {
+        let next = held.next_change(jobs)
+        for s in h.slow { next = std.num.min(next, s.due) }
+        .Waits(next)
+    }
+    h.jobs = jobs
+    if !(step is .Answer(_)) { h.held = .Some(held) }
+    step
+}
+
+/// Begins an attempt of one of the local activities that wait, number `which`
+/// of them. Run it with `temporal.run_local_attempt`, and say how it went to
+/// `ended`.
+pub fn Holder.begin(mut h: Holder, which: u64, queue: str, now: std.time.Timestamp) -> Option<temporal.LocalAttempt> {
+    let .Some(held) = h.held else { return .None }
+    h.jobs.begin(now, held.task, queue, which)
+}
+
+/// Attempt `id` ended so, which the worker hears of at `due`.
+pub fn Holder.ended(mut h: Holder, id: u64, move end: temporal.AttemptEnd, due: std.time.Timestamp) { h.slow.push(SlowAttempt { id, end, due }) }
+
+/// Does what `h` has to do at `now` without letting time pass, and gives the
+/// answer to send once there is one. `.None` if it holds no task or has to
+/// wait.
+pub fn Holder.run<W: temporal.WorkflowSet>(mut h: Holder, w: W, queue: str, now: std.time.Timestamp) -> Option<temporal.WorkflowReply> needs { temporal.Activities, temporal.Activity } fails { temporal.Failure } {
+    loop {
+        match h.step(w, now) {
+            .Free | .Waits(_) => break .None,
+            .Went => {},
+            .Answer(reply) => break .Some(reply),
+            .Attempts(_) => if h.begin(0, queue, now) is .Some(a) {
+                if !temporal.Activities.has(a.info.activity_type) { fail no_worker_for(a.info.activity_type) }
+                h.ended(a.id, temporal.run_local_attempt(a), now)
+            },
+        }
+    }
+}
+
+/// When a task that is held needs time to pass until.
+pub fn Holder.waits_until(h: Holder) -> Option<std.time.Timestamp> {
+    let .Some(held) = h.held else { return .None }
+    let next = held.next_change(h.jobs)
+    for s in h.slow { next = std.num.min(next, s.due) }
+    .Some(next)
+}
+
+fn no_worker_for(activity: str) -> temporal.Failure { temporal.Failure.unknown_activity("$activity: provide its service's Worker layer") }

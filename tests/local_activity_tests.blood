@@ -1,0 +1,642 @@
+/// Local activities in the engine and in a worker that holds a workflow task,
+/// one attempt after another, each taking as long as the test says. The names
+/// in comments are the Rust SDK's tests of the same.
+namespace temporal.local_activity_tests
+
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum PriceError { Unknown { item: u64 } }
+
+@derive(temporal.ActivityDefinitions)
+pub service Shop {
+    fn price(item: u64) -> u64 fails { PriceError };
+    /// Fails until attempt `item`, and for good if that is 99.
+    fn flaky(item: u64) -> u64 fails { temporal.Failure };
+    fn stops(item: u64) -> u64 fails { temporal.Canceled };
+    fn ship(item: u64) -> str;
+    fn sweep(item: u64);
+}
+
+/// The attempts that ran, such as `price 3 #1`.
+priv service Ran {
+    fn note(what: str);
+    fn all() -> Vec<str>;
+}
+priv fn no_notes() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Ran.Memory: Ran {
+    let notes: std.sync.Mutex<Vec<str>> = no_notes()
+    fn note(what: str) { notes.with { mut n => n.push(what.clone()) } }
+    fn all() -> Vec<str> { notes.with { n => n.clone() } }
+}
+
+pub layer Shop.Noted: Shop needs { Ran, temporal.Activity } {
+    fn price(item: u64) -> u64 fails { PriceError } { note(item); if item == 13 { fail .Unknown { item } }; item * 10 }
+    fn flaky(item: u64) -> u64 fails { temporal.Failure } {
+        note(item)
+        let attempt = temporal.Activity.info().attempt
+        if item == 99 { fail temporal.Failure { non_retryable: true, ..temporal.Failure.application("hopeless") } }
+        if attempt < item { fail temporal.Failure.from_kind("Flaky", "attempt $attempt") }
+        attempt
+    }
+    fn stops(item: u64) -> u64 fails { temporal.Canceled } { note(item); fail temporal.Canceled { details: [temporal.text("cleaned up")] } }
+    fn ship(item: u64) -> str { note(item); "s$item" }
+    fn sweep(item: u64) { note(item) }
+}
+priv fn note(item: u64) needs { Ran, temporal.Activity } {
+    let i = temporal.Activity.info()
+    Ran.note("${if i.is_local { "local " } else { "" }}${i.activity_type} $item #${i.attempt}")
+}
+
+/// What a test has happen, in milliseconds.
+priv struct Script {
+    /// How long each attempt of a local activity takes, in the order they
+    /// begin. The rest take no time.
+    takes: Vec<i64> = []
+    /// When signal `go` comes.
+    signals: Vec<i64> = []
+    canceled_at: Option<i64> = .None
+    /// The worker crashes instead of answering its workflow task with this
+    /// number.
+    crash: Option<u64> = .None
+    /// How many local activities run at once.
+    slots: u64 = 100
+    /// When to give up on the workflow.
+    until: i64 = 3_600_000
+    /// Whether workflow tasks may fail. The history isn't replayed then.
+    may_fail: bool = false
+}
+
+priv struct Played {
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+    ran: Vec<str>
+}
+
+priv fn at(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+priv fn queue() -> Option<temporal.api.taskqueue.v1.TaskQueue> { temporal.task_queue("q") }
+
+/// Runs `w` to its end, and replays what it left.
+priv fn play<W: temporal.WorkflowSet>(w: W, name: str, input: u64, script: Script) -> Played {
+    let played = provide { Ran.Memory, temporal.testing.SeededRandom, temporal.server.Memory.Kept, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Worker.Live, Shop.Noted, Shop.Worker } {
+        let events = play_out(w, name, input, script) catch {
+            temporal.Error { message, .. } => { let _ = dbg(message); [] },
+            temporal.Failure { message, .. } => { let _ = dbg(message); [] },
+        }
+        Played { events, ran: Ran.all() }
+    }
+    assert played.events.len() > 0
+    if !script.may_fail { assert temporal.replay(w, played.events) == .None }
+    played
+}
+
+priv fn play_out<W: temporal.WorkflowSet>(w: W, name: str, input: u64, script: Script) -> Vec<temporal.api.history.v1.HistoryEvent>
+    needs { temporal.Activities, temporal.Activity, std.sys.Random, temporal.server.Memory, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch } fails { temporal.Error, temporal.Failure } {
+    let run: Option<temporal.api.common.v1.WorkflowExecution> = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" })
+    let _ = temporal.server.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: "w", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: name.clone() }), task_queue: queue(), input: temporal.to_wire_args([temporal.Payload.encode(input)]), request_id: "w",
+    }, at(0))?
+    let holder = temporal.testing.Holder.new()
+    let began: u64 = 0
+    let answers: u64 = 0
+    // When the attempts that run end.
+    let ends: Vec<std.time.Timestamp> = []
+    let sent: u64 = 0
+    let canceled = false
+    loop (now: std.time.Timestamp = at(0), steps: u64 = 0) {
+        if steps > 10_000 || now > at(script.until) { break }
+        if sent < script.signals.len() && at(script.signals[sent]) <= now {
+            sent += 1
+            temporal.server.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: run.clone(), signal_name: "go", request_id: "s$sent" }, now)?
+        }
+        if !canceled && script.canceled_at is .Some(t) && at(t) <= now {
+            canceled = true
+            temporal.server.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: run.clone(), request_id: "c" }, now)?
+        }
+        ends.retain { t => t > now }
+        let wait: Option<std.time.Timestamp> = .None
+        match holder.step(w, now, ends.len() < script.slots) {
+            .Went => continue(now, steps + 1),
+            .Answer(reply) => {
+                answers += 1
+                if script.crash == .Some(answers) { holder.crash(); ends = []; continue(now, steps + 1) }
+                match reply {
+                    .Completed(r) => if temporal.server.respond_workflow_task_completed(r, now)?.workflow_task is .Some(next) { holder.take(w, temporal.with_full_history_from(next.clone()) { req => temporal.server.get_workflow_execution_history(req)? }?, "w", true, now) } else { holder.crash() },
+                    .Failed(r) => {
+                        if !script.may_fail { fail temporal.Failure.from_wire(r.failure) }
+                        // The next failures aren't told, as a worker does it.
+                        if (try temporal.server.TaskToken.decode(r.task_token.view_of())) is .Ok(t) && t.attempt == 1 { temporal.server.respond_workflow_task_failed(r, now)? }
+                        holder.crash()
+                    },
+                    .Query(_) => {},
+                }
+                continue(now, steps + 1)
+            },
+            .Attempts(_) => if holder.begin(0, "q", now) is .Some(a) {
+                let end = temporal.later(now, std.time.millis(if began < script.takes.len() { script.takes[began] } else { 0 }))
+                began += 1
+                if end > now { ends.push(end) }
+                holder.ended(a.id, temporal.run_local_attempt(a), end)
+                continue(now, steps + 1)
+            },
+            .Free => if temporal.server.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue(), identity: "w" }, now)? is .Some(task) {
+                let full = temporal.with_full_history_from(task) { req => temporal.server.get_workflow_execution_history(req)? }?
+                holder.take(w, full, "w", false, now)
+                continue(now, steps + 1)
+            },
+            .Waits(_) => {},
+        }
+        if temporal.server.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "w" }, now)? is .Some(task) {
+            match temporal.handle_activity_task(task, "q", "w") {
+                .Completed(r) => temporal.server.respond_activity_task_completed(r, now)?,
+                .Failed(r) => temporal.server.respond_activity_task_failed(r, now)?,
+                .Canceled(r) => temporal.server.respond_activity_task_canceled(r, now)?,
+            }
+            continue(now, steps + 1)
+        }
+        if temporal.server.describe_run("w")?.status != .Running { break }
+        for t in [temporal.server.next_wakeup()?, holder.waits_until(), if sent < script.signals.len() { .Some(at(script.signals[sent])) } else { .None }, if canceled { .None } else if script.canceled_at is .Some(ms) { .Some(at(ms)) } else { .None }] {
+            if t is .Some(x) && !(wait is .Some(y) && y <= x) { wait = .Some(x) }
+        }
+        let .Some(due) = wait else { break }
+        let next = std.num.max(due, now)
+        temporal.server.tick(next)?
+        continue(next, steps + 1)
+    }
+    temporal.server.whole_history("w")?
+}
+
+/// What the run's tasks did: `|` for each that completed, and then the events
+/// of its commands.
+priv fn Played.commands(p: Played) -> str {
+    let out: Vec<str> = []
+    for e in p.events {
+        if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(_)) { out.push("|") }
+        if temporal.is_command_event(e) { out.push(short(e)) }
+    }
+    std.text.join(out, " ")
+}
+priv fn short(e: temporal.api.history.v1.HistoryEvent) -> str {
+    match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(a)) => {
+            let d = marker_data(a)
+            "la${d.seq}${if a.failure.is_some() { "!" } else { "" }}@${if d.activation_index is .Some(i) { "$i" } else { "-" }}"
+        },
+        .Some(.TimerStartedEventAttributes(a)) => "timer${a.timer_id}",
+        .Some(.TimerCanceledEventAttributes(a)) => "canceltimer${a.timer_id}",
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => "act${a.activity_id}",
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => "done(${temporal.Payload.from_wire_result(a.result).json})",
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => "failed(${temporal.Failure.from_wire(a.failure).message})",
+        .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "canceled",
+        _ => temporal.describe_event(e),
+    }
+}
+
+/// The marker's data, read as any SDK would.
+@derive(std.Json, Copy, Eq, Show) pub struct Seconds { pub seconds: i64, pub nanos: i64 }
+@derive(std.Json, Eq, Show) pub struct Origin { pub seq: u64, pub activity_id: str }
+@derive(std.Json, Eq, Show) pub struct Data {
+    pub seq: u64
+    pub attempt: u64
+    pub activity_id: str
+    pub activity_type: str
+    pub complete_time: Option<Seconds>
+    pub backoff: Option<Seconds>
+    pub original_schedule_time: Option<Seconds>
+    pub activation_index: Option<u64> = .None
+    pub activation_sub_index: Option<u64> = .None
+    pub local_activity_origin: Option<Origin> = .None
+}
+priv fn marker_data(a: temporal.api.history.v1.MarkerRecordedEventAttributes) -> Data {
+    for d in a.details { if d.key == "data" && (try temporal.Payload.from_wire_result(d.value).decode<Data>()) is .Ok(x) { return x.clone() } }
+    Data { seq: 0, attempt: 0, activity_id: "", activity_type: "", complete_time: .None, backoff: .None, original_schedule_time: .None }
+}
+priv fn Played.markers(p: Played) -> Vec<Data> {
+    let out: Vec<Data> = []
+    for e in p.events { if e.attributes is .Some(.MarkerRecordedEventAttributes(a)) { out.push(marker_data(a)) } }
+    out
+}
+
+priv fn quick() -> temporal.LocalActivityOptions { temporal.LocalActivityOptions { close_timeouts: .ScheduleToClose(std.time.seconds(100)), retry: temporal.RetryPolicy { non_retryable_error_types: ["Unknown"] } } }
+priv fn secs(n: i64) -> std.time.Duration { std.time.seconds(n) }
+
+@derive(temporal.WorkflowFunction)
+pub fn one(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } { Shop.execute_local_price(n, quick())? }
+
+// one_local_activity, one_la_success
+test "a local activity leaves a marker with its result, and no other event" {
+    let p = play(one_workflow, "one", 4, Script { takes: [250] })
+    assert p.commands() == "| la1@1 done(40)"
+    assert p.ran == ["local price 4 #1"]
+    let started = Seconds { seconds: 0, nanos: 0 }
+    assert p.markers() == [Data { seq: 1, attempt: 1, activity_id: "1", activity_type: "price", complete_time: .Some(Seconds { seconds: 0, nanos: 250_000_000 }), backoff: .None, original_schedule_time: .Some(started), activation_index: .Some(1), activation_sub_index: .Some(0) }]
+}
+test "a local activity's declared failure reaches the workflow as itself" {
+    let p = play(one_workflow, "one", 13, Script {})
+    assert p.commands() == "| la1!@1 failed(Unknown)"
+    assert p.ran == ["local price 13 #1"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn sequence(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.execute_local_price(n, quick())?
+    let began = temporal.Workflow.now()
+    let b = Shop.execute_local_price(a, quick())?
+    if n == 2 { temporal.Workflow.sleep(secs(1))? }
+    let c = Shop.execute_local_price(b, quick())?
+    c + (std.time.between(began, temporal.Workflow.now()).ns / 1_000_000).to_u64()
+}
+// two_sequential_las, las_separated_by_timer
+test "local activities one after another share a workflow task, and workflow time goes on in it" {
+    let p = play(sequence_workflow, "sequence", 1, Script { takes: [100, 200, 300] })
+    assert p.commands() == "| la1@1 la2@2 la3@3 done(1500)"
+    let q = play(sequence_workflow, "sequence", 2, Script { takes: [100, 200, 300] })
+    assert q.commands() == "| la1@1 la2@2 timer1 | la3@1 done(3500)"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn mixed(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let t = temporal.Workflow.start_timer(secs(1))?
+    let a = Shop.start_local_price(1, quick())?
+    let b = Shop.start_ship(2, temporal.ActivityOptions { close_timeouts: .StartToClose(secs(10)) })?
+    let c = Shop.start_local_price(3, quick())?
+    let first = temporal.Workflow.wait_any([t, a.handle, b.handle, c.handle])?
+    let d = Shop.execute_ship(first, temporal.ActivityOptions { close_timeouts: .StartToClose(secs(10)) })?
+    let _ = temporal.Workflow.wait(t)?
+    "$first $d ${Shop.wait_price(a)?} ${Shop.wait_ship(b)?} ${Shop.wait_price(c)?}"
+}
+// local_act_concurrent_with_timer, local_act_command_immediately_follows_la_marker
+test "local activities, timers and activities at once" {
+    let p = play(mixed_workflow, "mixed", 0, Script { takes: [200, 100] })
+    assert p.commands() == "| timer1 act2 la3@1 act4 la1@2 | | | done(\"3 s3 10 s2 30\")"
+    let q = play(mixed_workflow, "mixed", 0, Script { takes: [100, 100] })
+    assert q.commands() == "| timer1 act2 la1@1 la3@1 act4 | | | done(\"1 s1 10 s2 30\")"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn patient(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.start_local_price(n, quick())?
+    let b = Shop.start_local_price(n + 1, quick())?
+    let first = temporal.Workflow.wait_any([a.handle, b.handle])?
+    Shop.wait_price(a)? + Shop.wait_price(b)? + first
+}
+// two_las_with_heartbeat, local_act_two_wfts_before_marker, local_act_heartbeat, mixed_la_completion_times
+test "a workflow task is answered before it times out, and the next one goes on" {
+    let p = play(patient_workflow, "patient", 1, Script { takes: [20_000, 9_000] })
+    assert p.commands() == "| | la2@1 | la1@1 done(31)"
+    assert p.ran == ["local price 1 #1", "local price 2 #1"]
+}
+test "after a crash, the local activities of the lost task run again" {
+    let p = play(patient_workflow, "patient", 1, Script { takes: [100, 200], crash: .Some(1) })
+    assert p.commands() == "| la1@1 la2@1 done(30)"
+    assert p.ran == ["local price 1 #1", "local price 2 #1", "local price 1 #1", "local price 2 #1"]
+}
+test "a local activity waits for a slot" {
+    assert play(patient_workflow, "patient", 1, Script { takes: [300, 100], slots: 1 }).commands() == "| la1@1 la2@2 done(30)"
+}
+
+priv fn retrying(threshold: i64) -> temporal.LocalActivityOptions {
+    temporal.LocalActivityOptions { close_timeouts: .StartToClose(secs(1)), local_retry_threshold: secs(threshold), retry: temporal.RetryPolicy { initial_interval: secs(3), backoff_percent: 200, maximum_attempts: .Some(5) } }
+}
+@derive(temporal.WorkflowFunction)
+pub fn retried(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Shop.execute_local_flaky(n % 10, retrying((n / 10).to_i64()))? }
+// local_act_fail_and_retry, local_act_retry_timer_backoff, local_act_retry_long_backoff_uses_timer
+test "a failed attempt is tried again by the worker, or after a timer if the wait is long" {
+    let p = play(retried_workflow, "retried", 603, Script {})
+    assert p.commands() == "| | la1@1 done(3)"
+    assert p.ran == ["local flaky 3 #1", "local flaky 3 #2", "local flaky 3 #3"]
+    // The first wait is 3s and the second 6s.
+    let q = play(retried_workflow, "retried", 43, Script {})
+    assert q.commands() == "| la1!@1 timer1 | la2@1 done(3)"
+    assert q.markers()[0].backoff == .Some(Seconds { seconds: 6, nanos: 0 })
+    assert q.markers()[0].attempt == 2
+    assert q.markers()[0].local_activity_origin == .Some(Origin { seq: 1, activity_id: "1" })
+    assert q.markers()[1].attempt == 3
+    assert q.markers()[1].original_schedule_time == q.markers()[0].original_schedule_time
+    let all = play(retried_workflow, "retried", 9, Script {})
+    assert all.commands() == "| la1!@1 timer1 | la2!@1 timer2 | la3!@1 timer3 | la4!@1 timer4 | la5!@1 failed(attempt 5)"
+}
+// start_to_close_timeout_allows_retries
+test "an attempt that takes too long is tried again, and one with no more tries fails" {
+    let p = play(retried_workflow, "retried", 601, Script { takes: [5_000] })
+    assert p.commands() == "| la1@1 done(2)"
+    let q = play(retried_workflow, "retried", 601, Script { takes: [5_000, 5_000, 5_000, 5_000, 5_000] })
+    assert q.commands().ends_with("failed(Activity timed out)")
+}
+
+/// `n`: 0 schedule-to-close, with retries; 1 schedule-to-start.
+@derive(temporal.WorkflowFunction)
+pub fn limited(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let options = if n == 0 { temporal.LocalActivityOptions { close_timeouts: .ScheduleToClose(secs(5)), retry: temporal.RetryPolicy { initial_interval: secs(3) } } }
+        else { temporal.LocalActivityOptions { close_timeouts: .StartToClose(secs(5)), schedule_to_start_timeout: .Some(secs(2)) } }
+    let first = Shop.start_local_flaky(if n == 0 { 9 } else { 1 }, options)?
+    let second = Shop.start_local_flaky(1, options)?
+    let got = temporal.Workflow.now()
+    let r = try { Shop.wait_flaky(if n == 0 { first } else { second })? } catch {
+        temporal.Failure { message, kind, activity, .. } => { return "$kind $message ${if activity is .Some(a) { a.activity_type.clone() } else { "" }} after ${std.time.between(got, temporal.Workflow.now()).ns / 1_000_000_000}" },
+        _ => ?,
+    }
+    "$r"
+}
+// x_to_close_timeout, schedule_to_start_timeout
+test "the timeouts that end a local activity" {
+    // Attempts at 0s and 3s, and then a wait of 6s, in which it is over.
+    let p = play(limited_workflow, "limited", 0, Script {})
+    assert p.commands().starts_with("| la2@1 la1!@2 done(\"TimeoutFailure Activity timed out flaky")
+    assert p.ran == ["local flaky 9 #1", "local flaky 1 #1", "local flaky 9 #2"]
+    assert (p.events[p.events.len() - 1].event_time ?? google.protobuf.Timestamp {}).seconds == 5
+    let q = play(limited_workflow, "limited", 1, Script { takes: [4_000], slots: 1 })
+    assert q.commands().starts_with("| la2!@1 done(\"TimeoutFailure Activity timed out flaky")
+    assert q.ran == ["local flaky 1 #1"]
+}
+
+/// Starts `price`, and cancels it: at once, after a timer, or while it backs
+/// off; with each cancellation type.
+@derive(temporal.WorkflowFunction)
+pub fn canceling(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let kinds: [temporal.ActivityCancellationType; 3] = [.TryCancel, .WaitCompleted, .Abandon]
+    let options = temporal.LocalActivityOptions { cancellation: kinds[n % 10], ..retrying(1) }
+    let slow = temporal.LocalActivityOptions { cancellation: kinds[n % 10], ..quick() }
+    let h = if n / 10 == 2 { Shop.start_local_flaky(9, options)?.handle } else { Shop.start_local_ship(1, slow)?.handle }
+    if n / 10 > 0 { temporal.Workflow.sleep(std.time.millis(500))? }
+    h.cancel()
+    let r = try { temporal.Workflow.wait(h)? } catch { temporal.Canceled { details, .. } => { return "canceled ${details.len()}" }, _ => ? }
+    r.text()?
+}
+// cancel_immediate, cancel_after_act_starts_canned
+test "canceling a local activity" {
+    // It is never run, and leaves a marker all the same.
+    for k in [0u64, 2u64] {
+        let p = play(canceling_workflow, "canceling", k, Script {})
+        assert p.commands() == "| la1!@1 done(\"canceled 0\")"
+        assert p.ran.is_empty()
+        assert p.markers()[0].complete_time == .None
+    }
+    let waited = play(canceling_workflow, "canceling", 1, Script {})
+    assert waited.commands() == "| la1!@1 done(\"canceled 0\")"
+    assert waited.markers()[0].complete_time != .None
+    // While it runs. The timer starts with the first answer, 8s in, so the
+    // workflow hears of it in the third task.
+    for (k, said) in [(10u64, "la1!@1 done(\"canceled 0\")"), (11u64, "la1@1 done(\"s1\")"), (12u64, "la1!@1 done(\"canceled 0\")")] {
+        let p = play(canceling_workflow, "canceling", k, Script { takes: [20_000] })
+        assert p.ran == ["local ship 1 #1"]
+        assert p.commands() == "| timer1 | | $said"
+    }
+    // Between two tries it ends at once, and leaves nothing but the timer.
+    for k in [20u64, 21u64, 22u64] { assert play(canceling_workflow, "canceling", k, Script {}).commands() == "| timer1 la1!@1 timer2 | canceltimer2 done(\"canceled 0\")" }
+}
+
+/// Two branches, whose local activities take turns, beside a timer.
+@derive(temporal.WorkflowFunction)
+pub fn branching(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let items = [1u64, 2u64, 3u64]
+    let got = temporal.all(items) { i =>
+        let a = Shop.execute_local_price(i, quick())?
+        if i == 2 { temporal.Workflow.sleep(secs(1))? }
+        let b = Shop.execute_local_price(a + i, quick())?
+        let c = if n == 1 { Shop.execute_ship(b, temporal.ActivityOptions { close_timeouts: .StartToClose(secs(10)) })? } else { "$b" }
+        "${Shop.execute_local_price(b + i, quick())?} $c"
+    }?
+    let last = Shop.execute_local_ship(9, quick())?
+    "${std.text.join(got, ",")} $last"
+}
+test "local activities in branches, whichever ends first" {
+    let p = play(branching_workflow, "branching", 0, Script { takes: [300, 100, 200, 50, 70, 10] })
+    assert p.commands() == "| la2@1 timer1 la3@2 la4@3 la1@4 la6@5 la7@6 la5@7 | la8@1 la9@2 la10@3 done(\"1110 110,2220 220,3330 330 s9\")"
+    let q = play(branching_workflow, "branching", 1, Script { takes: [300, 100, 200, 50, 70, 10] })
+    assert q.commands() == "| la2@1 timer1 la3@2 la4@3 act5 la1@4 la6@5 act7 | la8@1 | la9@1 | la10@1 act11 | la12@1 la13@2 done(\"1110 s110,2220 s220,3330 s330 s9\")"
+}
+
+/// Signals start local activities too, and the workflow is canceled while
+/// some run.
+@derive(temporal.WorkflowFunction)
+pub fn listening(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let out = ""
+    for i in 0..n {
+        let _ = temporal.Workflow.recv_signal("go")?
+        out = "$out ${Shop.execute_local_price(i, quick())?}"
+    }
+    let cleanup = provide { temporal.Workflow.Detached } { Shop.start_local_ship(7, quick())? }
+    try { let _ = Shop.execute_local_price(5, quick())? } catch { temporal.Canceled { reason, .. } => { out = "$out canceled$reason" }, _ => ? }
+    "$out ${provide { temporal.Workflow.Detached } { Shop.wait_ship(cleanup)? }}"
+}
+test "signals that come while a local activity runs are there in the next workflow task" {
+    let p = play(listening_workflow, "listening", 2, Script { signals: [0, 100], takes: [500] })
+    assert p.commands() == "| la1@1 | la2@1 la3@2 la4@2 done(\" 0 10 s7\")"
+    let q = play(listening_workflow, "listening", 1, Script { signals: [0], takes: [100, 20_000, 30_000], canceled_at: .Some(3_000) })
+    assert q.commands() == "| la1@1 | la3!@1 | la2@1 done(\" 0 canceled s7\")"
+}
+
+/// What the workflow does differs from what history has.
+@derive(temporal.WorkflowFunction)
+pub fn changed(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    match n {
+        1 => Shop.execute_local_flaky(1, quick())?,
+        2 => { temporal.Workflow.sleep(secs(1))?; 1 },
+        3 => { let _ = Shop.start_local_price(1, quick())?; Shop.execute_local_price(1, quick())? },
+        4 => { let _ = temporal.Workflow.start_timer(secs(1))?; Shop.execute_local_price(1, quick())? },
+        _ => Shop.execute_local_price(1, quick())?,
+    }
+}
+/// Replays `events` as if the workflow had been given `n`.
+priv fn replay_given(events: Vec<temporal.api.history.v1.HistoryEvent>, n: u64) -> Option<str> {
+    let other = events.clone()
+    if other[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) {
+        other[0].attributes = .Some(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { input: temporal.to_wire_args([temporal.Payload.encode(n)]), ..a.clone() }))
+    }
+    temporal.replay(changed_workflow, other)
+}
+test "code that no longer matches its history is told" {
+    let events = play(changed_workflow, "changed", 0, Script {}).events
+    assert replay_given(events, 0) == .None
+    assert replay_given(events, 1) == .Some("workflow started local activity flaky, number 1, but history has a result of price for it")
+    assert replay_given(events, 2) == .Some("workflow issued StartTimer(1) in workflow task 1, which history does not have")
+    assert replay_given(events, 3) == .Some("history has WorkflowExecutionCompleted in workflow task 1, but the workflow code did not issue it")
+    assert replay_given(events, 4) == .Some("workflow issued StartTimer(1) in workflow task 1, which history does not have")
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn labeled(n: u64) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Shop.execute_local_sweep(n, temporal.LocalActivityOptions { summary: .Some("Sweeping"), include_arguments_in_marker: true, ..quick() })?
+}
+// local_activity_with_summary, local_activity_marker_optionally_includes_arguments, local_act_null_result
+test "a marker has the summary, and the arguments if asked for" {
+    let p = play(labeled_workflow, "labeled", 7, Script {})
+    assert p.commands() == "| la1@1 done(null)"
+    let e = p.events[p.events.len() - 2].clone()
+    assert e.user_metadata is .Some(m) && temporal.Payload.from_wire(m.summary ?? temporal.api.common.v1.Payload {}).json == "\"Sweeping\""
+    let details = if e.attributes is .Some(.MarkerRecordedEventAttributes(a)) { ["${d.key} ${if d.key == "data" { "" } else { std.text.join([p.json.clone() for p in temporal.from_wire_args(d.value)], ",") }}" for d in a.details] } else { [] }
+    details.sort()
+    assert details == ["data ", "input 7", "result null"]
+    // One that asks for nothing has neither.
+    let plain = play(one_workflow, "one", 4, Script {}).events
+    let last = plain[plain.len() - 2].clone()
+    assert last.user_metadata.is_none()
+    assert last.attributes is .Some(.MarkerRecordedEventAttributes(a)) && !a.details.any({ d => d.key == "input" })
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn fanout(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let open = [Shop.start_local_price(100 + i, quick())? for i in 0..n]
+    let total: u64 = 0
+    for h in open { total += Shop.wait_price(h)? }
+    total
+}
+// local_act_fanout, local_act_many_concurrent, local_activity_resolutions_are_delivered_incrementally
+test "fifty local activities at once" {
+    let together = play(fanout_workflow, "fanout", 50, Script {})
+    assert together.ran.len() == 50
+    assert together.markers().len() == 50
+    assert together.commands().ends_with("done(62250)")
+    let in_turn = play(fanout_workflow, "fanout", 5, Script { takes: [100, 100, 100, 100, 100], slots: 1 })
+    assert in_turn.commands() == "| la1@1 la2@2 la3@3 la4@4 la5@5 done(5100)"
+}
+
+/// A local activity, and a timer of `n` seconds beside it.
+@derive(temporal.WorkflowFunction)
+pub fn beside(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.start_local_price(1, quick())?
+    temporal.Workflow.sleep(secs(n.to_i64()))?
+    let early = temporal.Workflow.has_fired(a.handle)
+    "$early ${Shop.wait_price(a)?}"
+}
+// local_act_then_timer_then_wait_result, long_running_local_act_with_timer
+test "a local activity that ends before a timer, or long after it" {
+    assert play(beside_workflow, "beside", 4, Script { takes: [1_000] }).commands() == "| timer1 la1@1 | done(\"true 10\")"
+    let long = play(beside_workflow, "beside", 1, Script { takes: [30_000] })
+    assert long.commands() == "| timer1 | | | la1@1 done(\"false 10\")"
+    assert long.ran == ["local price 1 #1"]
+}
+
+/// Two that fail once. The first waits for its next try in a timer, and the
+/// second in the worker.
+@derive(temporal.WorkflowFunction)
+pub fn two_waits(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.start_local_flaky(2, retrying(1))?
+    let b = Shop.start_local_flaky(2, retrying(60))?
+    Shop.wait_flaky(a)? + Shop.wait_flaky(b)?
+}
+// timer_backoff_concurrent_with_non_timer_backoff
+test "one waits for its next try in a timer, and another in the worker" {
+    let p = play(two_waits_workflow, "two_waits", 0, Script {})
+    assert p.commands() == "| la1!@1 timer1 la2@2 | la3@1 done(4)"
+    assert p.ran == ["local flaky 2 #1", "local flaky 2 #1", "local flaky 2 #2", "local flaky 2 #2"]
+}
+
+/// Tries that are 3 and 6 seconds apart, each after a timer. `n`: 0 has ten
+/// seconds for all of them, 1 has two for each to begin.
+@derive(temporal.WorkflowFunction)
+pub fn across(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let options = if n == 0 { temporal.LocalActivityOptions { close_timeouts: .ScheduleToClose(secs(7)), ..retrying(1) } } else { temporal.LocalActivityOptions { schedule_to_start_timeout: .Some(secs(2)), ..retrying(1) } }
+    try { "${Shop.execute_local_flaky(3, options)?}" } catch { temporal.Failure { message, .. } => message, _ => ? }
+}
+// schedule_to_close_timeout_across_timer_backoff, test_schedule_to_start_timeout, test_schedule_to_start_timeout_not_based_on_original_time
+test "after a timer, a local activity has what is left of its time, and all of its time to begin" {
+    let p = play(across_workflow, "across", 0, Script {})
+    assert p.commands().ends_with("done(\"Activity timed out\")")
+    assert p.ran == ["local flaky 3 #1", "local flaky 3 #2"]
+    let q = play(across_workflow, "across", 1, Script {})
+    assert q.commands() == "| la1!@1 timer1 | la2!@1 timer2 | la3@1 done(\"3\")"
+}
+
+/// Cancels `flaky` or an ordinary activity after a second.
+@derive(temporal.WorkflowFunction)
+pub fn too_late(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let h = Shop.start_local_flaky(9, temporal.LocalActivityOptions { cancellation: .WaitCompleted, retry: temporal.RetryPolicy { initial_interval: std.time.millis(10), maximum_attempts: .Some(2) }, ..quick() })?
+    temporal.Workflow.sleep(secs(1))?
+    h.cancel()
+    try { "${Shop.wait_flaky(h)?}" } catch { temporal.Failure { message, .. } => message, _ => ? }
+}
+// ordinary_failure_after_local_activity_cancel_does_not_retry
+test "a canceled local activity that fails isn't tried again" {
+    let p = play(too_late_workflow, "too_late", 0, Script { takes: [20_000] })
+    assert p.ran == ["local flaky 9 #1"]
+    assert p.commands() == "| timer1 | | la1!@1 done(\"attempt 1\")"
+}
+
+/// Continues as new while a local activity runs.
+@derive(temporal.WorkflowFunction)
+pub fn moving_on(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if n == 0 { return Shop.execute_local_price(3, quick())? }
+    let _ = Shop.start_local_price(1, quick())?
+    let _ = Shop.execute_local_price(2, quick())?
+    fail temporal.Workflow.continue_as_new(moving_on_workflow, n - 1)
+}
+// local_activity_after_wf_complete_is_discarded
+test "a local activity that still runs when its run ends leaves nothing" {
+    let last = play(moving_on_workflow, "moving_on", 1, Script { takes: [20_000, 100] })
+    assert last.commands() == "| la1@1 done(30)"
+    assert last.ran == ["local price 1 #1", "local price 2 #1", "local price 3 #1"]
+}
+
+/// Fails its workflow task after a local activity, always.
+@derive(temporal.WorkflowFunction)
+pub fn mistaken(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.execute_local_price(n, quick())?
+    let _ = temporal.Workflow.continue_as_new(mistaken_workflow, a)
+    a
+}
+// resolved_las_not_recorded_if_wft_fails_many_times
+test "a workflow task that fails keeps no results" {
+    let p = play(mistaken_workflow, "mistaken", 1, Script { until: 25_000, may_fail: true })
+    assert p.markers().is_empty()
+    assert p.ran.len() >= 3
+    assert p.events.filter({ e => e.attributes is .Some(.WorkflowTaskFailedEventAttributes(_)) }).len() == 1
+}
+
+/// Cancels `flaky` while the worker waits to try it again.
+@derive(temporal.WorkflowFunction)
+pub fn cancels_waiting(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let h = Shop.start_local_flaky(9, retrying(60))?
+    let _ = Shop.execute_local_price(1, quick())?
+    h.handle.cancel()
+    try { "${Shop.wait_flaky(h)?}" } catch { temporal.Canceled { .. } => "canceled", _ => ? }
+}
+test "canceling a local activity that the worker waits to try again" {
+    let p = play(cancels_waiting_workflow, "cancels_waiting", 0, Script { takes: [0, 1_000] })
+    assert p.commands() == "| la2@1 la1!@2 done(\"canceled\")"
+    assert p.ran == ["local flaky 9 #1", "local price 1 #1"]
+}
+
+/// One that succeeds and one that is tried again after ten seconds.
+@derive(temporal.WorkflowFunction)
+pub fn one_of_two(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Shop.start_local_price(1, quick())?
+    let b = Shop.start_local_flaky(2, temporal.LocalActivityOptions { retry: temporal.RetryPolicy { initial_interval: secs(10) }, ..quick() })?
+    Shop.wait_price(a)? + Shop.wait_flaky(b)?
+}
+test "a failure that will be tried again leaves no marker" {
+    let p = play(one_of_two_workflow, "one_of_two", 0, Script {})
+    assert p.commands() == "| la1@1 | la2@1 done(12)"
+    assert p.ran == ["local price 1 #1", "local flaky 2 #1", "local flaky 2 #2"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn hopeless(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Shop.execute_local_flaky(99, quick())? }
+test "a failure that says so isn't tried again" {
+    let p = play(hopeless_workflow, "hopeless", 0, Script {})
+    assert p.commands() == "| la1!@1 failed(hopeless)"
+    assert p.ran == ["local flaky 99 #1"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn picky(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Shop.execute_local_flaky(9, temporal.LocalActivityOptions { retry: temporal.RetryPolicy { non_retryable_error_types: ["Flaky"] }, ..quick() })?
+}
+test "a failure of a type that the options name isn't tried again" {
+    let p = play(picky_workflow, "picky", 0, Script {})
+    assert p.commands() == "| la1!@1 failed(attempt 1)"
+    assert p.ran == ["local flaky 9 #1"]
+}
+
+/// Cancels a timer, and then runs a local activity.
+@derive(temporal.WorkflowFunction)
+pub fn calling_off(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let alarm = temporal.Workflow.start_timer(secs(100))?
+    temporal.Workflow.sleep(secs(1))?
+    temporal.Workflow.cancel(alarm)
+    let price = Shop.start_local_price(1, quick())?
+    let first = temporal.Workflow.wait_any([price.handle, alarm]) catch { temporal.Canceled { .. } => 9, _ => ? }
+    "$first ${Shop.wait_price(price)?}"
+}
+// la_resolve_same_time_as_other_cancel
+test "what is canceled when a local activity starts ends before it" {
+    let p = play(calling_off_workflow, "calling_off", 0, Script {})
+    std.test.assert_eq("commands", p.commands(), "| timer1 timer2 | canceltimer1 la1@1 done(\"1 10\")")
+}

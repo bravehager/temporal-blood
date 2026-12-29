@@ -20,6 +20,7 @@ The model is ahead of the code.
 | Part | Status |
 |---|---|
 | Activities, typed failures, heartbeats | built |
+| Local activities | built |
 | Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
@@ -245,6 +246,44 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 - Raised when nobody asked, `temporal.Canceled` is an application failure of
   type `UnrequestedCancellation`, retried like any other. The server would
   refuse to record it as canceled.
+
+### Local activities
+
+A worker can run an activity itself, while it holds the workflow task that
+calls it. That saves the way over the server and most of the events, so it
+suits short calls, such as a lookup. Any activity will do. The derive writes
+`execute_local_greet` and `start_local_greet` beside the other two:
+
+```blood
+let rate = Rates.execute_local_lookup("EUR", temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })?
+```
+
+`start_local_greet` returns the same handle as `start_greet`, so `wait_greet`,
+`cancel`, `wait_any`, scopes and branches treat both alike. The activity is
+registered as usual, on every worker that runs the workflow.
+
+| Option of `LocalActivityOptions` | |
+|---|---|
+| `close_timeouts` | As above, and required |
+| `schedule_to_start_timeout` | The longest wait for a free slot on the worker. Not retried |
+| `retry` | The retry policy. The worker itself waits and tries again |
+| `local_retry_threshold` | A longer wait than this, a minute by default, becomes a timer of the workflow |
+| `cancellation` | As for other activities ([below](#cancellation)), but `Abandon` leaves the attempt running and `TryCancel` tells it to stop |
+| `include_arguments_in_marker` | Whether history keeps the arguments, which it doesn't by default |
+| `summary` | [As for other activities](#summaries) |
+
+- History gets one event, a marker, once the activity has ended for good. If
+  the worker is lost before that, another starts it over, from the first
+  attempt. So a local activity has to be idempotent, more than others.
+- If it takes longer than a workflow task may, the worker answers the task
+  shortly before it times out and asks for another. That adds three events
+  each time. The workflow sees a signal only when the next task comes, too. So
+  what takes long is better an ordinary activity.
+- `Activity.info().is_local` is true. Heartbeats do nothing: the worker knows
+  whether the activity runs. `Activity.is_canceled()` is true once the
+  workflow canceled it, its time is up, or its workflow task is lost.
+- A worker runs up to 100 at once
+  (`WorkerOptions.max_outstanding_local_activities`).
 
 ## Workflows
 
@@ -962,10 +1001,11 @@ other SDKs, there are cases where you see a line twice:
 - A condition of `wait_until` is checked many times.
 - A query logs each time it is asked.
 
-The lines of a workflow task are written once its code has run. If the code
-traps, they are lost, and the worker stops. At the level `Debug` it logs
-`Running workflow task` or `Running activity` before the code starts, so the
-last of those point at the culprit.
+The lines of a workflow task are written once its code has run, or waits for a
+local activity. If the code traps, they are lost, and the worker stops. At the
+level `Debug` it logs `Running workflow task`, `Running activity` or `Running
+local activity` before the code starts, so the last of those point at the
+culprit.
 
 The worker's own lines have the target `temporal.worker`: when it starts and
 stops, when the server can't be reached, and why a workflow task or an activity
@@ -1003,6 +1043,9 @@ and buckets are the Rust SDK's, with durations in milliseconds. The labels
 | `workflow_task_queue_poll_succeed`, `workflow_task_queue_poll_empty` | counter | |
 | `activity_schedule_to_start_latency`, `activity_execution_latency`, `activity_succeed_endtoend_latency` | histogram | `activity_type`, `workflow_type` |
 | `activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
+| `local_activity_total`, `local_activity_execution_cancelled` | counter | `activity_type`, `workflow_type` |
+| `local_activity_execution_latency`, `local_activity_succeed_endtoend_latency` | histogram | `activity_type`, `workflow_type` |
+| `local_activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
 | `activity_task_received`, `activity_poll_no_task` | counter | |
 | `worker_start` | counter | |
 | `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
