@@ -239,15 +239,16 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 ### The worker's loops
 
-The simulation above calls the server for its workers, one step at a time. So it never enters the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.
+The simulation above calls the server for its workers, one step at a time. So it never enters the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.
 
 Blood's deterministic scheduler runs the tasks in virtual time. The tape seeds it, along with every other choice, so one tape always gives the same run, down to the order in which tasks take turns.
 
 Every run is checked for these:
 
 - Every workflow finishes once the faults stop, and its history passes the checks above.
-- A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute.
-- A worker never runs more activities than its limit, and never polls for one without a free slot.
+- A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute, and a workflow task that waits for another of its run only if a newer one comes.
+- A worker never runs more activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
+- A worker never does two tasks of one run at once.
 - Faults and outages don't stop a worker, and its report counts every task it took.
 - An activity finds out that it should stop once a heartbeat's reply has said so, and not otherwise. If it then stops, it is reported as canceled, and no other is.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
@@ -260,7 +261,9 @@ It is a separate simulation because the scheduler runs only in Blood's interpret
 blood test tests -k 'worker loops keep' --seeds 0:250   # 250 runs
 ```
 
-It doesn't cover a worker that dies in the middle of a task, which the larger simulation does. Its faults strike above the network, so it doesn't cover how `Frontend.Grpc` opens a lost connection again either. `tests/grpc_server_tests.blood` does that over a real socket.
+Workflow code takes no time there and never runs in parallel, so tasks overlap only while they read history and send answers. `tests/concurrent_workflow_tasks_tests.blood` runs workflow code on real threads, and checks that it comes out as it does alone.
+
+The simulation doesn't cover a worker that dies in the middle of a task, which the larger simulation does. Its faults strike above the network, so it doesn't cover how `Frontend.Grpc` opens a lost connection again either. `tests/grpc_server_tests.blood` does that over a real socket.
 
 ### Storage
 

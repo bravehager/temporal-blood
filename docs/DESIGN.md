@@ -50,7 +50,7 @@ fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend,
 
 Stopping is an ordinary failure, `temporal.Suspend`, which `?` passes up. Code can also catch it, and a `defer` runs on the way out. So from the wait that stopped it until the workflow's code leaves, nothing it does counts: every call that starts something or waits raises `Suspend` again, no command is recorded, and the state it changes is a copy. However the code then leaves, the task ends as "still waiting". This is safe because workflow code is pure. [DEFINITIONS.md](DEFINITIONS.md#what-a-wait-does-to-your-code) shows what it means for a workflow.
 
-A loop that catches every `Suspend` never leaves. After 100,000 such calls the engine gives up on it. Blood can't stop a thread from outside, so the engine tells the worker and puts the thread to sleep. When the worker stops, it wakes the thread, in case the loop is only very long, and stops the program with a trap if the code is still going a second later. To be able to go on, a worker runs each workflow task on a thread of its own. It doesn't run that workflow again, since each try would cost another thread. After ten such workflows it stops running their types.
+A loop that catches every `Suspend` never leaves. After 100,000 such calls the engine gives up on it. Blood can't stop a thread from outside, so the engine tells the worker and puts the thread to sleep. When the worker stops, it wakes the thread, in case the loop is only very long, and stops the program with a trap if the code is still going a second later. A worker runs each workflow task on a thread of its own, so it can go on. It doesn't run that workflow again, since each try would cost another thread. After ten such workflows it stops running their types. Those already running by then can each still take a thread.
 
 A worker reports only the first failure of a workflow task. The server sends a failed task again at once, so later attempts are left to time out, as in the Rust SDK.
 
@@ -108,17 +108,39 @@ Each variant is a workflow type, named exactly as written, and each field is one
 
 ## The worker
 
-`Worker.run` runs one poller for workflow tasks and one for activity tasks, or only one of them if only workflows or only activities are registered. A poll holds its connection for up to a minute, so each poller has a connection for polls and another for everything else.
+`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. A poll holds its connection for up to a minute, so each poller has a connection for polls and another for everything else.
 
-Workflow tasks are done one at a time. Activities run at once, up to `max_concurrent_activities`, which is 100 unless you set it:
+Workflow tasks and activities run at once, up to these limits:
 
 ```blood
-worker.run(at, identity, stop, max_concurrent_activities: 10)?
+worker.run(at, identity, stop, max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .SimpleMaximum(2), max_concurrent_activities: 10)?
 ```
 
-The name is Python's and .NET's, and the default is the same as theirs and Rust's. The worker takes a slot before it polls, because an activity's timeout runs from the moment the server hands it out. The activities share one connection for their answers and heartbeats, one call at a time.
+| Option | Default | Name from |
+|---|---|---|
+| `max_outstanding_workflow_tasks` | 100 | Rust's core |
+| `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
+| `max_concurrent_activities` | 100 | Python and .NET |
 
-Each running activity takes two of Blood's threads, one for the activity and one for its heartbeats. A process has 254 on a machine with up to 16 cores. Beyond that an activity would wait for a thread after the worker has taken it, so keep the limits of all workers in a process below about 120 together.
+The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out. The activities share one connection for their answers and heartbeats, one call at a time. A workflow task uses the connection of the poller that took it.
+
+### Workflow tasks at once
+
+Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
+
+What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
+
+A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
+
+### Threads
+
+A process has 254 threads for Blood's tasks on a machine with up to 16 cores, and 16 for each core on a larger one. As many run code at once as there are cores. A task that waits keeps its thread, so the threads limit how many tasks there can be:
+
+- A workflow task takes one, from when it is taken until it is answered.
+- An activity takes two, one of them for its heartbeats.
+- Each poller takes one. The worker takes a few more, one of them to answer for workflows that never end.
+
+Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
