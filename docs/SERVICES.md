@@ -22,7 +22,7 @@ Everything said here about Temporal is from the source of [v1.33.0](https://gith
 | History | runs: their state, events, and the tasks still to do for them | queries waiting for a workflow task, updates not accepted yet, speculative workflow tasks, clients waiting for new events | matching, visibility, and history for other workflows |
 | Matching | tasks no worker has taken yet, and how far each queue has been read | partitions, forwarding, polls, query tasks | history |
 | Visibility | one record per run, for listing and searching | nothing | nothing |
-| Worker | nothing | nothing | frontend, as any worker does |
+| Worker | nothing | nothing | frontend, as any worker does, and history for close policies |
 
 **Frontend** checks requests, fills in defaults and passes them on. A poll goes to matching, and everything about a run goes to history.
 
@@ -32,7 +32,7 @@ Everything said here about Temporal is from the source of [v1.33.0](https://gith
 
 **Visibility** answers list, count and search. Its records are copies, and can be behind.
 
-**Worker** runs Temporal's own workflows, such as the one behind a schedule. It needs nothing the public API doesn't offer.
+**Worker** runs Temporal's own workflows, such as the one behind a schedule. Most use only the public API. The one that applies close policies [calls history directly](https://github.com/temporalio/temporal/blob/v1.33.0/service/worker/parentclosepolicy/workflow.go#L87), because the public API can't say that a request is only for a child of a certain parent. History starts that workflow when a parent closes with 10 or more children to act on, and otherwise acts on them itself.
 
 ## Persistence
 
@@ -47,7 +47,8 @@ Persistence is a separate interface for each owner, as in [Temporal's](https://g
 | `load`, `current_run` | Reads a run's state, or the current run of a workflow ID | `GetWorkflowExecution`, `GetCurrentExecution` |
 | `append_events`, `read_events` | Writes and reads events | `AppendHistoryNodes`, `ReadHistoryBranch` |
 | `fork_events` | Starts a new history from part of an old one, for a reset | `ForkHistoryBranch` |
-| `tasks`, `complete_task` | Reads the tasks due in one queue, and deletes one that is done | `GetHistoryTasks`, `CompleteHistoryTask` |
+| `tasks`, `complete_tasks` | Reads the tasks due in one queue, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
+| `queue_state`, `set_queue_state` | How far each queue has been done | in the shard's record: `GetOrCreateShard`, `UpdateShard` |
 
 A run's state and its tasks are written together. That is what makes the rest safe: once a workflow task is scheduled, the task that brings it to matching exists too, whatever crashes next.
 
@@ -61,7 +62,9 @@ The tasks are in queues by kind:
 - **Timer:** to be done at a set time. Fire a timer, time out a workflow task, an activity or a run, and start an activity's next attempt.
 - **Visibility:** copy the run's start, changes or close to visibility.
 
-A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice is safe, and tasks are never taken back.
+A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again.
+
+A task that no longer matters usually stays until its turn comes. Temporal deletes the timeouts of a finished workflow task early [when it can](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/workflow/workflow_task_state_machine.go#L1027), but nothing depends on it.
 
 ### Tasks, for matching
 
@@ -79,7 +82,7 @@ A task holds only what it is about: the run, the event and the attempt. Whoever 
 ## How a workflow task reaches a worker
 
 1. **History schedules it.** One write has the scheduled event, the run's state and a transfer task.
-2. **History's transfer queue gives it to matching** ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L289)). The transfer task is deleted once matching has accepted it.
+2. **History's transfer queue gives it to matching** ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L289)). The transfer task is finished once matching has accepted it.
 3. **Matching keeps it** until a poll takes it. If a poll is waiting already, the task goes straight to it and isn't stored.
 4. **A poll takes it, and matching asks history to record the start** ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/matching_engine.go#L1037)). History checks that the task still exists and no other poll started it, writes the started event and returns the history.
 5. **Matching gives the worker the task,** and forgets it.
@@ -87,7 +90,7 @@ A task holds only what it is about: the run, the event and the attempt. Whoever 
 | What goes wrong | What happens |
 |---|---|
 | Crash between 1 and 2 | The transfer task is still there, and is done after the restart |
-| Matching took the task, but history didn't hear so | The task is given again, so matching has it twice. History starts the first and refuses the second, which matching drops |
+| Matching took the task, but history didn't hear so, or crashed before it saved how far its queue was done | The task is given again, so matching has it twice. History starts the first and refuses the second, which matching drops |
 | Matching restarts after 3 | A stored task is still there. Its place among tasks at the root, and polls, are lost |
 | History can't be reached in 4 | Matching offers the task again |
 | History recorded the start, but matching didn't hear so | Matching offers it again, and history refuses it: it has started. The worker never sees it, and it times out after the workflow task timeout |
@@ -101,7 +104,7 @@ A **speculative** workflow task, for an update, skips the first two steps. Histo
 
 **Queries.** History decides. If a workflow task is on its way, the query waits in memory and goes out with it. Otherwise history [asks matching](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/queryworkflow/api.go#L180) to give it to the next poll. Nothing is stored either way.
 
-**Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. When the child closes, its own transfer task tells the parent. Signals and cancels to other workflows work the same way.
+**Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. If the parent has closed in the meantime, the task [stops there](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L869), unless the start was already recorded and the child is to be abandoned. So a child started in the same workflow task that closes its parent never starts. When the child closes, its own transfer task tells the parent. Signals and cancels to other workflows work the same way.
 
 **Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it.
 
