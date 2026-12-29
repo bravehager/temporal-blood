@@ -85,11 +85,11 @@ provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
     temporal.Worker.new("approvals")
         .register_workflow(approval_workflow)
         .register_activities(Greetings.activities())
-        .run(at, identity, stop)?
+        .run_until(stop)?
 }
 
 // Client
-let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+let h = temporal.Client.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
 h.approve("Bob")?
 let who = h.approver()?
 let said = h.result()?
@@ -455,7 +455,7 @@ pub service CartWorkflow {
 
 This is Rust's `#[init]`, Python's `@workflow.init` and Java's
 `@WorkflowInit`. It runs before anything else, so a signal that came with the
-start (`signal_with_start_workflow`) already finds the input in the state. The
+start (`Client.signal_with_start_workflow`) already finds the input in the state. The
 fields then need no defaults. A state that has neither doesn't compile.
 
 The workflow's input goes to `init`, to `run`, or to both, and is of one type.
@@ -951,14 +951,14 @@ temporal.Worker.new("approvals")
     .register_workflow(approval_workflow)
     .register_workflow(hello_world_workflow)
     .register_activity(Greetings.activity_greet())
-    .run(at, identity, stop)?
+    .run_until(stop)?
 ```
 
 `register_activities(Greetings.activities())` registers all of a service's.
 
 Registering says what to serve and under what name. The activities' layers
 are still provided around the worker, because they can need the network, a
-database or the clock. `run` fails before it polls if a name is registered
+database or the clock. `run_until` fails before it polls if a name is registered
 twice, or if nothing provides a registered activity:
 
 ```
@@ -1113,18 +1113,58 @@ calls.
 
 ## Clients
 
-`temporal.start_workflow` takes the workflow, its input, and an ID and task
+`temporal.Client` is how a program reaches Temporal. A function that starts,
+signals or asks workflows needs it, and a layer connects it:
+
+```blood
+fn greet_all(names: [str]) needs { temporal.Client } fails { temporal.Error } { .. }
+
+provide { temporal.Client.Live(target: "temporal:7233", temporal_namespace: "orders"), .. } {
+```
+
+The other SDKs have a client object to pass around. Here it is a service, so
+that a test can give the same code a server in its own process.
+
+`temporal.ClientOptions.load()?` takes the options from the environment, by the
+names the other SDKs and the `temporal` CLI use:
+
+| Variable | Option | Default |
+|---|---|---|
+| `TEMPORAL_ADDRESS` | `target`, as `host:port` | `127.0.0.1:7233` |
+| `TEMPORAL_NAMESPACE` | `temporal_namespace` | `default` |
+
+The connection isn't encrypted, and there are no API keys yet. `load` fails if
+the environment asks for either, with `TEMPORAL_TLS` or `TEMPORAL_API_KEY`, or
+for the configuration file of the other SDKs, with `TEMPORAL_CONFIG_FILE` or
+`TEMPORAL_PROFILE`. It names the variable, rather than ignore it and connect
+somewhere else or in the clear. The file isn't read from its usual place either.
+
+`identity` is what the server records as the sender. From `load` it is
+`pid@host`, as in the other SDKs.
+
+One client is enough for a program, and for its worker too: calls made at once
+each have a connection of their own.
+
+`Client.start_workflow` takes the workflow, its input, and an ID and task
 queue, as in Rust and Python:
 
 ```blood
-let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
-let g = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
+let h = temporal.Client.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+let g = temporal.Client.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
+```
+
+`Client.execute_workflow` also waits for the result, as in Python and
+TypeScript. It is for workflow functions. For a workflow with handlers, ask the
+handle for its `result()`:
+
+```blood
+let said = temporal.Client.execute_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
 ```
 
 The other options are Rust's too:
 
 ```blood
-let h = temporal.start_workflow(hello_world_workflow, "Ann",
+let h = temporal.Client.start_workflow(hello_world_workflow, "Ann",
     id: "hello-1", task_queue: "approvals",
     execution_timeout: .Some(std.time.seconds(3600)), run_timeout: .Some(std.time.seconds(60)),
     retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(5) }),
@@ -1149,7 +1189,7 @@ of their own. Those that are null, or an empty list, are left out:
 let memo = temporal.Memo.new()
 memo.insert("owner", "Ann")
 memo.insert("items", 3u64)
-let h = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", memo: memo)?
+let h = temporal.Client.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", memo: memo)?
 ```
 
 `static_summary` and `static_details` say what the workflow is for, to people
@@ -1178,7 +1218,7 @@ signal the workflow doesn't have, is a compile error. The main function's own
 name, `h.run()`, does the same as `h.result()`, because a derive can't leave
 one operation out.
 
-`temporal.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
+`temporal.Client.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
 gives the handle of a workflow that is already started. A workflow whose main
 function takes nothing is started with `temporal.NoValue {}`.
 
@@ -1215,7 +1255,7 @@ declared under the workflow's name. A signal or query without a value uses
 with handlers. Use it to signal a workflow that may not be running yet:
 
 ```blood
-let h = temporal.signal_with_start_workflow(CartWorkflow.definition(), temporal.NoValue {}, CartWorkflow.signals().check_out, temporal.NoValue {}, id: "cart-ann", task_queue: "carts")?
+let h = temporal.Client.signal_with_start_workflow(CartWorkflow.definition(), temporal.NoValue {}, CartWorkflow.signals().check_out, temporal.NoValue {}, id: "cart-ann", task_queue: "carts")?
 ```
 
 As in Rust, it takes the workflow and its input, the signal and its value, and
@@ -1251,20 +1291,21 @@ pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.S
 
 If it takes several arguments, give the definition a tuple of 2 to 6 as its
 input and start it with
-`temporal.start_workflow_spread(def, (a, b), id: .., task_queue: ..)`, which
-sends one payload per element. `temporal.start_workflow` refuses a tuple.
-`temporal.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
+`temporal.Client.start_workflow_spread(def, (a, b), id: .., task_queue: ..)`, which
+sends one payload per element. `temporal.Client.start_workflow` refuses a tuple.
+`temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 
 ### Schedules
 
 A schedule starts a workflow at set times. It needs a Temporal server, as ours
 doesn't run schedules ([SUPPORT.md](SUPPORT.md#schedules)), so its calls are in
-a service of their own, `temporal.Schedules`:
+a service of their own, `temporal.Schedules`. `temporal.Client.Live` provides
+it too:
 
 ```blood
-provide { temporal.Schedules.Grpc("127.0.0.1", 7233, "default") } {
-    let nightly = temporal.create_schedule("nightly-report", temporal.CreateScheduleOptions {
+fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error } {
+    let nightly = temporal.Client.create_schedule("nightly-report", temporal.CreateScheduleOptions {
         action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports"),
         spec: temporal.ScheduleSpec { cron_strings: ["0 3 * * *"], timezone_name: "Europe/London" },
         overlap_policy: .BufferOne,
@@ -1275,8 +1316,8 @@ provide { temporal.Schedules.Grpc("127.0.0.1", 7233, "default") } {
 }
 ```
 
-The names are the Rust SDK's. `temporal.get_schedule_handle(id)` gives the
-handle of a schedule that exists, and `temporal.list_schedules()` a list that
+The names are the Rust SDK's. `temporal.Client.get_schedule_handle(id)` gives the
+handle of a schedule that exists, and `temporal.Client.list_schedules()` a list that
 fetches a page when `next` needs one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.

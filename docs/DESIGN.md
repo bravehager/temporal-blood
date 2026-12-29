@@ -13,7 +13,7 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
                              │ Frontend
           ┌──────────────────┴──────────────────┐
           ▼                                     ▼
-  Frontend.InProcess                     Frontend.Grpc
+  Frontend.InProcess                     Client.Live
           │                                     │
   ┌───────▼────────┐                    any Temporal server,
   │ our server     │ ◄── serve_grpc ─── including ours
@@ -136,12 +136,12 @@ Each variant is a workflow type, named exactly as written, and each field is one
 
 ## The worker
 
-`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. A poll holds its connection for up to a minute, so each poller has a connection for polls and another for everything else.
+`Worker.run_until` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
 
 Workflow tasks and activities run at once, up to these limits:
 
 ```blood
-worker.run(at, identity, stop, max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .SimpleMaximum(2), max_concurrent_activities: 10)?
+worker.run_until(stop, max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .SimpleMaximum(2), max_concurrent_activities: 10)?
 ```
 
 | Option | Default | Name from |
@@ -151,7 +151,7 @@ worker.run(at, identity, stop, max_outstanding_workflow_tasks: 20, workflow_task
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 
-The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out. The activities share one connection for their answers and heartbeats, one call at a time. A workflow task uses the connection of the poller that took it.
+The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
 ### Workflow tasks at once
 
@@ -182,13 +182,15 @@ Beyond that, a task that was taken waits for a thread while its timeout runs. No
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
-A connection that is lost, as when the server restarts, is opened again by the next call. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. `Frontend.Grpc` does this for clients too, but sends nothing again by itself. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `temporal.start_workflow` or `signal` a second time is a new request, with a new ID.
+A connection of `Client.Live` carries one call at a time, because a call has it to itself in Blood's gRPC library. So calls made at once each have their own, which is kept for later calls. A call that the server may hold, such as a poll or the wait for a result, gets one whenever it needs it. The others share ten, and wait if all are busy.
+
+A connection that is lost, as when the server restarts, is closed with those that are idle, and the next call opens another. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. The client itself sends nothing again. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `Client.start_workflow` or `signal` a second time is a new request, with a new ID.
 
 When `stop` is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
 
 A poll that is waiting when the worker stops is cut short if `stop` belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
-`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. `temporal.run_worker` skips registration and takes a hand-written `WorkflowSet` and `Activities` layer. The tests use it.
+`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A `WorkflowSet` written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
 

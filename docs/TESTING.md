@@ -257,7 +257,7 @@ test "no guest is lost" {
     while orders.next() {
         provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
             let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
-            let h = temporal.start_workflow(PartyWorkflow.definition(), true, id: "p", task_queue: "q")?
+            let h = temporal.Client.start_workflow(PartyWorkflow.definition(), true, id: "p", task_queue: "q")?
             orders.meanwhile(w)?      // the worker may do any number of tasks here
             h.invite("Cy")?
             orders.meanwhile(w)?
@@ -363,7 +363,7 @@ blood test tests -k 'worker loops keep' --seeds 0:250   # 250 runs
 
 Workflow code takes no time there and never runs in parallel, so tasks overlap only while they read history and send answers. `tests/concurrent_workflow_tasks_tests.blood` runs workflow code on real threads, and checks that it comes out as it does alone.
 
-The simulation doesn't cover a worker that dies in the middle of a task, which the larger simulation does. Its faults strike above the network, so it doesn't cover how `Frontend.Grpc` opens a lost connection again either. `tests/grpc_server_tests.blood` does that over a real socket.
+The simulation doesn't cover a worker that dies in the middle of a task, which the larger simulation does. Its faults strike above the network, so it doesn't cover how `Client.Live` opens a lost connection again either. `tests/grpc_server_tests.blood` does that over a real socket.
 
 ### Storage
 

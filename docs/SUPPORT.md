@@ -126,7 +126,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
-| Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
+| Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.Client.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
 | Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
 | Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
@@ -159,7 +159,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
-| Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |
+| Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
 

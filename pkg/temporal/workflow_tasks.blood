@@ -1,5 +1,5 @@
 /// The worker's side of workflow tasks: polling for them, running several at
-/// once and answering them. `Worker.run` (run.blood) starts it.
+/// once and answering them. `Worker.run_until` (run.blood) starts it.
 ///
 /// A slot is taken before each poll and given back once the task is answered,
 /// so the server never hands out a task that has to wait for one. Each task
@@ -59,8 +59,6 @@ priv struct Board {
     asleep: Vec<u64> = []
     /// What the pollers that have stopped saw.
     reports: Vec<PollerReport> = []
-    /// Why the first poller that couldn't connect couldn't.
-    refused: Option<Error> = .None
     /// Whether polls keep failing.
     failing: bool = false
 }
@@ -137,7 +135,6 @@ priv service WorkflowWork {
     fn answered(number: u64) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>;
     /// A poller has stopped. Tasks it took may still be running.
     fn poller_stopped(report: PollerReport);
-    fn poller_refused(why: Error);
     fn is_endless(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool;
     /// Notes that task `number` never ends, and gives the task.
     fn fell_asleep(number: u64) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>;
@@ -157,7 +154,7 @@ priv service WorkflowWork {
     /// `send_failed`.
     fn send_failed(e: Error);
     /// What all of the pollers saw, once they have returned.
-    fn report() -> PollerReport fails { Error };
+    fn report() -> PollerReport;
 }
 
 /// What the pollers saw, as one report. All of them stop once a poll fails
@@ -225,10 +222,6 @@ priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork needs { std.Log
         }
         if over { let _ = open.try_send(.AllAnswered) }
     }
-    fn poller_refused(why: Error) {
-        let over = board.with { mut b => b.pollers -= 1; if b.refused.is_none() { b.refused = .Some(why.clone()) }; b.is_over() }
-        if over { let _ = open.try_send(.AllAnswered) }
-    }
     fn is_endless(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool { board.with { b => b.endless.has(task) } }
     fn fell_asleep(number: u64) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> { board.with { mut b => b.fell_asleep(number) } }
     fn woke_up(number: u64) -> bool {
@@ -256,11 +249,9 @@ priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork needs { std.Log
     }
     fn poll_went(failed: bool) -> bool { board.with { mut b => std.mem.replace(mut b.failing, failed) != failed } }
     fn send_failed(e: Error) { send_failed(failures, e) }
-    fn report() -> PollerReport fails { Error } {
+    fn report() -> PollerReport {
         let unsent = failures.with { all => all.clone() }
-        let (r, refused) = board.with { b => (PollerReport { tasks: b.given, ..joined(b.reports, unsent) }, b.refused.clone()) }
-        if refused is .Some(e) { fail e.clone() }
-        r
+        board.with { b => PollerReport { tasks: b.given, ..joined(b.reports, unsent) } }
     }
 }
 
@@ -564,57 +555,22 @@ pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop
     requires options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && options.workflow_task_poller_behavior.polls() > 0 {
     let nothing_else = std.sync.WaitFlag.new()
     nothing_else.notify_all()
-    let polls = options.workflow_task_poller_behavior.polls()
-    let report = provide { WorkflowWork.Of(options) } {
-        scope {
-            let quit = std.tasks.scope_token()
-            scope {
-                let pollers = [fork { serve_workflow_tasks(i, w, queue, identity, stop, quit, nothing_else) } for i in 0..polls]
-                for p in move pollers { p.join_ok() }
-            }
-        }
-        // With a `Frontend` already there, none fails to connect.
-        WorkflowWork.report() catch { Error { .. } => PollerReport {} }
-    }
+    let report = workflow_pollers(w, queue, identity, stop, options, nothing_else)
     std.sync.WaitFlag.close(move nothing_else)
     report
 }
 
-/// `poll_workflow_tasks` at `at`, each poller on its own connections, since a
-/// poll keeps one busy. None polls until all are connected. The rest of the
-/// worker has finished once `rest_done` is set.
-priv fn workflow_pollers<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, rest_done: std.sync.WaitFlag) -> PollerReport
-    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.Log, Metrics } fails { Error } {
-    let polls = options.workflow_task_poller_behavior.polls()
-    let connecting = std.sync.Latch.new(polls)
+/// `poll_workflow_tasks`, for a worker the rest of which has finished once
+/// `rest_done` is set.
+priv fn workflow_pollers<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, rest_done: std.sync.WaitFlag) -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     provide { WorkflowWork.Of(options) } {
         scope {
             let quit = std.tasks.scope_token()
             scope {
-                let pollers = [fork { connected_poller(i, at, w, queue, identity, stop, quit, connecting, rest_done) } for i in 0..polls]
+                let pollers = [fork { serve_workflow_tasks(i, w, queue, identity, stop, quit, rest_done) } for i in 0..options.workflow_task_poller_behavior.polls()]
                 for p in move pollers { p.join_ok() }
             }
         }
-        WorkflowWork.report()?
-    }
-}
-
-/// Connects poller `i`, waits until `connecting` says that all are, and
-/// serves. If it can't connect, none of them polls.
-priv fn connected_poller<W: WorkflowSet>(i: u64, at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, connecting: std.sync.Latch, rest_done: std.sync.WaitFlag)
-    needs { WorkflowWork, Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.Log, Metrics } {
-    let host = at.host.clone()
-    let ns = at.temporal_namespace.clone()
-    let r = try {
-        provide { Frontend.Grpc(host, at.port, ns) } {
-            connecting.arrive_and_wait()
-            serve_workflow_tasks(i, w, queue, identity, stop, quit, rest_done)
-        }
-    }
-    if r is .Err(e) {
-        // Before the others are cut short, which would seem to be the reason.
-        WorkflowWork.poller_refused(e)
-        quit.cancel()
-        connecting.count_down()
+        WorkflowWork.report()
     }
 }
