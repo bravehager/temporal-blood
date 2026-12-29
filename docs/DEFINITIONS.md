@@ -323,6 +323,8 @@ can be in another program or written in another language.
 
 - `@temporal.run` marks the main function. There is exactly one. It can
   return nothing, and the workflow then completes with `null`.
+- `@temporal.init` can mark what makes the [state](#where-the-state-starts)
+  from the workflow's input.
 - `@temporal.signal` marks a handler that returns nothing and can't fail. It
   catches its activities' failures itself, as in Rust, since no one is there
   to receive them. The compiler refuses one that lists a failure other than
@@ -437,9 +439,29 @@ then take it in an `update`. Nothing else runs in between.
 If both come in the same workflow task, the condition wins, as in Go's
 `AwaitWithTimeout`. Nothing warns you if you ignore what it returns.
 
-The struct starts from its fields' defaults. The other SDKs can also set it
-from the workflow's input (`@WorkflowInit`, `#[init]`), before any handler
-runs. That form isn't settled here.
+### Where the state starts
+
+From its fields' defaults, or from what `@temporal.init` makes of the
+workflow's input:
+
+```blood
+@derive(temporal.WorkflowDefinition)
+pub service CartWorkflow {
+    @temporal.init   fn init(order: Order) -> Cart;
+    @temporal.run    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn add(mut s: Cart, item: str);
+}
+```
+
+This is Rust's `#[init]`, Python's `@workflow.init` and Java's
+`@WorkflowInit`. It runs before anything else, so a signal that came with the
+start (`signal_with_start_workflow`) already finds the input in the state. The
+fields then need no defaults. A state that has neither doesn't compile.
+
+The workflow's input goes to `init`, to `run`, or to both, and is of one type.
+`init` can't wait or fail, and one that starts something and drops the failure
+fails the workflow task. It must not use the layer's `state`, which it has yet
+to make: that stops the worker.
 
 ### The function that picks the layer
 
