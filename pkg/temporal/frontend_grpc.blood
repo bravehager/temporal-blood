@@ -40,13 +40,63 @@ priv fn open_client(host: str, port: u16) -> temporal.api.workflowservice.v1.Wor
     temporal.api.workflowservice.v1.WorkflowServiceClient.new(move channel)
 }
 
-priv fn client_mutex(host: str, port: u16) -> std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
-    std.sync.Mutex.new(open_client(host, port)?)
+/// A connection that is opened again after it is lost. It carries one call
+/// at a time: whoever holds the mutex around it is the only one using it, so
+/// a call that fails can only close the connection it used itself.
+priv struct Line {
+    /// The connection, if there is one.
+    client: Vec<temporal.api.workflowservice.v1.WorkflowServiceClient> = []
+    /// When connecting last failed, on the monotonic clock.
+    refused_at: u64 = 0
 }
 
-priv fn client_close(move m: std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    temporal.api.workflowservice.v1.WorkflowServiceClient.close(std.sync.Mutex.into_inner(move m))
+priv fn closed_line() -> std.sync.Mutex<Line> { std.sync.Mutex.new(Line {}) }
+
+priv fn open_line(host: str, port: u16) -> std.sync.Mutex<Line>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    let c = open_client(host, port)?
+    std.sync.Mutex.new(Line { client: [c] })
+}
+
+priv fn close_all(move clients: Vec<temporal.api.workflowservice.v1.WorkflowServiceClient>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for c in move clients { temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c) }
+}
+
+priv fn close_line(move m: std.sync.Mutex<Line>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Line { client, .. } = std.sync.Mutex.into_inner(move m)
+    close_all(move client)
+}
+
+/// Connects if there is no connection. Calls that were already waiting when
+/// an attempt failed (`asked_at` is when this one asked) share its failure,
+/// so that they don't each wait for a server that doesn't answer.
+priv fn Line.connect(mut l: Line, host: str, port: u16, asked_at: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    if !l.client.is_empty() { return }
+    if asked_at < l.refused_at { fail error(.Unavailable, "can't connect to $host:$port") }
+    match try open_client(host, port) {
+        .Ok(c) => l.client.push(c),
+        .Err(e) => {
+            l.refused_at = std.sys.Clock.now()
+            fail error(.Unavailable, "can't connect to $host:$port: ${e.message}")
+        },
+    }
+}
+
+/// What to tell the caller of a call that failed with `s`. Closes the
+/// connection if it is lost, so that the next call opens another.
+///
+/// `Channel.failure` says whether the connection failed, and with what. A
+/// call that ends for the same reason was cut off, whatever its status code.
+/// Otherwise the status is the server's, or the call ran out of time, which
+/// leaves the connection working. The exception is `Unavailable`: a server
+/// that is closing a connection politely refuses new calls on it that way,
+/// and the channel doesn't count that as failed.
+priv fn Line.failed(mut l: Line, s: grpc.Status) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lost = l.client[0].channel.failure()
+    let cut_off = lost is .Some(why) && why.code == s.code && why.message == s.message
+    if lost.is_some() || s.code == .Unavailable { close_all(std.mem.replace(mut l.client, [])) }
+    if cut_off { error(.Unavailable, "connection lost: ${s.message}") } else { Error.from_status(s) }
 }
 
 priv fn timeout(ms: u64) -> grpc.CallOptions { grpc.CallOptions { deadline: .Timeout { ns: ms * 1_000_000 } } }
@@ -82,56 +132,99 @@ pub fn Endpoint.reachable(at: Endpoint) -> bool needs { std.sys.Net, std.sys.Pol
     }
 }
 
-/// A cleartext connection to `host:port`, sending every request in
-/// `temporal_namespace` (see `Endpoint`). One connection carries one call at
-/// a time, so give each poller its own (`run_worker` does).
+/// Cleartext connections to `host:port`, sending every request in
+/// `temporal_namespace` (see `Endpoint`). One is for long polls, so that a
+/// poll that waits for a minute holds up no other call, and one for the
+/// rest. One that is lost is opened again by the next call, and the call that
+/// lost it fails with `Unavailable`. Each carries one call at a time, so give
+/// each poller its own `Frontend.Grpc` (`run_worker` does).
 pub layer Frontend.Grpc(host: str, port: u16, temporal_namespace: str): Frontend
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
-    let client: std.sync.Mutex<temporal.api.workflowservice.v1.WorkflowServiceClient> = client_mutex(host, port)?
-    defer client_close(move client)
+    let calls: std.sync.Mutex<Line> = open_line(host, port)?
+    defer close_line(move calls)
+    let polls: std.sync.Mutex<Line> = closed_line()
+    defer close_line(move polls)
 
     fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        client.with { mut c => c.start_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].start_workflow_execution_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.signal_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].signal_workflow_execution_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.terminate_workflow_execution_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].terminate_workflow_execution_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
+        let asked_at = std.sys.Clock.now()
         // `wait_new_event` is a long poll: the server holds it until an event.
-        let waits = r.wait_new_event
-        client.with { mut c => c.get_workflow_execution_history_with(r, if waits { poll() } else { call() }) catch { s => fail Error.from_status(s) } }
+        if r.wait_new_event {
+            polls.with { mut l =>
+                l.connect(host, port, asked_at)?
+                l.client[0].get_workflow_execution_history_with(r, poll()) catch { s => fail l.failed(s) }
+            }
+        } else {
+            calls.with { mut l =>
+                l.connect(host, port, asked_at)?
+                l.client[0].get_workflow_execution_history_with(r, call()) catch { s => fail l.failed(s) }
+            }
+        }
     }
     fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let resp = client.with { mut c => c.poll_workflow_task_queue_with(r, poll()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let resp = polls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].poll_workflow_task_queue_with(r, poll()) catch { s => fail l.failed(s) }
+        }
         if resp.task_token.is_empty() { .None } else { .Some(resp) }
     }
     fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        client.with { mut c => c.respond_workflow_task_completed_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].respond_workflow_task_completed_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.respond_workflow_task_failed_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].respond_workflow_task_failed_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn query_workflow(req: temporal.api.workflowservice.v1.QueryWorkflowRequest) -> QueryProgress fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        .Done(client.with { mut c => c.query_workflow_with(r, call()) catch { s => fail Error.from_status(s) } })
+        let asked_at = std.sys.Clock.now()
+        .Done(calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].query_workflow_with(r, call()) catch { s => fail l.failed(s) }
+        })
     }
     fn query_outcome(query_id: str) -> QueryProgress fails { Error } {
         fail error(.NotFound, "query $query_id was already answered: query_workflow waits for the answer here")
@@ -139,28 +232,48 @@ pub layer Frontend.Grpc(host: str, port: u16, temporal_namespace: str): Frontend
     fn respond_query_task_completed(req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.respond_query_task_completed_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].respond_query_task_completed_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let resp = client.with { mut c => c.poll_activity_task_queue_with(r, poll()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let resp = polls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].poll_activity_task_queue_with(r, poll()) catch { s => fail l.failed(s) }
+        }
         if resp.task_token.is_empty() { .None } else { .Some(resp) }
     }
     fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        client.with { mut c => c.record_activity_task_heartbeat_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].record_activity_task_heartbeat_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.respond_activity_task_completed_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].respond_activity_task_completed_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
     fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = temporal_namespace.clone()
-        let _ = client.with { mut c => c.respond_activity_task_failed_with(r, call()) catch { s => fail Error.from_status(s) } }
+        let asked_at = std.sys.Clock.now()
+        let _ = calls.with { mut l =>
+            l.connect(host, port, asked_at)?
+            l.client[0].respond_activity_task_failed_with(r, call()) catch { s => fail l.failed(s) }
+        }
     }
 }
 

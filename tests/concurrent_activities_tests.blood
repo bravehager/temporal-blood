@@ -1,0 +1,173 @@
+/// A worker running several activities at once: its real loop, on virtual
+/// time, against a stand-in for the server that hands out a list of tasks
+/// and writes down what the worker does.
+namespace temporal.tests
+
+/// What the worker did, seen from the server.
+@derive(Eq, Show) priv struct Desk {
+    /// How many tasks have been handed out.
+    pub given: u64 = 0
+    /// Tasks handed out and not answered, now and at most.
+    pub open: u64 = 0
+    pub most_open: u64 = 0
+    /// Polls that came while as many tasks were open as the worker may run.
+    pub polls_when_full: u64 = 0
+    /// How many calls to answer a task came in.
+    pub answer_calls: u64 = 0
+    /// `task@second`, as the answers came in, with `!` for a failure.
+    pub answers: Vec<str> = []
+    /// `task=details`, one for each heartbeat.
+    pub beats: Vec<str> = []
+    /// How many `meet` activities have started.
+    pub met: u64 = 0
+}
+
+priv service Desks { fn with(change: |mut Desk| -> ()); fn seen() -> Desk; }
+
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+
+priv layer Desks.Memory: Desks {
+    let desk: std.sync.Mutex<Desk> = new_desk()
+    fn with(change: |mut Desk| -> ()) { desk.with { mut d => change(mut d) } }
+    fn seen() -> Desk { desk.with { d => d.clone() } }
+}
+
+priv fn second() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn task_name(task_token: Vec<u8>) -> str { std.text.from_utf8_lossy(task_token.view_of()) }
+
+priv fn answer(task_token: Vec<u8>, mark: str, refused: u64) needs { Desks, std.sys.Clock } fails { temporal.Error } {
+    let line = "${task_name(task_token)}@${second()}$mark"
+    let calls = 0u64
+    Desks.with { mut d => d.answer_calls += 1; calls = d.answer_calls }
+    if calls <= refused { fail temporal.Error { kind: .Unavailable, message: "try again" } }
+    Desks.with { mut d => d.answers.push(line.clone()); d.open -= 1 }
+}
+
+/// Hands out one task for each word of `types`, an activity type. They are named a, b, c and
+/// so on. `limit` is how many the worker may run at once. The first
+/// `refused` answers fail and have to be sent again.
+priv layer temporal.Frontend.Handing(types: str, limit: u64, refused: u64): temporal.Frontend needs { temporal.Frontend, Desks, std.tasks.Tasks, std.sys.Clock } {
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        let all = types.split(" ")
+        let next = all.len()
+        Desks.with { mut d =>
+            if d.open >= limit { d.polls_when_full += 1 }
+            if d.given < all.len() {
+                next = d.given
+                d.given += 1
+                d.open += 1
+                d.most_open = std.num.max(d.most_open, d.open)
+            }
+        }
+        if next == all.len() { waited(); return .None }
+        let name = ["a", "b", "c", "d", "e", "f", "g", "h"][next]
+        .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+            task_token: std.bytes.of_str(name), activity_id: name.clone(), attempt: 1,
+            activity_type: .Some(temporal.api.common.v1.ActivityType { name: all[next].clone() }),
+        })
+    }
+    fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { temporal.Error } {
+        let line = "${task_name(req.task_token)}=${temporal.from_wire_args(req.details)[0].json}"
+        Desks.with { mut d => d.beats.push(line.clone()) }
+        temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse {}
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } { answer(req.task_token, "", refused)? }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { temporal.Error } { answer(req.task_token, "!", refused)? }
+    ..
+}
+
+/// `quick` returns at once, `short` takes 10 seconds and `long` 60, `broken`
+/// fails, `meet` waits for another `meet`, and `beat` sends its own id as a
+/// heartbeat and takes a second.
+priv layer temporal.Activities.Errands: temporal.Activities needs { temporal.Activity, Desks, std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        match activity_type {
+            "short" => if (try std.tasks.sleep(std.time.seconds(10))).is_err() { fail temporal.Failure.application("cut short") },
+            "long" => if (try std.tasks.sleep(std.time.seconds(60))).is_err() { fail temporal.Failure.application("cut short") },
+            "broken" => fail temporal.Failure.application("broken"),
+            "meet" => {
+                Desks.with { mut d => d.met += 1 }
+                loop (waited: u64 = 0) {
+                    if Desks.seen().met >= 2 { break }
+                    if waited == 60 { fail temporal.Failure.application("nobody came") }
+                    pause(1)
+                    continue(waited + 1)
+                }
+            },
+            "beat" => {
+                temporal.heartbeat(temporal.Activity.info().activity_id)
+                pause(1)
+            },
+            _ => {},
+        }
+        temporal.text("done")
+    }
+}
+
+/// Runs a worker over `types` with the given limit, stops it after `run_for`
+/// and waits for it to return. Gives what the server saw, and the second at
+/// which the worker returned.
+priv fn work_through(types: str, limit: u64, run_for: std.time.Duration, refused: u64) -> (Desk, i64) needs { std.tasks.Tasks, std.sys.Clock } {
+    provide { Desks.Memory, temporal.Activity.Live, temporal.Activities.Errands, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.Handing(types, limit, refused) } {
+        let stop = std.tasks.CancelSource.new()
+        let report = scope {
+            let worker = fork { temporal.poll_activity_tasks("q", "w", stop.token(), max_concurrent_activities: limit) }
+            let _ = (try std.tasks.sleep(run_for)).is_ok()
+            stop.cancel()
+            worker.join_ok()
+        }
+        stop.close()
+        assert report.tasks == Desks.seen().given
+        assert report.errors.is_empty()
+        (Desks.seen(), second())
+    }
+}
+
+test "two activities that need each other run at once" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let (desk, _) = work_through("meet meet", 2, std.time.seconds(100), 0)
+        assert desk.answers.len() == 2 && !desk.answers.any { a => a.contains("!") }
+        // One at a time, the first waits in vain.
+        let (alone, _) = work_through("meet meet", 1, std.time.seconds(100), 0)
+        assert alone.answers.len() == 2 && alone.answers[0].contains("!")
+    }
+}
+
+test "a worker takes no task it has no slot for" (seed: u64) {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        std.tasks.fiber_seed(seed)
+        let (desk, _) = work_through("short short short short short short short", 3, std.time.seconds(100), 0)
+        std.test.assert_eq("most at once", desk.most_open, 3u64)
+        std.test.assert_eq("polls without a slot", desk.polls_when_full, 0u64)
+        // Seven of ten seconds each, three at a time.
+        let seconds = [a[2..a.len()].clone() for a in desk.answers]
+        std.test.assert_eq("answered at", std.text.join(seconds, " "), "10 10 10 20 20 20 30")
+    }
+}
+
+test "a slow activity and a failing one hold up no others" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let (desk, _) = work_through("long broken quick short quick", 2, std.time.seconds(100), 0)
+        std.test.assert_eq("answers", std.text.join(desk.answers, " "), "b@0! c@0 d@10 e@10 a@60")
+    }
+}
+
+test "a worker that stops finishes what it is running" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        // It stops at 5 seconds, and the first two answers have to be sent again.
+        let (desk, returned) = work_through("short long quick", 2, std.time.seconds(5), 2)
+        assert desk.given == 2
+        assert desk.answer_calls == 4
+        std.test.assert_eq("answers", std.text.join(desk.answers, " "), "a@10 b@60")
+        std.test.assert_eq("returned at", returned, 60i64)
+    }
+}
+
+test "heartbeats of activities running at once go to their own tasks" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let (desk, _) = work_through("beat beat beat beat beat", 5, std.time.seconds(10), 0)
+        desk.beats.sort()
+        std.test.assert_eq("heartbeats", std.text.join(desk.beats, " "), "a=\"a\" b=\"b\" c=\"c\" d=\"d\" e=\"e\"")
+    }
+}

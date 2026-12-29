@@ -54,6 +54,9 @@ A start option that asks for something not modeled is refused the same way (`uns
 |---|---|---|---|
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks | same |
 | Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
+| Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
+| Workflow tasks run at once | no | one at a time per worker | in the SDKs |
+| Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, because activities can't be canceled | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands

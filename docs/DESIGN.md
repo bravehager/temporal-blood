@@ -76,9 +76,25 @@ Each variant is a workflow type, named exactly as written, and each field is one
 
 ## The worker
 
-`run_worker` runs one poller for workflow tasks and one for activity tasks, each on its own connection, because a long poll holds its connection for up to a minute.
+`run_worker` runs one poller for workflow tasks and one for activity tasks. A poll holds its connection for up to a minute, so each poller has a connection for polls and another for everything else.
+
+Workflow tasks are done one at a time. Activities run at once, up to `max_concurrent_activities`, which is 100 unless you set it:
+
+```blood
+temporal.run_worker(at, hello_world_workflow, "hello-world", identity, stop, max_concurrent_activities: 10)?
+```
+
+The name is Python's and .NET's, and the default is the same as theirs and Rust's. The worker takes a slot before it polls, because an activity's timeout runs from the moment the server hands it out. The activities share one connection for their answers and heartbeats, one call at a time.
+
+Each running activity takes two of Blood's threads, one for the activity and one for its heartbeats. A process has 254 on a machine with up to 16 cores. Beyond that an activity would wait for a thread after the worker has taken it, so keep the limits of all workers in a process below about 120 together.
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
+
+A connection that is lost, as when the server restarts, is opened again by the next call. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. `Frontend.Grpc` does this for clients too, but sends nothing again by itself. Sending the same request again is safe: the server recognizes an answer by its task token, and a start or signal by its request ID. Calling `temporal.start` or `signal` a second time is a new request, with a new ID.
+
+When `stop` is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can cancel activities after a grace period; we have no cancellation yet.
+
+A poll that is waiting when the worker stops is cut short if `stop` belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
 ## The server
 

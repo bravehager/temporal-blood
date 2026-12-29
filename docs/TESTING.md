@@ -144,6 +144,30 @@ Two tests check the checks. One requires a campaign to reach each rare situation
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 ```
 
+### The worker's loops
+
+The simulation above calls the server for its workers, one step at a time. So it never enters the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.
+
+Blood's deterministic scheduler runs the tasks in virtual time. The tape seeds it, along with every other choice, so one tape always gives the same run, down to the order in which tasks take turns.
+
+Every run is checked for these:
+
+- Every workflow finishes once the faults stop, and its history passes the checks above.
+- A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute.
+- A worker never runs more activities than its limit, and never polls for one without a free slot.
+- Faults and outages don't stop a worker, and its report counts every task it took.
+- A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
+
+As above, one test requires the rare situations to come up, and another makes mistakes on a worker's behalf and requires each to be caught.
+
+It is a separate simulation because the scheduler runs only in Blood's interpreter, where one run takes about a fifth of a second. The larger simulation would be far too slow there. The interpreter's memory also holds only a few runs per case, so each seed is one run:
+
+```sh
+blood test tests -k 'worker loops keep' --seeds 0:250   # 250 runs
+```
+
+It doesn't cover a worker that dies in the middle of a task, which the larger simulation does. Its faults strike above the network, so it doesn't cover how `Frontend.Grpc` opens a lost connection again either. `tests/grpc_server_tests.blood` does that over a real socket.
+
 ### Storage
 
 `Store.Memory` and `Store.Sqlite` run the same simulation from the same tape and must end byte for byte alike. A separate test runs `Store.Sqlite` on a simulated disk that loses power: acknowledged writes must survive, and a failed write must land whole or not at all.

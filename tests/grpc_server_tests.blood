@@ -109,3 +109,154 @@ test "a worker's heartbeats reach a real server" {
         assert_expected(run_live(at, ["heartbeat"])?)
     }
 }
+
+/// Takes a second, and fails if it is cut short.
+priv layer temporal.Activities.OneSecond: temporal.Activities needs { std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        if (try std.tasks.sleep(std.time.seconds(1))).is_err() { fail temporal.Failure.application("cut short") }
+        temporal.text("done")
+    }
+}
+
+/// Starts `hello` and stops its worker, by cancelling the scope it runs in,
+/// half a second into the activity. Whether the activity's result arrived.
+priv fn stop_midway(at: temporal.Endpoint) -> bool needs { temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+        start_live("w", "hello", "q", [temporal.text("x")])?
+        scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.run_worker(at, temporal.tests.demo.Workflows {}, "q", "w", stop)? }
+            let _ = (try std.tasks.sleep(std.time.millis(500))).is_ok()
+            stop.cancel()
+            let _ = worker.join()?
+        }
+        let h = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }),
+        })?
+        (h.history ?? temporal.api.history.v1.History {}).events.any { e => e.attributes is .Some(.ActivityTaskCompletedEventAttributes(_)) }
+    }
+}
+
+/// The activity's answer goes out on a real connection after everything
+/// waiting in the worker's scope has been cancelled.
+@tag("slow")
+test "a worker whose scope is cancelled finishes its activity over gRPC" {
+    provide { temporal.Activity.Live, temporal.Activities.OneSecond, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, temporal_namespace: "default" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let began = std.sys.Clock.now()
+            let answered = try stop_midway(at)
+            let took = std.sys.Clock.now() - began
+            stop.cancel()
+            server.join()?
+            match answered {
+                .Ok(arrived) => assert arrived,
+                .Err(e) => std.test.fail_msg("$e"),
+            }
+            // An idle poll would have held the worker for a minute.
+            assert took < 5_000_000_000
+        }
+    }
+}
+
+/// Serves on `listener` until `stop`, sharing the caller's
+/// `Store`, so that a server started again still has its workflows.
+priv fn serve_again(listener: std.os.Fd, stop: std.tasks.CancelToken) needs { temporal.server.Store, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { temporal.server.Bugs.None, temporal.server.Dispatch.Fifo } { temporal.server.serve_grpc(listener, stop)? }
+}
+
+/// Listens on `port` and serves for `d`. Then every connection is closed and
+/// new ones are refused.
+priv fn serve_for(port: u16, d: std.time.Duration) needs { temporal.server.Store, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { serve_again(listener, stop)? }
+        let _ = (try std.tasks.sleep(d)).is_ok()
+        stop.cancel()
+        server.join()?
+    }
+}
+
+/// A port nothing listens on.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.local_port(listener)?
+}
+
+/// Takes three seconds.
+priv layer temporal.Activities.ThreeSeconds: temporal.Activities needs { std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        pause(3)
+        temporal.text("attempt $attempt")
+    }
+}
+
+/// How `workflow_id` closed, asked again on the same `Frontend` after each
+/// transient error.
+priv fn wait_through(workflow_id: str) -> temporal.Closed needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    loop (lost: u64 = 0) {
+        match try temporal.wait_closed(workflow_id) {
+            .Ok(c) => break c,
+            .Err(e) => if !e.is_transient() || lost == 60 { fail e },
+        }
+        let _ = (try std.tasks.sleep(std.time.millis(250))).is_ok()
+        continue(lost + 1)
+    }
+}
+
+/// Runs `hello` on a worker while the server goes away. The activity's
+/// result, or what went wrong.
+priv fn work_through_outage(at: temporal.Endpoint) -> str needs { temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.run_worker(at, temporal.tests.demo.Workflows {}, "q", "w", stop)? }
+        let closed = try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                start_live("w", "hello", "q", [temporal.text("x")])?
+                wait_through("w")?
+            }
+        }
+        stop.cancel()
+        let report = worker.join()?
+        for e in report.workflow.errors { fail e.clone() }
+        for e in report.activity.errors { fail e.clone() }
+        match closed? { .Completed(p) => p.json.clone(), .Failed(f) => f.message.clone(), .Other(how) => how.clone() }
+    }
+}
+
+priv fn blink() needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(20))).is_ok() }
+
+/// The server is up for two seconds, away for three and then back. Both of
+/// the worker's polls and the client's wait for the result are cut off, and
+/// the activity finishes while there is no server to tell. Its first attempt
+/// is the one that counts, so its answer was sent again and arrived.
+@tag("slow")
+test "a worker and a client connect again after the server was away" {
+    provide { temporal.Activity.Live, temporal.Activities.ThreeSeconds, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, temporal.server.Store.Memory } {
+        let port = free_port()?
+        let at = temporal.Endpoint { host: "127.0.0.1", port, temporal_namespace: "default" }
+        let got = scope {
+            let served = fork {
+                serve_for(port, std.time.seconds(2))?
+                pause(3)
+                serve_for(port, std.time.seconds(8))?
+            }
+            while !at.reachable() && !served.is_finished() { blink() }
+            let got = try work_through_outage(at)
+            served.join()?
+            got
+        }
+        match got { .Ok(r) => std.test.assert_eq("result", r, "\"attempt 1\""), .Err(e) => std.test.fail_msg("$e") }
+    }
+}
