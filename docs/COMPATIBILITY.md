@@ -36,7 +36,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
 | payload conversion | SDK | Encodings other than JSON, custom converters, codecs, serialization context | 21 | 7 | 6 | 2 |
-| child workflows | both | Starting, awaiting and canceling a child | 18 | 10 | 34 | 19 |
+| child workflows | both | Starting, awaiting and canceling a child | 18 | 13 | 34 | 19 |
 | local activities | both | Running them in the worker and recording markers | 17 | 14 | 73 | 61 |
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
@@ -46,7 +46,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, more than one workflow task at a time | 4 | 2 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
-| start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
 | search attributes | both | Setting at start, upserting and reading | 3 | 0 | 6 | 2 |
 | memo and user metadata | both | Memo, static summary and details, current details, event group markers | 2 | 0 | 28 | 10 |
 | headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 0 | 23 | 14 |
@@ -57,6 +56,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | patching | both | Patch markers in history | 1 | 1 | 17 | 14 |
 | activity options | both | Task queue, activity ID, priority and summary. The server honors the task queue, but the SDK can't set it | 1 | 0 | 3 | 1 |
 | reset | both | Resetting a run to an earlier event, and deleting it | 1 | 0 | 2 | 1 |
+| start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
@@ -91,13 +91,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | child_workflow/cancel_wait_requested (specification only) | blocked | child workflows |
 | child_workflow/handle (specification only) | blocked | child workflows |
 | child_workflow/result | blocked | child workflows |
-| child_workflow/retry (specification only) | blocked | child workflows, start options |
+| child_workflow/retry (specification only) | blocked | child workflows |
 | child_workflow/signal | blocked | child workflows, external workflows |
 | child_workflow/start (specification only) | blocked | child workflows |
 | child_workflow/throws_on_execute | blocked | child workflows |
-| child_workflow/throws_on_start (specification only) | blocked | child workflows, start options |
+| child_workflow/throws_on_start (specification only) | blocked | child workflows |
 | child_workflow/throws_on_termination (specification only) | blocked | child workflows |
-| child_workflow/throws_on_timeout (specification only) | blocked | child workflows, start options |
+| child_workflow/throws_on_timeout (specification only) | blocked | child workflows |
 | client/http_proxy | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |

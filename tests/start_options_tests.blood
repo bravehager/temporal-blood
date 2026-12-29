@@ -1,5 +1,6 @@
-/// Start options: the server refuses the ones that ask for something it
-/// doesn't do, rather than dropping them (docs/SUPPORT.md).
+/// Start options: what the server does with timeouts, retries and workflow ID
+/// policies. It refuses the options that ask for something it doesn't do,
+/// rather than dropping them (docs/SUPPORT.md).
 namespace temporal.tests
 
 priv layer StartServer = { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess }
@@ -29,17 +30,12 @@ priv fn refused(option: str, set: (mut temporal.api.workflowservice.v1.StartWork
 test "a start option the server doesn't follow is refused by name" {
     provide { std.sys.Clock.Test, StartServer } {
         let cases: Vec<Refused> = [
-            refused("workflow_execution_timeout", { mut r => r.workflow_execution_timeout = seconds(60) }),
-            refused("workflow_run_timeout", { mut r => r.workflow_run_timeout = seconds(60) }),
-            refused("retry_policy", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy {}) }),
-            refused("retry_policy", { mut r => r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 3 }) }),
             refused("cron_schedule", { mut r => r.cron_schedule = "* * * * *" }),
             refused("workflow_start_delay", { mut r => r.workflow_start_delay = seconds(5) }),
-            refused("workflow_id_reuse_policy", { mut r => r.workflow_id_reuse_policy = .AllowDuplicateFailedOnly }),
-            refused("workflow_id_reuse_policy", { mut r => r.workflow_id_reuse_policy = .RejectDuplicate }),
-            refused("workflow_id_reuse_policy", { mut r => r.workflow_id_reuse_policy = .TerminateIfRunning }),
-            refused("workflow_id_conflict_policy", { mut r => r.workflow_id_conflict_policy = .UseExisting }),
-            refused("workflow_id_conflict_policy", { mut r => r.workflow_id_conflict_policy = .TerminateExisting }),
+            refused("on_conflict_options", { mut r =>
+                r.workflow_id_conflict_policy = .UseExisting
+                r.on_conflict_options = .Some(temporal.api.workflow.v1.OnConflictOptions { attach_request_id: true })
+            }),
             refused("memo", { mut r => r.memo = .Some(temporal.api.common.v1.Memo { fields: [temporal.api.common.v1.Memo_FieldsEntry { key: "k" }] }) }),
             refused("search_attributes", { mut r => r.search_attributes = .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "k" }] }) }),
             refused("continued_failure", { mut r => r.continued_failure = .Some(temporal.api.failure.v1.Failure {}) }),
@@ -101,4 +97,138 @@ test "a start repeated with the same request id is the same start" {
         let after_close = temporal.Frontend.start_workflow_execution(plain_start("twice"))?
         std.test.assert_eq("run id after close", after_close.run_id, first.run_id)
     }
+}
+
+/// A workflow's first task arrives and fails the workflow with `message`.
+priv fn fail_next(message: str) needs { temporal.Frontend } fails { temporal.Error } { answer_next(fail_with(temporal.Failure.application(message).to_wire()))? }
+
+priv fn answer_next(c: temporal.api.command.v1.Command) needs { temporal.Frontend } fails { temporal.Error } {
+    let task = held_task("q")?
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: [c.clone()] })?
+}
+
+priv fn complete_with(result: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .CompleteWorkflowExecution,
+        attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: temporal.to_wire_args([temporal.text(result)]) })),
+    }
+}
+
+/// Lets `ms` pass, and fires what is due then.
+priv fn pass_ms(ms: i64) needs { temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    std.sys.Clock.TestControl.advance(std.time.millis(ms))
+    temporal.server.tick(std.sys.Clock.wall())?
+}
+
+test "a client's options reach the server, and result follows the retries" {
+    provide { std.sys.Clock.Test, StartServer, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let h = temporal.start_workflow_untyped("scripted", [], temporal.StartWorkflowOptions {
+            id: "followed", task_queue: "q", execution_timeout: .Some(std.time.seconds(60)), run_timeout: .Some(std.time.seconds(20)), task_timeout: .Some(std.time.seconds(5)),
+            retry_policy: .Some(temporal.RetryPolicy { initial_interval: std.time.seconds(2), maximum_attempts: .Some(3) }),
+        })?
+        let first = temporal.server.describe_run("followed")?
+        std.test.assert_eq("handle's run", h.run, .Some(temporal.StartedRun { run_id: first.run_id.clone(), first_execution_run_id: first.run_id.clone() }))
+        std.test.assert_eq("run times out", first.workflow_run_expiration_time, .Some(temporal.later(first.start_time, std.time.seconds(20))))
+        std.test.assert_eq("workflow times out", first.workflow_execution_expiration_time, .Some(temporal.later(first.start_time, std.time.seconds(60))))
+        std.test.assert_eq("task timeout", first.workflow_task_timeout, std.time.seconds(5))
+        fail_next("once")?
+        pass_ms(1999)?
+        std.test.assert_eq("backing off", temporal.server.describe_run("followed")?.backing_off(), true)
+        pass_ms(1)?
+        fail_next("twice")?
+        pass_ms(4000)?
+        answer_next(complete_with("third time lucky"))?
+        std.test.assert_eq("result", h.result()?, std.json.Value.Str("third time lucky"))
+        // Canceling through the first run's handle is for the current run,
+        // and this one has closed, so nothing comes of it.
+        h.cancel("late")?
+    }
+}
+
+test "result has the last attempt's failure" {
+    provide { std.sys.Clock.Test, StartServer, std.sys.Random.Live, std.tasks.Tasks.Deterministic } {
+        let h = temporal.start_workflow_untyped("scripted", [], temporal.StartWorkflowOptions { id: "hopeless", task_queue: "q", retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(2) }) })?
+        fail_next("once")?
+        pass_ms(1000)?
+        fail_next("twice")?
+        let got = h.result() catch { temporal.Failure { message, .. } => .Str("failed: $message"), _ => ? }
+        std.test.assert_eq("result", got, .Str("failed: twice"))
+    }
+}
+
+/// How starting `id` again with these policies went.
+priv fn again(id: str, reuse: temporal.WorkflowIdReusePolicy, conflict: temporal.WorkflowIdConflictPolicy) -> Result<Option<temporal.StartedRun>, temporal.Error> needs { temporal.Frontend, std.sys.Random } {
+    try { temporal.start_workflow_untyped("scripted", [], temporal.StartWorkflowOptions { id: id.clone(), task_queue: "q", id_reuse_policy: reuse, id_conflict_policy: conflict })?.run.clone() }
+}
+
+test "a client says what to do about a workflow ID in use, and learns which run has it" {
+    provide { std.sys.Clock.Test, StartServer, std.sys.Random.Live } {
+        let one = again("used", .Unspecified, .Unspecified)? ?? temporal.StartedRun { run_id: "", first_execution_run_id: "" }
+        match again("used", .Unspecified, .Fail) {
+            .Ok(_) => std.test.fail_msg("started twice"),
+            .Err(e) => {
+                std.test.assert_eq("kind", e.kind, temporal.Error.Kind.AlreadyExists)
+                std.test.assert_eq("in the way", e.already_started.map { move a => a.run_id }, .Some(one.run_id.clone()))
+            },
+        }
+        std.test.assert_eq("the open run", again("used", .Unspecified, .UseExisting)?, .Some(one.clone()))
+        let two = again("used", .Unspecified, .TerminateExisting)? ?? one.clone()
+        assert two.run_id != one.run_id
+        std.test.assert_eq("the old run", (temporal.server.Store.load(one.run_id) catch { e => { std.test.fail_msg("$e"); return } }).status, temporal.server.RunStatus.Terminated)
+        answer_next(complete_with("done"))?
+        assert again("used", .AllowDuplicateFailedOnly, .Unspecified) is .Err(_)
+        assert again("used", .RejectDuplicate, .Unspecified) is .Err(_)
+        assert again("used", .AllowDuplicate, .Unspecified) is .Ok(_)
+    }
+}
+
+/// A retry can't start a workflow over in less than a second.
+test "a short backoff is lengthened to a second from the run's start" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let r = plain_start("quick")
+        r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { initial_interval: .Some(temporal.to_wire_duration(std.time.millis(10))), backoff_coefficient: 1.0 })
+        let _ = temporal.Frontend.start_workflow_execution(r)?
+        pass_ms(300)?
+        fail_next("once")?
+        let second = temporal.server.describe_run("quick")?
+        std.test.assert_eq("wait", std.time.between(second.start_time, second.execution_time), std.time.millis(700))
+        // A run's lifetime counts from the end of its own backoff.
+        pass_ms(700)?
+        pass_ms(1500)?
+        fail_next("twice")?
+        let third = temporal.server.describe_run("quick")?
+        std.test.assert_eq("no wait", std.time.between(third.start_time, third.execution_time), std.time.millis(10))
+    }
+}
+
+/// Both stores close a run and create the one after it in one write, or neither.
+test "a new run and the end of the one before it are written together" {
+    provide { std.sys.MemFs } {
+        for sqlite in [false, true] {
+            if sqlite { provide { temporal.server.Store.Sqlite("/together.db") } { check_together()? } } else { provide { temporal.server.Store.Memory } { check_together()? } }
+        }
+    }
+}
+
+priv fn bare_run(id: str, version: u64, status: temporal.server.RunStatus) -> temporal.server.MutableState {
+    temporal.server.MutableState { workflow_id: "w", run_id: id.clone(), workflow_type: "t", task_queue: "q", db_version: version, status, next_event_id: version + 1 }
+}
+
+priv fn bare_event(id: i64) -> temporal.api.history.v1.HistoryEvent { temporal.api.history.v1.HistoryEvent { event_id: id } }
+
+priv fn check_together() needs { temporal.server.Store, std.test.Asserts } fails { temporal.server.Store.Error } {
+    temporal.server.Store.create(bare_run("a", 1, .Running), [bare_event(1)])?
+    // The first run has moved on since it was read: nothing is written.
+    let stale = try temporal.server.Store.update(bare_run("a", 7, .Failed), [bare_event(2)], .Some(temporal.server.NewWorkflow { state: bare_run("b", 1, .Running), events: [bare_event(1)] }))
+    assert stale is .Err(.ConditionFailed { .. })
+    std.test.assert_eq("runs", temporal.server.Store.runs()?, ["a"])
+    temporal.server.Store.update(bare_run("a", 2, .Failed), [bare_event(2)], .Some(temporal.server.NewWorkflow { state: bare_run("b", 1, .Running), events: [bare_event(1)] }))?
+    std.test.assert_eq("runs", temporal.server.Store.runs()?, ["a", "b"])
+    std.test.assert_eq("current", temporal.server.Store.current_run("w")?, .Some("b"))
+    std.test.assert_eq("old run", (temporal.server.Store.load("a")?.status, temporal.server.Store.history("a")?.len()), (temporal.server.RunStatus.Failed, 2))
+    std.test.assert_eq("new run", (temporal.server.Store.load("b")?.status, temporal.server.Store.history("b")?.len()), (temporal.server.RunStatus.Running, 1))
+    // Only the current run can be replaced.
+    let late = try temporal.server.Store.update(bare_run("a", 3, .Failed), [], .Some(temporal.server.NewWorkflow { state: bare_run("c", 1, .Running), events: [bare_event(1)] }))
+    assert late is .Err(.ConditionFailed { .. })
+    std.test.assert_eq("runs after", temporal.server.Store.runs()?, ["a", "b"])
 }

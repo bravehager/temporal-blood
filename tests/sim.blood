@@ -51,13 +51,28 @@ namespace temporal.tests.sim
     /// An answer reflects everything that happened before the query, and is
     /// what the workflow's code gives at some point of the final history.
     AnswersAreCurrent
+    /// A run is over by its timeout, and doesn't time out before.
+    RunTimeoutsFire
+    /// A workflow retry waits out its backoff.
+    WorkflowRetriesWait
+    /// A workflow isn't tried more often than its retry policy allows.
+    WorkflowAttemptsLimited
+    /// A run that continues another says so, and the other one agrees.
+    RunsLinked
+    /// The execution timeout counts all runs of a workflow together.
+    ExecutionTimeoutSpansRuns
+    /// No workflow ID has two open runs.
+    OneOpenRun
+    /// A start does what its ID policies say about the run before it.
+    IdPoliciesKept
 }
 
-pub fn all_invariants() -> [Invariant; 23] {
+pub fn all_invariants() -> [Invariant; 30] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
-     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
+     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent,
+     .RunTimeoutsFire, .WorkflowRetriesWait, .WorkflowAttemptsLimited, .RunsLinked, .ExecutionTimeoutSpansRuns, .OneOpenRun, .IdPoliciesKept]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -93,12 +108,26 @@ pub fn all_invariants() -> [Invariant; 23] {
     QueryWaitedForTask
     /// A query asked after the workflow closed was answered.
     QueryAfterClose
+    WorkflowRetried
+    /// A run timed out, and the workflow was retried or not.
+    RunTimedOut
+    /// A workflow wasn't retried because its attempts ran out, or its time.
+    WorkflowAttemptsRanOut
+    WorkflowOutOfTime
+    /// Something reached a retried run before its backoff ended.
+    SignalDuringBackoff
+    CancelDuringBackoff
+    ExistingRunUsed
+    ExistingRunTerminated
+    /// A start was refused for the closed run before it.
+    ReuseRefused
 }
 
-pub fn all_coverage() -> [Coverage; 20] {
+pub fn all_coverage() -> [Coverage; 29] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
-     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled]
+     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled,
+     .WorkflowRetried, .RunTimedOut, .WorkflowAttemptsRanOut, .WorkflowOutOfTime, .SignalDuringBackoff, .CancelDuringBackoff, .ExistingRunUsed, .ExistingRunTerminated, .ReuseRefused]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -131,6 +160,8 @@ priv enum Delivery {
     Cancel { workflow_id: str, reason: str }
     /// Asks this workflow what signals it has `seen`.
     Query(str)
+    /// Starts a workflow whose ID is in use.
+    Restart(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest)
 }
 
 /// A query a client is waiting on, or its answer.
@@ -188,7 +219,7 @@ priv struct Sim {
 }
 
 pub struct Report {
-    /// Every workflow's encoded mutable state and history, in start order:
+    /// Every run's encoded mutable state and history, in start order:
     /// what two `Store` backends must agree on byte for byte.
     pub digest: Vec<u8>
     pub faults: str
@@ -295,18 +326,35 @@ priv fn Sim.start(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflow
 }
 
 priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
-    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow"]
+    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow", "failing"]
     for i in 0..n {
         let ty = types[i % types.len()]
         let id = "wf-$i-$ty"
         s.started.push(Started { workflow_id: id.clone(), workflow_type: ty.clone() })
-        s.start(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
             workflow_id: id.clone(),
             workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: ty.clone() }),
             task_queue: queue(),
             input: temporal.to_wire_args(start_args(ty, id).view_of()),
             request_id: "start-$id",
-        })
+        }
+        if ty == "failing" {
+            req.workflow_execution_timeout = .Some(temporal.to_wire_duration(std.time.seconds(100)))
+            req.workflow_run_timeout = .Some(temporal.to_wire_duration(std.time.seconds(30)))
+            req.retry_policy = .Some(temporal.RetryPolicy { initial_interval: failing_backoff(1), maximum_attempts: .Some(FAILING_ATTEMPTS) }.to_wire())
+        }
+        s.start(req)
+        // Its ID is used again, with every pair of policies.
+        if ty == "failing" { for k in 1..=3 {
+            let again = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "start-$id-$k", ..req.clone() }
+            match temporal.testing.Chaos.pick(4) {
+                0 => { again.workflow_id_conflict_policy = .UseExisting },
+                1 => { again.workflow_id_conflict_policy = .TerminateExisting },
+                2 => { again.workflow_id_reuse_policy = .RejectDuplicate },
+                _ => { again.workflow_id_reuse_policy = .AllowDuplicateFailedOnly },
+            }
+            s.pending.push(Pending { due: early(250_000), what: .Restart(again) })
+        } }
         // Every workflow also gets "ping" signals it ignores, at random times,
         // so some arrive while its last workflow task is in flight.
         for k in 1..=2 {
@@ -326,6 +374,61 @@ priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.te
             for _ in 0..4u64 { s.pending.push(Pending { due: early(150_000), what: .Query(id.clone()) }) }
         }
     }
+}
+
+/// The retry policy of `failing`: how often it is tried, and the wait after
+/// attempt `attempt`.
+priv const FAILING_ATTEMPTS: u64 = 3
+priv fn failing_backoff(attempt: u64) -> std.time.Duration { std.time.seconds(5 * (1 << (attempt - 1)).to_i64()) }
+
+/// A client starts a workflow whose ID is in use, retrying until the server
+/// answers, and checks that its policies were followed.
+priv fn Sim.restart(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) needs { temporal.Frontend, temporal.server.Store, std.sys.Clock } {
+    let id = req.workflow_id
+    // `.None` if a fault hides it.
+    let before = (try temporal.server.describe_run(id)).ok()
+    let what = "start ${req.request_id} (${req.workflow_id_conflict_policy}, ${req.workflow_id_reuse_policy})"
+    let answer = loop (tries: u64 = 0) {
+        if tries >= MAX_TRIES {
+            s.violate(.ClientCallsSucceed, "$what: still unavailable after $tries tries")
+            return
+        }
+        let r = try temporal.Frontend.start_workflow_execution(req)
+        match r {
+            .Ok(resp) => break Option.Some(resp.clone()),
+            .Err(e) => {
+                if e.kind == .AlreadyExists { break Option.None }
+                if s.outcome(what, e) != .Retry { return }
+            },
+        }
+        continue(tries + 1)
+    }
+    s.note("$what -> ${if answer is .Some(r) { r.run_id.clone() } else { "refused" }}")
+    if before is .Some(m) { s.check_policies(req, m, answer) }
+    // Only the current run may be open.
+    let .Ok(.Some(current)) = try temporal.server.Store.current_run(id) else { return }
+    let .Ok(runs) = try temporal.server.Store.runs() else { return }
+    for run in runs {
+        if run != current && (try temporal.server.Store.load(run)) is .Ok(m) && m.workflow_id == id && m.status == .Running {
+            s.violate(.OneOpenRun, "$id: $run is open, and so is $current")
+        }
+    }
+}
+
+/// Whether starting `req` with `m` as the current run got the right
+/// `answer`, which is `.None` if it was refused.
+priv fn Sim.check_policies(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, m: temporal.server.MutableState, answer: Option<temporal.api.workflowservice.v1.StartWorkflowExecutionResponse>) needs { std.sys.Clock } {
+    let open = m.status == .Running
+    let uses = open && req.workflow_id_conflict_policy is .UseExisting
+    let refused = if open { !(req.workflow_id_conflict_policy is .UseExisting | .TerminateExisting) } else { req.workflow_id_reuse_policy is .RejectDuplicate }
+    let .Some(resp) = answer else {
+        if !refused { s.violate(.IdPoliciesKept, "start ${req.request_id}: refused, with ${m.run_id} ${m.status}") }
+        if !open { s.cover(.ReuseRefused) }
+        return
+    }
+    let used = resp.run_id == m.run_id
+    if refused || used != uses || resp.started == used { s.violate(.IdPoliciesKept, "start ${req.request_id}: got ${resp.run_id}, started ${resp.started}, with ${m.run_id} ${m.status}") }
+    if used { s.cover(.ExistingRunUsed) } else if open { s.cover(.ExistingRunTerminated) }
 }
 
 /// A signal whose request ID is derived from its (unique) value, so the
@@ -359,6 +462,7 @@ priv fn Sim.send_signal(mut s: Sim, r: temporal.api.workflowservice.v1.SignalWor
     let state = try temporal.server.describe_run(workflow_id)
     if state is .Ok(st) {
         if st.workflow_task is .Started { .. } { s.cover(.SignalDuringWorkflowTask) }
+        if st.status == .Running && st.backing_off() { s.cover(.SignalDuringBackoff) }
     }
     loop (tries: u64 = 0) {
         if tries >= MAX_TRIES {
@@ -395,6 +499,7 @@ priv fn Sim.request_cancel(mut s: Sim, workflow_id: str, reason: str) needs { te
                 s.note("asked to cancel: $reason")
                 if before is .Some(m) && m.status == .Running {
                     if m.workflow_task is .Started { .. } && !m.cancel_requested { s.cover(.CancelDuringWorkflowTask) }
+                    if m.backing_off() { s.cover(.CancelDuringBackoff) }
                     if !m.cancel_requested { s.acked_cancels.insert(workflow_id.clone(), reason.clone()) }
                 }
                 break
@@ -483,6 +588,10 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         s.ask(id)
         return
     }
+    if what is .Restart(r) {
+        s.restart(r)
+        return
+    }
     let retry = what.clone()
     let err: Option<(str, temporal.Error)> = match what {
         .WorkflowTask(.Completed(r)) => {
@@ -534,7 +643,7 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         },
         // No activity here looks for a request to stop.
         .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err().map { move e => ("RespondActivityTaskCanceled", e) },
-        .Signal(_) | .Query(_) | .Cancel { .. } => .None,
+        .Signal(_) | .Query(_) | .Cancel { .. } | .Restart(_) => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move retry) }
@@ -734,8 +843,23 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
     // The server's timer queue: a persistence fault here is retried on the next round.
     if (try temporal.server.tick(now())) is .Err(e) {
         if e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
-    } else { s.ticked_at = now() }
+    } else {
+        s.ticked_at = now()
+        s.check_run_timeouts()
+    }
     true
+}
+
+/// The server just fired everything due, so no run with a timeout that has
+/// passed is still open.
+priv fn Sim.check_run_timeouts(mut s: Sim) needs { temporal.server.Store, std.sys.Clock } {
+    for w in s.started.clone() {
+        if w.workflow_type != "failing" { continue }
+        let .Ok(m) = try temporal.server.describe_run(w.workflow_id) else { continue }
+        if m.status == .Running && m.workflow_run_expiration_time is .Some(at) && at <= now() {
+            s.violate(.RunTimeoutsFire, "${w.workflow_id}: ${m.run_id} is still open ${temporal.testing.seconds_text(std.time.between(at, now()))} after its timeout")
+        }
+    }
 }
 
 priv fn Sim.all_closed(s: Sim) -> bool needs { temporal.server.Store } {
@@ -831,11 +955,115 @@ pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.
 // ---------------------------------------------------------------------------
 // Invariants, checked on the final histories
 
+/// One run's history.
+priv struct RunHistory {
+    priv run_id: str
+    priv workflow_id: str
+    priv events: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+/// Every run's history, oldest first.
+priv fn all_runs() -> Vec<RunHistory> needs { temporal.server.Store } fails { temporal.server.Store.Error } {
+    let out: Vec<RunHistory> = []
+    for run_id in temporal.server.Store.runs()? {
+        out.push(RunHistory { run_id: run_id.clone(), workflow_id: temporal.server.Store.load(run_id)?.workflow_id, events: temporal.server.Store.history(run_id)? })
+    }
+    out
+}
+
 priv fn Sim.check(mut s: Sim) needs { temporal.server.Store, std.sys.Clock } {
+    let all = all_runs() catch { e => {
+        s.violate(.ClientCallsSucceed, "no histories: $e")
+        return
+    } }
     for w in s.started.clone() {
-        match try temporal.server.whole_history(w.workflow_id) {
-            .Ok(events) => s.check_history(w, events.view_of()),
-            .Err(e) => s.violate(.ClientCallsSucceed, "${w.workflow_id}: no history: ${e.message}"),
+        let runs: Vec<RunHistory> = []
+        for r in all { if r.workflow_id == w.workflow_id { runs.push(r.clone()) } }
+        if runs.is_empty() { s.violate(.ClientCallsSucceed, "${w.workflow_id}: no history") }
+        for r in runs { s.check_history(w, r.events.view_of()) }
+        s.check_acknowledged(w.workflow_id, runs.view_of())
+        s.check_chain(w.workflow_id, runs.view_of())
+    }
+}
+
+/// What the server acknowledged is in the history of one of the workflow's runs.
+priv fn Sim.check_acknowledged(mut s: Sim, id: str, runs: [RunHistory]) needs { std.sys.Clock } {
+    let signals: Set<str> = Set.new()
+    let cancels: Vec<str> = []
+    for r in runs { for e in r.events {
+        match e.attributes {
+            .Some(.WorkflowExecutionSignaledEventAttributes(a)) => { let _ = signals.insert(first_arg(a.input)) },
+            .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => cancels.push(a.cause.clone()),
+            _ => {},
+        }
+    } }
+    if s.acked_cancels.get_cloned(id) is .Some(reason) && !(cancels.any { c => c == reason }) { s.violate(.CancelRequestedOnce, "$id: $reason was acknowledged, but history has $cancels") }
+    for acked in s.acked_signals.clone().items_view() {
+        if acked.workflow_id == id && !signals.contains(acked.value) { s.violate(.SignalsExactlyOnce, "$id: signal ${acked.value} was acknowledged but is not in history") }
+    }
+}
+
+/// The new run a close event names, or "".
+priv fn next_run(e: temporal.api.history.v1.HistoryEvent) -> str {
+    match e.attributes {
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => a.new_execution_run_id.clone(),
+        .Some(.WorkflowExecutionTimedOutEventAttributes(a)) => a.new_execution_run_id.clone(),
+        _ => "",
+    }
+}
+
+/// How the runs of workflow `id` follow one another.
+priv fn Sim.check_chain(mut s: Sim, id: str, runs: [RunHistory]) needs { std.sys.Clock } {
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let .Some(.WorkflowExecutionStartedEventAttributes(a)) = r.events[0].attributes else { continue }
+        let started_at = temporal.from_wire_timestamp(r.events[0].event_time) ?? temporal.epoch()
+        let last = r.events[r.events.len() - 1]
+        let closed_at = temporal.from_wire_timestamp(last.event_time) ?? temporal.epoch()
+        let backoff = temporal.from_wire_duration(a.first_workflow_task_backoff) ?? std.time.seconds(0)
+        // Not by the server's record of when that is.
+        let ends = temporal.from_wire_timestamp(a.workflow_execution_expiration_time)
+        if temporal.from_wire_duration(a.workflow_run_timeout) is .Some(limit) {
+            let own = temporal.later(started_at, std.time.nanos((backoff.ns + limit.ns).to_u64()))
+            ends = .Some(std.num.min(own, ends ?? own))
+        }
+        if last.attributes is .Some(.WorkflowExecutionTimedOutEventAttributes(_)) {
+            s.cover(.RunTimedOut)
+            if !(ends is .Some(at) && at <= closed_at) { s.violate(.RunTimeoutsFire, "$id: ${r.run_id} timed out too early") }
+        }
+        let retry_state: temporal.api.enums.v1.RetryState = match last.attributes {
+            .Some(.WorkflowExecutionFailedEventAttributes(f)) => f.retry_state,
+            .Some(.WorkflowExecutionTimedOutEventAttributes(t)) => t.retry_state,
+            _ => .Unspecified,
+        }
+        if retry_state is .MaximumAttemptsReached { s.cover(.WorkflowAttemptsRanOut) }
+        if retry_state is .Timeout { s.cover(.WorkflowOutOfTime) }
+        let next = next_run(last)
+        if !next.is_empty() && !(i + 1 < runs.len() && runs[i + 1].run_id == next) { s.violate(.RunsLinked, "$id: ${r.run_id} continues in $next, which doesn't follow it") }
+        if a.retry_policy is .Some(p) && a.attempt > p.maximum_attempts { s.violate(.WorkflowAttemptsLimited, "$id: ${r.run_id} is attempt ${a.attempt} of ${p.maximum_attempts}") }
+        let continues = i > 0 && next_run(runs[i - 1].events[runs[i - 1].events.len() - 1]) == r.run_id
+        if !continues {
+            if a.first_execution_run_id != r.run_id || !a.continued_execution_run_id.is_empty() || a.attempt != 1 {
+                s.violate(.RunsLinked, "$id: ${r.run_id} says it is attempt ${a.attempt}, after ${a.continued_execution_run_id}, but nothing continues in it")
+            }
+            continue
+        }
+        s.cover(.WorkflowRetried)
+        let before = runs[i - 1]
+        let .Some(.WorkflowExecutionStartedEventAttributes(b)) = before.events[0].attributes else { continue }
+        if a.continued_execution_run_id != before.run_id || a.first_execution_run_id != b.first_execution_run_id || a.attempt != b.attempt + 1 {
+            s.violate(.RunsLinked, "$id: ${r.run_id} says it is attempt ${a.attempt}, after ${a.continued_execution_run_id} and first ${a.first_execution_run_id}, but it follows ${before.run_id}, attempt ${b.attempt}, first ${b.first_execution_run_id}")
+        }
+        if a.workflow_execution_expiration_time != b.workflow_execution_expiration_time { s.violate(.ExecutionTimeoutSpansRuns, "$id: ${r.run_id} has another deadline for the workflow than ${before.run_id}") }
+        // Only a request to cancel gets it going sooner.
+        let due = temporal.later(started_at, failing_backoff(b.attempt.to_u64()))
+        for e in r.events {
+            if e.attributes is .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) { break }
+            if e.attributes is .Some(.WorkflowTaskScheduledEventAttributes(_)) {
+                let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
+                if at < due { s.violate(.WorkflowRetriesWait, "$id: ${r.run_id} ran ${temporal.testing.seconds_text(std.time.between(at, due))} before its backoff ended") }
+                break
+            }
         }
     }
 }
@@ -893,16 +1121,13 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
         }
     }
     if cancels.len() > 1 { s.violate(.CancelRequestedOnce, "$id: asked to cancel by $cancels") }
-    if s.acked_cancels.get_cloned(id) is .Some(reason) && !(cancels.any { c => c == reason }) { s.violate(.CancelRequestedOnce, "$id: $reason was acknowledged, but history has $cancels") }
-    for acked in s.acked_signals.clone().items_view() {
-        if acked.workflow_id == id && !seen.contains(acked.value) { s.violate(.SignalsExactlyOnce, "$id: signal ${acked.value} was acknowledged but is not in history") }
-    }
     match last.attributes {
         .Some(.WorkflowExecutionCompletedEventAttributes(a)) => {
             let got = temporal.Payload.from_wire_result(a.result).json
             let want = temporal.tests.demo.expected(w.workflow_type, id)
             if !(want.any { v => temporal.text(v).json == got }) { s.violate(.ResultsMatch, "$id: result $got, want one of $want") }
         },
+        .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTimedOutEventAttributes(_)) if w.workflow_type == "failing" => {},
         .Some(.WorkflowExecutionFailedEventAttributes(a)) => s.violate(.NoWorkflowFails, "$id: workflow failed: ${temporal.Failure.from_wire(a.failure)}"),
         .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => {},
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => {
@@ -940,17 +1165,17 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
 }
 
 priv fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
-    e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
+    e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_)) | .Some(.WorkflowExecutionTimedOutEventAttributes(_))
 }
 
 priv fn Sim.digest(s: Sim) -> Vec<u8> needs { temporal.server.Store } {
     let out = std.bytes.Bytes.new()
-    for w in s.started {
-        match try temporal.server.describe_run(w.workflow_id) {
+    for run_id in temporal.server.Store.runs() ?? [] {
+        match try temporal.server.Store.load(run_id) {
             .Ok(m) => out.push_bytes(m.encode().view_of()),
-            .Err(e) => out.push_str("error ${e.message}"),
+            .Err(e) => out.push_str("error $e"),
         }
-        if (try temporal.server.whole_history(w.workflow_id)) is .Ok(events) {
+        if (try temporal.server.Store.history(run_id)) is .Ok(events) {
             for e in events { out.push_bytes(temporal.api.history.v1.HistoryEvent.encode(e).view_of()) }
         }
     }

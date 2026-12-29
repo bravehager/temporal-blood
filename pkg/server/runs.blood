@@ -1,0 +1,277 @@
+/// How a workflow's runs start, end and follow one another, as in Temporal's
+/// history service.
+namespace temporal.server
+
+/// The least time from the start of a run that continues in another to that
+/// one's first workflow task, so that a workflow can't restart in a tight
+/// loop (`history.workflowIdReuseMinimalInterval` in Temporal's settings).
+priv const MIN_RUN_INTERVAL: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// How long a closed run is kept, as `temporal server start-dev` sets up its
+/// namespace. We keep them longer, but history says when Temporal wouldn't.
+priv const RETENTION: std.time.Duration = std.time.Duration { ns: 86_400_000_000_000 }
+
+/// The most reset points a run has (`history.historyMaxAutoResetPoints`).
+priv const MAX_RESET_POINTS: u64 = 20
+
+/// Who Temporal's history service says it is.
+priv const HISTORY_SERVICE: str = "history-service"
+
+priv fn new_run_id() -> str needs { Store } fails { temporal.Error } {
+    let seq = Store.next_seq() catch { e => fail error_from_store(e) }
+    "run-$seq"
+}
+
+// ---------------------------------------------------------------------------
+// Starting
+
+/// What a start does about the workflow ID's current run.
+@derive(Copy, Eq, Show) priv enum Duplicate { StartNew, UseExisting, TerminateExisting }
+
+/// The failure of a start that `current` stands in the way of.
+priv fn already_started(current: MutableState, message: str) -> temporal.Error {
+    temporal.Error {
+        kind: .AlreadyExists, message: message.clone(),
+        already_started: .Some(temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure {
+            start_request_id: current.start_request_id.clone(), run_id: current.run_id.clone(), first_execution_run_id: current.first_execution_run_id.clone(),
+        }),
+    }
+}
+
+pub fn IdPolicies.resolve(p: IdPolicies, current: MutableState) -> Duplicate needs { Bugs } fails { temporal.Error } {
+    let which = "WorkflowId: ${current.workflow_id}, RunId: ${current.run_id}."
+    if current.status == .Running {
+        return match p.conflict {
+            .UseExisting => .UseExisting,
+            .TerminateExisting => .TerminateExisting,
+            .Fail => fail already_started(current, "Workflow execution is already running. $which"),
+            .Unspecified | .Unknown(_) => fail error(.Internal, "unknown workflow ID conflict policy: ${p.conflict}"),
+        }
+    }
+    if Bugs.planted(.ReusePolicyIgnored) { return .StartNew }
+    match p.reuse {
+        .AllowDuplicate => .StartNew,
+        .AllowDuplicateFailedOnly => {
+            if current.status == .Completed {
+                fail already_started(current, "Workflow execution already finished successfully. $which Workflow Id reuse policy: allow duplicate workflow Id if last run failed.")
+            }
+            .StartNew
+        },
+        .RejectDuplicate => fail already_started(current, "Workflow execution already finished. $which Workflow Id reuse policy: reject duplicate workflow Id."),
+        .Unspecified | .TerminateIfRunning | .Unknown(_) => fail error(.Internal, "unknown workflow ID reuse policy: ${p.reuse}"),
+    }
+}
+
+/// When a workflow started at `now` times out, for its execution timeout `d`.
+/// Temporal rounds this to a millisecond.
+priv fn expiration(now: std.time.Timestamp, d: Option<google.protobuf.Duration>) -> Option<google.protobuf.Timestamp> {
+    if !is_set(d) { return .None }
+    let ends = temporal.later(now, capped(d))
+    .Some(temporal.to_wire_timestamp(std.time.Timestamp { ns: (ends.ns + 500_000) / 1_000_000 * 1_000_000 }))
+}
+
+/// A run that begins at `now` with the start event `a`. If `a` has a
+/// backoff, its first workflow task waits for that.
+priv fn new_workflow(workflow_id: str, run_id: str, request_id: str, move a: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes, now: std.time.Timestamp) -> NewWorkflow needs { Dispatch } {
+    let none = std.time.seconds(0)
+    let execution_time = temporal.later(now, temporal.from_wire_duration(a.first_workflow_task_backoff) ?? none)
+    let whole_ends = temporal.from_wire_timestamp(a.workflow_execution_expiration_time)
+    let run_timeout = temporal.from_wire_duration(a.workflow_run_timeout) ?? none
+    let run_ends = temporal.later(execution_time, run_timeout)
+    let t = Transaction {
+        state: MutableState {
+            workflow_id: workflow_id.clone(), run_id: run_id.clone(),
+            workflow_type: if a.workflow_type is .Some(w) { w.name.clone() } else { "" },
+            task_queue: if a.task_queue is .Some(q) { q.name.clone() } else { "" },
+            workflow_task_timeout: temporal.from_wire_duration(a.workflow_task_timeout) ?? none,
+            start_request_id: if request_id.is_empty() { "$run_id/start" } else { request_id.clone() },
+            start_time: now, execution_time,
+            workflow_run_expiration_time: if run_timeout <= none { .None } else { .Some(std.num.min(run_ends, whole_ends ?? run_ends)) },
+            workflow_execution_expiration_time: whole_ends,
+            attempt: a.attempt.to_u64(), first_execution_run_id: a.first_execution_run_id.clone(),
+            retry_policy: a.retry_policy.clone(),
+            auto_reset_points: if a.prev_auto_reset_points is .Some(r) { r.points.clone() } else { [] },
+        },
+        events: [],
+        now,
+    }
+    let _ = t.add(.WorkflowExecutionStarted, .WorkflowExecutionStartedEventAttributes(move a))
+    if !t.state.backing_off() { t.schedule_workflow_task(1) }
+    let Transaction { state, events, .. } = t
+    state.db_version = 1
+    state.history_size = batch_size(events)
+    NewWorkflow { state, events }
+}
+
+// ---------------------------------------------------------------------------
+// Ending
+
+/// Before the run is closed from outside: a worker holding the workflow task
+/// loses it, and what was buffered is written.
+priv fn Transaction.end_workflow_task(mut t: Transaction) {
+    if t.state.workflow_task is .Started { scheduled_id, started_id, attempt, .. } {
+        t.workflow_task_failed(StartedTask { scheduled_id, started_id, attempt }, .ForceCloseCommand, .None, HISTORY_SERVICE)
+        t.state.workflow_task = .Idle
+    }
+    let _ = t.flush()
+}
+
+pub fn Transaction.terminate(mut t: Transaction, reason: str, details: Option<temporal.api.common.v1.Payloads>, identity: str) {
+    t.end_workflow_task()
+    let _ = t.add(.WorkflowExecutionTerminated, .WorkflowExecutionTerminatedEventAttributes(temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes {
+        reason: reason.clone(), details: details.clone(), identity: identity.clone(),
+    }))
+    t.close(.Terminated)
+}
+
+/// Fails the run for a workflow task's command. If its retry policy allows
+/// another attempt, that is a new run.
+pub fn Transaction.fail_run(mut t: Transaction, failure: Option<temporal.api.failure.v1.Failure>, completed: u64) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let retry = t.state.retry(failure, t.now)
+    let next = if retry.again() { new_run_id()? } else { "" }
+    let _ = t.add(.WorkflowExecutionFailed, .WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {
+        failure: failure.clone(), retry_state: retry.state, workflow_task_completed_event_id: completed.to_i64(), new_execution_run_id: next.clone(),
+    }))
+    t.close(.Failed)
+    if retry.again() { t.retry_run(next, retry.backoff, failure, .None)? }
+}
+
+/// Times the run out. If its retry policy allows another attempt, and the
+/// workflow as a whole still has time, that is a new run.
+pub fn Transaction.time_out_run(mut t: Transaction) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let failure = Option.Some(timeout_failure("workflow timeout", .StartToClose))
+    let over = t.state.workflow_execution_expiration_time is .Some(at) && at <= t.now
+    let retry = if over { Retry { state: .Timeout } } else { t.state.retry(failure, t.now) }
+    let next = if retry.again() { new_run_id()? } else { "" }
+    t.end_workflow_task()
+    let _ = t.add(.WorkflowExecutionTimedOut, .WorkflowExecutionTimedOutEventAttributes(temporal.api.history.v1.WorkflowExecutionTimedOutEventAttributes {
+        retry_state: retry.state, new_execution_run_id: next.clone(),
+    }))
+    t.close(.TimedOut)
+    if retry.again() {
+        let last_result = t.start_event()?.last_completion_result
+        t.retry_run(next, retry.backoff, failure, last_result)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Continuing in a new run
+
+/// This run's start event.
+pub fn Transaction.start_event(t: Transaction) -> temporal.api.history.v1.WorkflowExecutionStartedEventAttributes needs { Store } fails { temporal.Error } {
+    let events = Store.history(t.state.run_id) catch { e => fail error_from_store(e) }
+    if events.get_view(0) is .Some(e) && e.attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { return a.clone() }
+    fail error(.Internal, "run ${t.state.run_id} has no start event")
+}
+
+/// Notes the first workflow task that a build of the workers completed, as a
+/// place to reset the workflow to. `completed` is its event.
+pub fn Transaction.add_reset_point(mut t: Transaction, build_id: str, binary_checksum: str, completed: u64) {
+    if t.state.auto_reset_points.any({ p => p.build_id == build_id && p.binary_checksum == binary_checksum }) { return }
+    t.state.auto_reset_points.push(temporal.api.workflow.v1.ResetPointInfo {
+        build_id: build_id.clone(), binary_checksum: binary_checksum.clone(), run_id: t.state.run_id.clone(),
+        first_workflow_task_completed_id: completed.to_i64(), create_time: .Some(temporal.to_wire_timestamp(t.now)), resettable: true,
+    })
+    if t.state.auto_reset_points.len() > MAX_RESET_POINTS { let _ = t.state.auto_reset_points.try_remove(0) }
+}
+
+/// This run's reset points for the run that continues it: without those of
+/// runs that are gone, and with when this one will be.
+priv fn Transaction.carried_reset_points(t: Transaction) -> Option<temporal.api.workflow.v1.ResetPoints> {
+    if t.state.auto_reset_points.is_empty() { return .None }
+    let points: Vec<temporal.api.workflow.v1.ResetPointInfo> = []
+    for p in t.state.auto_reset_points {
+        if temporal.from_wire_timestamp(p.expire_time) is .Some(at) && at < t.now { continue }
+        let carried = p.clone()
+        if p.run_id == t.state.run_id { carried.expire_time = .Some(temporal.to_wire_timestamp(temporal.later(t.now, RETENTION))) }
+        points.push(carried)
+    }
+    .Some(temporal.api.workflow.v1.ResetPoints { points })
+}
+
+/// Continues the workflow in a new run, `run_id`: `commit` closes this run
+/// and creates that one in one write. The caller adds the event that closes
+/// this run, which names `run_id`.
+///
+/// `start` is the new run's start event: `start_event` with the initiator,
+/// attempt, backoff and whatever else is new. The links between the runs
+/// and the workflow's expiration are filled in here, and the backoff is
+/// lengthened if this run was very short.
+pub fn Transaction.continue_as(mut t: Transaction, run_id: str, move start: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes) needs { Bugs, Dispatch } {
+    let now = t.now
+    let since = if now >= t.state.execution_time { t.state.execution_time } else { t.state.start_time }
+    let lifetime = std.num.max(std.time.between(since, now), std.time.seconds(0))
+    let backoff = temporal.from_wire_duration(start.first_workflow_task_backoff) ?? std.time.seconds(0)
+    if lifetime.ns + backoff.ns < MIN_RUN_INTERVAL.ns { backoff = std.time.nanos((MIN_RUN_INTERVAL.ns - lifetime.ns).to_u64()) }
+    if Bugs.planted(.WorkflowRetriedWithoutBackoff) { backoff = std.time.seconds(0) }
+    start.first_workflow_task_backoff = .Some(temporal.to_wire_duration(backoff))
+    start.continued_execution_run_id = if Bugs.planted(.RunLinkedToFirst) { t.state.first_execution_run_id.clone() } else { t.state.run_id.clone() }
+    start.first_execution_run_id = t.state.first_execution_run_id.clone()
+    start.original_execution_run_id = run_id.clone()
+    start.identity = ""
+    start.prev_auto_reset_points = t.carried_reset_points()
+    if Bugs.planted(.ExecutionTimeoutRestarts) { start.workflow_execution_expiration_time = expiration(now, start.workflow_execution_timeout) }
+    let workflow_id = t.state.workflow_id.clone()
+    t.new_workflow = .Some(new_workflow(workflow_id, run_id, "", move start, now))
+}
+
+// ---------------------------------------------------------------------------
+// Retries
+
+/// Whether a run is retried, and after how long.
+@derive(Copy, Eq, Show) priv struct Retry {
+    priv state: temporal.api.enums.v1.RetryState
+    priv backoff: std.time.Duration = std.time.seconds(0)
+}
+
+priv fn Retry.again(r: Retry) -> bool { r.state is .InProgress }
+
+priv fn listed(types: [str], name: str) -> bool { types.any { t => t == name } }
+
+/// Whether Temporal's server retries what failed with `failure`, by its kind.
+/// It looks at the failure itself and not at its cause, so a workflow that
+/// fails with its activity's failure is retried.
+priv fn is_retryable(failure: Option<temporal.api.failure.v1.Failure>, non_retryable_types: [str]) -> bool {
+    let .Some(f) = failure else { return true }
+    match f.failure_info {
+        .Some(.TerminatedFailureInfo(_)) | .Some(.CanceledFailureInfo(_)) => false,
+        .Some(.TimeoutFailureInfo(i)) => match i.timeout_type {
+            .StartToClose => !listed(non_retryable_types, "TemporalTimeout:StartToClose"),
+            .Heartbeat => !listed(non_retryable_types, "TemporalTimeout:Heartbeat"),
+            _ => false,
+        },
+        .Some(.ServerFailureInfo(i)) => !i.non_retryable,
+        .Some(.ApplicationFailureInfo(i)) => !i.non_retryable && !listed(non_retryable_types, i.r#type),
+        _ => true,
+    }
+}
+
+/// Whether this run, having ended with `failure`, is tried again.
+priv fn MutableState.retry(state: MutableState, failure: Option<temporal.api.failure.v1.Failure>, now: std.time.Timestamp) -> Retry needs { Bugs } {
+    let .Some(policy) = state.retry_policy else { return Retry { state: .RetryPolicyNotSet } }
+    if !is_retryable(failure, policy.non_retryable_error_types.view_of()) { return Retry { state: .NonRetryableFailure } }
+    let used_up = policy.maximum_attempts > 0 && state.attempt >= policy.maximum_attempts.to_u64()
+    if used_up && !Bugs.planted(.WorkflowRetriedTooOften) { return Retry { state: .MaximumAttemptsReached } }
+    // A failure may bring its own delay.
+    let delay: Option<google.protobuf.Duration> = .None
+    if failure is .Some(f) && f.failure_info is .Some(.ApplicationFailureInfo(i)) { delay = i.next_retry_delay.clone() }
+    let wait = if delay.is_some() { capped(delay).ns } else {
+        let ns = capped(policy.initial_interval).ns.to_f64() * std.f64.pow(policy.backoff_coefficient, (state.attempt - 1).to_f64())
+        if ns >= std.i64.MAX.to_f64() { std.i64.MAX } else { ns.to_i64() }
+    }
+    let longest = capped(policy.maximum_interval)
+    let backoff = if wait <= 0 || wait > longest.ns { longest } else { std.time.nanos(wait.to_u64()) }
+    if state.workflow_execution_expiration_time is .Some(at) && temporal.later(now, backoff) > at { return Retry { state: .Timeout } }
+    Retry { state: .InProgress, backoff }
+}
+
+/// Starts the next attempt, `run_id`, after this one ended with `failure`.
+priv fn Transaction.retry_run(mut t: Transaction, run_id: str, backoff: std.time.Duration, failure: Option<temporal.api.failure.v1.Failure>, last_result: Option<temporal.api.common.v1.Payloads>) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let start = t.start_event()?
+    start.attempt = (t.state.attempt + 1).to_i32()
+    start.initiator = .Retry
+    start.first_workflow_task_backoff = .Some(temporal.to_wire_duration(backoff))
+    start.continued_failure = failure.clone()
+    start.last_completion_result = last_result.clone()
+    t.continue_as(run_id, move start)
+}

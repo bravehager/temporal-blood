@@ -711,6 +711,27 @@ let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "appro
 let g = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
 ```
 
+The other options are Rust's too:
+
+```blood
+let h = temporal.start_workflow(hello_world_workflow, "Ann",
+    id: "hello-1", task_queue: "approvals",
+    execution_timeout: .Some(std.time.seconds(3600)), run_timeout: .Some(std.time.seconds(60)),
+    retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(5) }),
+    id_reuse_policy: .AllowDuplicateFailedOnly, id_conflict_policy: .UseExisting)?
+```
+
+`retry_policy` is for the workflow as a whole. When it fails or a run times
+out, the server starts it over in a new run with the same ID, after the
+backoff. `result()` waits for the last run, and `cancel()` is for whichever
+run is current. `execution_timeout` covers all the runs, `run_timeout` each
+one. A workflow isn't retried unless this is set, unlike an activity.
+
+`id_reuse_policy` says whether to start a workflow whose ID a closed run has
+had, and `id_conflict_policy` what to do if a run with the ID is open. A
+start that they don't allow fails with a `temporal.Error` of kind
+`AlreadyExists`, whose `already_started` has the ID of the run in the way.
+
 A workflow with handlers is given as `ApprovalWorkflow.definition()`, which
 the derive on its service writes. The other SDKs pass the class or its main
 function, but a Blood function can't be passed as a value that knows its
