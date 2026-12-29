@@ -1,6 +1,9 @@
 #!/bin/sh
-# Regenerates pkg/api/gen/ from the vendored protos in proto/ (see proto/VERSION)
-# plus our own schema/ (what Store.Sqlite writes that Temporal has no record for).
+# Regenerates the Blood code for the vendored protos in proto/ (see
+# proto/VERSION), plus our own schema/ (what Store.Sqlite writes that Temporal
+# has no record for). Each package may only declare its own namespace, so it
+# goes to three: google.protobuf to pkg/protobuf, temporal.api to pkg/api, and
+# temporal.server to pkg/server, each in gen/.
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
@@ -37,14 +40,20 @@ done
   cp "$root/schema/$f" "$stage/$f"
 done
 
-files=$(cd "$stage" && find temporal/api temporal/server temporal/persistence google/protobuf -name '*.proto' | sort)
 mode=${1:-generate}
-# shellcheck disable=SC2086
-"$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg/api/gen}" $files
+# generate PACKAGE DIR: the code for the protos in DIR, in pkg/PACKAGE/gen.
+generate() {
+  # shellcheck disable=SC2046
+  "$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg}/$1/gen" $(cd "$stage" && find "$2" -name '*.proto' | sort)
+}
+generate protobuf google/protobuf
+generate api temporal/api
+generate server temporal/server
 
 # The descriptor set: every message's field names and types, so tests can
 # print any message with its field names (tests/schema.blood).
 desc="$root/pkg/api/gen/temporal.desc"
+files=$(cd "$stage" && find google/protobuf temporal/api temporal/server -name '*.proto' | sort)
 # shellcheck disable=SC2086
 "$bproto" export --out "$stage/export" --proto-path "$stage" --descriptor-out "$stage/temporal.desc" $files
 if [ "$mode" = check ]; then
