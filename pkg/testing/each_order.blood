@@ -6,19 +6,25 @@ pub layer AnyOrder = { std.sys.Clock.Test, SeededRandom, std.tasks.Tasks.Determi
 
 /// Every order, one after another: see `each_order`.
 pub struct EachOrder {
-    /// What each choice of this run is: an index into `choices`.
-    priv picks: Vec<u64> = []
+    /// The choices of this run, and how far it has got with them.
+    priv picks: Vec<Pick> = []
     priv at: u64 = 0
     priv runs: u64 = 0
+    /// The workflow task that the worker holds, while local activities run.
+    priv holder: Holder = Holder {}
 }
+
+/// One of `of` ways to go on: number `n`, from 0.
+@derive(Copy, Eq) priv struct Pick { n: u64, of: u64 }
 
 /// What a worker can do before the client's next call. `Nothing` is last, so
 /// a choice that has come to it has been through all.
-@derive(Copy, Eq) priv enum Choice { WorkflowTask, ActivityTask, Nothing }
+@derive(Copy) priv enum Choice { WorkflowTask, ActivityTask, Nothing }
 priv fn choice(n: u64) -> Choice { if n == 0 { .WorkflowTask } else if n == 1 { .ActivityTask } else { .Nothing } }
 
 /// Runs a test once for each order in which signals, workflow tasks and
-/// activities can fall. Call `meanwhile` wherever others may get ahead of
+/// activities can fall. A workflow task that waits for local activities
+/// counts once for its start and once for each of them. Call `meanwhile` wherever others may get ahead of
 /// the client, and `finish` at the end:
 ///
 ///     test "no guest is lost" {
@@ -44,11 +50,12 @@ pub fn each_order() -> EachOrder { EachOrder {} }
 /// Moves on to the next order. False when all have been tried.
 pub fn EachOrder.next(mut o: EachOrder) -> bool {
     o.at = 0
+    o.holder = Holder {}
     o.runs += 1
     if o.runs == 1 { return true }
     while !o.picks.is_empty() {
         let last = o.picks.len() - 1
-        if choice(o.picks[last]) != .Nothing { o.picks[last] += 1; return true }
+        if o.picks[last].n + 1 < o.picks[last].of { o.picks[last].n += 1; return true }
         o.picks.truncate(last)
     }
     o.runs -= 1
@@ -58,15 +65,24 @@ pub fn EachOrder.next(mut o: EachOrder) -> bool {
 /// How many orders there have been.
 pub fn EachOrder.count(o: EachOrder) -> u64 { o.runs }
 
+/// The next choice of this run, of `of` ways to go on.
+priv fn EachOrder.pick(mut o: EachOrder, of: u64) -> u64 {
+    if o.at == o.picks.len() { o.picks.push(Pick { n: 0, of }) }
+    o.at += 1
+    o.picks[o.at - 1].n
+}
+
 /// Lets the worker do any number of tasks before the client's next call.
-pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>) needs { temporal.Frontend, temporal.Activities, temporal.Activity } fails { temporal.Error, temporal.Failure } {
+pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>) needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     loop {
-        if o.at == o.picks.len() { o.picks.push(0) }
-        match choice(o.picks[o.at]) {
-            .Nothing => { o.at += 1; break },
-            .WorkflowTask => if one_workflow_task(w)? { o.at += 1 } else { o.picks[o.at] += 1 },
-            .ActivityTask => if one_activity_task(w)? { o.at += 1 } else { o.picks[o.at] += 1 },
+        let at = o.at
+        let done = match choice(o.pick(3)) {
+            .Nothing => break,
+            .WorkflowTask => o.one_workflow_task(w, true)?,
+            .ActivityTask => one_activity_task(w)?,
         }
+        // There was none, so this isn't a way to go on.
+        if !done { o.at = at; o.picks[at].n += 1 }
     }
 }
 
@@ -74,10 +90,13 @@ pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o
 /// workflow `id` doesn't end, or doesn't replay.
 pub fn EachOrder.finish<W: temporal.WorkflowSet + temporal.Registrable>(o: EachOrder, w: temporal.Worker<W>, id: str)
     needs { temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.Error, temporal.Failure } {
+    let rest = o.clone()
     loop {
-        if one_workflow_task(w)? || one_activity_task(w)? { continue }
+        if rest.one_workflow_task(w, false)? || one_activity_task(w)? { continue }
         if temporal.server.describe_run(id)?.status != .Running { break }
-        let .Some(at) = temporal.server.next_wakeup()? else { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $id waits for something that never comes") }
+        let due = temporal.server.next_wakeup()?
+        if rest.holder.waits_until() is .Some(t) { due = .Some(std.num.min(due ?? t, t)) }
+        let .Some(at) = due else { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $id waits for something that never comes") }
         let now = std.sys.Clock.wall()
         if at > now { std.sys.Clock.TestControl.advance(std.time.between(now, at)) }
         temporal.server.tick(std.sys.Clock.wall())?
@@ -85,15 +104,40 @@ pub fn EachOrder.finish<W: temporal.WorkflowSet + temporal.Registrable>(o: EachO
     if temporal.replay(w.workflows, temporal.server.whole_history(id)?) is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
 }
 
-priv fn one_workflow_task<W: temporal.WorkflowSet + temporal.Registrable>(w: temporal.Worker<W>) -> bool needs { temporal.Frontend } fails { temporal.Error, temporal.Failure } {
-    let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(w.task_queue), identity: "w" })? else { return false }
-    match temporal.handle_workflow_task(w.workflows, task, "w") {
-        .Completed(r) => temporal.Frontend.respond_workflow_task_completed(r)?,
-        .Failed(r) => fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message),
-        .Query(q) => temporal.Frontend.respond_query_task_completed(q)?,
+/// Takes a workflow task, or runs a local activity of the one that is held:
+/// any of those that wait if this is a choice. Then it goes on until the task
+/// is answered or waits for more of them. False if there is nothing to do.
+priv fn EachOrder.one_workflow_task<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>, choose: bool) -> bool needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    let now = std.sys.Clock.wall()
+    let began = o.holder.is_free()
+    if began {
+        let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(w.task_queue), identity: "w" })? else { return false }
+        o.holder.take(w.workflows, temporal.with_full_history(task)?, "w", false, now)
     }
-    true
+    loop (acted: bool = began, ran: bool = began) {
+        // One at a time, so that each can be the first to end.
+        match o.holder.step(w.workflows, now, !ran) {
+            .Free | .Waits(_) => break acted,
+            .Went => continue(true, ran),
+            .Attempts(n) => {
+                let which = if choose && n > 1 { o.pick(n) } else { 0 }
+                let .Some(a) = o.holder.begin(which, w.task_queue, now) else { break acted }
+                if !temporal.Activities.has(a.info.activity_type) { fail no_worker_for(a.info.activity_type) }
+                o.holder.ended(a.id, temporal.run_local_attempt(a), now)
+                continue(true, true)
+            },
+            .Answer(reply) => {
+                match reply {
+                    .Completed(r) => if temporal.Frontend.respond_workflow_task_completed(r)?.workflow_task is .Some(next) { o.holder.take(w.workflows, temporal.with_full_history(next)?, "w", true, now) },
+                    .Failed(r) => fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message),
+                    .Query(q) => temporal.Frontend.respond_query_task_completed(q)?,
+                }
+                break true
+            },
+        }
+    }
 }
+
 priv fn one_activity_task<W>(w: temporal.Worker<W>) -> bool needs { temporal.Frontend, temporal.Activities, temporal.Activity } fails { temporal.Error } {
     let .Some(task) = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(w.task_queue), identity: "w" })? else { return false }
     match temporal.handle_activity_task(task, w.task_queue, "w") {

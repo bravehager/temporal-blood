@@ -158,6 +158,13 @@ struct Story {
     upgraded_in: str = ""
 }
 
+/// The worker that does workflow tasks.
+priv struct SimulatedWorker {
+    holder: Holder = Holder {}
+    /// Whether it runs the new code.
+    upgraded: bool = false
+}
+
 fn Story.say(mut s: Story, what: str) needs { std.sys.Clock } {
     s.last = what.clone()
     s.lines.push("${seconds_text(std.time.between(temporal.epoch(), std.sys.Clock.wall()))} $what")
@@ -231,6 +238,7 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
         }
     }
     let late: Vec<Late> = []
+    let worker = SimulatedWorker {}
     let client = new_client(calls)
     loop (step: u64 = 0) {
         if step == FAULTY_STEPS { Chaos.heal() }
@@ -247,12 +255,12 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
         if Chaos.down_until() is .None && client.calls_first() { client.make_call(mut log)?; continue(step + 1) }
         let first = Chaos.pick(2)
         let acted = if first == 0 {
-            simulate_either(w, after, queue, mut late, mut log)? || simulate_activity_task(queue, mut late, mut log)?
+            simulate_either(w, after, mut worker, queue, mut late, mut log)? || simulate_activity_task(queue, mut late, mut log)?
         } else {
-            simulate_activity_task(queue, mut late, mut log)? || simulate_either(w, after, queue, mut late, mut log)?
+            simulate_activity_task(queue, mut late, mut log)? || simulate_either(w, after, mut worker, queue, mut late, mut log)?
         }
         if !acted {
-            if client.calls_now(nothing_due(late)) { client.make_call(mut log)? } else { simulate_time(mut late, client.resumes(), mut log)? }
+            if client.calls_now(nothing_due(late)) { client.make_call(mut log)? } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
         }
         continue(step + 1)
     }
@@ -275,15 +283,20 @@ priv fn nothing_due(late: Vec<Late>) -> bool needs { temporal.server.Store, temp
 }
 
 /// `simulate_workflow_task`, with the code the worker has now.
-priv fn simulate_either<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
-    needs { temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
-    if log.upgraded { simulate_workflow_task(after, queue, mut late, mut log)? } else { simulate_workflow_task(w, queue, mut late, mut log)? }
+priv fn simulate_either<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V, mut worker: SimulatedWorker, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    // The old worker is gone, with the task it held.
+    if log.upgraded && !worker.upgraded { worker.holder.crash(); worker.upgraded = true }
+    if log.upgraded { simulate_workflow_task(after, mut worker.holder, queue, mut late, mut log)? } else { simulate_workflow_task(w, mut worker.holder, queue, mut late, mut log)? }
 }
 
 /// A worker polls for a workflow task and answers it, unless a fault
-/// strikes. False if it got none.
-priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
-    needs { temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+/// strikes. While the task waits for local activities, it runs one of them
+/// instead. False if there is nothing to do now.
+priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    if !holder.is_free() { return simulate_held_task(w, mut holder, mut late, mut log)? }
+    let with_answer = late.any { l => l.reply is .Task(_) }
     let polled: Result<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, temporal.Error> = if late.find_index({ l => l.reply is .Task(_) }) is .Some(i) && late.try_remove(i) is .Some(l) && l.reply is .Task(t) { .Ok(.Some(t.clone())) } else {
         try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: "worker" })
     }
@@ -294,11 +307,27 @@ priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temp
     }
     // Losing a page is losing the task: it times out and is handed out again.
     let .Ok(full) = try temporal.with_full_history(task) else { log.unavailable("reading a page of history", temporal.Error { kind: .Unavailable, message: "injected" }); return true }
-    let reply = temporal.handle_workflow_task(w, full, "worker")
+    holder.take(w, full, "worker", with_answer, std.sys.Clock.wall())
+    simulate_held_task(w, mut holder, mut late, mut log)?
+}
+
+/// The next thing a worker does for the workflow task that it holds. False if
+/// it waits.
+priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    // An attempt that has ended may be heard of before the others begin.
+    let has_slot = !holder.has_news(std.sys.Clock.wall()) || Chaos.pick(2) == 0
+    let reply = match holder.step(w, std.sys.Clock.wall(), has_slot) {
+        .Free | .Waits(_) => return false,
+        .Went => return true,
+        .Attempts(n) => { simulate_local_attempt(mut holder, if n > 1 { Chaos.pick(n) } else { 0 }, mut log)?; return true },
+        .Answer(reply) => reply,
+    }
     if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
     let _ = may_stop("while the worker held a workflow task", mut log)?
     may_restart(mut log)
     if Chaos.strikes(.WorkerCrashWorkflowTask) {
+        holder.crash()
         log.fault("the worker crashed holding a workflow task")
         return true
     }
@@ -310,6 +339,37 @@ priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temp
     }
     send(.Workflow(move reply), mut late, mut log)?
     true
+}
+
+/// A worker runs local activity `which` of those that wait. If it crashes,
+/// the workflow task is lost too, with all the other local activities.
+priv fn simulate_local_attempt(mut holder: Holder, which: u64, mut log: Story) needs { temporal.Activities, temporal.Activity, temporal.Frontend, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    let .Some(a) = holder.begin(which, "simulated", std.sys.Clock.wall()) else { return }
+    let name = "${a.info.activity_type}, attempt ${a.info.attempt}, in a workflow task"
+    if !temporal.Activities.has(a.info.activity_type) { fail no_worker_for(a.info.activity_type) }
+    let _ = may_stop("as the worker began $name", mut log)?
+    let crashes = Chaos.strikes(.WorkerCrashActivity)
+    if crashes && Chaos.detail(2) == 1 {
+        log.fault("the worker crashed before running $name")
+        holder.crash()
+        return
+    }
+    log.ran.push((a.info.activity_type.clone(), a.info.activity_id.clone()))
+    let end = temporal.run_local_attempt(a)
+    let now = std.sys.Clock.wall()
+    if crashes {
+        log.fault("the worker ran $name, then crashed")
+        holder.crash()
+    } else if Chaos.strikes(.WorkerSlowActivity) {
+        // As likely as not, longer than its timeout.
+        let timeout = a.info.start_to_close_timeout ?? a.info.schedule_to_close_timeout ?? std.time.seconds(10)
+        let took = std.time.millis(Chaos.detail(std.num.max(timeout.ns.to_u64() / 500_000, 1)).to_i64())
+        log.fault("the worker ran $name, which took ${seconds_text(took)}")
+        holder.ended(a.id, end, temporal.later(now, took))
+    } else {
+        log.say("the worker ran $name")
+        holder.ended(a.id, end, now)
+    }
 }
 
 /// `simulate_workflow_task`, for an activity.
@@ -367,9 +427,10 @@ priv fn wait_out(back: std.time.Timestamp, mut log: Story)
     if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
 }
 
-/// Nothing is ready: moves time to the next deadline or late answer, or to
-/// when the client `resumes` its calls.
-priv fn simulate_time(mut late: Vec<Late>, resumes: Option<std.time.Timestamp>, mut log: Story)
+/// Nothing is ready: moves time to the next deadline or late answer, to when
+/// the workflow task that is held goes on (`held`), or to when the client
+/// `resumes` its calls.
+priv fn simulate_time(mut late: Vec<Late>, held: Option<std.time.Timestamp>, resumes: Option<std.time.Timestamp>, mut log: Story)
     needs { temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.Error } {
     if Chaos.down_until() is .Some(back) { wait_out(back, mut log)?; return }
     let now = std.sys.Clock.wall()
@@ -384,7 +445,7 @@ priv fn simulate_time(mut late: Vec<Late>, resumes: Option<std.time.Timestamp>, 
         let due = late[i].due
         continue(i + 1, if at is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
     }
-    if resumes is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) }
+    for t in [held, resumes] { if t is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) } }
     let .Some(next) = next else { return }
     if Chaos.down_before(next) is .Some(from) {
         std.sys.Clock.Test.advance(std.time.between(now, from))

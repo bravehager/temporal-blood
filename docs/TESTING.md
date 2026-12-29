@@ -91,12 +91,14 @@ An outage starts at a different moment for each seed, and in some runs the workf
 |---|---|
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
-| A worker crashes or is slow during a workflow task | The workflow replays from its history |
+| A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
 | The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions | Work starts in any order |
+
+Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first three faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
@@ -166,6 +168,8 @@ test "an order is charged once, wherever it is reset to" {
 To check that a workflow can be terminated and then reset, write the same test with `each_termination_and_reset`. It terminates the workflow at each moment, as `each_termination` does, and resets it to its last workflow task. An activity that was running then runs again.
 
 If the workflow continues as new, the points are those of all its runs. The runs after the one it is reset to are done again.
+
+A reset takes back the results of local activities that came after the point, so those run again as well. If a test fails, it names them.
 
 Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/testing/resets_tests.blood) has a shop that passes and one that charges twice.
 
@@ -267,7 +271,7 @@ test "no guest is lost" {
 
 Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for its `outcome()` after `finish`. [update_orders_tests.blood](../tests/update_orders_tests.blood) crosses updates with signals, a cancel and a termination.
 
-With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
+Local activities that run at once also end in every order, and calls come between them. With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
 
 ## Which test to write
 

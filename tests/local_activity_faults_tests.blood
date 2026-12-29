@@ -1,0 +1,180 @@
+/// The test tools on workflows with local activities: each of them finds one
+/// that isn't safe to run twice.
+namespace temporal.local_activity_faults_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Till {
+    fn charge(order: str) -> u64;
+    fn receipt(order: str) -> str;
+}
+
+/// Every charge that was made.
+priv service Charges { fn add(order: str, once: bool); fn of(order: str) -> u64; }
+priv fn no_charges() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Charges.Memory: Charges {
+    let all: std.sync.Mutex<Vec<str>> = no_charges()
+    fn add(order: str, once: bool) { all.with { mut a => if !once || !a.contains(order) { a.push(order.clone()) } } }
+    fn of(order: str) -> u64 { all.with { a => a.count { o => o == order } } }
+}
+/// `careful`: charging an order again does nothing.
+priv layer Till.Live(careful: bool): Till needs { Charges } {
+    fn charge(order: str) -> u64 { Charges.add(order, careful); 5 }
+    fn receipt(order: str) -> str { "paid $order" }
+}
+
+priv fn soon() -> temporal.LocalActivityOptions { temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) } }
+
+@derive(temporal.WorkflowFunction)
+pub fn sale(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let paid = Till.execute_local_charge(order, soon())?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    "$paid ${Till.execute_local_receipt(order, soon())?}"
+}
+
+test "a sale is charged once, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+            assert faults.simulate(sale_workflow, "tea")? == "5 paid tea"
+            assert Charges.of("tea") == 1
+        }
+    }
+    assert faults.report().repeated("charge") > 3
+    assert faults.report().repeated("receipt") > 3
+}
+test "one fault is enough to charge twice, if charging again isn't safe" {
+    let faults = temporal.testing.each_fault()
+    let twice: u64 = 0
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(false), Till.Worker } {
+            assert faults.simulate(sale_workflow, "tea")? == "5 paid tea"
+            if Charges.of("tea") > 1 { twice += 1 }
+        }
+    }
+    assert twice == faults.report().repeated("charge")
+}
+test "an order is charged once, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+        assert temporal.testing.simulate(mut tape, sale_workflow, "tea")? == "5 paid tea"
+        assert Charges.of("tea") == 1
+    }
+}
+test "an outage doesn't lose what a local activity did" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+        let during = temporal.testing.Conditions { workers_fail: .Often, outage: std.time.seconds(600) }
+        assert temporal.testing.simulate(mut tape, sale_workflow, "tea", temporal.testing.SimulateOptions { during })? == "5 paid tea"
+        assert Charges.of("tea") == 1
+    }
+}
+
+test "a reset takes back the results of local activities" {
+    let resets = temporal.testing.each_reset()
+    let charges: Vec<u64> = []
+    while resets.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(false), Till.Worker } {
+            assert resets.simulate(sale_workflow, "tea")? == "5 paid tea"
+            charges.push(Charges.of("tea"))
+        }
+    }
+    // The result comes after the end of the first task, so a reset to there
+    // takes it back.
+    std.test.assert_eq("charges", charges, [1, 2, 1])
+}
+test "a sale can be stopped at every moment" {
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } { terminations.simulate(sale_workflow, "tea")? }
+    }
+    let cancellations = temporal.testing.each_cancellation()
+    let canceled: u64 = 0
+    while cancellations.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+            let got = cancellations.simulate(sale_workflow, "tea") catch { temporal.Canceled { .. } => "canceled", _ => ? }
+            if got == "canceled" { canceled += 1 }
+        }
+    }
+    assert terminations.count() > 5 && canceled > 3
+}
+
+/// `sale`, with the charge in an activity of the server's, or after a patch.
+@derive(temporal.WorkflowFunction)
+pub fn patched_sale(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let paid = if temporal.Workflow.patched("server-side") { Till.execute_charge(order, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })? } else { Till.execute_local_charge(order, soon())? }
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    "$paid ${Till.execute_local_receipt(order, soon())?}"
+}
+@derive(temporal.WorkflowFunction)
+pub fn unpatched_sale(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let paid = Till.execute_charge(order, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    "$paid ${Till.execute_local_receipt(order, soon())?}"
+}
+test "a local activity can become one of the server's, with a patch" {
+    let upgrades = temporal.testing.each_upgrade()
+    while upgrades.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+            assert upgrades.simulate(sale_workflow, patched_sale_workflow, "tea")? == "5 paid tea"
+            assert Charges.of("tea") == 1
+        }
+    }
+    let broken = temporal.testing.each_upgrade()
+    let refused: u64 = 0
+    while broken.next()? {
+        provide { temporal.testing.Simulated, Charges.Memory, Till.Live(true), Till.Worker } {
+            let _ = broken.simulate(sale_workflow, unpatched_sale_workflow, "tea") catch { temporal.Failure { .. } => { refused += 1; "" } }
+        }
+    }
+    assert refused > 0 && refused < broken.count()
+}
+
+/// Items that signals bring, each priced by a local activity.
+@derive(temporal.WorkflowDefinition)
+pub service Basket {
+    @temporal.run    fn run(state: temporal.State<Items>, careful: bool) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn add(state: temporal.State<Items>, item: str) fails { temporal.Suspend };
+    @temporal.signal fn pay(mut s: Items);
+}
+pub struct Items { pub priced: Vec<str> = [], pub pending: u64 = 0, pub paid: bool = false }
+pub layer Basket.Live: Basket needs { temporal.Workflow } {
+    fn run(state: temporal.State<Items>, careful: bool) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.paid && (!careful || s.pending == 0) }?
+        state.read { s => std.text.join(s.priced, " ") }
+    }
+    fn add(state: temporal.State<Items>, item: str) fails { temporal.Suspend } {
+        state.update { mut s => s.pending += 1 }
+        defer { state.update { mut s => s.pending -= 1 } }
+        let got = Till.execute_local_charge(item, soon()) catch { temporal.Failure { .. } => return, temporal.Canceled { .. } => return, _ => ? }
+        state.update { mut s => s.priced.push("$item$got") }
+    }
+    fn pay(mut s: Items) { s.paid = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn basket(state: temporal.State<Items>) -> temporal.Served<Basket.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Basket.Live } { Basket.serve(state)? } }
+
+priv fn one_basket(mut orders: temporal.testing.EachOrder, careful: bool) -> str
+    needs { temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.tasks.Tasks } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let w = temporal.Worker.new("q").register_workflow(basket_workflow).register_activities(Till.activities())
+    let h = temporal.start_workflow(Basket.definition(), careful, id: "b", task_queue: "q")?
+    h.add("a")?
+    h.add("b")?
+    orders.meanwhile(w)?
+    h.pay()?
+    orders.finish(w, "b")?
+    h.result()?
+}
+test "each order has local activities end in each order" {
+    for (careful, all) in [(true, "a5 b5 | b5 a5"), (false, "a5 b5 | b5 a5 | ")] {
+        let orders = temporal.testing.each_order()
+        let seen: Vec<str> = []
+        while orders.next() {
+            provide { temporal.testing.AnyOrder, Charges.Memory, Till.Live(true), Till.Worker } {
+                let got = one_basket(mut orders, careful)?
+                if !seen.contains(got) { seen.push(got) }
+            }
+        }
+        std.test.assert_eq("baskets", std.text.join(seen, " | "), all.clone())
+        // Before payment: nothing, the task alone, or with a, b, a and b, or
+        // b and a.
+        std.test.assert_eq("orders", orders.count(), 6u64)
+    }
+}
