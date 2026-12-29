@@ -48,7 +48,7 @@ fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend,
 }
 ```
 
-Stopping is an ordinary failure, `temporal.Suspend`, which `?` passes up. If a workflow catches it and carries on, the engine reports an error.
+Stopping is an ordinary failure, `temporal.Suspend`, which `?` passes up. If a workflow catches it and carries on, the engine reports an error. A `defer` also runs when a wait stops the workflow, so the engine fails the task if one starts a timer or an activity then. Put such cleanup in a `catch`.
 
 The hard part is timing. When the workflow first ran, a wait may have blocked for several tasks before its answer came. The rerun has every answer already, but must behave as if it didn't. So the engine tracks which workflow task the original run had reached:
 
