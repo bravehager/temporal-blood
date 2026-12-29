@@ -1,0 +1,89 @@
+/// A signal that starts the workflow if it isn't running, as Temporal's
+/// frontend service checks the request and its history service carries it out.
+namespace temporal.server
+
+/// Checks `req` in the order Temporal's server does.
+priv fn check_signal_with_start(req: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest) fails { temporal.Error } {
+    if req.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
+    check_length("WorkflowId", req.workflow_id)?
+    if req.signal_name.is_empty() { fail error(.InvalidArgument, "signal not set") }
+    check_length("signal name", req.signal_name)?
+    let ty = if req.workflow_type is .Some(t) { t.name.clone() } else { "" }
+    if ty.is_empty() { fail error(.InvalidArgument, "workflow type not set") }
+    check_length("workflow type name", ty)?
+    let queue = req.task_queue ?? fail error(.InvalidArgument, "taskQueue is not set")
+    if queue.name.is_empty() { fail error(.InvalidArgument, "missing task queue name") }
+    if wrong_queue_name(queue.name) is .Some(why) { fail error(.InvalidArgument, why) }
+    check_length("Request ID", req.request_id)?
+}
+
+priv fn check_length(what: str, text: str) fails { temporal.Error } {
+    if text.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "$what exceeds maximum allowed length (${text.len()}/$MAX_ID_LENGTH)") }
+}
+
+/// The start that `req` asks for, without the signal.
+priv fn start_of(req: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest, request_id: str) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: req.workflow_id.clone(), workflow_type: req.workflow_type.clone(), task_queue: req.task_queue.clone(), input: req.input.clone(),
+        workflow_execution_timeout: req.workflow_execution_timeout.clone(), workflow_run_timeout: req.workflow_run_timeout.clone(), workflow_task_timeout: req.workflow_task_timeout.clone(),
+        identity: req.identity.clone(), request_id: request_id.clone(),
+        workflow_id_reuse_policy: req.workflow_id_reuse_policy, workflow_id_conflict_policy: req.workflow_id_conflict_policy,
+        retry_policy: req.retry_policy.clone(), cron_schedule: req.cron_schedule.clone(), memo: req.memo.clone(), search_attributes: req.search_attributes.clone(),
+        header: req.header.clone(), workflow_start_delay: req.workflow_start_delay.clone(), user_metadata: req.user_metadata.clone(), links: req.links.clone(),
+        versioning_override: req.versioning_override.clone(), priority: req.priority.clone(), time_skipping_config: req.time_skipping_config.clone(),
+    }
+}
+
+/// `started`: the request with this ID created the run, now or before.
+priv fn signaled_run(state: MutableState, request_id: str) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse {
+    temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse {
+        run_id: state.run_id.clone(), first_execution_run_id: state.first_execution_run_id.clone(), started: state.start_request_id == request_id,
+    }
+}
+
+/// Signals the workflow's open run. Without one, or if the conflict policy
+/// is to terminate it, starts a run that has the signal before its first
+/// workflow task.
+pub fn Queries.signal_with_start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+    check_signal_with_start(req)?
+    let request_id = if req.request_id.is_empty() { new_id()? } else { req.request_id.clone() }
+    let start = start_of(req, request_id)
+    let timeouts = start_timeouts(start)?
+    if bad_retry_policy(start.retry_policy) is .Some(why) { fail error(.InvalidArgument, why) }
+    if unsupported_start_option(start) is .Some(option) { fail unsupported_start(option) }
+    let policies = id_policies(start, .UseExisting)
+    policies.check()?
+    if start.workflow_id_conflict_policy is .Fail {
+        fail error(.InvalidArgument, "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported for this operation.")
+    }
+    if check_starting_memo(start.memo) is .Some(why) { fail error(.InvalidArgument, why) }
+    let signal = temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes {
+        signal_name: req.signal_name.clone(), input: req.signal_input.clone(), identity: req.identity.clone(), header: req.header.clone(), request_id: request_id.clone(),
+    }
+
+    let cur = Store.current_run(req.workflow_id) catch { e => fail error_from_store(e) }
+    let replaced: Option<MutableState> = .None
+    if cur is .Some(current) {
+        let state = Store.load(current) catch { e => fail error_from_store(e) }
+        let again = state.signal_request_ids.contains(request_id) && !Bugs.planted(.NoSignalWithStartDedupe)
+        if state.status == .Running && !(policies.conflicts() is .TerminateExisting) {
+            let t = qs.take(move state, now)
+            // Temporal checks this first here, unlike for a signal by itself.
+            if t.is_closing() { qs.keep(move t); fail closing() }
+            let answer = signaled_run(t.state, request_id)
+            if again { qs.keep(move t); return answer }
+            t.signal(signal)
+            // Unlike a signal by itself, this doesn't wait for a backoff to end.
+            if t.state.backing_off() { t.schedule_workflow_task(1) }
+            qs.commit(move t)?
+            return answer
+        }
+        // Before the policies, so that a request sent again finds the run it
+        // started, and doesn't replace it.
+        if again { return signaled_run(state, request_id) }
+        if policies.resolve(state)? is .TerminateExisting { replaced = .Some(state) }
+    }
+    let run_id = new_id()?
+    qs.start_run(start, timeouts, run_id, .Some(signal), move replaced, now)?
+    temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse { first_execution_run_id: run_id.clone(), run_id, started: true }
+}
