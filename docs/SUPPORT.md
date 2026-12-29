@@ -6,6 +6,8 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 - **partial**: modeled, within the limits noted.
 - **no**: not modeled. A command that needs it is refused with `InvalidArgument`.
 
+A start option that asks for something not modeled is refused the same way (`unsupported_start_option` in `pkg/server/handlers.blood`). Unset, empty and default values are accepted.
+
 "Ours" names the field in `MutableState` (`pkg/server/store.blood`) or the function that does it. "Temporal" names where Temporal v1.33.0 keeps the same state, in `temporal/server/api/persistence/v1` unless noted.
 
 ## Run lifecycle
@@ -18,13 +20,16 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | no | | `WorkflowExecutionInfo.cancel_requested` |
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
-| Workflow retry policy, cron | no | | `WorkflowExecutionInfo` retry and cron fields |
-| Execution and run timeouts | no | | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
+| Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
+| Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
 | Reset | no | | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo, search attributes | no | | `WorkflowExecutionInfo.memo`, `search_attributes` |
+| Memo, search attributes | no | a start that sets either is refused | `WorkflowExecutionInfo.memo`, `search_attributes` |
+| Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
+| Eager start, links, user metadata | no | accepted and ignored: the first task comes from a poll | same request |
+| Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
 | Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
 | One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
-| ID reuse and conflict policies | partial | a new start is refused while the current run is open, allowed after it closes | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
+| ID reuse and conflict policies | partial | a new start is refused while the current run is open, allowed after it closes; a start that asks for another policy is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
 
 ## Workflow tasks
 
@@ -48,7 +53,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks | same |
-| Worker versioning (tasks sent to a build ID) | no | every worker gets any task | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands
