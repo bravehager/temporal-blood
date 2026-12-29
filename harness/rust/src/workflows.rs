@@ -313,7 +313,10 @@ impl Tally {
     }
 
     #[update(name = "add")]
-    pub async fn add(ctx: &mut WorkflowContext<Self>, who: String) -> WorkflowResult<String> {
+    pub async fn add(
+        ctx: &mut WorkflowContext<Self>,
+        who: String,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         ctx.state_mut(|s| s.pending += 1);
         let greeted = ctx.execute_activity(Demo::greet, who.clone(), options()).await;
         ctx.state_mut(|s| s.pending -= 1);
