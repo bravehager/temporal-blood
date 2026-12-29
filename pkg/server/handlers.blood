@@ -481,7 +481,7 @@ priv fn history_page(at: PageToken, limit: u64) -> temporal.api.workflowservice.
     let all = Store.history(at.run_id) catch { e => fail error_from_store(e) }
     let end = std.num.min(at.end, all.len())
     let to = std.num.min(at.from + limit, end)
-    let events: Vec<temporal.api.history.v1.HistoryEvent> = [all[i].clone() for i in at.from..to]
+    let events: Vec<temporal.api.history.v1.HistoryEvent> = [with_value_types(all[i]) for i in at.from..to]
     if to < end {
         let next = PageToken { run_id: at.run_id.clone(), from: to, end, task: at.task }
         return temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
@@ -603,12 +603,20 @@ priv fn is_close_command(c: temporal.api.command.v1.Command) -> bool {
 priv struct BadCommands {
     cause: temporal.api.enums.v1.WorkflowTaskFailedCause
     message: str
+    /// It terminates the workflow too: another try would do the same.
+    terminates: bool = false
 }
 
 priv fn bad(cause: temporal.api.enums.v1.WorkflowTaskFailedCause, message: str) -> Option<BadCommands> {
     let name = "$cause"
     let short = (try std.text.strip_prefix(name, "WorkflowTaskFailedCause.")).ok() ?? name
     .Some(BadCommands { cause, message: "$short: $message" })
+}
+
+/// `bad`, which also terminates the workflow.
+priv fn fatal(cause: temporal.api.enums.v1.WorkflowTaskFailedCause, message: str) -> Option<BadCommands> {
+    let .Some(wrong) = bad(cause, message) else { return .None }
+    .Some(BadCommands { terminates: true, ..wrong })
 }
 
 /// The workflow tried to close while there are events it hasn't seen.
@@ -687,7 +695,7 @@ priv fn check_activity(a: temporal.api.command.v1.ScheduleActivityTaskCommandAtt
 /// `WorkflowTaskCompleted` event. Returns what is wrong with the first bad
 /// one, if any: then the task fails, and none of this may be committed.
 /// Fails for a command this server doesn't implement.
-priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command.v1.Command], completed: u64, identity: str) -> Option<BadCommands> needs { Dispatch } fails { temporal.Error } {
+priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command.v1.Command], completed: u64, identity: str) -> Option<BadCommands> needs { Bugs, Dispatch } fails { temporal.Error } {
     let now = t.now
     for i in 0..cmds.len() {
         let c = cmds[i]
@@ -779,6 +787,28 @@ priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command
                 }))
                 t.close(.Canceled)
             },
+            .Some(.RecordMarkerCommandAttributes(a)) => {
+                if check_marker(a) is .Some(why) { return bad(.BadRecordMarkerAttributes, why) }
+                if marker_too_large(a) is .Some(why) { return fatal(.BadRecordMarkerAttributes, why) }
+                if Bugs.planted(.MarkerLost) { continue }
+                let _ = t.add(.MarkerRecorded, .MarkerRecordedEventAttributes(temporal.api.history.v1.MarkerRecordedEventAttributes {
+                    marker_name: a.marker_name.clone(),
+                    details: [temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry { key: d.key.clone(), value: d.value.clone() } for d in a.details],
+                    workflow_task_completed_event_id: completed.to_i64(), header: a.header.clone(), failure: a.failure.clone(),
+                }))
+            },
+            .None if c.command_type == .RecordMarker => return bad(.BadRecordMarkerAttributes, "RecordMarkerCommandAttributes is not set on RecordMarkerCommand."),
+            .Some(.UpsertWorkflowSearchAttributesCommandAttributes(a)) => {
+                if check_upsert(.Some(a.clone())) is .Some(why) { return bad(.BadSearchAttributes, why) }
+                let sent = a.search_attributes.clone() ?? temporal.api.common.v1.SearchAttributes {}
+                let merged = merge_search_attributes(t.state.search_attributes.view_of(), sent)
+                if search_attributes_too_large(sent, merged.view_of()) is .Some(why) { return fatal(.BadSearchAttributes, why) }
+                let _ = t.add(.UpsertWorkflowSearchAttributes, .UpsertWorkflowSearchAttributesEventAttributes(temporal.api.history.v1.UpsertWorkflowSearchAttributesEventAttributes {
+                    workflow_task_completed_event_id: completed.to_i64(), search_attributes: .Some(sent),
+                }))
+                t.state.search_attributes = merged
+            },
+            .None if c.command_type == .UpsertWorkflowSearchAttributes => return bad(.BadSearchAttributes, check_upsert(.None) ?? ""),
             _ => fail error(.InvalidArgument, "unsupported command: ${temporal.describe_command(c)}"),
         }
     }
@@ -851,6 +881,7 @@ pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.Resp
         worker_version: req.worker_version_stamp.clone(), sdk_metadata: req.sdk_metadata.clone(), metering_metadata: req.metering_metadata.clone(),
     }))
     t.state.workflow_task = .Idle
+    t.state.search_attributes = with_build_id(t.state.search_attributes.view_of(), req.worker_version_stamp)
     if t.run_commands(req.commands.view_of(), completed, req.identity)? is .Some(wrong) { fail_workflow_task(token, wrong, req.identity, now)? }
     if t.state.status == .Running && t.flush() { t.schedule_workflow_task(1) }
     t.commit()?
@@ -859,14 +890,21 @@ pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.Resp
 
 /// Fails the workflow task `token` names for its commands, and tells the
 /// worker. Temporal fails a first attempt at once, and lets a retry time
-/// out, unless all it did wrong was to close a workflow that has news.
+/// out, unless all it did wrong was to close a workflow that has news. That
+/// goes for commands that terminate the workflow too.
 priv fn fail_workflow_task(token: TaskToken, wrong: BadCommands, identity: str, now: std.time.Timestamp) needs { Store, Dispatch } fails { temporal.Error } {
     let t = begin(token.run_id, now)?
     let task = t.started_workflow_task(token)?
     if task.attempt == 1 || wrong.cause == .UnhandledCommand {
         let failure = temporal.api.failure.v1.Failure { message: wrong.message.clone(), failure_info: .Some(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo {})) }
         t.workflow_task_failed(task, wrong.cause, .Some(failure), identity)
-        t.retry_workflow_task(task.attempt)
+        if wrong.terminates {
+            let _ = t.flush()
+            let _ = t.add(.WorkflowExecutionTerminated, .WorkflowExecutionTerminatedEventAttributes(temporal.api.history.v1.WorkflowExecutionTerminatedEventAttributes {
+                reason: wrong.message.clone(), identity: "history-service",
+            }))
+            t.close(.Terminated)
+        } else { t.retry_workflow_task(task.attempt) }
         t.commit()?
     }
     fail error(.InvalidArgument, wrong.message)

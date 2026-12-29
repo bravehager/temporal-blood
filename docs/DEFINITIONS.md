@@ -3,8 +3,8 @@
 How workflows and activities are written, registered and called. This is the
 one description of the model. The surveys hold the research behind it:
 [definitions](survey/definitions.md), [handlers](survey/handlers.md),
-[concurrency](survey/concurrency.md) and
-[cancellation](survey/cancellation.md).
+[concurrency](survey/concurrency.md), [cancellation](survey/cancellation.md)
+and [changing code](survey/versioning.md).
 
 One rule governs the design. Behavior follows Temporal: what is retried,
 when a failure reaches the workflow, what goes on the wire, how names
@@ -27,6 +27,7 @@ The model is ahead of the code.
 | Updates, validators, state from the input | designed only in outline |
 | Canceling a workflow from a client, and activities that stop | built |
 | Cancellation in workflow code | built |
+| Patches, for changing a workflow with open runs | built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -467,6 +468,66 @@ such as a sleep between tries.
 
 **`dbg` prints from code that doesn't count**, so a line can appear several
 times, or with a default in it.
+
+## Changing a workflow
+
+A run that is open when you deploy new code continues on it, against the history
+that the old code made. If the new code would have done something else, the
+workflow task fails, and the run waits until some code agrees again. A patch
+lets each run keep the code it began with:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    if temporal.Workflow.patched("check-address") { let _ = Shop.execute_check(order, quick())? }
+    Shop.execute_ship(order, quick())?
+}
+```
+
+`patched` is false for a run that passed this point before the change, and true
+for every other. The first time it is true, it writes a marker to history, so
+it stays true.
+
+- **A run has one answer for each ID**, true or false, wherever and however often
+  it asks: in a loop, a branch or a signal handler. To decide anew in each round
+  of a loop, make the ID differ, such as `"check-$i"`.
+- **A run that hasn't come to the call gets true**, however long ago it started.
+  So the new code has to be right for a run that did everything before it the
+  old way.
+- **One change needs one ID.** With two, a run can get the old half of one and the
+  new half of the other
+  ([TESTING.md](TESTING.md#change-the-code-at-every-moment) has an example).
+- **A later change needs an ID of its own**, since a run may already have an
+  answer for the first.
+
+When no run needs the old code, `deprecate_patch` replaces the `if`. It writes a
+marker that code without the call can ignore:
+
+```blood
+temporal.Workflow.deprecate_patch("check-address")
+let _ = Shop.execute_check(order, quick())?
+```
+
+Once no run has the first kind of marker, that call can go too. Each step is a
+deployment of its own. Skipping one stops the runs that needed it.
+`deprecate_patch` returns what `patched` would. False means that the run still
+needs the old code.
+
+Neither can be called in a query handler, which must not add to history. Ask in
+the workflow, and keep the answer in the state.
+
+Every patch of a run is also in its search attribute `TemporalChangeVersion`. On a
+server with visibility, this finds the open runs without any:
+
+```
+WorkflowType = "checkout" AND ExecutionStatus = "Running" AND TemporalChangeVersion IS NULL
+```
+
+These are the Rust SDK's patches, in name, behavior and history. That SDK's
+experimental callback, which holds a new patch back during a rolling deployment,
+isn't built. [versioning.md](survey/versioning.md) compares the SDKs.
 
 ## Failures
 

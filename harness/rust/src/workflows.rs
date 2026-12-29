@@ -292,3 +292,23 @@ impl ActivityTimeouts {
         Ok(ctx.execute_activity(Demo::greet, input, options).await?)
     }
 }
+
+/// Asks for patches: one twice, one it deprecates, and two in one task.
+#[workflow]
+#[derive(Default)]
+pub struct Patches;
+
+#[workflow_methods]
+impl Patches {
+    #[run(name = "patches")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        let first = ctx.patched("first");
+        let greeting = ctx.execute_activity(Demo::greet, input.clone(), options()).await?;
+        let again = ctx.patched("first");
+        ctx.timer(Duration::from_secs(1)).await;
+        let going = ctx.deprecate_patch("going");
+        let added = ctx.patched("added");
+        ctx.execute_activity(Demo::greet, input, options()).await?;
+        Ok(format!("{greeting} {first} {again} {going} {added}"))
+    }
+}

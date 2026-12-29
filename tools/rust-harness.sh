@@ -11,6 +11,8 @@
 #   docker image rm <the image below>
 #
 # usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...]
+#        tools/rust-harness.sh replay <dir> <name>...
+#                                        replays each history <dir>/<name>.pb
 #        tools/rust-harness.sh check     exits 0 if Docker can run it
 #
 # Uses the docker on PATH, or the program that DOCKER names.
@@ -22,12 +24,18 @@ docker=${DOCKER:-docker}
 command -v "$docker" >/dev/null 2>&1 || { echo "rust-harness: no $docker; install Docker, or set DOCKER to its path" >&2; exit 69; }
 "$docker" info >/dev/null 2>&1 || { echo "rust-harness: $docker can't reach a Docker daemon; is it running?" >&2; exit 69; }
 [ "${1:-}" = check ] && exit 0
-[ $# -ge 3 ] || { echo "usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...]" >&2; exit 2; }
-
-port=$1 suffix=$2 dir=$3
-shift 3
-[ $# -gt 0 ] || set -- hello timer parallel signals retry race repeat exhausted \
-  terminated task_failure bad_command long long_interval
+usage() { echo "usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...] | replay <dir> <name>..." >&2; exit 2; }
+if [ "${1:-}" = replay ]; then
+  [ $# -ge 3 ] || usage
+  mode=replay dir=$2
+  shift 2
+else
+  [ $# -ge 3 ] || usage
+  mode=run port=$1 suffix=$2 dir=$3
+  shift 3
+  [ $# -gt 0 ] || set -- hello timer parallel signals retry race repeat exhausted \
+    terminated task_failure bad_command long long_interval
+fi
 mkdir -p "$dir"
 dir=$(CDPATH='' cd -- "$dir" && pwd -P)
 
@@ -38,6 +46,10 @@ dir=$(CDPATH='' cd -- "$dir" && pwd -P)
 case $(uname -s) in
   Linux) host=127.0.0.1 network=--network=host ;;
   *) host=host.docker.internal network=--add-host=host.docker.internal:host-gateway ;;
+esac
+case $mode in
+  replay) set -- replay /out "$@" ;;
+  *) set -- "http://$host:$port" "$suffix" /out "$@" ;;
 esac
 
 exec "$docker" run --rm --init --name "temporal-blood-harness-$$" \
@@ -50,4 +62,4 @@ exec "$docker" run --rm --init --name "temporal-blood-harness-$$" \
     cargo build --quiet --locked && /target/debug/temporal-blood-harness "$@"; result=$?
     # On Linux what the container writes would belong to root.
     chown -R "$owner" /out; exit $result' \
-  harness "$(id -u):$(id -g)" "http://$host:$port" "$suffix" /out "$@"
+  harness "$(id -u):$(id -g)" "$@"

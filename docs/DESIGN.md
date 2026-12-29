@@ -93,6 +93,14 @@ The first run went differently: there, branches took turns as results came in. C
 
 In a handler, each branch has its own list of what it has done, by its place in the handler.
 
+### Patches
+
+`patched(id)` ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)) is true if history has the marker by the current workflow task, or if the task is the one in flight. Then the first call issues a `RecordMarker` command, and an upsert of the search attribute follows it. Otherwise it is false. The engine keeps each answer until the end of the pass, and finds it again in the next one.
+
+Branches don't ask in the order of time. One that runs first may ask in the task in flight and get true, and the next may ask in an earlier task, where the answer has to be false. The engine then starts the whole pass again with that answer fixed at false. If the answer stays true, only the command moves to the earlier task.
+
+A marker is compared with history like any other command, by its ID. A deprecated one that nobody issues is skipped, with its search attribute. The attribute's value isn't compared.
+
 ### Arguments
 
 Each argument is its own payload, encoded as `json/plain`, as other SDKs do by default. A `binary/null` payload reads as JSON `null`. Other encodings aren't supported.

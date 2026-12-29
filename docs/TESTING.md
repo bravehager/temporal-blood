@@ -144,9 +144,50 @@ test "a canceled order is refunded, wherever the cancel comes" {
 
 Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/testing/stops_tests.blood) has workflows that pass and ones that are caught.
 
+## Change the code at every moment
+
+Runs that are open when you deploy a change to a workflow go on with the new code ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)). `each_upgrade` runs the old code to its end, then runs it once for each moment at which the new code could take over, and always goes on to the end:
+
+```blood
+test "an order is charged once, whenever the new code is deployed" {
+    let upgrades = temporal.testing.each_upgrade()
+    while upgrades.next()? {
+        provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+            let _ = upgrades.simulate(checkout_v1_workflow, checkout_workflow, "order-1")?
+            assert Ledger.charged("order-1") == 1
+        }
+    }
+}
+```
+
+Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. `simulate` fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward.
+
+The assert matters as much. This change moves the charge to the end, with a patch for each half:
+
+```blood
+if !temporal.Workflow.patched("no-early-charge") { let _ = Shop.execute_charge(order, quick())? }
+temporal.Workflow.sleep(std.time.seconds(60))?
+let shipped = Shop.execute_ship(order, quick())?
+if temporal.Workflow.patched("late-charge") { let _ = Shop.execute_charge(order, quick())? }
+```
+
+A new run charges once, and every old history replays. But a run that was open has already charged. It gets false for the first patch, then comes to the second one live, gets true, and charges again. With the same ID in both places it gets false twice, and charges once.
+
+A change goes through three deployments, each with its own test:
+
+| Deployment | Old code in the test | New code | Deploy when |
+|---|---|---|---|
+| Change | the code before | `if patched("id") { new } else { old }` | the test passes, and recorded histories replay |
+| Deprecate | with `patched` | `deprecate_patch("id")`, then the new code | no open run began on the old code |
+| Remove | with `deprecate_patch` | only the new code | no open run has the marker `patched` wrote |
+
+A query replays a closed run, so if you query those, wait until they are gone too. To see from where you can't roll back, swap the arguments: the test fails at the first moment after the patch is written.
+
+This only covers the inputs and signals you give it. Replay recorded histories of real runs as well, with `temporal.replay`. Both versions use the same activities, and nothing else goes wrong. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change.
+
 ## With signals
 
-A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation` and `execute_locally` each have a form that takes one:
+A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation`, `each_upgrade` and `execute_locally` each have a form that takes one:
 
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
@@ -201,13 +242,14 @@ With two invitations there are 56 orders. The number grows fast with each call a
 | What must hold wherever the workflow is terminated | `each_termination` |
 | That a canceled workflow cleans up | `each_cancellation` |
 | Any of these for a workflow with handlers | the same with `_with_client` |
+| That a code change is right for runs that are open | `each_upgrade` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
 ## How we test the server and SDK
 
 ### Simulation
 
-`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -230,8 +272,10 @@ Every run is checked for these:
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
+- A worker can go on with every history, unless its code is older than the history.
+- A workflow whose code changed ran either the old steps or the new ones, never some of each.
 
-Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one.
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and requires that to be caught too.
 
 ```sh
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
@@ -270,7 +314,7 @@ It doesn't cover a worker that dies in the middle of a task, which the larger si
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`).
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`).
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 
@@ -290,7 +334,7 @@ Our own SDK drives both servers in the tests above, so they can't show a mistake
 - **The Rust SDK on both servers.** The histories must match in every field.
 - **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `tests/rust_sdk.blood` lists them, with reasons. So is the failure of a failed workflow task, which our test driver writes.
 
-The Rust SDK's histories are recorded in `tests/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows.
+The Rust SDK's histories are recorded in `tests/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows. A `docker` test does the reverse: the Rust SDK replays the histories our SDK made.
 
 The harness builds and runs in Docker, so you don't need Rust. It uses the `docker` on your `PATH`, or the program that `DOCKER` names. The first build downloads the image and crates, and later runs reuse them.
 
