@@ -1,0 +1,250 @@
+/// `Workflow.continue_as_new` in a workflow's code: what goes to the server,
+/// what the new run gets, and where it can't be used.
+namespace temporal.continue_workflow_tests
+
+@derive(temporal.WorkflowFunction)
+pub fn counter(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    if n < 5 { fail temporal.Workflow.continue_as_new(counter_workflow, n + 1) }
+    "counted to $n"
+}
+
+/// The histories of `workflow_id`'s runs, from the first one on.
+pub fn chain(first_run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { temporal.server.Store } fails { temporal.Error } {
+    let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
+    let run_id = first_run_id.clone()
+    loop {
+        let events = temporal.server.Store.history(run_id) catch { e => fail temporal.Error { kind: .Internal, message: "$e" } }
+        let next = if events[events.len() - 1].attributes is .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) { a.new_execution_run_id.clone() } else { "" }
+        out.push(events)
+        if next.is_empty() { break }
+        run_id = next
+    }
+    out
+}
+
+priv fn started(events: [temporal.api.history.v1.HistoryEvent]) -> temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+    if events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { a.clone() } else { temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {} }
+}
+priv fn first_run<O, W>(h: temporal.WorkflowHandle<O, W>) -> str { if h.run is .Some(r) { r.first_execution_run_id.clone() } else { "" } }
+
+test "a workflow counts in one run after another, and a client gets the last one's result" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(counter_workflow, 1, id: "c", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(counter_workflow))?
+        assert h.result()? == "counted to 5"
+        let runs = chain(first_run(h))?
+        std.test.assert_eq("inputs", [temporal.workflow_input<u64>(temporal.from_wire_args(started(r.view_of()).input).view_of())? for r in runs], [1u64, 2, 3, 4, 5])
+        // Every run replays by itself.
+        for r in runs { assert temporal.replay(counter_workflow, r.view_of()) == .None }
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn stops(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    "stopped at $n"
+}
+
+test "a replay tells continuing as new from returning" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(counter_workflow, 4, id: "c", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(counter_workflow))?
+        let runs = chain(first_run(h))?
+        std.test.assert_eq("first", temporal.replay(stops_workflow.named("counter"), runs[0].view_of()), .Some("workflow issued CompleteWorkflowExecution in workflow task 2, but history has WorkflowExecutionContinuedAsNew"))
+        assert temporal.replay(stops_workflow.named("counter"), runs[1].view_of()) == .None
+    }
+}
+
+/// Continues with everything it can set, then with nothing set.
+@derive(temporal.WorkflowFunction)
+pub fn carrier(step: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let _ = temporal.Workflow.patched("new-road-$step")
+    temporal.Workflow.upsert_memo([("changed", .Some(temporal.Payload.encode(true)))])
+    temporal.Workflow.sleep(std.time.seconds(2))?
+    let memo = temporal.Memo.new()
+    memo.insert("fresh", step)
+    match step {
+        1 => fail temporal.Workflow.continue_as_new(carrier_workflow, 2),
+        2 => fail temporal.Workflow.continue_as_new(carrier_workflow, 3, memo: memo, run_timeout: .Some(std.time.seconds(30)), task_timeout: .Some(std.time.seconds(4)),
+            backoff_start_interval: .Some(std.time.seconds(7)), retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(9) })),
+        _ => std.text.join(temporal.Workflow.memo().keys(), " "),
+    }
+}
+
+priv fn patches_in(a: Option<temporal.api.common.v1.SearchAttributes>) -> str {
+    if a is .Some(s) && s.indexed_fields.len() == 1 && s.indexed_fields[0].value is .Some(p) { std.text.from_utf8_slice(p.data.view_of()) ?? "?" } else { "" }
+}
+
+test "what a new run gets from the one before it" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let memo = temporal.Memo.new()
+        memo.insert("owner", "Ann")
+        let h = temporal.start_workflow(carrier_workflow, 1, id: "c", task_queue: "q", memo: memo.clone(), run_timeout: .Some(std.time.seconds(60)), retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(3) }))?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(carrier_workflow))?
+        std.test.assert_eq("the last run's memo", h.result()?, "changed fresh")
+        let runs = chain(first_run(h))?
+        let second = started(runs[1].view_of())
+        // Without the change the run made to it.
+        assert temporal.Memo.from_wire(second.memo) == memo
+        assert second.retry_policy is .Some(p) && p.maximum_attempts == 3
+        assert temporal.from_wire_duration(second.workflow_run_timeout) == .Some(std.time.seconds(60))
+        // The patches, among them those of the run's last task.
+        std.test.assert_eq("patches", patches_in(second.search_attributes), "[\"new-road-1\"]")
+        let third = started(runs[2].view_of())
+        assert temporal.Memo.from_wire(third.memo).keys() == ["fresh"]
+        assert third.retry_policy is .Some(p) && p.maximum_attempts == 9
+        assert temporal.from_wire_duration(third.workflow_run_timeout) == .Some(std.time.seconds(30)) && temporal.from_wire_duration(third.workflow_task_timeout) == .Some(std.time.seconds(4))
+        assert temporal.from_wire_duration(third.first_workflow_task_backoff) == .Some(std.time.seconds(7))
+        for r in runs { assert temporal.replay(carrier_workflow, r.view_of()) == .None }
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn moves_on(nothing: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    fail temporal.Workflow.continue_as_new(stops_workflow, 7, task_queue: .Some("q2"))
+}
+
+test "a workflow continues as another one, on another queue" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(moves_on_workflow, temporal.NoValue {}, id: "m", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(moves_on_workflow))?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q2").register_workflow(stops_workflow))?
+        assert h.result()? == "stopped at 7"
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn cleans_up(n: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    if n == 2 { return "clean" }
+    defer { temporal.Workflow.upsert_memo([("left", .Some(temporal.Payload.encode(true)))]) }
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    fail temporal.Workflow.continue_as_new(cleans_up_workflow, 2)
+}
+
+test "cleanup runs before the run ends" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(cleans_up_workflow, 1, id: "c", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(cleans_up_workflow))?
+        assert h.result()? == "clean"
+        let first = chain(first_run(h))?[0].clone()
+        assert first[first.len() - 2].attributes is .Some(.WorkflowPropertiesModifiedEventAttributes(_))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where it can't be used
+
+priv fn go_on() -> temporal.Suspend needs { temporal.Workflow } { temporal.Workflow.continue_as_new(stops_workflow, 1) }
+priv fn go_on_in_branch(first: bool) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    if first { fail go_on() }
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    "slept"
+}
+
+/// Does what its input says, all of it wrong.
+@derive(temporal.WorkflowFunction)
+pub fn careless(how: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    match how {
+        "forgets" => { let _ = go_on(); "done" },
+        "swallows" => { go_on_in_branch(true) catch { temporal.Suspend { .. } => "swallowed", _ => ? } },
+        "in a branch" => { let _ = temporal.all([true, false]) { first => go_on_in_branch(first)? }?; "done" },
+        "waits" => { let _ = go_on(); temporal.Workflow.sleep(std.time.seconds(1))?; fail go_on() },
+        _ => how.clone(),
+    }
+}
+
+priv fn first_answer<W: temporal.WorkflowSet>(w: W, workflow_type: str, input: temporal.Payload, signal: str = "", query: str = "") -> str {
+    let history: Vec<temporal.api.history.v1.HistoryEvent> = [event(1, .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type.clone() }), input: temporal.to_wire_args([input.clone()]) }))]
+    if !signal.is_empty() { history.push(event(2, .WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { signal_name: signal.clone() }))) }
+    history.push(event(3, .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {})))
+    history.push(event(4, .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { suggest_continue_as_new: signal == "suggested" })))
+    let queries: Vec<temporal.AskedQuery> = if query.is_empty() { [] } else { [temporal.AskedQuery { id: "q", name: query.clone(), args: [] }] }
+    match temporal.activate_with_queries(w, history.view_of(), queries.view_of()).0 {
+        .Commands(cmds) => std.text.join([temporal.describe_command(c) for c in cmds], ", "),
+        .Failed { message, .. } => message.clone(),
+    }
+}
+priv fn event(id: i64, attributes: temporal.api.history.v1.HistoryEvent_Attributes) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent { event_id: id, attributes: .Some(attributes.clone()) }
+}
+
+test "code that calls it and goes on is told what to write" {
+    let returned = "the workflow returned after it called Workflow.continue_as_new, which does nothing by itself: write `fail temporal.Workflow.continue_as_new(..)`"
+    std.test.assert_eq("forgets", first_answer(careless_workflow, "careless", temporal.text("forgets")), returned)
+    std.test.assert_eq("swallows", first_answer(careless_workflow, "careless", temporal.text("swallows")), returned)
+    std.test.assert_eq("in a branch", first_answer(careless_workflow, "careless", temporal.text("in a branch")), "a branch continued the workflow as new: do that after temporal.all")
+    // A wait after it is one like any other.
+    std.test.assert_eq("waits", first_answer(careless_workflow, "careless", temporal.text("waits")), "StartTimer(1)")
+}
+
+// ---------------------------------------------------------------------------
+// With handlers
+
+@derive(Copy) pub struct Pot { pub total: u64 = 0, pub taken: u64 = 0, pub closing: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service PotWorkflow {
+    /// Adds up what it is sent, three amounts to a run.
+    @temporal.run    fn run(state: temporal.State<Pot>, total: u64) -> u64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn add(mut s: Pot, amount: u64);
+    @temporal.signal fn close(mut s: Pot);
+    @temporal.update fn put(mut s: Pot, amount: u64) -> u64;
+    /// These break the rules.
+    @temporal.signal fn leave(state: temporal.State<Pot>) fails { temporal.Suspend };
+    @temporal.signal fn suggested(mut s: Pot);
+    @temporal.signal fn inside(mut s: Pot);
+    @temporal.query  fn look(s: Pot) -> u64;
+}
+pub layer PotWorkflow.Live: PotWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Pot>, total: u64) -> u64 fails { temporal.Suspend, temporal.Canceled } {
+        state.update { mut s => s.total += total }
+        if temporal.Workflow.continue_as_new_suggested() { fail temporal.Workflow.continue_as_new(PotWorkflow.definition(), 1) }
+        if state.read({ s => s.taken == 99 }) { state.update { mut s => { let _ = go_on(); s.taken = 0 } } }
+        state.wait_until { s => s.taken >= 3 || s.closing }?
+        let (sum, closing) = state.read { s => (s.total, s.closing) }
+        if closing { sum } else { fail temporal.Workflow.continue_as_new(PotWorkflow.definition(), sum) }
+    }
+    fn add(mut s: Pot, amount: u64) { s.total += amount; s.taken += 1 }
+    fn close(mut s: Pot) { s.closing = true }
+    fn put(mut s: Pot, amount: u64) -> u64 { s.total += amount; s.taken += 1; s.total }
+    fn leave(state: temporal.State<Pot>) fails { temporal.Suspend } { fail go_on() }
+    fn suggested(mut s: Pot) {}
+    fn inside(mut s: Pot) { s.taken = 99 }
+    fn look(s: Pot) -> u64 { let _ = go_on(); 1 }
+}
+@derive(temporal.WorkflowWorker)
+pub fn pot(state: temporal.State<Pot>) -> temporal.Served<PotWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { PotWorkflow.Live } { PotWorkflow.serve(state)? } }
+
+test "a workflow with handlers hands its state on, and no signal or update is lost" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_workflow(pot_workflow)
+        let started = temporal.start_workflow(PotWorkflow.definition(), 0, id: "p", task_queue: "q")?
+        // A handle for whichever run is current. The one from the start is
+        // for the first run.
+        let h = temporal.get_workflow_handle(PotWorkflow.definition(), "p")
+        for n in 1..=7u64 { h.add(n)?; if n % 2 == 0 { temporal.registry_tests.work(w)? } }
+        let sent = h.handle.send_update(PotWorkflow.updates().put, 100u64)?
+        temporal.handlers_tests.work_through_time(w)?
+        assert sent.outcome()? is .Some(_)
+        assert (try started.add(1)) is .Err(e) && e.kind == .NotFound
+        h.close()?
+        temporal.handlers_tests.work_through_time(w)?
+        assert started.result()? == 128
+        let runs = chain(first_run(started.handle))?
+        assert runs.len() > 1
+        for r in runs { assert temporal.replay(pot_workflow, r.view_of()) == .None }
+    }
+}
+
+test "only the main function continues as new, and not while it holds the state" {
+    let none = temporal.Payload.encode(0u64)
+    std.test.assert_eq("handler", first_answer(pot_workflow, "PotWorkflow", none, "leave"), "a handler continued the workflow as new: note in the state that it should, and let run do it")
+    std.test.assert_eq("state", first_answer(pot_workflow, "PotWorkflow", none, "inside"), "the workflow continued as new inside state.read or state.update: do that outside, and use what they return")
+    std.test.assert_eq("query", first_answer(pot_workflow, "PotWorkflow", none, "", "look"), "a query handler continued the workflow as new: it can only read")
+}
+
+test "a workflow learns that the server suggests to continue as new" {
+    std.test.assert_eq("suggested", first_answer(pot_workflow, "PotWorkflow", temporal.Payload.encode(0u64), "suggested"), "ContinueAsNewWorkflowExecution")
+    std.test.assert_eq("not", first_answer(pot_workflow, "PotWorkflow", temporal.Payload.encode(0u64), "close"), "CompleteWorkflowExecution")
+}

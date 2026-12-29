@@ -122,6 +122,11 @@ pub service Workflow {
     ///
     ///     temporal.Workflow.upsert_memo([("stage", .Some(temporal.Payload.encode("paid"))), ("due", .None)])
     fn upsert_memo(updates: Vec<(str, Option<Payload>)>);
+    /// Whether the server suggests to continue as new, as the run's history
+    /// has grown long, or it has taken many updates.
+    fn continue_as_new_suggested() -> bool;
+    /// `Workflow.continue_as_new`, without a definition. Raise what it returns.
+    fn continue_run(workflow_type: str, args: Vec<Payload>, options: ContinueAsNewOptions) -> Suspend;
     /// Schedules activity `activity_type` without waiting for it.
     fn start_activity(activity_type: str, args: Vec<Payload>, options: ActivityOptions) -> Handle fails { Suspend, Canceled };
     /// Waits for a timer or activity. Activity failures raise `Failure`, and
@@ -247,6 +252,8 @@ pub layer Workflow.On(engine: Engine): Workflow {
     fn deprecate_patch(id: str) -> bool { engine.ctx.with { c => c.patched(id, true) } }
     fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
     fn upsert_memo(updates: Vec<(str, Option<Payload>)>) { engine.ctx.with { c => c.upsert_memo(updates.view_of()) } }
+    fn continue_as_new_suggested() -> bool { engine.ctx.with { c => c.is_suggested() } }
+    fn continue_run(workflow_type: str, args: Vec<Payload>, options: ContinueAsNewOptions) -> Suspend { engine.check_ends(); engine.ctx.with { c => c.continue_run(workflow_type, args.view_of(), options) } }
     fn new_scope() -> CancellationScope { engine.ctx.with { c => c.new_scope() } }
     fn cancel_scope(scope: CancellationScope, reason: str) { engine.ctx.with { c => c.cancel_scope(scope.id, reason) } }
     fn enter(id: Option<u64>) { engine.ctx.with { c => { if c.entered == 0 { c.scope = id }; c.entered += 1 } } }
@@ -297,6 +304,8 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
 /// One effective workflow task: a completed one, or the trailing one in flight.
 priv struct Task {
     priv started_time: std.time.Timestamp
+    /// Whether the server suggested to continue as new.
+    priv suggests: bool
     /// The command events its completion wrote (none for the task in flight).
     priv commands: Vec<temporal.api.history.v1.HistoryEvent>
     /// How many of `commands` the code has re-issued so far.
@@ -398,6 +407,7 @@ pub struct Context {
     priv answering: Option<str> = .None
     priv patches: Patches
     priv memo: MemoState = MemoState {}
+    priv continuing: Continuing = Continuing {}
     /// The updates, in the order they are handled.
     priv updates: Vec<ReceivedUpdate> = []
     /// Whether an update's validator is running, which can only read. If its
@@ -418,10 +428,11 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     let task_queue = ""
     let args: Vec<Payload> = []
     let memo = Memo {}
+    let continuing = Continuing {}
     let tasks: Vec<Task> = []
     // The started event of each effective task, for visibility.
     let started_ids: Vec<u64> = []
-    let pending: Option<(u64, std.time.Timestamp)> = .None
+    let pending: Option<(u64, std.time.Timestamp, bool)> = .None
     let collecting = false
     for e in history {
         if collecting {
@@ -441,12 +452,13 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
                 if a.task_queue is .Some(q) { task_queue = q.name.clone() }
                 args = from_wire_args(a.input)
                 memo = Memo.from_wire(a.memo)
+                continuing = Continuing { retry_policy: a.retry_policy.clone(), search_attributes: a.search_attributes.clone() }
             },
-            .Some(.WorkflowTaskStartedEventAttributes(_)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch())) },
+            .Some(.WorkflowTaskStartedEventAttributes(a)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch(), a.suggest_continue_as_new)) },
             .Some(.WorkflowTaskCompletedEventAttributes(_)) => {
                 if pending is .Some(p) {
                     started_ids.push(p.0)
-                    tasks.push(Task { started_time: p.1, commands: [] })
+                    tasks.push(Task { started_time: p.1, suggests: p.2, commands: [] })
                 }
                 pending = .None
                 collecting = true
@@ -458,7 +470,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
     let completed = tasks.len()
     if pending is .Some(p) {
         started_ids.push(p.0)
-        tasks.push(Task { started_time: p.1, commands: [] })
+        tasks.push(Task { started_time: p.1, suggests: p.2, commands: [] })
     }
 
     let timers: u64 = 0
@@ -523,7 +535,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], denied: [str
         horizon: 1, completed, tasks,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
         call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), denied),
-        memo: MemoState { started: memo }, updates,
+        memo: MemoState { started: memo }, continuing, updates,
     }
 }
 
@@ -586,7 +598,7 @@ pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
         | .Some(.TimerCanceledEventAttributes(_)) | .Some(.ActivityTaskCancelRequestedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
         | .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
         | .Some(.MarkerRecordedEventAttributes(_)) | .Some(.UpsertWorkflowSearchAttributesEventAttributes(_))
-        | .Some(.WorkflowPropertiesModifiedEventAttributes(_))
+        | .Some(.WorkflowPropertiesModifiedEventAttributes(_)) | .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_))
         | .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(_)) | .Some(.WorkflowExecutionUpdateCompletedEventAttributes(_))
 }
 
@@ -602,6 +614,7 @@ pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.his
         (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
         (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
         (.Some(.CancelWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCanceledEventAttributes(_))) => true,
+        (.Some(.ContinueAsNewWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_))) => true,
         (.Some(.ModifyWorkflowPropertiesCommandAttributes(_)), .Some(.WorkflowPropertiesModifiedEventAttributes(_))) => true,
         (.Some(.ProtocolMessageCommandAttributes(c)), .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a))) => c.message_id == "${a.accepted_request_message_id}/accept",
         // The event doesn't have the message's ID, but it begins with the update's.
@@ -620,6 +633,7 @@ pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
         .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "CompleteWorkflowExecution",
         .Some(.FailWorkflowExecutionCommandAttributes(_)) => "FailWorkflowExecution",
         .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "CancelWorkflowExecution",
+        .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(_)) => "ContinueAsNewWorkflowExecution",
         .Some(.RecordMarkerCommandAttributes(c)) => if patch_of(cmd) is .Some(p) { "RecordMarker(patch ${p.id})" } else { "RecordMarker(${c.marker_name})" },
         .Some(.UpsertWorkflowSearchAttributesCommandAttributes(_)) => "UpsertWorkflowSearchAttributes",
         .Some(.ModifyWorkflowPropertiesCommandAttributes(_)) => "ModifyWorkflowProperties",
@@ -637,6 +651,7 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
         .Some(.WorkflowExecutionCompletedEventAttributes(_)) => "WorkflowExecutionCompleted",
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
+        .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_)) => "WorkflowExecutionContinuedAsNew",
         .Some(.MarkerRecordedEventAttributes(a)) => if patch_in(e) is .Some(p) { "MarkerRecorded(patch ${p.id})" } else { "MarkerRecorded(${a.marker_name})" },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(_)) => "UpsertWorkflowSearchAttributes",
         .Some(.WorkflowPropertiesModifiedEventAttributes(_)) => "WorkflowPropertiesModified",
@@ -971,7 +986,7 @@ fn Context.nondeterminism(mut c: Context, msg: str) fails { Suspend } {
 }
 
 /// Emits the closing command; history must have nothing after it.
-priv fn Context.finish(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
+fn Context.finish(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
     c.emit(move cmd)?
     c.check_issued(c.horizon)?
     c.check_consumed(c.horizon, c.completed)?
@@ -1077,6 +1092,7 @@ pub fn raised<E: FailureType>(v: E) -> Failure needs { Workflow } {
 priv fn finished(mut c: Context, exit: Exit) -> Completion {
     // However the code left, it had stopped to wait: it runs again.
     if c.suspended && c.error.is_none() { return .Commands(c.to_send()) }
+    if exit is .Returned(_) && c.continuing.asked.is_some() { c.broken("the workflow returned after it called Workflow.continue_as_new, which does nothing by itself: write `fail temporal.Workflow.continue_as_new(..)`") }
     // A `Suspend` from `finish` means nondeterminism, which `c.error` holds.
     let closed = try {
         match exit {
@@ -1108,14 +1124,14 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
                     })),
                 })?
             },
-            .Suspended => {},
+            .Suspended => c.finish_continued()?,
         }
     }
     if closed is .Err(_) && c.error.is_none() { c.error = .Some("closing the workflow suspended it") }
     if c.error is .Some(msg) {
         return .Failed { cause: c.cause, message: msg.clone() }
     }
-    .Commands(c.to_send())
+    .Commands(c.carry_search_attributes(c.to_send()))
 }
 
 /// Replays a whole history (no task in flight). `.None` means the workflow
@@ -1123,7 +1139,7 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
 /// itself must also produce nothing new; one that was cut short (terminated,
 /// timed out, still running) may, like Core's replayer.
 pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent]) -> Option<str> {
-    let closed_by_workflow = history.len() > 0 && (history[history.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_)))
+    let closed_by_workflow = history.len() > 0 && (history[history.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_)) | .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_)))
     match activate(w, history) {
         .Failed { message, .. } => .Some(message.clone()),
         .Commands(cmds) => if cmds.is_empty() || !closed_by_workflow { .None } else { .Some("replay produced new commands: ${describe_command(cmds[0])}") },
@@ -1425,6 +1441,7 @@ priv fn Context.arrive(mut c: Context) fails { Suspend } {
 @derive(Copy) priv enum Did {
     Started(Handle)
     Now(std.time.Timestamp)
+    Suggested(bool)
     /// Used copy N of the state.
     Used(u64)
     /// `wait_any` gave this index.
