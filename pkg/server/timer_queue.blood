@@ -1,0 +1,385 @@
+/// History's timer queue: what it has to do to a run at a set time, as in
+/// Temporal's service/history (timer_queue_active_task_executor.go).
+///
+/// A run's tasks are written together with its state (`Transaction.timer_tasks`),
+/// so one that waits for a time always has a task for that. `tick` reads the
+/// tasks that are due and does each in a transaction of its own. A task only
+/// says where to look: the run's state decides what is due, so a task that is
+/// done again or no longer matters changes nothing.
+///
+/// Which tasks are done is only kept in memory. About every 30 seconds
+/// history deletes them in one range, and after a restart it does those since
+/// then again.
+///
+/// Speculative workflow tasks and lost updates are never stored, and neither
+/// are their timeouts. `tick` looks for them in memory.
+namespace temporal.server
+
+/// How long finished tasks are kept before they are deleted
+/// (`history.timerProcessorUpdateAckInterval`).
+priv const DELETE_INTERVAL: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+/// The most tasks to read at once.
+priv const TASK_PAGE: u64 = 100
+
+/// How far history is with the timer queue.
+@derive(Eq, Show) struct TimerQueue {
+    /// The last task read. All before it have been read too.
+    read_to: TimerKey = TimerKey {}
+    /// Those that were read and aren't done.
+    unfinished: Vec<TimerTask> = []
+    /// When to delete the ones done since the last time, if there are any.
+    delete_at: Option<std.time.Timestamp> = .None
+    heartbeats: Vec<HeartbeatTask> = []
+    /// Later tasks that `next_wakeup` found no longer matter.
+    outdated: Vec<u64> = []
+}
+
+/// The task that now stands for an attempt's heartbeat timeout. Each looks
+/// for the last heartbeat and makes the next task. If an earlier one that is
+/// done again did so too, there would be more and more of them.
+@derive(Eq, Show) priv struct HeartbeatTask {
+    run_id: str
+    scheduled_id: u64
+    attempt: u64
+    /// It isn't due before this.
+    due: std.time.Timestamp
+}
+
+// ---------------------------------------------------------------------------
+// Making tasks
+
+/// One of an activity's timeouts, for the attempt it is on.
+@derive(Copy, Eq, Show) priv struct ActivityTimeout {
+    due: std.time.Timestamp
+    scheduled_id: u64
+    attempt: u64
+    timeout_type: temporal.api.enums.v1.TimeoutType
+}
+
+/// The timeouts that apply to `a` now. Those due at the same time go in this order.
+priv fn timeouts_of(a: PendingActivity) -> Vec<ActivityTimeout> needs { Bugs } {
+    let started: Option<std.time.Timestamp> = if a.phase is .Started { timeout_at, .. } { .Some(timeout_at) } else { .None }
+    let all: [(temporal.api.enums.v1.TimeoutType, Bug, Option<std.time.Timestamp>); 4] = [
+        (.StartToClose, .ActivityTimeoutNeverFires, started),
+        (.ScheduleToStart, .ScheduleToStartNeverFires, a.start_due()),
+        (.ScheduleToClose, .ScheduleToCloseNeverFires, a.close_due()),
+        (.Heartbeat, .HeartbeatTimeoutNeverFires, a.heartbeat_due()),
+    ]
+    let out: Vec<ActivityTimeout> = []
+    for (timeout_type, bug, at) in all {
+        if at is .Some(due) && !Bugs.planted(bug) { out.push(ActivityTimeout { due, scheduled_id: a.scheduled_id, attempt: a.attempt, timeout_type }) }
+    }
+    out
+}
+
+/// The activity timeouts due at `now`, in the order Temporal's server takes
+/// them: by time, then by activity, then as `timeouts_of` has them.
+priv fn due_timeouts(state: MutableState, now: std.time.Timestamp) -> Vec<ActivityTimeout> needs { Bugs } {
+    let due: Vec<ActivityTimeout> = []
+    for a in state.activities { for x in timeouts_of(a) { if x.due <= now { due.push(x) } } }
+    due.sort_by { (a: ActivityTimeout, b: ActivityTimeout) -> Ordering => a.due.cmp(b.due) }
+    due
+}
+
+/// What `PendingActivity.timeout_tasks` has for a timeout with a task, as in
+/// Temporal's `timer_task_status`.
+priv fn task_bit(timeout_type: temporal.api.enums.v1.TimeoutType) -> u8 {
+    match timeout_type { .StartToClose => 1, .ScheduleToStart => 2, .ScheduleToClose => 4, .Heartbeat => 8, _ => 0 }
+}
+
+fn Transaction.add_task(mut t: Transaction, due: std.time.Timestamp, work: TimerWork) {
+    t.tasks.push(TimerTask { run_id: t.state.run_id.clone(), workflow_id: t.state.workflow_id.clone(), due, work })
+}
+
+/// The tasks to write with the run's state, once the rest of the write is
+/// ready. Of its timers only the next has one, and of its activities' timeouts
+/// too. Doing that task leads to the one after.
+fn Transaction.timer_tasks(mut t: Transaction) -> Vec<TimerTask> needs { Bugs } {
+    if t.state.status != .Running { return [] }
+    let ends = t.state.workflow_run_expiration_time
+    // The store has nothing of the run yet.
+    if t.state.db_version == 0 {
+        if ends is .Some(at) { t.add_task(at, .RunTimeout) }
+        if t.state.backing_off() { let at = t.state.execution_time; t.add_task(at, .BackoffEnd) }
+    }
+    if t.state.workflow_task != t.stored_task {
+        match t.state.workflow_task {
+            .Started { scheduled_id, attempt, timeout_at, .. } => t.add_task(timeout_at, .WorkflowTaskTimeout { scheduled_id, attempt, timeout_type: .StartToClose }),
+            .Scheduled { scheduled_id, attempt, .. } => if t.state.start_by is .Some(at) { t.add_task(at, .WorkflowTaskTimeout { scheduled_id, attempt, timeout_type: .ScheduleToStart }) },
+            .Idle => {},
+        }
+    }
+    let first: Option<u64> = .None
+    for i in 0..t.state.timers.len() {
+        if first is .Some(j) && t.state.timers[j].fire_at <= t.state.timers[i].fire_at { continue }
+        first = .Some(i)
+    }
+    if first is .Some(i) && !t.state.timers[i].has_task && !is_after(t.state.timers[i].fire_at, ends) {
+        t.state.timers[i].has_task = true
+        let x = t.state.timers[i].clone()
+        t.add_task(x.fire_at, .UserTimer { started_id: x.started_id })
+    }
+    let next: Option<ActivityTimeout> = .None
+    for a in t.state.activities { for x in timeouts_of(a) { if next is .Some(n) && n.due <= x.due { continue }; next = .Some(x) } }
+    if next is .Some(x) && activity_index(t.state, x.scheduled_id) is .Some(i) && t.state.activities[i].timeout_tasks & task_bit(x.timeout_type) == 0 && !is_after(x.due, ends) {
+        t.state.activities[i].timeout_tasks |= task_bit(x.timeout_type)
+        t.add_task(x.due, .ActivityTimeout { scheduled_id: x.scheduled_id, attempt: x.attempt, timeout_type: x.timeout_type })
+    }
+    std.mem.take(mut t.tasks)
+}
+
+priv fn is_after(at: std.time.Timestamp, end: Option<std.time.Timestamp>) -> bool { if end is .Some(e) { at > e } else { false } }
+
+/// Puts off tasks due before the last one read, or nobody would read them. A
+/// timer that a reset keeps can be long overdue.
+fn Queries.keep_in_sight(qs: Queries, mut tasks: Vec<TimerTask>) needs { Bugs } {
+    if Bugs.planted(.OverdueTaskUnread) { return }
+    for i in 0..tasks.len() { tasks[i].due = std.num.max(tasks[i].due, qs.timers.read_to.due) }
+}
+
+// ---------------------------------------------------------------------------
+// Doing them
+
+/// Does everything due at `now`: the end of a run's backoff, workflow task
+/// and activity timeouts, timers, and the run's own timeout. A timer fires at
+/// or after its deadline, never before. A task that fails is done again the
+/// next time, and doesn't hold up the others. This then fails with the first
+/// one's error.
+pub fn Queries.tick(mut qs: Queries, now: std.time.Timestamp) needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+    let failed: Option<temporal.Error> = .None
+    let again: Vec<TimerTask> = []
+    let upto = if Bugs.planted(.TimersFireEarly) { temporal.later(now, std.time.seconds(1)) } else { now }
+    loop {
+        if qs.timers.unfinished.is_empty() && (try qs.read_timer_tasks(upto)) is .Err(e) { failed = .Some(failed ?? e); break }
+        if qs.timers.unfinished.is_empty() { break }
+        let .Some(task) = qs.timers.unfinished.try_remove(Dispatch.next_task(qs.timers.unfinished.len())) else { break }
+        if (try qs.do_timer_task(task, now)) is .Err(e) {
+            failed = .Some(failed ?? e)
+            if !Bugs.planted(.FailedTaskForgotten) { again.push(task); continue }
+        }
+        if qs.timers.delete_at.is_none() { qs.timers.delete_at = .Some(temporal.later(now, DELETE_INTERVAL)) }
+    }
+    qs.timers.unfinished = again
+    let early = Bugs.planted(.UnfinishedTaskDeleted) && failed.is_some()
+    if qs.timers.delete_at is .Some(at) && (at <= now || early) { qs.delete_timer_tasks() }
+    for run_id in [m.run_id.clone() for m in qs.runs if m.speculative_due() is .Some(at) && at <= now] {
+        if (try qs.time_out_speculative(run_id, now)) is .Err(e) { failed = .Some(failed ?? e) }
+    }
+    qs.send_lost_again(now)
+    if failed is .Some(e) { fail e }
+}
+
+/// Whether a restart would do any task again.
+fn Queries.has_finished_tasks(qs: Queries) -> bool { qs.timers.delete_at.is_some() }
+
+priv fn Queries.read_timer_tasks(mut qs: Queries, upto: std.time.Timestamp) needs { Store } fails { temporal.Error } {
+    let tasks = Store.timer_tasks(qs.timers.read_to, upto, TASK_PAGE) catch { e => fail error_from_store(e) }
+    if tasks.is_empty() { return }
+    qs.timers.read_to = tasks[tasks.len() - 1].key()
+    qs.timers.outdated.retain { id => !(tasks.any { t => t.id == id }) }
+    let read_to = qs.timers.read_to
+    qs.timers.heartbeats.retain { h => h.due >= read_to.due }
+    qs.timers.unfinished = tasks
+}
+
+/// Deletes the tasks before the first that isn't done. If that fails, the next
+/// `tick` tries again.
+priv fn Queries.delete_timer_tasks(mut qs: Queries) needs { Store, Bugs } {
+    let last = qs.timers.read_to
+    if !Bugs.planted(.UnfinishedTaskDeleted) {
+        for t in qs.timers.unfinished { if t.key().before(last) || t.key() == last { last = TimerKey { due: t.due, id: t.id - 1 } } }
+    }
+    if (try Store.complete_timer_tasks(last)).is_ok() { qs.timers.delete_at = .None }
+}
+
+priv fn Queries.do_timer_task(mut qs: Queries, task: TimerTask, now: std.time.Timestamp) needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+    let t = qs.load(task.run_id, now)?
+    if t.state.status != .Running { qs.keep(move t); return }
+    // Temporal takes the later of the two, as its clocks can differ.
+    let at = std.num.max(now, task.due)
+    let next_heartbeat: Option<HeartbeatTask> = .None
+    let changed = match task.work {
+        .BackoffEnd => t.end_backoff(at),
+        .WorkflowTaskTimeout { scheduled_id, attempt, timeout_type } => t.workflow_task_timeout(scheduled_id, attempt, timeout_type, at),
+        .UserTimer { .. } => t.fire_timers(at),
+        .ActivityTimeout { scheduled_id, attempt, timeout_type } => {
+            if timeout_type is .Heartbeat { next_heartbeat = qs.renew_heartbeat(mut t, task, scheduled_id, attempt) }
+            t.time_out_activities(task.work, at) || next_heartbeat.is_some()
+        },
+        // The activity's own state says from when on a worker can have it.
+        .ActivityRetry { .. } => false,
+        .RunTimeout => {
+            let over = t.state.workflow_run_expiration_time is .Some(ends) && ends <= at && !Bugs.planted(.RunTimeoutNeverFires)
+            if over { t.time_out_run()? }
+            over
+        },
+    }
+    if changed { qs.commit(move t)? } else { qs.keep(move t) }
+    if next_heartbeat is .Some(h) { qs.timers.note_heartbeat(h) }
+}
+
+fn Transaction.end_backoff(mut t: Transaction, at: std.time.Timestamp) -> bool needs { Bugs, Dispatch } {
+    let due = t.state.backing_off() && t.state.execution_time <= at
+    if !due && !(Bugs.planted(.BackoffEndsTwice) && t.state.workflow_task == .Idle) { return false }
+    t.schedule_workflow_task(1)
+    true
+}
+
+/// Times out the workflow task if it still is attempt `attempt` of the one
+/// that `scheduled_id` scheduled.
+fn Transaction.workflow_task_timeout(mut t: Transaction, scheduled_id: u64, attempt: u64, timeout_type: temporal.api.enums.v1.TimeoutType, at: std.time.Timestamp) -> bool needs { Bugs, Dispatch } {
+    if t.speculative { return false }
+    match t.state.workflow_task {
+        .Started { scheduled_id: s, attempt: a, .. } => {
+            let same = s == scheduled_id && a == attempt || Bugs.planted(.AnyWorkflowTaskTimesOut)
+            timeout_type is .StartToClose && same && t.time_out_started_task()
+        },
+        .Scheduled { scheduled_id: s, attempt: a, .. } => timeout_type is .ScheduleToStart && s == scheduled_id && a == attempt && t.start_overdue(at),
+        .Idle => false,
+    }
+}
+
+/// A worker took too long over the started workflow task: another gets it.
+fn Transaction.time_out_started_task(mut t: Transaction) -> bool needs { Bugs, Dispatch } {
+    let .Started { scheduled_id, started_id, attempt, .. } = t.state.workflow_task else { return false }
+    if Bugs.planted(.WorkflowTaskTimeoutNeverFires) { return false }
+    t.settle("")
+    t.memory.close_attempted = false
+    if attempt == 1 {
+        let _ = t.add(.WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
+            scheduled_event_id: scheduled_id.to_i64(), started_event_id: started_id.to_i64(), timeout_type: .StartToClose,
+        }))
+    }
+    t.retry_workflow_task(attempt)
+    true
+}
+
+/// Fires all timers due at `at`, with one workflow task for them.
+fn Transaction.fire_timers(mut t: Transaction, at: std.time.Timestamp) -> bool needs { Bugs, Dispatch } {
+    let due = t.state.timers.filter { x => x.fire_at <= at }
+    if due.is_empty() { return false }
+    t.settle("")
+    due.sort_by { (a: PendingTimer, b: PendingTimer) -> Ordering => a.fire_at.cmp(b.fire_at) }
+    t.state.timers = t.state.timers.filter { x => x.fire_at > at }
+    let now = t.now
+    t.arrive([arrived(now, .TimerFired, .TimerFiredEventAttributes(temporal.api.history.v1.TimerFiredEventAttributes { timer_id: x.timer_id.clone(), started_event_id: x.started_id.to_i64() })) for x in due])
+    t.ensure_workflow_task()
+    true
+}
+
+/// Ends or retries every activity with a timeout due at `at`, with one
+/// workflow task for those that ended.
+fn Transaction.time_out_activities(mut t: Transaction, work: TimerWork, at: std.time.Timestamp) -> bool needs { Bugs, Dispatch } {
+    let due = due_timeouts(t.state, at)
+    if Bugs.planted(.AnyAttemptTimesOut) && work is .ActivityTimeout { scheduled_id, attempt, timeout_type } && activity_index(t.state, scheduled_id) is .Some(i) {
+        let now_at = t.state.activities[i].attempt
+        if now_at != attempt { due.push(ActivityTimeout { due: at, scheduled_id, attempt: now_at, timeout_type }) }
+    }
+    if due.is_empty() { return false }
+    t.settle("")
+    let ended = false
+    for x in due {
+        // One before it may have ended the activity or the attempt.
+        let .Some(i) = activity_index(t.state, x.scheduled_id) else { continue }
+        if t.state.activities[i].attempt != x.attempt { continue }
+        if t.activity_timed_out(i, x.timeout_type) { ended = true }
+    }
+    if ended { t.ensure_workflow_task() }
+    true
+}
+
+/// Clears the mark that the attempt's heartbeat timeout has a task, now that
+/// `task` is being done, so that this write makes the next. Returns what to
+/// note of that one once it is written, or nothing if `task` isn't the
+/// attempt's current one.
+priv fn Queries.renew_heartbeat(qs: Queries, mut t: Transaction, task: TimerTask, scheduled_id: u64, attempt: u64) -> Option<HeartbeatTask> needs { Bugs } {
+    if Bugs.planted(.HeartbeatEndsTimeout) { return .None }
+    let .Some(i) = activity_index(t.state, scheduled_id) else { return .None }
+    if t.state.activities[i].attempt != attempt { return .None }
+    let .Some(due) = t.state.activities[i].heartbeat_due() else { return .None }
+    let next = HeartbeatTask { run_id: task.run_id.clone(), scheduled_id, attempt, due }
+    if qs.timers.heartbeats.any({ h => h.same_attempt(next) && task.due < h.due }) { return .None }
+    t.state.activities[i].timeout_tasks &= ~task_bit(.Heartbeat)
+    .Some(next)
+}
+
+priv fn HeartbeatTask.same_attempt(a: HeartbeatTask, b: HeartbeatTask) -> bool { a.run_id == b.run_id && a.scheduled_id == b.scheduled_id && a.attempt == b.attempt }
+
+/// Only once `h` is written: if the write fails, the task before it has to
+/// make it again.
+priv fn TimerQueue.note_heartbeat(mut q: TimerQueue, h: HeartbeatTask) {
+    q.heartbeats.retain { x => !x.same_attempt(h) }
+    q.heartbeats.push(h.clone())
+}
+
+/// When the run's speculative workflow task must have started, or be done.
+fn RunMemory.speculative_due(m: RunMemory) -> Option<std.time.Timestamp> {
+    let .Some(s) = m.speculative else { return .None }
+    if s.task is .Started { timeout_at, .. } { .Some(timeout_at) } else { s.start_by }
+}
+
+priv fn Queries.time_out_speculative(mut qs: Queries, run_id: str, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    // This drops what is in memory if the run has moved on since.
+    let t = qs.load(run_id, now)?
+    let changed = t.speculative && if t.state.workflow_task is .Started { timeout_at, .. } { timeout_at <= now && t.time_out_started_task() } else { t.start_overdue(now) }
+    if changed { qs.commit(move t)? } else { qs.keep(move t) }
+}
+
+// ---------------------------------------------------------------------------
+// What comes next
+
+/// The next time `tick` has something to do. A task that no longer matters
+/// doesn't count, though `tick` still gets to it.
+pub fn Queries.next_wakeup(mut qs: Queries) -> Option<std.time.Timestamp> needs { Store } fails { temporal.Error } {
+    let best: Option<std.time.Timestamp> = .None
+    for t in qs.timers.unfinished { best = earliest(best, t.due) }
+    for m in qs.runs { if m.speculative_due() is .Some(at) { best = earliest(best, at) } }
+    for run_id in [w.run_id.clone() for w in qs.updates if !w.over] {
+        let state = Store.load(run_id) catch { e => fail error_from_store(e) }
+        if state.status == .Running && qs.lost_some(state) { return .Some(temporal.epoch()) }
+    }
+    loop (after: TimerKey = qs.timers.read_to) {
+        let tasks = Store.timer_tasks(after, best ?? std.time.Timestamp { ns: i64.MAX }, TASK_PAGE) catch { e => fail error_from_store(e) }
+        if tasks.is_empty() { break }
+        for t in tasks {
+            if !is_after(t.due, best) && !qs.timers.outdated.contains(t.id) {
+                let state = Store.load(t.run_id) catch { e => fail error_from_store(e) }
+                if t.matters_at(state) is .Some(at) { best = earliest(best, at) } else { qs.timers.outdated.push(t.id) }
+            }
+        }
+        continue(tasks[tasks.len() - 1].key())
+    }
+    best
+}
+
+/// When doing the task has an effect, going by the run's state now. `.None`:
+/// never.
+priv fn TimerTask.matters_at(t: TimerTask, state: MutableState) -> Option<std.time.Timestamp> {
+    if state.status != .Running { return .None }
+    let matters = match t.work {
+        .BackoffEnd => state.backing_off(),
+        .RunTimeout => true,
+        .UserTimer { started_id } => state.timers.any { x => x.started_id == started_id },
+        .WorkflowTaskTimeout { scheduled_id, attempt, timeout_type } => match state.workflow_task {
+            .Started { scheduled_id: s, attempt: a, .. } => s == scheduled_id && a == attempt && timeout_type is .StartToClose,
+            .Scheduled { scheduled_id: s, attempt: a, .. } => s == scheduled_id && a == attempt && timeout_type is .ScheduleToStart,
+            .Idle => false,
+        },
+        .ActivityRetry { scheduled_id, attempt } => if activity_index(state, scheduled_id) is .Some(i) { state.activities[i].attempt == attempt && state.activities[i].phase is .Scheduled { .. } } else { false },
+        .ActivityTimeout { scheduled_id, attempt, timeout_type } => {
+            let .Some(i) = activity_index(state, scheduled_id) else { return .None }
+            let a = state.activities[i]
+            if timeout_type is .ScheduleToClose { return .Some(t.due) }
+            if a.attempt != attempt || (a.phase is .Started { .. }) == (timeout_type is .ScheduleToStart) { return .None }
+            // A heartbeat since has put it off.
+            if timeout_type is .Heartbeat && a.heartbeat_due() is .Some(due) { return .Some(std.num.max(t.due, due)) }
+            true
+        },
+    }
+    if matters { .Some(t.due) } else { .None }
+}
+
+priv fn earliest(a: Option<std.time.Timestamp>, b: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    if a is .Some(x) { .Some(std.num.min(x, b)) } else { .Some(b) }
+}

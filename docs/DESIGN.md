@@ -207,10 +207,11 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Queries.** They are held in memory and never written. While a workflow task is waiting or running, a query goes out with the next one, so its answer reflects every earlier event. Otherwise the next poll gets it with the whole history.
 - **Updates.** An update goes to a worker as a message with the next workflow task. If none is waiting, the server makes a speculative one, whose events aren't in history. They are written if the worker accepts the update or issues a command, or if another event comes first. If all the worker did was reject updates, they are dropped. A speculative task that no worker takes within 5 seconds times out, and an ordinary one follows. A client's call waits up to 20 seconds for the stage it asked for, and then gets the stage reached.
 - **What is lost in a restart.** An update no worker has accepted yet, and a speculative task, are only in the server's memory (`RunMemory` in `pkg/server/run_memory.blood`). A restart loses them, and so does a request that fails while it changes the run, or an hour without the run being read again. The waiting client gets `Unavailable`, and the SDK sends the update again with the same ID. An accepted update is stored.
-- **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is.
+- **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is. Both read the timer queue.
+- **Timer queue.** A timer, a timeout, a retry's backoff and a run's delayed start are tasks in the store, written together with the run's state. As in Temporal, only the next of a run's timers has a task, and only the next of its activities' timeouts. A task says where to look, and the run's state decides what is due. Finished tasks are deleted about every 30 seconds, so a restart does some of them again, which changes nothing. A speculative workflow task's timeout is only in memory, like the task. See `pkg/server/timer_queue.blood`.
 - **Task tokens.** They hold the run, the event and the attempt. An answer for an attempt that is over gets `NotFound`.
 
-The server scans its open runs to find tasks and timers. Temporal has queues and shards for this. Ours is meant for tests, where there are few runs.
+A poll scans the open runs to find a task. Temporal has queues for this too, and shards. Ours is meant for tests, where there are few runs.
 
 ### Storage
 

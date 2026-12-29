@@ -12,6 +12,9 @@ priv struct MemoryStore {
     priv runs: Vec<MutableState>
     priv current: Map<str, str>
     priv branches: Vec<MemoryBranch> = []
+    /// In order.
+    priv timer_tasks: Vec<TimerTask> = []
+    priv last_task_id: u64 = 0
 }
 
 priv fn MemoryStore.new() -> MemoryStore { MemoryStore { runs: [], current: Map.new() } }
@@ -20,16 +23,18 @@ priv fn MemoryStore.index_of(m: MemoryStore, run_id: str) -> u64 fails { Store.E
     m.runs.find_index { r => r.run_id == run_id } ?? fail .NotFound { run_id: run_id.clone() }
 }
 
-priv fn MemoryStore.create(mut m: MemoryStore, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
-    if m.current.get_view(state.workflow_id) is .Some(current) {
+priv fn MemoryStore.create(mut m: MemoryStore, move run: RunWrite) fails { Store.Error } {
+    if m.current.get_view(run.state.workflow_id) is .Some(current) {
         let running = m.runs.any { r => r.run_id == current && r.status == .Running }
-        if running { fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: current.to_owned() } }
+        if running { fail .AlreadyExists { workflow_id: run.state.workflow_id.clone(), run_id: current.to_owned() } }
     }
-    m.insert_run(move state, move events)
+    m.insert_run(move run)
 }
 
 /// Adds a run and makes it the current one.
-priv fn MemoryStore.insert_run(mut m: MemoryStore, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) {
+priv fn MemoryStore.insert_run(mut m: MemoryStore, move run: RunWrite) {
+    let RunWrite { state, events, tasks } = run
+    m.add_tasks(move tasks)
     if begins_history(events) { m.branches.push(MemoryBranch { id: state.history_branch().branch_id }) }
     m.append_events(state, move events)
     m.current.insert(state.workflow_id.clone(), state.run_id.clone())
@@ -42,10 +47,39 @@ priv fn MemoryStore.append_events(mut m: MemoryStore, state: MutableState, move 
     for batch in move cut_batches(move events) { m.branches[i].batches.push(move batch) }
 }
 
-priv fn MemoryStore.update(mut m: MemoryStore, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
+/// How many tasks come before the first one after `key`.
+priv fn MemoryStore.tasks_upto(m: MemoryStore, key: TimerKey) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = m.timer_tasks.len()) {
+        if lo == hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if key.before(m.timer_tasks[mid].key()) { continue(lo, mid) } else { continue(mid + 1, hi) }
+    }
+}
+
+priv fn MemoryStore.add_tasks(mut m: MemoryStore, move tasks: Vec<TimerTask>) {
+    for t in move tasks {
+        m.last_task_id += 1
+        t.id = m.last_task_id
+        let _ = try m.timer_tasks.insert(m.tasks_upto(t.key()), move t)
+    }
+}
+
+priv fn MemoryStore.read_tasks(m: MemoryStore, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> {
+    let from = m.tasks_upto(after)
+    let out: Vec<TimerTask> = []
+    for i in from..std.num.min(from + limit, m.timer_tasks.len()) {
+        if m.timer_tasks[i].due > upto { break }
+        out.push(m.timer_tasks[i].clone())
+    }
+    out
+}
+
+priv fn MemoryStore.update(mut m: MemoryStore, move run: RunWrite) fails { Store.Error } {
+    let RunWrite { state, events, tasks } = run
     let i = m.index_of(state.run_id)?
     check_update(m.runs[i], state, events.view_of())?
     m.append_events(state, move events)
+    m.add_tasks(move tasks)
     m.runs[i] = state
 }
 
@@ -55,14 +89,14 @@ priv fn MemoryStore.fork_events(mut m: MemoryStore, run_id: str, fork_id: u64, n
     branch
 }
 
-priv fn MemoryStore.update_with_new(mut m: MemoryStore, updates: Vec<RunWrite>, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
+priv fn MemoryStore.update_with_new(mut m: MemoryStore, updates: Vec<RunWrite>, move run: RunWrite) fails { Store.Error } {
     // Everything is checked before anything changes.
-    check_new(state, updates, m.current.get_cloned(state.workflow_id))?
+    check_new(run.state, updates, m.current.get_cloned(run.state.workflow_id))?
     for w in updates { check_update(m.runs[m.index_of(w.state.run_id)?], w.state, w.events.view_of())? }
-    let id = state.history_branch().branch_id
-    if !begins_history(events) && !m.branches.any({ b => b.id == id }) { fail .NotFound { run_id: state.run_id.clone() } }
-    for w in updates { m.update(w.state.clone(), w.events.clone())? }
-    m.insert_run(move state, move events)
+    let id = run.state.history_branch().branch_id
+    if !begins_history(run.events) && !m.branches.any({ b => b.id == id }) { fail .NotFound { run_id: run.state.run_id.clone() } }
+    for w in updates { m.update(w.clone())? }
+    m.insert_run(move run)
 }
 
 /// Where a batch is: `branches[branch].batches[batch]`.
@@ -101,15 +135,9 @@ priv fn MemoryStore.run_ids(m: MemoryStore) -> Vec<str> { [r.run_id.clone() for 
 
 pub layer Store.Memory: Store {
     let st: std.sync.Mutex<MemoryStore> = std.sync.Mutex.new(MemoryStore.new())
-    fn create(move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
-        st.with { mut m => m.create(move state, move events)? }
-    }
-    fn update(move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
-        st.with { mut m => m.update(move state, move events)? }
-    }
-    fn update_with_new(updates: Vec<RunWrite>, move state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) fails { Store.Error } {
-        st.with { mut m => m.update_with_new(updates, move state, move events)? }
-    }
+    fn create(move run: RunWrite) fails { Store.Error } { st.with { mut m => m.create(move run)? } }
+    fn update(move run: RunWrite) fails { Store.Error } { st.with { mut m => m.update(move run)? } }
+    fn update_with_new(updates: Vec<RunWrite>, move run: RunWrite) fails { Store.Error } { st.with { mut m => m.update_with_new(updates, move run)? } }
     fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Store.Error } { st.with { mut m => m.fork_events(run_id, fork_id, new_run_id)? } }
     fn load(run_id: str) -> MutableState fails { Store.Error } { st.with { m => m.load(run_id)? } }
     fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error } { st.with { m => m.read_events(m.runs[m.index_of(run_id)?].history_branch(), 1, i64.MAX) } }
@@ -117,4 +145,6 @@ pub layer Store.Memory: Store {
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error } { st.with { m => m.read_events(branch, from.to_i64(), upto.to_i64()) } }
     fn current_run(workflow_id: str) -> Option<str> fails { Store.Error } { st.with { m => m.current.get_cloned(workflow_id) } }
     fn runs() -> Vec<str> fails { Store.Error } { st.with { m => m.run_ids() } }
+    fn timer_tasks(after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Store.Error } { st.with { m => m.read_tasks(after, upto, limit) } }
+    fn complete_timer_tasks(last: TimerKey) fails { Store.Error } { st.with { mut m => m.timer_tasks.retain { t => last.before(t.key()) } } }
 }

@@ -173,5 +173,6 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Per-item tables | yes | activities, timers, signal request IDs and buffered events |
 | Where a task waits in matching | differs | Stored with the run, in `task_placements`, which Temporal doesn't have. See [SERVICES.md](SERVICES.md#differences-in-the-code) |
 | CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
-| Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
+| Timer queue | yes | `timer_tasks`. The database numbers the tasks, as there are no shards. How far the queue has got isn't stored: finished tasks are deleted, and a restart begins with the first one left |
+| Shards, range IDs, transfer queue | no | polls scan the open runs instead |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

@@ -112,6 +112,10 @@ struct Transaction {
     inline: bool = false
     /// The run to create in the same write, which takes over from this one.
     new_workflow: Option<RunWrite> = .None
+    /// The workflow task the store has.
+    stored_task: WorkflowTask = .Idle
+    /// Timer tasks for the write, beside those `timer_tasks` finds missing.
+    tasks: Vec<TimerTask> = []
 }
 
 /// One persisted batch's size, as Temporal counts history size. `events` is
@@ -186,7 +190,7 @@ pub fn Transaction.schedule_workflow_task(mut t: Transaction, attempt: u64) need
 
 /// Ends the started workflow task, attempt `attempt`, and schedules the
 /// next: a retry, or a first attempt if events arrived meanwhile.
-priv fn Transaction.retry_workflow_task(mut t: Transaction, attempt: u64) needs { Dispatch } {
+fn Transaction.retry_workflow_task(mut t: Transaction, attempt: u64) needs { Dispatch } {
     t.state.workflow_task = .Idle
     let next = if t.flush() { 1 } else { attempt + 1 }
     t.schedule_workflow_task(next)
@@ -204,7 +208,7 @@ pub fn Transaction.workflow_task_failed(mut t: Transaction, task: StartedTask, c
 
 /// Schedules a workflow task if the run is open and none is pending. A run
 /// that is backing off gets its first when that ends.
-priv fn Transaction.ensure_workflow_task(mut t: Transaction) needs { Dispatch } {
+fn Transaction.ensure_workflow_task(mut t: Transaction) needs { Dispatch } {
     if t.state.status == .Running && t.state.workflow_task == .Idle && !t.state.backing_off() { t.schedule_workflow_task(1) }
 }
 
@@ -217,7 +221,7 @@ priv fn Transaction.external(mut t: Transaction, ty: temporal.api.enums.v1.Event
 }
 
 /// `external` without the workflow task, for when more events may follow.
-priv fn Transaction.arrive(mut t: Transaction, move events: Vec<temporal.api.history.v1.HistoryEvent>) needs { Bugs } {
+fn Transaction.arrive(mut t: Transaction, move events: Vec<temporal.api.history.v1.HistoryEvent>) needs { Bugs } {
     if t.state.workflow_task is .Started { .. } && !Bugs.planted(.NoBuffering) {
         for e in move events { t.state.buffered.push(BufferedEvent { event: move e }) }
     } else { t.write_arrived(events) }
@@ -465,8 +469,8 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         }
         qs.commit(move t)?
     } else {
-        let RunWrite { state, events } = created
-        Store.create(move state, move events) catch { e => fail error_from_store(e) }
+        qs.keep_in_sight(mut created.tasks)
+        Store.create(move created) catch { e => fail error_from_store(e) }
     }
 }
 
@@ -1312,7 +1316,7 @@ priv fn timeout_failure(message: str, timeout_type: temporal.api.enums.v1.Timeou
 
 /// After activity `i` ran into `timeout_type`: retry it, or end it. Only
 /// what ends an attempt a worker had can be retried. True if it ended.
-priv fn Transaction.activity_timed_out(mut t: Transaction, i: u64, timeout_type: temporal.api.enums.v1.TimeoutType) -> bool needs { Bugs, Dispatch } {
+fn Transaction.activity_timed_out(mut t: Transaction, i: u64, timeout_type: temporal.api.enums.v1.TimeoutType) -> bool needs { Bugs, Dispatch } {
     let name = match timeout_type { .ScheduleToStart => "ScheduleToStart", .ScheduleToClose => "ScheduleToClose", .Heartbeat => "Heartbeat", _ => "StartToClose" }
     let failure = timeout_failure("activity $name timeout", timeout_type)
     let stop = if timeout_type is .ScheduleToStart | .ScheduleToClose { Option.Some(RetryStop.OutOfTime) } else { t.retry_activity(i, failure) }
@@ -1350,6 +1354,9 @@ priv fn Transaction.retry_activity(mut t: Transaction, i: u64, failure: temporal
     let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at })
     t.state.activities[i].scheduled_at = ready_at
     t.state.activities[i].phase = .Scheduled { ready_at, placement }
+    // The other timeouts start over.
+    t.state.activities[i].timeout_tasks &= task_bit(.ScheduleToClose)
+    t.add_task(ready_at, .ActivityRetry { scheduled_id: a.scheduled_id, attempt: a.attempt + 1 })
     .None
 }
 
@@ -1368,126 +1375,4 @@ pub fn Queries.respond_activity_task_failed(mut qs: Queries, req: temporal.api.w
     let a = t.state.activities[i]
     if stop.is_some() || a.cancel_requested_id.is_some() { t.close_activity(i, req.identity, .Failed(f.clone(), stop)) }
     qs.commit(move t)?
-}
-
-// ---------------------------------------------------------------------------
-// Time
-
-/// One of an activity's timeouts, for the attempt it is on.
-@derive(Copy, Eq, Show) priv struct ActivityTimeout {
-    due: std.time.Timestamp
-    scheduled_id: u64
-    attempt: u64
-    timeout_type: temporal.api.enums.v1.TimeoutType
-}
-
-/// The timeouts that apply to `a` now. Those due at the same time go in this order.
-priv fn timeouts_of(a: PendingActivity) -> Vec<ActivityTimeout> needs { Bugs } {
-    let started: Option<std.time.Timestamp> = if a.phase is .Started { timeout_at, .. } { .Some(timeout_at) } else { .None }
-    let all: [(temporal.api.enums.v1.TimeoutType, Bug, Option<std.time.Timestamp>); 4] = [
-        (.StartToClose, .ActivityTimeoutNeverFires, started),
-        (.ScheduleToStart, .ScheduleToStartNeverFires, a.start_due()),
-        (.ScheduleToClose, .ScheduleToCloseNeverFires, a.close_due()),
-        (.Heartbeat, .HeartbeatTimeoutNeverFires, a.heartbeat_due()),
-    ]
-    let out: Vec<ActivityTimeout> = []
-    for (timeout_type, bug, at) in all {
-        if at is .Some(due) && !Bugs.planted(bug) { out.push(ActivityTimeout { due, scheduled_id: a.scheduled_id, attempt: a.attempt, timeout_type }) }
-    }
-    out
-}
-
-/// The activity timeouts due at `now`, in the order Temporal's server takes
-/// them: by time, then by activity, then as `timeouts_of` has them.
-priv fn due_timeouts(state: MutableState, now: std.time.Timestamp) -> Vec<ActivityTimeout> needs { Bugs } {
-    let due: Vec<ActivityTimeout> = []
-    for a in state.activities { for x in timeouts_of(a) { if x.due <= now { due.push(x) } } }
-    due.sort_by { (a: ActivityTimeout, b: ActivityTimeout) -> Ordering => a.due.cmp(b.due) }
-    due
-}
-
-/// Fires everything due at `now`: the end of a run's backoff, workflow task
-/// and activity timeouts, timers, and the run's own timeout. A timer fires at or after its deadline, never
-/// before.
-pub fn Queries.tick(mut qs: Queries, now: std.time.Timestamp) needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
-    let ids = Store.runs() catch { e => fail error_from_store(e) }
-    for id in ids {
-        let t = qs.load(id, now)?
-        if t.state.status != .Running { qs.keep(move t); continue }
-        let changed = false
-        let ends: Option<std.time.Timestamp> = if Bugs.planted(.RunTimeoutNeverFires) { .None } else { t.state.workflow_run_expiration_time }
-        // If the run has timed out too, only what was due before that counts.
-        let upto = now
-        if ends is .Some(at) && at <= now { upto = std.time.Timestamp { ns: at.ns - 1 } }
-        if t.state.backing_off() && t.state.execution_time <= upto {
-            t.schedule_workflow_task(1)
-            changed = true
-        }
-        if t.state.workflow_task is .Started { scheduled_id, started_id, attempt, timeout_at, .. } {
-            if timeout_at <= upto && !Bugs.planted(.WorkflowTaskTimeoutNeverFires) {
-                t.settle("")
-                t.memory.close_attempted = false
-                if attempt == 1 {
-                    let _ = t.add(.WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
-                        scheduled_event_id: scheduled_id.to_i64(), started_event_id: started_id.to_i64(), timeout_type: .StartToClose,
-                    }))
-                }
-                t.retry_workflow_task(attempt)
-                changed = true
-            }
-        }
-        if t.start_overdue(upto) { changed = true }
-        let ended = false
-        for x in due_timeouts(t.state, upto) {
-            t.settle("")
-            // One before it may have ended the activity or the attempt.
-            let .Some(i) = activity_index(t.state, x.scheduled_id) else { continue }
-            if t.state.activities[i].attempt != x.attempt { continue }
-            if t.activity_timed_out(i, x.timeout_type) { ended = true }
-            changed = true
-        }
-        // As on Temporal's server, one workflow task for all of them.
-        if ended { t.ensure_workflow_task() }
-        let horizon = if Bugs.planted(.TimersFireEarly) { temporal.later(upto, std.time.seconds(1)) } else { upto }
-        let due = t.state.timers.filter { x => x.fire_at <= horizon }
-        if !due.is_empty() {
-            t.settle("")
-            due.sort_by { (a: PendingTimer, b: PendingTimer) -> Ordering => a.fire_at.cmp(b.fire_at) }
-            t.state.timers = t.state.timers.filter { x => x.fire_at > horizon }
-            for x in due {
-                t.external(.TimerFired, .TimerFiredEventAttributes(temporal.api.history.v1.TimerFiredEventAttributes { timer_id: x.timer_id.clone(), started_event_id: x.started_id.to_i64() }))
-            }
-            changed = true
-        }
-        if ends is .Some(at) && at <= now {
-            t.time_out_run()?
-            changed = true
-        }
-        if changed { qs.commit(move t)? } else { qs.keep(move t) }
-    }
-    qs.send_lost_again(now)
-}
-
-/// The next time `tick` has something to do, or for an activity retry to
-/// become pollable.
-pub fn Queries.next_wakeup(qs: Queries) -> Option<std.time.Timestamp> needs { Store, Bugs } fails { temporal.Error } {
-    let best: Option<std.time.Timestamp> = .None
-    for stored in move open_runs()? {
-        let state = qs.with_speculative(move stored)
-        if state.backing_off() { best = earliest(best, state.execution_time) }
-        if state.workflow_run_expiration_time is .Some(at) && !Bugs.planted(.RunTimeoutNeverFires) { best = earliest(best, at) }
-        if state.workflow_task is .Started { timeout_at, .. } { best = earliest(best, timeout_at) }
-        if state.start_by is .Some(at) { best = earliest(best, at) }
-        for a in state.activities {
-            if a.phase is .Scheduled { ready_at, .. } { best = earliest(best, ready_at) }
-            for x in timeouts_of(a) { best = earliest(best, x.due) }
-        }
-        for x in state.timers { best = earliest(best, x.fire_at) }
-        if qs.lost_some(state) { best = .Some(temporal.epoch()) }
-    }
-    best
-}
-
-priv fn earliest(a: Option<std.time.Timestamp>, b: std.time.Timestamp) -> Option<std.time.Timestamp> {
-    if a is .Some(x) { .Some(std.num.min(x, b)) } else { .Some(b) }
 }

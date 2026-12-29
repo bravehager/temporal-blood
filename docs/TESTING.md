@@ -312,6 +312,7 @@ Every run is checked for these:
 - Client calls succeed if retried, and never fail in a way a caller can't handle.
 - History event IDs have no gaps, and there is exactly one close event.
 - Timers never fire early, and activity retries wait out their backoff.
+- A workflow task or an activity's attempt isn't timed out before its time is up, whatever is left in the timer queue from an earlier one.
 - An activity's result is recorded once, for the attempt that produced it.
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
@@ -325,7 +326,7 @@ Every run is checked for these:
 - A worker can go on with every history, unless its code is older than the history.
 - A workflow whose code changed ran either the old steps or the new ones, never some of each.
 
-Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task, or a restart that makes the server do finished timer tasks again. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
 
 ```sh
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs

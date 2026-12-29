@@ -1,0 +1,151 @@
+/// Timer tasks as the stores keep them, and what history does with one that
+/// is out of date or done again.
+namespace temporal.tests
+
+priv layer Timed = { std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, Idle.InProcess }
+
+priv fn at_second(s: i64) -> std.time.Timestamp { temporal.later(temporal.epoch(), std.time.seconds(s)) }
+
+priv fn bare_tasks(run_id: str, seconds: [i64]) -> Vec<temporal.server.TimerTask> {
+    [temporal.server.TimerTask { run_id: run_id.clone(), workflow_id: "w", due: at_second(s), work: .RunTimeout } for s in seconds]
+}
+
+/// The stored tasks after `after` that are due by second `upto`, as `second#number`.
+priv fn tasks_text(after: temporal.server.TimerKey = temporal.server.TimerKey {}, upto: i64 = 1_000, limit: u64 = 100) -> str needs { temporal.server.Store } fails { temporal.server.Store.Error } {
+    std.text.join(["${t.due.ns / 1_000_000_000}#${t.id}" for t in temporal.server.Store.timer_tasks(after, at_second(upto), limit)?], " ")
+}
+
+priv fn check_tasks() needs { temporal.server.Store, std.test.Asserts } fails { temporal.server.Store.Error } {
+    temporal.server.Store.create(temporal.server.RunWrite { state: bare_run("a", 1, .Running), events: [bare_event(1)], tasks: bare_tasks("a", [5, 3, 3]) })?
+    std.test.assert_eq("by time, then number", tasks_text()?, "3#2 3#3 5#1")
+    std.test.assert_eq("after one of the same time", tasks_text(temporal.server.TimerKey { due: at_second(3), id: 2 }, 4)?, "3#3")
+    std.test.assert_eq("only so many", tasks_text(temporal.server.TimerKey {}, 9, 2)?, "3#2 3#3")
+    let stale = try temporal.server.Store.update(temporal.server.RunWrite { state: bare_run("a", 7, .Running), events: [], tasks: bare_tasks("a", [1]) })
+    assert stale is .Err(.ConditionFailed { .. })
+    temporal.server.Store.update(temporal.server.RunWrite { state: bare_run("a", 2, .Running), events: [bare_event(2)], tasks: bare_tasks("a", [3]) })?
+    std.test.assert_eq("a write that fails adds none", tasks_text()?, "3#2 3#3 3#4 5#1")
+    temporal.server.Store.complete_timer_tasks(temporal.server.TimerKey { due: at_second(3), id: 3 })?
+    std.test.assert_eq("a range is deleted", tasks_text()?, "3#4 5#1")
+    temporal.server.Store.complete_timer_tasks(temporal.server.TimerKey { due: at_second(9), id: 0 })?
+    std.test.assert_eq("all are", tasks_text()?, "")
+    let closed = temporal.server.RunWrite { state: bare_run("a", 3, .Failed), events: [bare_event(3)], tasks: bare_tasks("a", [2]) }
+    temporal.server.Store.update_with_new([closed], temporal.server.RunWrite { state: bare_run("b", 1, .Running), events: [bare_event(1)], tasks: bare_tasks("b", [1]) })?
+    std.test.assert_eq("no number is used twice", tasks_text()?, "1#6 2#5")
+}
+
+test "both stores keep timer tasks in order" {
+    provide { std.sys.MemFs } {
+        for sqlite in [false, true] {
+            if sqlite { provide { temporal.server.Store.Sqlite("/tasks.db") } { check_tasks()? } } else { provide { temporal.server.Store.Memory } { check_tasks()? } }
+        }
+    }
+}
+
+priv fn answer_task(commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    let task = held_task("q")?
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.to_vec() })?
+}
+
+priv fn go_to(second: i64) needs { temporal.server.Memory, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    std.sys.Clock.Test.advance(std.time.between(std.sys.Clock.wall(), at_second(second)))
+    temporal.server.tick(std.sys.Clock.wall())?
+}
+
+priv fn stored_run() -> temporal.server.MutableState needs { temporal.server.Store } fails { temporal.Error } { temporal.server.describe_run("w")? }
+
+test "timer tasks done again after a restart change nothing, and are deleted in time" {
+    provide { Timed } {
+        start_live("w", "anything", "q", [])?
+        answer_task([start_timer("a", std.time.seconds(5)), start_timer("b", std.time.seconds(20))])?
+        go_to(5)?
+        // Its answer takes longer than the first task's timeout, which is still there.
+        go_to(9)?
+        let task = held_task("q")?
+        go_to(12)?
+        let before = stored_run()?
+        assert before.workflow_task is .Started { .. }
+        assert temporal.server.has_finished_tasks()
+        temporal.server.restart()
+        go_to(13)?
+        std.test.assert_eq("after doing them again", stored_run()?, before)
+        std.test.assert_eq("still there", tasks_text(temporal.server.TimerKey {}, 13)?.split(" ").len(), 2)
+        let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone() })?
+        go_to(50)?
+        std.test.assert_eq("deleted", tasks_text(temporal.server.TimerKey {}, 50)?, "")
+        std.test.assert_eq("both fired", final_history("w")?.filter({ e => e.event_type == .TimerFired }).len(), 2)
+    }
+}
+
+/// The next time counts only what still matters.
+test "a task that is out of date isn't what comes next" {
+    provide { Timed } {
+        start_live("w", "anything", "q", [])?
+        answer_task([start_timer("a", std.time.seconds(60)), start_timer("b", std.time.seconds(90))])?
+        std.test.assert_eq("the timer, not the workflow task's timeout", temporal.server.next_wakeup()?, .Some(at_second(60)))
+        go_to(60)?
+        std.test.assert_eq("b", temporal.server.next_wakeup()?, .Some(at_second(90)))
+        answer_task([cancel_timer("b")])?
+        std.test.assert_eq("nothing", temporal.server.next_wakeup()?, .None)
+    }
+}
+
+test "an activity that heartbeats has one task for it, also after a restart" {
+    provide { Timed } {
+        start_live("w", "anything", "q", [])?
+        answer_task([schedule_copy("q", "a", "greet", [], 10)])?
+        let task = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q") })? ?? fail temporal.Error { kind: .Internal, message: "no activity" }
+        for i in 1..=24i64 {
+            go_to(i * 4)?
+            if i % 6 == 0 { temporal.server.restart(); temporal.server.tick(std.sys.Clock.wall())? }
+            let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: task.task_token.clone() })?
+            let ahead = temporal.server.Store.timer_tasks(temporal.server.TimerKey { due: std.sys.Clock.wall(), id: std.u64.MAX / 2 }, at_second(1_000), 100)?
+            let beats = ahead.filter { t => t.work is .ActivityTimeout { timeout_type, .. } && timeout_type is .Heartbeat }
+            if beats.len() > 2 { std.test.fail_msg("${beats.len()} tasks at second ${i * 4}") }
+        }
+        assert stored_run()?.activities[0].attempt == 1
+        // The last was at second 96.
+        std.test.assert_eq("next", temporal.server.next_wakeup()?, .Some(at_second(106)))
+        go_to(105)?
+        assert stored_run()?.activities[0].attempt == 1
+        go_to(106)?
+        assert stored_run()?.activities[0].attempt == 2
+    }
+}
+
+/// The database takes no changes to a run.
+priv layer temporal.server.Store.Refusing: temporal.server.Store needs { temporal.server.Store } {
+    fn update(move run: temporal.server.RunWrite) fails { temporal.server.Store.Error } { fail .Unavailable { message: "no writes" } }
+    ..
+}
+
+test "a heartbeat timeout is still noticed if the write that puts it off fails" {
+    provide { Timed } {
+        start_live("w", "anything", "q", [])?
+        answer_task([schedule_copy("q", "a", "greet", [], 10)])?
+        let task = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q") })? ?? fail temporal.Error { kind: .Internal, message: "no activity" }
+        go_to(4)?
+        let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: task.task_token.clone() })?
+        provide { temporal.server.Store.Refusing } { assert (try go_to(10)).is_err() }
+        go_to(11)?
+        std.test.assert_eq("next", temporal.server.next_wakeup()?, .Some(at_second(14)))
+        go_to(14)?
+        assert stored_run()?.activities[0].attempt == 2
+    }
+}
+
+/// A run can have more due than its queue is behind.
+test "a run's overdue timer still fires if a reset puts it in a new run" {
+    provide { Timed } {
+        start_live("w", "anything", "q", [])?
+        answer_task([start_timer("a", std.time.seconds(5))])?
+        let _ = temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "s" })?
+        answer_task([])?
+        go_to(30)?
+        // Its second workflow task ended before the timer fired.
+        let done = final_history("w")?.filter { e => e.event_type == .WorkflowTaskCompleted }
+        let _ = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), workflow_task_finish_event_id: done[1].event_id, request_id: "again" })?
+        assert stored_run()?.timers.len() == 1
+        temporal.server.tick(std.sys.Clock.wall())?
+        assert stored_run()?.timers.is_empty()
+    }
+}

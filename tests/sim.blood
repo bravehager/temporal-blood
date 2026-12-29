@@ -96,9 +96,14 @@ namespace temporal.tests.sim
     /// A worker makes each attempt once for as long as it has the workflow
     /// task, or the ones that come with its answers.
     LocalAttemptsOnce
+    /// A workflow task or an activity's attempt gets all of its time.
+    TimeoutsNeverEarly
+    /// `failing` gets a workflow task only if something has happened since
+    /// the last one.
+    TasksHaveNews
 }
 
-pub fn all_invariants() -> [Invariant; 41] {
+pub fn all_invariants() -> [Invariant; 43] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
@@ -106,7 +111,8 @@ pub fn all_invariants() -> [Invariant; 41] {
      .ResetOnce, .TimersKeepTheirDeadline,
      .RunTimeoutsFire, .WorkflowRetriesWait, .WorkflowAttemptsLimited, .RunsLinked, .ExecutionTimeoutSpansRuns, .OneOpenRun, .IdPoliciesKept,
      .UpdatesRunOnce, .UpdatesComplete, .RejectionsLeaveNoTrace, .ContinuedRunsWait, .StartedWithSignal,
-     .LocalResultsRan, .LocalTimeoutsFire, .LocalRetriesWait, .LocalAttemptsOnce]
+     .LocalResultsRan, .LocalTimeoutsFire, .LocalRetriesWait, .LocalAttemptsOnce,
+     .TimeoutsNeverEarly, .TasksHaveNews]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -122,6 +128,8 @@ pub fn all_invariants() -> [Invariant; 41] {
     ScheduleToCloseTimedOut
     /// An attempt was given details an earlier one sent.
     HeartbeatResumed
+    /// The server took a heartbeat some time after the one before.
+    HeartbeatPutOffTimeout
     UnhandledCommand
     StaleCompletionRejected
     WorkflowTerminated
@@ -204,9 +212,11 @@ pub fn all_invariants() -> [Invariant; 41] {
     /// An attempt was made again because its workflow task was lost.
     LocalMadeAgain
     LocalWaitedForSlot
+    /// The server restarted, and did timer tasks again that it had finished.
+    TimerTasksRepeated
 }
 
-pub fn all_coverage() -> [Coverage; 56] {
+pub fn all_coverage() -> [Coverage; 58] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
      .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .OldRunKept, .NewRunRefused,
@@ -215,7 +225,8 @@ pub fn all_coverage() -> [Coverage; 56] {
      .UpdateRejected, .UpdateLost, .UpdateAcceptedFirst, .UpdateAborted, .UpdateCutShort, .UpdateShared, .ResetKeptUpdate,
      .ContinuedAsNew, .UnhandledContinueAsNew, .UpdateMovedOn, .ResetEarlierRun,
      .SignalStartedRun, .SignalFoundRun, .SignalEndedBackoff,
-     .LocalTriedAgain, .LocalTriedAfterTimer, .LocalTimedOut, .LocalCanceled, .LocalOutlastedTask, .LocalMadeAgain, .LocalWaitedForSlot]
+     .LocalTriedAgain, .LocalTriedAfterTimer, .LocalTimedOut, .LocalCanceled, .LocalOutlastedTask, .LocalMadeAgain, .LocalWaitedForSlot,
+     .TimerTasksRepeated, .HeartbeatPutOffTimeout]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -241,6 +252,8 @@ pub fn all_coverage() -> [Coverage; 56] {
 }
 
 priv enum Delivery {
+    /// Another heartbeat from a worker that is slow on the activity.
+    Heartbeat { key: ActivityKey, task_token: Vec<u8> }
     /// With the number of the `Held` it is the answer to.
     WorkflowTask(temporal.WorkflowReply, u64)
     Activity(temporal.ActivityReply)
@@ -352,6 +365,10 @@ priv struct Sim {
     priv accepted: Map<ActivityKey, u64>
     /// When the server accepted a retryable failure, and for which attempt.
     priv failed_at: Map<ActivityKey, (std.time.Timestamp, u64)>
+    /// The last attempt a worker got, and since when it can have had it.
+    priv attempts: Map<ActivityKey, (u64, std.time.Timestamp)> = Map.new()
+    /// Attempts whose failure the server may have accepted.
+    priv maybe_failed: Set<(ActivityKey, u64)> = Set.new()
     priv beats: Map<ActivityKey, Beats>
     /// When each of `deadline`'s activities must be over.
     priv close_due: Map<ActivityKey, std.time.Timestamp> = Map.new()
@@ -1023,7 +1040,8 @@ priv fn Sim.read_changes(mut s: Sim) needs { temporal.Frontend, temporal.testing
 
 /// The server may restart. Its clients and workers find out by themselves.
 priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, temporal.server.Store, std.sys.Clock, std.sys.Clock.TestControl } {
-    if !temporal.server.has_unstored() || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
+    if !(temporal.server.has_unstored() || temporal.server.has_finished_tasks()) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
+    if temporal.server.has_finished_tasks() { s.cover(.TimerTasksRepeated) }
     for c in s.changing.clone() {
         if !c.accepted && (try temporal.server.describe_run(c.workflow_id)) is .Ok(m) && m.status == .Running && !(m.updates.any { u => u.id == c.id }) { s.cover(.UpdateLost) }
     }
@@ -1061,6 +1079,10 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
     }
     if what is .Query(id) {
         s.ask(id)
+        return
+    }
+    if what is .Heartbeat { key, task_token } {
+        s.send_heartbeat(key, task_token.view_of())
         return
     }
     if what is .Reset(id) {
@@ -1131,11 +1153,14 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
                 if token_of(r.task_token.view_of()) is .Some(t) { s.failed_at.insert(key_of(t), (now(), t.attempt)) }
                 .None
             },
-            .Err(e) => .Some(("RespondActivityTaskFailed", e)),
+            .Err(e) => {
+                if token_of(r.task_token.view_of()) is .Some(t) { let _ = s.maybe_failed.insert((key_of(t), t.attempt)) }
+                .Some(("RespondActivityTaskFailed", e))
+            },
         },
         // No activity here looks for a request to stop.
         .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err().map { move e => ("RespondActivityTaskCanceled", e) },
-        .Signal(_) | .Query(_) | .Cancel { .. } | .Reset(_) | .Restart(_) | .SignalWithStart(_) | .Update(_) => .None,
+        .Signal(_) | .Query(_) | .Cancel { .. } | .Reset(_) | .Restart(_) | .SignalWithStart(_) | .Update(_) | .Heartbeat { .. } => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move what) } else if what is .WorkflowTask(_, number) { s.answered_held(number, .None) }
@@ -1329,14 +1354,17 @@ priv fn Sim.check_heartbeat_details(mut s: Sim, key: ActivityKey, details: str) 
     s.beats.insert(key.clone(), Beats { details: [details.clone()], alive_at: now() })
 }
 
-/// The worker sends one heartbeat, as `resumable` records it.
+/// The worker sends a heartbeat, as `resumable` records it.
 priv fn Sim.send_heartbeat(mut s: Sim, key: ActivityKey, task_token: [u8]) needs { temporal.Frontend, std.sys.Clock } {
     let details = temporal.Payload.encode(7u64)
     let sent = try temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
         task_token: task_token.to_vec(), details: temporal.to_wire_args([details.clone()]), identity: "worker",
     })
     match sent {
-        .Ok(_) => s.beats.insert(key.clone(), Beats { details: [details.json.clone()], alive_at: now() }),
+        .Ok(_) => {
+            if s.beats.get_cloned(key) is .Some(b) && b.alive_at < now() { s.cover(.HeartbeatPutOffTimeout) }
+            s.beats.insert(key.clone(), Beats { details: [details.json.clone()], alive_at: now() })
+        },
         .Err(e) => if s.outcome("RecordActivityTaskHeartbeat", e) == .Retry && s.beats.get_cloned(key) is .Some(b) {
             // The server may have taken it before the reply was lost.
             let either = b.details.clone()
@@ -1375,8 +1403,17 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
             let earliest = temporal.later(f.0, temporal.RetryPolicy {}.backoff(f.1))
             if now() < earliest { s.violate(.RetriesWaitForBackoff, "$key: attempt ${t.attempt} dispatched ${temporal.testing.seconds_text(std.time.between(now(), earliest))} before its backoff ends") }
         },
-        _ => if t.attempt > 1 { s.cover(.ActivityTimedOut) },
+        _ => if t.attempt > 1 {
+            s.cover(.ActivityTimedOut)
+            if s.attempts.get_cloned(key) is .Some(last) && last.0 + 1 == t.attempt && !s.maybe_failed.contains((key.clone(), last.0)) {
+                let limit = temporal.from_wire_duration(task.start_to_close_timeout) ?? std.time.seconds(0)
+                if temporal.from_wire_duration(task.heartbeat_timeout) is .Some(h) && h > std.time.seconds(0) { limit = std.num.min(limit, h) }
+                let earliest = temporal.later(temporal.later(last.1, limit), temporal.RetryPolicy {}.backoff(last.0))
+                if now() < earliest { s.violate(.TimeoutsNeverEarly, "$key: attempt ${last.0} timed out ${temporal.testing.seconds_text(std.time.between(now(), earliest))} early") }
+            }
+        },
     }
+    s.attempts.insert(key.clone(), (t.attempt, now()))
     if temporal.from_wire_duration(task.schedule_to_close_timeout) is .Some(limit) && limit == temporal.tests.demo.deadline_limit() {
         s.close_due.insert(key.clone(), temporal.later(temporal.from_wire_timestamp(task.scheduled_time) ?? now(), limit))
         s.check_close_due(key, "started attempt ${t.attempt}")
@@ -1401,6 +1438,9 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
     if temporal.testing.Chaos.strikes(.WorkerSlowActivity) {
         let due = soon(0, 20_000)
         s.note("worker-$worker is slow on $key, answers at ${temporal.testing.seconds_text(std.time.between(temporal.epoch(), due))}")
+        if s.beats.contains(key) && temporal.testing.Chaos.pick(2) == 1 {
+            s.pending.push(Pending { due: soon(0, 3_000), what: .Heartbeat { key: key.clone(), task_token: task.task_token.clone() } })
+        }
         s.pending.push(Pending { due, what: .Activity(reply) })
         return true
     }
@@ -1808,7 +1848,20 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
     // Each accepted update's event, and each completed one's result.
     let accepted: Map<str, i64> = Map.new()
     let completed: Map<str, str> = Map.new()
+    let task_due: Map<i64, std.time.Timestamp> = Map.new()
+    let task_timeout = std.time.seconds(0)
+    let news = true
     for e in events {
+        if w.workflow_type == "failing" {
+            if e.event_type == .WorkflowTaskScheduled {
+                let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
+                // An update that is rejected isn't in history. The server may
+                // hold on to one for a while after its client has gone.
+                let updated = s.change_times.any { x => x.workflow_id == id && x.from <= at && temporal.later(x.to, std.time.seconds(20)) >= at }
+                if !news && !updated { s.violate(.TasksHaveNews, "$id: event ${e.event_id} schedules a workflow task for nothing") }
+                news = false
+            } else if !(e.event_type is .WorkflowTaskStarted | .WorkflowTaskCompleted | .ActivityTaskScheduled | .TimerStarted) { news = true }
+        }
         let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
         match e.attributes {
             .Some(.WorkflowExecutionStartedEventAttributes(a)) => run = a.original_execution_run_id.clone(),
@@ -1840,7 +1893,14 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
             },
             .Some(.ActivityTaskCancelRequestedEventAttributes(_)) => s.cover(.ActivityCancelRequested),
             .Some(.ActivityTaskCanceledEventAttributes(_)) => s.cover(.ActivityCanceled),
-            .Some(.WorkflowTaskTimedOutEventAttributes(_)) => s.cover(.WorkflowTaskTimedOut),
+            .Some(.WorkflowTaskScheduledEventAttributes(a)) => { task_timeout = temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(0) },
+            .Some(.WorkflowTaskStartedEventAttributes(_)) => { task_due.insert(e.event_id, temporal.later(at, task_timeout)) },
+            .Some(.WorkflowTaskTimedOutEventAttributes(a)) => {
+                s.cover(.WorkflowTaskTimedOut)
+                if a.timeout_type == .StartToClose && task_due.get_cloned(a.started_event_id) is .Some(due) && at < due {
+                    s.violate(.TimeoutsNeverEarly, "$id: the workflow task that event ${a.started_event_id} started timed out ${temporal.testing.seconds_text(std.time.between(at, due))} early")
+                }
+            },
             .Some(.WorkflowTaskFailedEventAttributes(a)) => {
                 if a.cause == .UnhandledCommand {
                     s.cover(.UnhandledCommand)
@@ -1954,8 +2014,8 @@ priv fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
     e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_)) | .Some(.WorkflowExecutionTerminatedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_)) | .Some(.WorkflowExecutionTimedOutEventAttributes(_)) | .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_))
 }
 
-/// Every run's encoded mutable state and history, in start order: what two
-/// `Store` backends must agree on byte for byte.
+/// Every run's encoded mutable state and history, in start order, and the
+/// timer tasks: what two `Store` backends must agree on byte for byte.
 pub fn stored_bytes() -> Vec<u8> needs { temporal.server.Store } {
     let out = std.bytes.Bytes.new()
     for run_id in temporal.server.Store.runs() ?? [] {
@@ -1967,5 +2027,6 @@ pub fn stored_bytes() -> Vec<u8> needs { temporal.server.Store } {
             for e in events { out.push_bytes(temporal.api.history.v1.HistoryEvent.encode(e).view_of()) }
         }
     }
+    for t in temporal.server.Store.timer_tasks(temporal.server.TimerKey {}, std.time.Timestamp { ns: std.i64.MAX }, 100_000) ?? [] { out.push_str("$t") }
     std.bytes.Bytes.into_vec(move out)
 }
