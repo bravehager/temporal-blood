@@ -1,0 +1,233 @@
+/// Continue-as-new on the server: what the new run gets from the command and
+/// from the run before it, what is refused, and that nothing sent to the
+/// workflow is lost in between.
+namespace temporal.tests
+
+priv fn continue_command(a: temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(a.clone())) }
+}
+
+/// The last event of a run that continued as new.
+priv fn continued_event(run_id: str) -> temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes needs { temporal.server.Store } fails { temporal.Error } {
+    let events = temporal.server.Store.history(run_id) catch { e => fail temporal.Error { kind: .Internal, message: "$e" } }
+    if events[events.len() - 1].attributes is .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) { return a.clone() }
+    fail temporal.Error { kind: .Internal, message: "the run didn't continue as new" }
+}
+
+/// The current run's started event.
+priv fn started_event(workflow_id: str) -> temporal.api.history.v1.WorkflowExecutionStartedEventAttributes needs { temporal.server.Store } fails { temporal.Error } {
+    if temporal.server.whole_history(workflow_id)?[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { return a.clone() }
+    fail temporal.Error { kind: .Internal, message: "no started event" }
+}
+
+priv fn json_payload(text: str) -> temporal.api.common.v1.Payload {
+    temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("json/plain") }], data: std.bytes.of_str(text) }
+}
+
+priv fn one_attribute(name: str, json: str) -> Option<temporal.api.common.v1.SearchAttributes> {
+    .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: name.clone(), value: .Some(json_payload(json)) }] })
+}
+
+priv fn one_memo(key: str, json: str) -> Option<temporal.api.common.v1.Memo> {
+    .Some(temporal.api.common.v1.Memo { fields: [temporal.api.common.v1.Memo_FieldsEntry { key: key.clone(), value: .Some(json_payload(json)) }] })
+}
+
+test "a run that continues as new hands its workflow on" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let r = plain_start("chain")
+        r.input = temporal.to_wire_args([temporal.text("one")])
+        r.workflow_execution_timeout = seconds(100)
+        r.workflow_run_timeout = seconds(50)
+        r.workflow_task_timeout = seconds(7)
+        r.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 5 })
+        r.memo = one_memo("owner", "\"Ann\"")
+        r.header = .Some(temporal.api.common.v1.Header { fields: [temporal.api.common.v1.Header_FieldsEntry { key: "h", value: .Some(json_payload("1")) }] })
+        r.priority = .Some(temporal.api.common.v1.Priority { priority_key: 3 })
+        let first = temporal.Frontend.start_workflow_execution(r)?.run_id
+        let began = temporal.server.describe_run("chain")?
+        pass_ms(400)?
+        answer_next(continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { input: temporal.to_wire_args([temporal.text("two")]) }))?
+
+        let old = temporal.server.Store.load(first) catch { e => { std.test.fail_msg("$e"); return } }
+        let new = temporal.server.describe_run("chain")?
+        assert old.status == .ContinuedAsNew && new.status == .Running && old.new_execution_run_id == new.run_id
+        // What the command left out is in its event as the server filled it in.
+        let ended = continued_event(first)?
+        assert ended.encode() == temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes {
+            new_execution_run_id: new.run_id.clone(), workflow_task_completed_event_id: 4,
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "hello" }), task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal }),
+            input: temporal.to_wire_args([temporal.text("two")]), workflow_run_timeout: seconds(50), workflow_task_timeout: seconds(7),
+        }.encode()
+        // The memo, header and retry policy come from the command alone, and
+        // the new run's first task a second after the old one's.
+        let started = started_event("chain")?
+        assert started.encode() == temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "hello" }), task_queue: temporal.task_queue("q"), input: temporal.to_wire_args([temporal.text("two")]),
+            workflow_execution_timeout: seconds(100), workflow_run_timeout: seconds(50), workflow_task_timeout: seconds(7),
+            workflow_execution_expiration_time: .Some(temporal.to_wire_timestamp(temporal.later(began.start_time, std.time.seconds(100)))),
+            continued_execution_run_id: first.clone(), original_execution_run_id: new.run_id.clone(), first_execution_run_id: first.clone(),
+            initiator: .Workflow, attempt: 1, first_workflow_task_backoff: .Some(temporal.to_wire_duration(std.time.millis(600))),
+            priority: .Some(temporal.api.common.v1.Priority { priority_key: 3 }), workflow_id: "chain",
+            prev_auto_reset_points: started.prev_auto_reset_points.clone(),
+        }.encode()
+
+        // A run that took longer needs no wait, and says so by leaving it out.
+        pass_ms(600)?
+        pass_ms(1500)?
+        answer_next(continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {}))?
+        let third = started_event("chain")?
+        assert third.first_workflow_task_backoff.is_none() && third.first_execution_run_id == first && third.continued_execution_run_id == new.run_id
+        assert third.input.is_none()
+        answer_next(complete_with("done"))?
+        assert temporal.server.describe_run("chain")?.status == .Completed
+    }
+}
+
+test "a continue-as-new command says how the new run differs" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let r = plain_start("other")
+        r.workflow_execution_timeout = seconds(60)
+        let first = temporal.Frontend.start_workflow_execution(r)?.run_id
+        answer_next(continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {
+            workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "next" }), task_queue: temporal.task_queue("q2"),
+            workflow_run_timeout: seconds(90), workflow_task_timeout: seconds(500), backoff_start_interval: seconds(5),
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 2 }), memo: one_memo("k", "1"), search_attributes: one_attribute("BuildIds", "[\"x\"]"),
+        }))?
+        let a = started_event("other")?
+        assert a.workflow_type is .Some(w) && w.name == "next"
+        assert a.task_queue is .Some(q) && q.name == "q2"
+        // No longer than the whole workflow, or than a workflow task may be.
+        assert a.workflow_run_timeout == seconds(60) && a.workflow_task_timeout == seconds(60)
+        assert a.first_workflow_task_backoff == seconds(5)
+        assert a.memo == one_memo("k", "1")
+        assert a.retry_policy is .Some(p) && p.maximum_attempts == 2 && p.initial_interval == seconds(1)
+        let new = temporal.server.describe_run("other")?
+        assert new.search_attributes.len() == 1 && new.search_attributes[0].name == "BuildIds"
+        assert continued_event(first)?.backoff_start_interval == seconds(5)
+        assert (try held_task("q2")) is .Err(_)
+        pass_ms(5000)?
+        let _ = held_task("q2")?
+    }
+}
+
+test "what is wrong with a continue-as-new command fails the workflow task" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let negative: Option<google.protobuf.Duration> = .Some(google.protobuf.Duration { seconds: -1 })
+        let long = std.text.repeat("x", 1001)
+        let base = temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {}
+        let on = "ContinueAsNewWorkflowExecutionCommand"
+        let run = "WorkflowType=hello TaskQueue=name:\"q\" kind:TASK_QUEUE_KIND_NORMAL"
+        let cases = [
+            (temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution }, "BadContinueAsNewAttributes: ContinueAsNewWorkflowExecutionCommandAttributes is not set on $on."),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: long.clone() }), ..base.clone() }), "BadContinueAsNewAttributes: WorkflowType on $on exceeds length limit. WorkflowType=$long Length=1001 Limit=1000"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { task_queue: temporal.task_queue("/_sys/q"), ..base.clone() }), "BadContinueAsNewAttributes: error validating $on TaskQueue: task queue name cannot start with reserved prefix /_sys/. WorkflowType=hello TaskQueue=name:\"/_sys/q\" kind:TASK_QUEUE_KIND_NORMAL"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_run_timeout: negative.clone(), ..base.clone() }), "BadContinueAsNewAttributes: Invalid WorkflowRunTimeout on $on: negative duration. $run"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_task_timeout: negative.clone(), ..base.clone() }), "BadContinueAsNewAttributes: Invalid WorkflowTaskTimeout on $on: negative duration. $run"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { backoff_start_interval: negative, ..base.clone() }), "BadContinueAsNewAttributes: Invalid BackoffStartInterval on $on: negative duration. $run"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: -1 }), ..base.clone() }), "BadContinueAsNewAttributes: invalid WorkflowRetryPolicy on $on: MaximumAttempts cannot be negative on retry policy.. $run"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { search_attributes: one_attribute("Nobody", "1"), ..base.clone() }), "BadSearchAttributes: Namespace default has no mapping defined for search attribute Nobody"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { search_attributes: one_attribute("RunId", "\"r\""), ..base.clone() }), "BadSearchAttributes: invalid SearchAttributes on $on: RunId attribute can't be set in SearchAttributes. $run"),
+            (continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { inherit_build_id: true, task_queue: temporal.task_queue("q2"), ..base.clone() }), "BadContinueAsNewAttributes: ContinueAsNew with UseCompatibleVersion cannot run on different task queue."),
+        ]
+        for i in 0..cases.len() {
+            let id = "bad-$i"
+            let run_id = temporal.Frontend.start_workflow_execution(plain_start(id))?.run_id
+            let said = match try answer_next(cases[i].0) { .Ok(_) => "accepted", .Err(e) => "${e.kind}: ${e.message}" }
+            std.test.assert_eq(id, said, "Kind.InvalidArgument: ${cases[i].1}")
+            let now = temporal.server.describe_run(id)?
+            assert now.run_id == run_id && now.status == .Running
+            terminate(id)?
+        }
+    }
+}
+
+test "a continue-as-new command that is too large terminates the workflow" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let large = "\"${std.text.repeat("x", 2 * 1024 * 1024)}\""
+        let cases = [
+            (temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { input: .Some(temporal.api.common.v1.Payloads { payloads: [json_payload(large)] }) }, "ContinueAsNewWorkflowExecutionCommandAttributes. Input exceeds size limit."),
+            (temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { memo: one_memo("k", large) }, "ContinueAsNewWorkflowExecutionCommandAttributes. Memo exceeds size limit."),
+            (temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { search_attributes: one_attribute("BatcherUser", "\"${std.text.repeat("x", 3000)}\"") }, "search attribute BatcherUser value size 3002 exceeds size limit 2048"),
+        ]
+        for i in 0..cases.len() {
+            let id = "large-$i"
+            let _ = temporal.Frontend.start_workflow_execution(plain_start(id))?
+            let said = match try answer_next(continue_command(cases[i].0)) { .Ok(_) => "accepted", .Err(e) => e.message.clone() }
+            std.test.assert_eq(id, said, "BadContinueAsNewAttributes: ${cases[i].1}")
+            assert temporal.server.describe_run(id)?.status == .Terminated
+        }
+    }
+}
+
+/// Otherwise the signal would be in a run that has ended, and nobody would
+/// ever look at it.
+test "a signal that comes while a workflow continues as new keeps it in the same run" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let first = temporal.Frontend.start_workflow_execution(plain_start("w"))?.run_id
+        let task = held_task("q")?
+        temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "go", request_id: "s" })?
+        let on = continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})
+        same("answer", why(try reply(task, [], [on.clone()])), "Kind.InvalidArgument: UnhandledCommand")
+        let names = ["${e.event_type}" for e in temporal.server.whole_history("w")?]
+        same("history", std.text.join([names[i].clone() for i in 3..names.len()], " "), "EventType.WorkflowTaskFailed EventType.WorkflowExecutionSignaled EventType.WorkflowTaskScheduled")
+        // The next task shows the signal, and may continue as new.
+        answer_next(on)?
+        assert temporal.server.describe_run("w")?.run_id != first
+    }
+}
+
+test "updates of a run that continues as new" {
+    provide { Alone } {
+        idle_run()?
+        // One the workflow has taken on ends with its run.
+        let accepted = send("a")
+        let _ = reply(held_task("q")?, [.Accept], [])?
+        // One that comes while the last task runs is for the new run.
+        let next = send("b")
+        let task = held_task("q")?
+        let late = send("c")
+        let on = continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})
+        let _ = reply(task, [], [on])?
+        assert heard("a", accepted).contains("AcceptedUpdateCompletedWorkflow")
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        let first = held_task("q")?
+        same("the new run's first task", brings(first), "b c")
+        let _ = reply(first, [.Accept, .Complete], [])?
+        assert heard("b", next).contains("answered \"done\"") && heard("c", late).contains("answered \"done\"")
+    }
+}
+
+/// The request was for a workflow that asked for it to be ignored.
+test "a cancel request and a signal's request ID end with their run" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let first = temporal.Frontend.start_workflow_execution(plain_start("w"))?.run_id
+        let signal = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "go", request_id: "s" }
+        temporal.Frontend.signal_workflow_execution(signal)?
+        temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), request_id: "c" })?
+        answer_next(continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {}))?
+        assert !temporal.server.describe_run("w")?.cancel_requested
+        temporal.Frontend.signal_workflow_execution(signal)?
+        // The first run's ID still finds the workflow, to cancel it.
+        temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), first_execution_run_id: first, request_id: "d" })?
+        let names = ["${e.event_type}" for e in temporal.server.whole_history("w")?]
+        // A signal waits for the end of the backoff. A cancel request doesn't.
+        same("history", std.text.join(names, " "), "EventType.WorkflowExecutionStarted EventType.WorkflowExecutionSignaled EventType.WorkflowExecutionCancelRequested EventType.WorkflowTaskScheduled")
+    }
+}
+
+test "a reset of a run that continued as new sends on the signals of the runs after it" {
+    provide { std.sys.Clock.Test, StartServer } {
+        let first = temporal.Frontend.start_workflow_execution(plain_start("w"))?.run_id
+        answer_next(continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {}))?
+        let second = temporal.server.describe_run("w")?.run_id
+        temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "go", request_id: "s" })?
+        let third = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w", run_id: first }), workflow_task_finish_event_id: 4, reason: "again", request_id: "r",
+        })?.run_id
+        let now = temporal.server.describe_run("w")?
+        assert now.run_id == third && now.new_execution_run_id == ""
+        assert temporal.server.whole_history("w")?.any { e => e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(_)) }
+        assert (temporal.server.Store.load(second) catch { e => { std.test.fail_msg("$e"); return } }).status == .Terminated
+    }
+}
