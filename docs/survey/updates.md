@@ -4,7 +4,6 @@ What Temporal's server and SDKs do with a workflow update, and what that means
 for the design in [DEFINITIONS.md](../DEFINITIONS.md#with-handlers). Checked
 against source at the releases below on 2026-12-29. "Seen" marks what was also
 tried on a real 1.33.0 server, with a worker that ignores updates or with none.
-Updates aren't built here, in the server or the SDK.
 
 | Source | Release | Links below are relative to |
 |---|---|---|
@@ -187,7 +186,7 @@ one task. The flag has to be checked in the handler too.
 
 - **State per update.** An accepted update has to survive with the run, as a pending activity does. A completed one is an ID and an event. An admitted one is in memory in Temporal. Queries here are kept the same way ([DESIGN.md](../DESIGN.md)).
 - **Waiting clients.** An update has a client waiting on a workflow task, as a buffered query has. Unlike a query, it changes the run, and it outlives the client's call.
-- **Nothing gets lost.** Temporal's rules for forgotten tasks and rebuilt updates come from a cache that drops runs. This server has no such cache, so they apply only when it restarts.
+- **Updates get lost.** Temporal's rules for forgotten tasks and rebuilt updates come from a cache that drops runs: in a restart, after an hour, and when a request fails while it changes the run. A client has to send the update again. The simulator should show users that.
 - **The reset to an earlier task** isn't needed by our own worker, which reads the whole history each time. Other SDKs need it from any server that drops tasks.
 - **Timing decides the outcome** in three places a simulator can control: whether two updates share a task, whether an event arrives before a rejection, and whether the workflow closes between accepting and completing.
 
@@ -196,12 +195,12 @@ one task. The flag has to be checked in the handler too.
 - An `Accepted` event holds the request and its place, so rebuilding the run from history covers updates as it covers signals. The event comes after the task that ran the handler, so the engine has to look ahead for it, as Rust does (`sdk-core/src/worker/workflow/machines/workflow_machines.rs#L962-L977`).
 - A handler that waited runs again from its start. Accepting has to happen once, before the first run. What a validator reads can't go in the handler's list of what it did, since replay has no validator.
 - Rust's rule for a task with only rejections comes nearly free: `wait_until` sees only the state, which a rejected update didn't change.
-- Our engine starts signal handlers one after another, each up to its first wait. That is the order most SDKs use for updates, and not Rust's.
+- Our engine starts signal handlers one after another, each up to its first wait. That is the order most SDKs use for updates. For updates it follows Rust's instead.
 
 ### Blood
 
 These were compiled with Blood 0.0.26, with empty `update` and `validator`
-markers added and without the derive, which refuses them today. None was run.
+markers added and without the derive. None was run.
 
 ```blood
 pub service Cart {
@@ -219,7 +218,7 @@ pub service Cart {
 | starts work, in a layer without `needs { temporal.Workflow }` | refused, caught or not |
 
 - **Failure rows fit well.** A validator's row says what it can reject with, and an update's says what it can fail with. An update without `temporal.Suspend` is Rust's plain handler. A client function could list both rows, which no SDK offers. On the wire they still arrive as one kind of failure.
-- **Reading isn't enforced yet.** Today a validator is as free as a query, whose changes are caught at run time. Passing the state to each operation, one of the open proposals for the engine, would make it a compile error: `mut s: S` for an update, `s: S` for its validator. Without that, only the engine can catch it. For a validator that starts work, Go, Java and Python fail the task, .NET and Ruby reject the update.
+- **Reading is enforced by how the state is passed**: `mut s: S` for an update, `s: S` for its validator. A validator that catches everything can still start work, and only the engine can catch that. For a validator that starts work, Go, Java and Python fail the task, .NET and Ruby reject the update.
 - **`needs` can't help.** It belongs to a layer, not to one operation, so a validator can't be denied what the handlers need.
 - **The derive can pair them.** It sees both signatures, so it can refuse a validator without an update or with another input, as Rust and Java do. An attribute argument such as `@temporal.validator(of: "add")` compiles.
 - **A validator in the service is visible to clients**, as in Java. In Rust it is part of the implementation. A service with an operation nobody can call remotely is new here.

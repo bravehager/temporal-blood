@@ -21,9 +21,14 @@ priv fn unsupported_operation(ops: [temporal.api.workflow.v1.PostResetOperation]
     .None
 }
 
-/// Whether signals that came after the point are sent to the new run too.
-priv fn reapplies_signals(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> bool {
-    !(req.reset_reapply_type is .None) && !req.reset_reapply_exclude_types.any { x => x is .Signal }
+/// What came after the point and is sent to the new run too.
+@derive(Copy) priv struct Reapplied { signals: bool, updates: bool }
+
+priv fn reapplied(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> Reapplied needs { Bugs } {
+    Reapplied {
+        signals: !(req.reset_reapply_type is .None) && !req.reset_reapply_exclude_types.any({ x => x is .Signal }) && !Bugs.planted(.ResetDropsSignals),
+        updates: !(req.reset_reapply_type is .None | .Signal) && !req.reset_reapply_exclude_types.any({ x => x is .Update }) && !Bugs.planted(.ResetDropsUpdates),
+    }
 }
 
 /// Starts a new run of `execution` from a point in its history, and
@@ -33,53 +38,56 @@ priv fn reapplies_signals(req: temporal.api.workflowservice.v1.ResetWorkflowExec
 /// workflow task. That task fails, which marks the reset, and a new one runs
 /// the workflow from there. Activities and timers that were pending are
 /// pending again: the activities start over, and the timers fire when they
-/// would have. Signals that came later are sent again.
-fn reset_run(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
-    let base = begin_named(.Some(execution.clone()), now)?
+/// would have. Signals that came later are sent again, and so are the updates
+/// accepted later.
+fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+    let base = load_named(.Some(execution.clone()))?
     let finish = req.workflow_task_finish_event_id
-    if finish <= 1 || finish >= base.state.next_event_id.to_i64() { fail error(.InvalidArgument, "Workflow task finish ID must be > 1 && <= workflow last event ID.") }
+    if finish <= 1 || finish >= base.next_event_id.to_i64() { fail error(.InvalidArgument, "Workflow task finish ID must be > 1 && <= workflow last event ID.") }
     if unsupported_operation(req.post_reset_operations.view_of()) is .Some(why) { fail error(.InvalidArgument, why) }
 
-    let current = begin(current_run(execution.workflow_id)?, now)?
+    let current = qs.load(current_run(execution.workflow_id)?, now)?
     // A reset sent again with the same request ID is the same reset.
     if current.state.start_request_id == req.request_id && !Bugs.planted(.NoResetDedupe) {
-        return temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id: current.state.run_id.clone() }
+        let run_id = current.state.run_id.clone()
+        qs.keep(move current)
+        return temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id }
     }
-    let batches = Store.history_by_batch(base.state.run_id) catch { e => fail error_from_store(e) }
+    let batches = Store.history_by_batch(base.run_id) catch { e => fail error_from_store(e) }
     let run_id = new_id()?
-    let base_run_id = base.state.run_id.clone()
+    let base_run_id = base.run_id.clone()
     if current.state.status == .Running { current.terminate(req.reason, .None, RESETTER) }
     let closing = current.events.clone()
 
     // The history branch comes first, in a step of its own. If the rest
     // fails, no run has it.
     let branch = Store.fork_events(base_run_id, finish.to_u64(), run_id) catch { e => fail error_from_store(e) }
-    let t = Transaction { state: rebuilt(base.state, run_id, batches, finish.to_u64(), now)?, events: [], now }
+    let t = Transaction { state: rebuilt(base, run_id, batches, finish.to_u64(), now)?, events: [], now }
     t.state.branch = .Some(branch)
-    t.state.last_first_event_txn_id = base.state.last_first_event_txn_id
+    t.state.last_first_event_txn_id = base.last_first_event_txn_id
     t.state.start_request_id = req.request_id.clone()
     t.fail_for_reset(base_run_id, req.reason, finish)?
-    if reapplies_signals(req) && !Bugs.planted(.ResetDropsSignals) { t.reapply_signals(base_run_id, batches, finish.to_u64(), current.state.run_id, closing)? }
+    t.reapply_all(reapplied(req), base_run_id, batches, finish.to_u64(), current.state.run_id, closing)?
     // At once, also in a run that began with a backoff.
     if t.state.workflow_task == .Idle { t.schedule_workflow_task(1) }
 
     // The base run keeps the ID of the run made from it.
     let updates: Vec<RunWrite> = []
+    let kept: Vec<RunMemory> = []
     if base_run_id == current.state.run_id { current.state.reset_run_id = run_id.clone() } else {
-        base.state.reset_run_id = run_id.clone()
-        updates.push(base.finished())
+        let t = qs.take(move base, now)
+        t.state.reset_run_id = run_id.clone()
+        let (write, memory) = t.finished()
+        updates.push(write)
+        kept.push(memory)
     }
-    updates.push(current.finished())
-    let RunWrite { state, events } = t.finished()
+    let (write, memory) = current.finished()
+    updates.push(write)
+    kept.push(memory)
+    let (RunWrite { state, events }, _) = t.finished()
     Store.update_with_new(updates, move state, move events) catch { e => fail error_from_store(e) }
+    for m in move kept { qs.hold(m) }
     temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id }
-}
-
-/// What `commit` would write.
-priv fn Transaction.finished(move t: Transaction) -> RunWrite {
-    let Transaction { state, events, .. } = t
-    state.advance(mut events)
-    RunWrite { state, events }
 }
 
 /// The state of a run called `run_id` whose history is that of `base` before
@@ -148,6 +156,9 @@ priv fn MutableState.replay_event(mut state: MutableState, e: temporal.api.histo
         .Some(.TimerFiredEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
         .Some(.TimerCanceledEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
         .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => state.cancel_requested = true,
+        .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) => state.set_update(requested_id(a.request), .Admitted { admitted_id: id, batch_id }),
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => state.set_update(a.protocol_instance_id, .Accepted { accepted_id: id }),
+        .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => state.set_update(if a.meta is .Some(m) { m.update_id.clone() } else { "" }, .Completed { completed_id: id, batch_id }),
         _ => {},
     }
 }
@@ -196,27 +207,34 @@ priv fn Transaction.fail_for_reset(mut t: Transaction, base_run_id: str, reason:
     t.state.workflow_task = .Idle
 }
 
-/// Sends the new run every signal that its base got from event `from` on,
-/// and those of the runs it continued as. If the last of them is the current
-/// run, `closing` has the events that terminating it wrote. As on Temporal's
-/// server, a request to cancel isn't sent again, and a signal's request ID
-/// isn't remembered.
-priv fn Transaction.reapply_signals(mut t: Transaction, base_run_id: str, batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>, from: u64, current_run_id: str, closing: Vec<temporal.api.history.v1.HistoryEvent>) needs { Store } fails { temporal.Error } {
+/// Sends the new run the signals and updates of `what` that its base got from
+/// event `from` on, and those of the runs it continued as. If the last of
+/// them is the current run, `closing` has the events that terminating it
+/// wrote. As on Temporal's server, a request to cancel isn't sent again, and
+/// a signal's request ID isn't remembered.
+priv fn Transaction.reapply_all(mut t: Transaction, what: Reapplied, base_run_id: str, batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>, from: u64, current_run_id: str, closing: Vec<temporal.api.history.v1.HistoryEvent>) needs { Store } fails { temporal.Error } {
     let run_id = base_run_id.clone()
     let left: Vec<temporal.api.history.v1.HistoryEvent> = []
     for batch in batches { for e in batch { if e.event_id.to_u64() >= from { left.push(e.clone()) } } }
     loop {
-        for e in left { t.reapply(e) }
+        for e in left { t.reapply(what, e)? }
         if left.is_empty() { break }
         let .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) = left[left.len() - 1].attributes else { break }
         run_id = a.new_execution_run_id.clone()
         left = Store.history(run_id) catch { e => fail error_from_store(e) }
     }
-    if run_id == current_run_id { for e in closing { t.reapply(e) } }
+    if run_id == current_run_id { for e in closing { t.reapply(what, e)? } }
 }
 
-priv fn Transaction.reapply(mut t: Transaction, e: temporal.api.history.v1.HistoryEvent) {
-    let .Some(.WorkflowExecutionSignaledEventAttributes(a)) = e.attributes else { return }
-    let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(a.clone()))
-    t.events[t.events.len() - 1].links = e.links.clone()
+priv fn Transaction.reapply(mut t: Transaction, what: Reapplied, e: temporal.api.history.v1.HistoryEvent) fails { temporal.Error } {
+    match e.attributes {
+        .Some(.WorkflowExecutionSignaledEventAttributes(a)) if what.signals => {
+            let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(a.clone()))
+            t.events[t.events.len() - 1].links = e.links.clone()
+        },
+        .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) if what.updates => t.add_admitted(a.request, a.origin)?,
+        // One without its request was admitted by an event before it.
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) if what.updates && a.accepted_request.is_some() => t.add_admitted(a.accepted_request, .Reapply)?,
+        _ => {},
+    }
 }

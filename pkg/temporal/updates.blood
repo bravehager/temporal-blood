@@ -1,0 +1,186 @@
+/// Updates, as a client sends them. A workflow takes them with
+/// `@temporal.update` handlers (handler_derives.blood).
+namespace temporal
+
+/// A change workflow `W` makes when it is asked, and answers: it takes an
+/// `A`, returns an `R`, and is named `name` on the wire. An update without
+/// an argument takes `NoValue`, and one that returns nothing gives one.
+/// `@derive(temporal.WorkflowDefinition)` writes `YourWorkflow.updates()`,
+/// which has them all.
+pub struct Update<W, A, R> {
+    pub name: str
+}
+
+/// What a client says about an update, besides its input.
+@derive(Eq, Show) pub struct UpdateOptions {
+    /// Two updates of one run with the same ID are one update. Empty: a new
+    /// ID.
+    pub id: str = ""
+}
+
+/// An update that has been sent.
+pub struct UpdateHandle<R> {
+    pub id: str
+    pub workflow_id: str
+    /// The run that took it. Empty if that isn't known: then it is looked
+    /// for in the workflow's current run.
+    pub run_id: str
+    priv progress: Option<UpdateProgress>
+}
+
+/// Sends the workflow update `u` and waits for its result. Fails with
+/// `Failure` if the workflow rejects the update, or its handler fails.
+/// Needs a worker to be running.
+pub fn WorkflowHandle.execute_update<O, W, A: std.Json, R: std.Json>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A, options: UpdateOptions = UpdateOptions {}) -> R needs { Frontend, std.sys.Random, std.tasks.Tasks } fails { Error, Failure } {
+    h.sent(u, args, .Completed, options)?.result()?
+}
+
+/// Sends the workflow update `u`, and waits until the workflow accepts or
+/// rejects it. `UpdateHandle.result` waits for the rest, and says whether it
+/// was rejected.
+pub fn WorkflowHandle.start_update<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A, options: UpdateOptions = UpdateOptions {}) -> UpdateHandle<R> needs { Frontend, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    h.sent(u, args, .Accepted, options)?
+}
+
+/// How long calls are tried again, as the Rust SDK's client does.
+priv const RETRY_FOR_MS: u64 = 10_000
+priv const RETRY_TRIES: u64 = 10
+
+/// The tries of one call.
+@derive(Copy) priv struct Retry {
+    priv tries: u64 = 1
+    priv waited: u64 = 0
+    /// How long the next wait is, and if the server is overloaded.
+    priv pause: u64 = 100
+    priv crowded_pause: u64 = 1_000
+}
+
+/// Waits, if a call that failed with `e` is worth another try.
+priv fn Retry.again(mut r: Retry, e: Error) -> bool needs { std.tasks.Tasks } {
+    let crowded = e.kind == .ResourceExhausted
+    let ms = if crowded { std.num.max(r.pause, r.crowded_pause) } else { r.pause }
+    if !(crowded || e.kind is .Unavailable | .Internal) || r.tries >= RETRY_TRIES || r.waited + ms > RETRY_FOR_MS { return false }
+    r = Retry {
+        tries: r.tries + 1, waited: r.waited + ms, pause: std.num.min(r.pause * 17 / 10, 5_000),
+        crowded_pause: if crowded { std.num.min(r.crowded_pause * 2, 10_000) } else { r.crowded_pause },
+    }
+    (try std.tasks.sleep(std.time.millis(ms.to_i64()))).is_ok()
+}
+
+/// Sends the update until it has got as far as accepted. The server answers
+/// earlier if that takes long, and forgets an update that isn't accepted if
+/// it restarts. The ID keeps it one update.
+priv fn WorkflowHandle.sent<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, options: UpdateOptions) -> UpdateHandle<R> needs { Frontend, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let id = if options.id.is_empty() { new_request_id()? } else { options.id.clone() }
+    let req = h.update_request(u, args, stage, id)
+    let retry = Retry {}
+    loop {
+        match try { waited_for(Frontend.update_workflow_execution(req)?)? } {
+            .Ok(r) => {
+                if r.stage is .Accepted | .Completed { break UpdateHandle.of(h.workflow_id, r) }
+                retry = Retry {}
+            },
+            .Err(e) => if !retry.again(e) { fail e },
+        }
+    }
+}
+
+priv fn UpdateHandle.of<R>(workflow_id: str, r: temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse) -> UpdateHandle<R> {
+    let at = r.update_ref.clone() ?? temporal.api.update.v1.UpdateRef {}
+    UpdateHandle { id: at.update_id.clone(), workflow_id: workflow_id.clone(), run_id: if at.workflow_execution is .Some(ex) { ex.run_id.clone() } else { "" }, progress: .Some(.Done(r.clone())) }
+}
+
+priv fn WorkflowHandle.update_request<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, id: str) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: h.workflow_id.clone() }),
+        wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: stage }),
+        request: .Some(temporal.api.update.v1.Request {
+            meta: .Some(temporal.api.update.v1.Meta { update_id: id.clone() }),
+            input: .Some(temporal.api.update.v1.Input { name: u.name.clone(), args: to_wire_args(value_args(args)) }),
+        }),
+    }
+}
+
+/// `start_update` for a test that runs its worker in the same task: with a
+/// server in this process this doesn't wait, and `UpdateHandle.outcome`
+/// returns `.None` until the update is done. With `Frontend.Grpc` this waits.
+pub fn WorkflowHandle.send_update<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A, options: UpdateOptions = UpdateOptions {}) -> UpdateHandle<R> needs { Frontend, std.sys.Random } fails { Error } {
+    let id = if options.id.is_empty() { new_request_id()? } else { options.id.clone() }
+    let req = h.update_request(u, args, .Completed, id)
+    UpdateHandle { id: id.clone(), workflow_id: h.workflow_id.clone(), run_id: "", progress: .Some(Frontend.update_workflow_execution(req)?) }
+}
+
+/// The update `u` with this ID, sent before, maybe by another client. This
+/// doesn't ask the server, so an update that doesn't exist shows once its
+/// result is asked for. Without a `run_id` it is one of the current run.
+pub fn WorkflowHandle.get_update_handle<O, W, A, R>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, id: str, run_id: str = "") -> UpdateHandle<R> {
+    UpdateHandle { id: id.clone(), workflow_id: h.workflow_id.clone(), run_id: run_id.clone(), progress: .None }
+}
+
+/// Waits until the update is done and returns its result. Fails with
+/// `Failure` if the workflow rejected it, its handler failed, or the
+/// workflow closed first. A server forgets an update it rejected: asking
+/// again, from another handle, fails with `NotFound`.
+pub fn UpdateHandle.result<R: std.Json>(h: UpdateHandle<R>) -> R needs { Frontend, std.tasks.Tasks } fails { Error, Failure } {
+    let known: Option<temporal.api.update.v1.Outcome> = if h.progress is .Some(p) { waited_for(p)?.outcome.clone() } else { .None }
+    let retry = Retry {}
+    while known.is_none() {
+        match try { waited_for(h.poll()?)? } {
+            .Ok(r) => { known = r.outcome.clone(); retry = Retry {} },
+            .Err(e) => if !retry.again(e) { fail e },
+        }
+    }
+    read_outcome<R>(known ?? temporal.api.update.v1.Outcome {})?
+}
+
+/// The result, or `.None` if the update isn't done yet. See `result`. For
+/// an update from `send_update`, once this has returned one it is over.
+pub fn UpdateHandle.outcome<R: std.Json>(h: UpdateHandle<R>) -> Option<R> needs { Frontend } fails { Error, Failure } {
+    let now: UpdateProgress = match h.progress {
+        .Some(.Waiting { wait_id }) => Frontend.update_outcome(wait_id)?,
+        .Some(.Done(r)) if r.outcome.is_some() => .Done(r.clone()),
+        .Some(.Done(_)) | .None => h.poll(.Unspecified)?,
+    }
+    let .Done(r) = now else { return .None }
+    let .Some(o) = r.outcome else { return .None }
+    .Some(read_outcome<R>(o)?)
+}
+
+priv fn UpdateHandle.poll<R>(h: UpdateHandle<R>, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage = .Completed) -> UpdateProgress needs { Frontend } fails { Error } {
+    Frontend.poll_workflow_execution_update(temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {
+        update_ref: .Some(temporal.api.update.v1.UpdateRef {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: h.workflow_id.clone(), run_id: h.run_id.clone() }), update_id: h.id.clone(),
+        }),
+        wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: stage }),
+    })?
+}
+
+/// What the call came to, once the server answers.
+priv fn waited_for(p: UpdateProgress) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let now = p.clone()
+    loop {
+        match now {
+            .Done(r) => break r.clone(),
+            .Waiting { wait_id } => {
+                std.tasks.sleep(std.time.millis(1)) catch { _ => fail Error { kind: .Unavailable, message: "cancelled while waiting for an update" } }
+                now = Frontend.update_outcome(wait_id)?
+            },
+        }
+    }
+}
+
+priv fn read_outcome<R: std.Json>(o: temporal.api.update.v1.Outcome) -> R fails { Failure } {
+    match o.value {
+        .Some(.Success(p)) => value_from<R>(from_wire_args(.Some(p.clone())).view_of())?,
+        .Some(.Failure(f)) => fail Failure.from_wire(.Some(f.clone())),
+        .None => fail Failure.application("the update has no outcome"),
+    }
+}
+
+/// `h.execute_update(u, args)` with the default options.
+pub fn execute_update<O, W, A: std.Json, R: std.Json>(h: WorkflowHandle<O, W>, u: Update<W, A, R>, args: A) -> R needs { Frontend, std.sys.Random, std.tasks.Tasks } fails { Error, Failure } { h.execute_update(u, args)? }
+
+/// Not provided by anything. The function a workflow's handle has for a
+/// validator needs it, so that calling one doesn't compile: a client sends
+/// the update, and the worker asks the validator.
+pub service OnlyWorkersValidate {}

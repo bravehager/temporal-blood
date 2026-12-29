@@ -26,7 +26,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all retries together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
 | Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
-| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of a retry | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
+| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of a retry | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
@@ -50,7 +50,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
 | Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
-| Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
+| Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
@@ -84,7 +84,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `RecordMarker` | yes | the SDK sends it for patches only |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
 | `ModifyWorkflowProperties` | yes | changes the memo, the only property it has. The SDK sends it for `Workflow.upsert_memo` |
-| `ProtocolMessage` (updates) | no | |
+| `ProtocolMessage` (updates) | yes | names a message that accepts or completes an update |
 
 ## Activities
 
@@ -114,7 +114,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
 | Signal-with-start | no | | |
 | Queries | yes | `Queries` (`pkg/server/queries.blood`), in memory: sent directly, or with the next workflow task while one is pending. One buffered query per run, as Temporal's default is. The failure behind a failed query keeps only its message | not persisted |
-| Updates | no | | `UpdateInfo` |
+| Updates | yes | `UpdateInfo` once accepted, `RunMemory.updates` before (`pkg/server/updates.blood`, `run_memory.blood`): stages, IDs, messages, speculative tasks, and the limits of 10 in flight, 20 MB in flight and 2000 in a run. No completion callbacks | `UpdateInfo`; those not accepted yet are only in memory |
 
 ## Schedules
 
@@ -151,7 +151,8 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |
 | Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
-| Update handlers and validators | no | |
+| Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
+| Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
@@ -166,5 +167,6 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables | yes | activities, timers, signal request IDs and buffered events |
 | Where a task waits in matching | differs | Stored with the run, in `task_placements`, which Temporal doesn't have. See [SERVICES.md](SERVICES.md#differences-in-the-code) |
+| CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
 | Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

@@ -1,0 +1,125 @@
+/// A simulated workflow whose client updates it.
+namespace temporal.testing.client_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Till { fn charge(item: str) -> str; }
+
+/// Every charge made, in order.
+pub service Ledger { fn add(item: str); fn count(item: str) -> u64; }
+priv fn empty() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+pub layer Ledger.Memory: Ledger {
+    let made: std.sync.Mutex<Vec<str>> = empty()
+    fn add(item: str) { made.with { mut m => m.push(item.clone()) } }
+    fn count(item: str) -> u64 { made.with { m => m.count { x => x == item } } }
+}
+pub layer Till.Live: Till needs { Ledger } { fn charge(item: str) -> str { Ledger.add(item); "paid for $item" } }
+
+pub struct Tab { pub items: Vec<str> = [], pub tries: u64 = 0, pub busy: u64 = 0, pub closed: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service TabWorkflow {
+    @temporal.run    fn run(state: temporal.State<Tab>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn buy(state: temporal.State<Tab>, item: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "buy") fn check_buy(s: Tab, item: str) fails { temporal.Failure };
+    @temporal.signal fn close(mut s: Tab);
+}
+pub layer TabWorkflow.Live: TabWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Tab>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.closed && s.busy == 0 }?
+        state.read { s => std.text.join(s.items, " ") }
+    }
+    fn buy(state: temporal.State<Tab>, item: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.update { mut s => s.busy += 1 }
+        defer { state.update { mut s => s.busy -= 1 } }
+        let got = Till.execute_charge(item, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+        state.update { mut s => s.items.push(item.clone()) }
+        got
+    }
+    fn check_buy(s: Tab, item: str) fails { temporal.Failure } { if item == "moon" { fail temporal.Failure.application("not for sale") } }
+    fn close(mut s: Tab) { s.closed = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn tab(state: temporal.State<Tab>) -> temporal.Served<TabWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { TabWorkflow.Live } { TabWorkflow.serve(state)? } }
+
+priv layer Shop = { temporal.testing.Simulated, Ledger.Memory, Till.Live, Till.Worker }
+
+/// Buys two things and one that isn't for sale, and closes the tab.
+priv fn shopping(h: TabWorkflow.Handle) -> Vec<temporal.UpdateHandle<str>> needs { temporal.Frontend, std.sys.Random } fails { temporal.Error } {
+    let buy = TabWorkflow.updates().buy
+    let sent = [h.handle.send_update(buy, "tea")?, h.handle.send_update(buy, "moon")?, h.handle.send_update(buy, "cup")?]
+    h.close()?
+    sent
+}
+
+/// What the client was told, as text.
+priv fn told(h: temporal.UpdateHandle<str>) -> str needs { temporal.Frontend, std.tasks.Tasks } {
+    try { h.result()? } catch { temporal.Failure { message, .. } => message.clone(), temporal.Error { kind, .. } => "$kind" }
+}
+
+/// One answer is true: what was bought is on the tab, and paid for. What
+/// wasn't isn't. While the workflow's tasks keep failing, a client that asks
+/// is told only that.
+priv fn check(item: str, answer: str, bought: str) needs { Ledger } {
+    let on_tab = bought.split(" ").contains(item)
+    if answer == "paid for $item" { assert on_tab && Ledger.count(item) > 0 }
+    if answer == "Kind.NotFound" { assert !on_tab && Ledger.count(item) == 0 }
+    if item == "moon" { assert ["not for sale", "Kind.NotFound", "Kind.FailedPrecondition"].any({ a => a == answer }) && !on_tab }
+}
+
+test "a client is told the truth about its updates, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { Shop } {
+        let sent: Vec<temporal.UpdateHandle<str>> = []
+        let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h => sent = shopping(h)? })?
+        let bought = h.result()?
+        for i in 0..3 { check(["tea", "moon", "cup"][i], told(sent[i]), bought) }
+        // From its ID, as another client: the server has only what it stored.
+        let tea = h.handle.get_update_handle(TabWorkflow.updates().buy, sent[0].id)
+        std.test.assert_eq("found again", told(tea), if told(sent[0]).starts_with("paid") { told(sent[0]) } else { "Kind.NotFound" })
+        std.test.assert_eq("a rejected one is gone", told(h.handle.get_update_handle(TabWorkflow.updates().buy, sent[1].id)), "Kind.NotFound")
+    }
+}
+
+test "nothing is bought twice, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { Shop } {
+            let sent: Vec<temporal.UpdateHandle<str>> = []
+            let h = faults.simulate_with_client(tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h => sent = shopping(h)? })?
+            let bought = h.result()?
+            for i in 0..3 { check(["tea", "moon", "cup"][i], told(sent[i]), bought) }
+            for item in bought.split(" ") { assert bought.split(" ").count({ x => x == item }) == 1 }
+        }
+    }
+    assert faults.report().repeated("charge") > 0
+}
+
+/// Whether some client was told each of `want`.
+priv fn missing(seen: Vec<str>, want: [str]) -> Vec<str> { [w.clone() for w in want if !seen.contains(w)] }
+
+test "an update is answered wherever its workflow is stopped" {
+    let seen: Vec<str> = []
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { Shop } {
+            let sent: Vec<temporal.UpdateHandle<str>> = []
+            let _ = terminations.simulate_with_client(tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h => sent = shopping(h)? })?
+            seen.push(told(sent[0]))
+        }
+    }
+    std.test.assert_eq("never told", missing(seen, ["paid for tea", "Kind.NotFound", "Workflow Update failed because the Workflow completed before the Update completed."]), [])
+    let cancellations = temporal.testing.each_cancellation()
+    while cancellations.next()? {
+        provide { Shop } {
+            let sent: Vec<temporal.UpdateHandle<str>> = []
+            let _ = cancellations.simulate_with_client(tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h => sent = shopping(h)? })?
+            assert ["paid for tea", "Kind.NotFound", "each_cancellation", "Workflow Update failed because the Workflow completed before the Update completed."].any({ t => t == told(sent[0]) })
+        }
+    }
+}
+
+test "a simulated client can't wait before the workflow runs" {
+    provide { Shop } {
+        let got = try { temporal.testing.execute_locally_with_client(tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h => let _ = h.handle.execute_update(TabWorkflow.updates().buy, "tea")? })?.handle.workflow_id.clone() } catch { temporal.Error { message, .. } => message.clone(), _ => ? }
+        assert got.contains("can't wait for an update while the workflow runs")
+    }
+}

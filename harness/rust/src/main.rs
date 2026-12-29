@@ -24,8 +24,9 @@ use std::{
 };
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, NamespacedClient,
-    UntypedWorkflow, Url, WorkflowFetchHistoryOptions, WorkflowSignalOptions,
-    WorkflowStartOptions, grpc::WorkflowService,
+    UntypedWorkflow, Url, WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions,
+    WorkflowSignalOptions, WorkflowStartOptions, errors::WorkflowUpdateError,
+    grpc::WorkflowService,
 };
 use temporalio_common::{
     data_converters::MultiArgs2,
@@ -134,6 +135,7 @@ async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) 
         "long_interval" => start!(LongInterval, input),
         "activity_timeouts" => start!(ActivityTimeouts, input),
         "patches" => start!(Patches, input),
+        "TallyWorkflow" => start!(Tally, input),
         _ => return Err(format!("no scenario named {scenario}").into()),
     }
     match scenario {
@@ -173,7 +175,37 @@ macro_rules! with_workflows {
             .register_workflow::<LongInterval>()?
             .register_workflow::<ActivityTimeouts>()?
             .register_workflow::<Patches>()?
+            .register_workflow::<Tally>()?
     };
+}
+
+/// Sends the updates `scenario` needs, one after another, once its first
+/// workflow task is done. The worker is running by then.
+async fn update(client: &Client, outside: &Outside) -> Result<(), Failed> {
+    if outside.scenario != "TallyWorkflow" {
+        return Ok(());
+    }
+    while !Progress::of(&outside.history().await).began {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let handle = client.get_workflow_handle::<Tally>(&outside.workflow_id);
+    let named = |id: &str| WorkflowExecuteUpdateOptions::builder().update_id(id.to_owned()).build();
+    let scenario = &outside.scenario;
+    for (id, who, wanted) in [
+        ("one", format!("{scenario}-1"), Some(format!("hello, {scenario}-1"))),
+        ("bad", format!("{scenario}-bad"), None),
+        ("two", format!("{scenario}-2"), Some(format!("hello, {scenario}-2"))),
+        // Asked again: the answer it already has.
+        ("one", format!("{scenario}-1"), Some(format!("hello, {scenario}-1"))),
+    ] {
+        let got = handle.execute_update(Tally::add, who, named(id)).await;
+        match (got, wanted) {
+            (Ok(got), Some(wanted)) if got == wanted => {}
+            (Err(WorkflowUpdateError::Failed(_)), None) => {}
+            (got, _) => return Err(format!("update {id}: {got:?}").into()),
+        }
+    }
+    Ok(())
 }
 
 /// One task of each kind at a time, no sticky queue, no eager activities.
@@ -229,7 +261,7 @@ async fn run(
     let _ = outside.recorded.set(client.clone());
 
     start(&client, scenario, &workflow_id, &queue).await?;
-    let mut worker = Worker::new(runtime, client, worker_options(&queue)?)?;
+    let mut worker = Worker::new(runtime, client.clone(), worker_options(&queue)?)?;
     let shutdown = worker.shutdown_handle();
     let closed = async {
         while !Progress::of(&outside.history().await).closed {
@@ -237,7 +269,8 @@ async fn run(
         }
     };
     let watch = async {
-        let closed = tokio::time::timeout(LIMIT, closed).await;
+        let used = async { tokio::join!(update(&client, &outside), closed).0 };
+        let closed = tokio::time::timeout(LIMIT, used).await;
         wire.stop();
         shutdown();
         closed
@@ -249,7 +282,9 @@ async fn run(
         History { events: history.clone() }.encode_to_vec(),
     )?;
     ran?;
-    if closed.is_err() {
+    if let Ok(updated) = closed {
+        updated?;
+    } else {
         let _ = terminate(&outside.client, scenario, &workflow_id).await;
         return Err(format!("{workflow_id} is still open after {} seconds", LIMIT.as_secs()).into());
     }

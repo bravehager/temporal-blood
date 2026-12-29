@@ -9,7 +9,8 @@ use std::{
 use temporalio_common::{RetryPolicy, data_converters::MultiArgs2};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowResult,
+    ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
+    WorkflowResult,
     activities::{ActivityContext, ActivityError},
     workflows::{join, select},
 };
@@ -310,5 +311,42 @@ impl Patches {
         let added = ctx.patched("added");
         ctx.execute_activity(Demo::greet, input, options()).await?;
         Ok(format!("{greeting} {first} {again} {going} {added}"))
+    }
+}
+
+/// Greets the guests that updates name, and closes after two.
+#[workflow]
+#[derive(Default)]
+pub struct Tally {
+    names: Vec<String>,
+    pending: u64,
+}
+
+#[workflow_methods]
+impl Tally {
+    #[run(name = "TallyWorkflow")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, _input: String) -> WorkflowResult<String> {
+        ctx.wait_condition(|s| s.names.len() >= 2 && s.pending == 0).await?;
+        let mut names = ctx.state(|s| s.names.clone());
+        names.sort();
+        Ok(names.join(","))
+    }
+
+    #[update(name = "add")]
+    pub async fn add(
+        ctx: &mut WorkflowContext<Self>,
+        who: String,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        ctx.state_mut(|s| s.pending += 1);
+        let greeted = ctx.execute_activity(Demo::greet, who.clone(), options()).await;
+        ctx.state_mut(|s| s.pending -= 1);
+        let greeting = greeted?;
+        ctx.state_mut(|s| s.names.push(who));
+        Ok(greeting)
+    }
+
+    #[update_validator(add)]
+    fn check_add(&self, _ctx: &WorkflowContextView, who: &String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if who.ends_with("bad") { Err("not welcome".into()) } else { Ok(()) }
     }
 }

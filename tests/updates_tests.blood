@@ -1,0 +1,309 @@
+/// Workflow updates: declaring them, sending them, and what they leave in
+/// history.
+namespace temporal.updates_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Stock { fn reserve(item: str) -> str fails { StockError }; }
+@derive(Eq, Show, temporal.FailureType) pub enum StockError { SoldOut { item: str } }
+pub layer Stock.Live: Stock {
+    fn reserve(item: str) -> str fails { StockError } { if item == "gold" { fail StockError.SoldOut { item: item.clone() } }; "<$item>" }
+}
+priv fn once() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), retry: temporal.RetryPolicy { maximum_attempts: .Some(1) } } }
+
+@derive(Eq, Show, temporal.FailureType) pub enum CartError {
+    Full { limit: u64 }
+    NotThere { item: str }
+}
+pub struct Cart { pub items: Vec<str> = [], pub busy: bool = false, pub done: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service CartWorkflow {
+    @temporal.run    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled };
+    /// Adds an item, and returns how many there are.
+    @temporal.update fn add(mut s: Cart, item: str) -> u64;
+    @temporal.validator(of: "add") fn check_add(s: Cart, item: str) fails { CartError };
+    /// Takes an item out. Empties the cart if it isn't there, and fails.
+    @temporal.update fn remove(mut s: Cart, item: str) fails { CartError };
+    /// Asks the stock first.
+    @temporal.update fn reserve(state: temporal.State<Cart>, item: str) -> str fails { StockError, temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "reserve") fn check_reserve(s: Cart, item: str) fails { temporal.Failure };
+    @temporal.signal fn check_out(mut s: Cart);
+}
+pub layer CartWorkflow.Live: CartWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.done && !s.busy }?
+        state.read { s => std.text.join(s.items, " ") }
+    }
+    fn add(mut s: Cart, item: str) -> u64 { s.items.push(item.clone()); s.items.len() }
+    fn check_add(s: Cart, item: str) fails { CartError } { if s.items.len() >= 3 { fail CartError.Full { limit: 3 } } }
+    fn remove(mut s: Cart, item: str) fails { CartError } {
+        if !s.items.contains(item) { s.items = []; fail CartError.NotThere { item: item.clone() } }
+        s.items.retain { x => x != item }
+    }
+    fn reserve(state: temporal.State<Cart>, item: str) -> str fails { StockError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.update { mut s => s.busy = true }
+        defer { state.update { mut s => s.busy = false } }
+        let got = Stock.execute_reserve(item, once())?
+        state.update { mut s => s.items.push(got.clone()) }
+        got
+    }
+    fn check_reserve(s: Cart, item: str) fails { temporal.Failure } {
+        if s.busy { fail temporal.Failure.application("busy") }
+        if item.is_empty() { fail temporal.Failure.from_kind("NoName", "what?") }
+    }
+    fn check_out(mut s: Cart) { s.done = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn cart(state: temporal.State<Cart>) -> temporal.Served<CartWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { CartWorkflow.Live } { CartWorkflow.serve(state)? } }
+
+/// What an update came to, as text.
+priv fn told<R: std.Json + Show>(h: temporal.UpdateHandle<R>) -> str needs { temporal.Frontend } {
+    try { if h.outcome()? is .Some(v) { "$v" } else { "waiting" } } catch {
+        temporal.Failure { kind, message, .. } => "$kind: $message",
+        temporal.Error { kind, message } => "$kind: $message",
+    }
+}
+
+/// The run's events, by name, without the workflow tasks'.
+priv fn story(id: str) -> str needs { temporal.server.Store } fails { temporal.Error } {
+    let names: Vec<str> = []
+    for e in temporal.server.whole_history(id)? {
+        let name = "${e.event_type}".replace("EventType.", "").replace("WorkflowExecution", "")
+        if !name.starts_with("WorkflowTask") { names.push(name) }
+    }
+    std.text.join(names, " ")
+}
+
+test "updates are validated, run and answered" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let h = temporal.start_workflow(CartWorkflow.definition(), temporal.NoValue {}, id: "c", task_queue: "q")?
+        let to = CartWorkflow.updates()
+        temporal.registry_tests.work(w)?
+
+        let tea = h.handle.send_update(to.add, "tea")?
+        std.test.assert_eq("nobody has taken it", told(tea), "waiting")
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("added", told(tea), "1")
+
+        let reserved = h.handle.send_update(to.reserve, "ring")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("reserved", told(reserved), "<ring>")
+        let sold_out = h.handle.send_update(to.reserve, "gold")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("a declared failure", told(sold_out), "SoldOut: SoldOut")
+
+        let nameless = h.handle.send_update(to.reserve, "")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("rejected", told(nameless), "NoName: what?")
+        std.test.assert_eq("and forgotten", told(h.handle.get_update_handle(to.reserve, nameless.id)), "Kind.NotFound: update \"${nameless.id}\" not found")
+
+        let _ = h.handle.send_update(to.add, "cup")?
+        temporal.registry_tests.work(w)?
+        let fourth = h.handle.send_update(to.add, "pot")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("a declared rejection", told(fourth), "Full: Full")
+
+        let gone = h.handle.send_update(to.remove, "hat")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("failed", told(gone), "NotThere: NotThere")
+        let after = h.handle.send_update(to.add, "pin")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("what it changed stays changed", told(after), "1")
+
+        h.check_out()?
+        temporal.registry_tests.work(w)?
+        assert h.result()? == "pin"
+        std.test.assert_eq("again, by ID", told(h.handle.get_update_handle(to.add, tea.id)), "1")
+        assert temporal.replay(cart_workflow, temporal.server.whole_history("c")?) == .None
+        std.test.assert_eq("history", story("c")?, "Started UpdateAccepted UpdateCompleted UpdateAccepted ActivityTaskScheduled ActivityTaskStarted ActivityTaskCompleted UpdateCompleted UpdateAccepted ActivityTaskScheduled ActivityTaskStarted ActivityTaskFailed UpdateCompleted UpdateAccepted UpdateCompleted UpdateAccepted UpdateCompleted UpdateAccepted UpdateCompleted Signaled Completed")
+    }
+}
+
+/// Starts a cart, runs its first workflow task, and returns its handle.
+priv fn open_cart<W: temporal.WorkflowSet + temporal.Registrable>(w: temporal.Worker<W>) -> CartWorkflow.Handle needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.start_workflow(CartWorkflow.definition(), temporal.NoValue {}, id: "c", task_queue: "q")?
+    temporal.registry_tests.work(w)?
+    h
+}
+
+test "a rejected update leaves nothing in history" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let h = open_cart(w)?
+        let before = temporal.server.whole_history("c")?.len()
+        let u = h.handle.send_update(CartWorkflow.updates().reserve, "")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("rejected", told(u), "NoName: what?")
+        assert temporal.server.whole_history("c")?.len() == before
+    }
+}
+
+test "an update nobody handles, or whose input can't be read" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let h = open_cart(w)?
+        let unknown = h.handle.send_update(temporal.Update<CartWorkflow.Workflow, str, u64> { name: "burn" }, "all")?
+        // `add` has a validator, `remove` hasn't.
+        let unread = h.handle.send_update(temporal.Update<CartWorkflow.Workflow, bool, u64> { name: "add" }, true)?
+        let accepted = h.handle.send_update(temporal.Update<CartWorkflow.Workflow, bool, temporal.NoValue> { name: "remove" }, true)?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("unknown", told(unknown), "ApplicationFailure: No update handler registered for update name burn")
+        assert told(unread).starts_with("ApplicationFailure: can't read the input of validator:add: ")
+        assert told(accepted).starts_with("ApplicationFailure: can't read the input of update:remove: ")
+        std.test.assert_eq("only one was accepted", story("c")?, "Started UpdateAccepted UpdateCompleted")
+        assert temporal.replay(cart_workflow, temporal.server.whole_history("c")?) == .None
+    }
+}
+
+test "one ID is one update" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let h = open_cart(w)?
+        let to = CartWorkflow.updates()
+        let once = h.handle.send_update(to.add, "tea", id: "a")?
+        let again = h.handle.send_update(to.add, "tea", id: "a")?
+        temporal.registry_tests.work(w)?
+        let later = h.handle.send_update(to.add, "tea", id: "a")?
+        std.test.assert_eq("answers", [told(once), told(again), told(later)], ["1", "1", "1"])
+        std.test.assert_eq("a new ID", told(h.handle.get_update_handle(to.add, "b")), "Kind.NotFound: update \"b\" not found")
+        h.check_out()?
+        temporal.registry_tests.work(w)?
+        assert h.result()? == "tea"
+        std.test.assert_eq("closed", told(h.handle.send_update(to.add, "tea", id: "a")?), "1")
+        let refused = try { let _ = h.handle.send_update(to.add, "cup", id: "b")?; "sent" } catch { temporal.Error { kind, message } => "$kind: $message" }
+        std.test.assert_eq("closed, and new", refused, "Kind.NotFound: workflow execution already completed")
+    }
+}
+
+test "all of a task's updates are validated before a handler that can wait starts" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let h = open_cart(w)?
+        let to = CartWorkflow.updates()
+        // `check_reserve` refuses while a handler is busy. None is yet.
+        let first = h.handle.send_update(to.reserve, "ring")?
+        let second = h.handle.send_update(to.reserve, "pin")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("both", [told(first), told(second)], ["<ring>", "<pin>"])
+        std.test.assert_eq("history", story("c")?, "Started UpdateAccepted UpdateAccepted ActivityTaskScheduled ActivityTaskScheduled ActivityTaskStarted ActivityTaskCompleted UpdateCompleted ActivityTaskStarted ActivityTaskCompleted UpdateCompleted")
+        assert temporal.replay(cart_workflow, temporal.server.whole_history("c")?) == .None
+    }
+}
+
+test "a run takes ten unfinished updates" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let h = open_cart(temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities()))?
+        let to = CartWorkflow.updates()
+        for _ in 0..10u64 { let _ = h.handle.send_update(to.reserve, "ring")? }
+        let refused = try { let _ = h.handle.send_update(to.reserve, "ring")?; "sent" } catch { temporal.Error { kind, message } => "$kind: $message" }
+        std.test.assert_eq("the eleventh", refused, "Kind.ResourceExhausted: limit on number of concurrent in-flight updates has been reached (10)")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What handlers may do
+
+@derive(temporal.WorkflowDefinition)
+pub service OddWorkflow {
+    @temporal.run    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn nap(state: temporal.State<Cart>, seconds: u64) -> str fails { temporal.Suspend, temporal.Canceled };
+    /// Breaks the rules: it starts an activity.
+    @temporal.validator(of: "nap") fn check_nap(seconds: u64);
+    @temporal.update fn finish(mut s: Cart);
+}
+pub layer OddWorkflow.Live: OddWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled } { state.wait_until { s => s.done }?; "done" }
+    fn nap(state: temporal.State<Cart>, seconds: u64) -> str fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.sleep(std.time.seconds(seconds.to_i64()))?; "rested" }
+    fn check_nap(seconds: u64) { if seconds == 0 { let _ = Stock.start_reserve("bed", once()) catch { temporal.Suspend { .. } | temporal.Canceled { .. } => return } } }
+    fn finish(mut s: Cart) { s.done = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn odd(state: temporal.State<Cart>) -> temporal.Served<OddWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { provide { OddWorkflow.Live } { OddWorkflow.serve(state)? } }
+
+test "a validator that starts something fails the workflow task" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(odd_workflow).register_activities(Stock.activities())
+        let h = temporal.start_workflow(OddWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+        let _ = h.handle.send_update(OddWorkflow.updates().nap, 0u64)?
+        let why = try { temporal.registry_tests.work(w)?; "worked" } catch { temporal.Error { message, .. } => message.clone() }
+        assert why.contains("the validator of an update")
+        assert why.contains("it can only read the state")
+    }
+}
+
+test "a cancel ends an update that waits, and the client is told" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(odd_workflow).register_activities(Stock.activities())
+        let h = temporal.start_workflow(OddWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+        let nap = h.handle.send_update(OddWorkflow.updates().nap, 60u64)?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("asleep", told(nap), "waiting")
+        h.cancel("enough")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("woken", told(nap), "CanceledFailure: enough")
+        std.test.assert_eq("history", story("o")?, "Started UpdateAccepted TimerStarted CancelRequested TimerCanceled UpdateCompleted Canceled")
+        assert temporal.replay(odd_workflow, temporal.server.whole_history("o")?) == .None
+    }
+}
+
+test "an update that ends the workflow is answered" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(odd_workflow).register_activities(Stock.activities())
+        let h = temporal.start_workflow(OddWorkflow.definition(), temporal.NoValue {}, id: "o", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        let nap = h.handle.send_update(OddWorkflow.updates().nap, 60u64)?
+        let last = h.handle.send_update(OddWorkflow.updates().finish, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert last.outcome()? == .Some(temporal.NoValue {})
+        std.test.assert_eq("one that wasn't done", told(nap), "AcceptedUpdateCompletedWorkflow: Workflow Update failed because the Workflow completed before the Update completed.")
+        assert h.result()? == "done"
+        assert temporal.replay(odd_workflow, temporal.server.whole_history("o")?) == .None
+    }
+}
+
+/// Resets "c" to the end of its first workflow task.
+priv fn reset_cart(id: str, exclude: Vec<temporal.api.enums.v1.ResetReapplyExcludeType>) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "c" }), workflow_task_finish_event_id: 4, request_id: id.clone(), reset_reapply_exclude_types: exclude.clone(),
+    })?
+}
+
+test "a reset sends the new run the updates that the old one accepted" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Stock.Live, Stock.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(cart_workflow).register_activities(Stock.activities())
+        let start = temporal.start_workflow(CartWorkflow.definition(), temporal.NoValue {}, id: "c", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        let to = CartWorkflow.updates()
+        let _ = [start.handle.send_update(to.add, "tea", id: "1")?, start.handle.send_update(to.add, "cup", id: "2")?]
+        let _ = start.handle.send_update(to.reserve, "", id: "refused")?
+        temporal.registry_tests.work(w)?
+        start.check_out()?
+        temporal.registry_tests.work(w)?
+        assert start.result()? == "tea cup"
+
+        // Twice: the second reset takes what the first one wrote.
+        for n in 1..=2u64 {
+            reset_cart("again $n", [.Signal])?
+            let h = temporal.get_workflow_handle(CartWorkflow.definition(), "c")
+            std.test.assert_eq("waiting in the new run", story("c")?, "Started UpdateAdmitted UpdateAdmitted")
+            std.test.assert_eq("unknown", told(h.handle.get_update_handle(to.add, "refused")), "Kind.NotFound: update \"refused\" not found")
+            // A client that asks before a worker takes them hears the result too.
+            let early = h.handle.send_update(to.add, "tea", id: "1")?
+            assert told(early) == "waiting"
+            temporal.registry_tests.work(w)?
+            std.test.assert_eq("done again", story("c")?, "Started UpdateAdmitted UpdateAdmitted UpdateAccepted UpdateCompleted UpdateAccepted UpdateCompleted")
+            assert told(early) == "1" && told(h.handle.get_update_handle(to.add, "2")) == "2"
+            for e in temporal.server.whole_history("c")? {
+                if e.attributes is .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) { assert a.accepted_request.is_none() }
+            }
+            h.check_out()?
+            temporal.registry_tests.work(w)?
+            assert h.result()? == "tea cup"
+            assert temporal.replay(cart_workflow, temporal.server.whole_history("c")?) == .None
+        }
+
+        reset_cart("without", [.Update])?
+        std.test.assert_eq("only the signal", story("c")?, "Started Signaled")
+    }
+}

@@ -50,6 +50,8 @@ priv struct BusyRun {
 priv struct Board {
     busy: Vec<BusyRun> = []
     next_number: u64 = 1
+    /// How many tasks the server has given.
+    given: u64 = 0
     /// How many pollers may still take tasks.
     pollers: u64
     endless: EndlessRuns = EndlessRuns {}
@@ -70,12 +72,14 @@ priv struct Board {
     Later(u64)
 }
 
-/// Notes a task that was just polled. A run has two only if the server gave
-/// up on the first, or if one is a query. As in the Rust SDK, queries go
+/// Notes a task that was just polled, or that came with the answer to the
+/// last one of its run. A polled one finds its run busy only if the server
+/// gave up on the first, or if one is a query. As in the Rust SDK, queries go
 /// before a workflow task that waits, and a newer workflow task takes its
 /// place: the older has timed out. The queries that came after the older one
 /// are dropped with it.
 priv fn Board.take(mut b: Board, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> Place {
+    b.given += 1
     let run = run_of(task)
     let .Some(i) = b.busy.find_index { r => run_of(r.task) == run } else {
         let number = b.next_number
@@ -153,7 +157,6 @@ priv fn joined(reports: Vec<PollerReport>, unsent: Vec<Error>) -> PollerReport {
     let all = PollerReport { errors: unsent.clone() }
     let fatal: Option<Error> = .None
     for r in reports {
-        all.tasks += r.tasks
         for i in 0..r.errors.len() {
             if r.stopped && i + 1 == r.errors.len() { fatal = .Some(r.errors[i].clone()) } else { all.errors.push(r.errors[i].clone()) }
         }
@@ -235,7 +238,7 @@ priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork {
     fn send_failed(e: Error) { send_failed(failures, e) }
     fn report() -> PollerReport fails { Error } {
         let unsent = failures.with { all => all.clone() }
-        let (r, refused) = board.with { b => (joined(b.reports, unsent), b.refused.clone()) }
+        let (r, refused) = board.with { b => (PollerReport { tasks: b.given, ..joined(b.reports, unsent) }, b.refused.clone()) }
         if refused is .Some(e) { fail e.clone() }
         r
     }
@@ -262,23 +265,29 @@ priv fn fetch_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTa
     }
 }
 
-/// Sends `reply`, the answer to `task`.
-priv fn answer_workflow_task(reply: WorkflowReply, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+/// Sends `reply`, the answer to `task`. `next` is the task that the server
+/// gave in return, if it did.
+priv fn answer_workflow_task(reply: WorkflowReply, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
     // Only a task's first failure is told, as in the Rust SDK. The server
     // sends a failed task again at once, so the next ones are left to time
     // out, or the two would go back and forth.
     if reply is .Failed(_) && task.attempt > 1 { return }
     defer {
-        scope { if (try send_workflow_reply(reply)) is .Err(e) { WorkflowWork.send_failed(e) } }
+        scope {
+            match try send_workflow_reply(reply) {
+                .Ok(t) => { next = t },
+                .Err(e) => WorkflowWork.send_failed(e),
+            }
+        }
     }
 }
 
-/// Does task `number`. False if its workflow never ends: then
-/// `watch_endless` has answered it, and this returns only once the worker
-/// stops.
-priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str) -> bool needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+/// Does task `number`. `next` is as for `answer_workflow_task`. False if its
+/// workflow never ends: then `watch_endless` has answered it, and this returns
+/// only once the worker stops.
+priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> bool needs { WorkflowWork, Frontend, std.tasks.Tasks } {
     if WorkflowWork.is_endless(task) {
-        answer_workflow_task(endless_reply(task, identity), task)
+        answer_workflow_task(endless_reply(task, identity), task, mut next)
         return true
     }
     let fetched: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
@@ -287,17 +296,21 @@ priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservic
     let listener: Option<Listener> = if has_threads() { .Some(WorkflowWork.listener(number)) } else { .None }
     let reply = handle_heard(w, full, identity, move listener)
     if WorkflowWork.woke_up(number) { return false }
-    answer_workflow_task(reply, task)
+    answer_workflow_task(reply, task, mut next)
     true
 }
 
-/// Does task `number`, and then those of the same run that came meanwhile.
-/// Each gives back its slot.
+/// Does task `number`, and then those of the same run that came meanwhile or
+/// with its answer. Each gives back its slot, or leaves it to the one that
+/// came with its answer.
 priv fn do_run<W: WorkflowSet>(w: W, first: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
     let task = first.clone()
-    while do_workflow_task(w, task, number, identity) {
+    let inline: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
+    while do_workflow_task(w, task, number, identity, mut inline) {
+        let freed: u64 = 1
+        if std.mem.replace(mut inline, .None) is .Some(t) { if WorkflowWork.take(t) is .Later(dropped) { freed = dropped } }
         let next = WorkflowWork.answered(number)
-        WorkflowWork.free_slot()
+        for _ in 0..freed { WorkflowWork.free_slot() }
         let .Some(t) = next else { break }
         task = t
     }
@@ -330,10 +343,7 @@ priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop:
         if stop.is_cancelled() || quit.is_cancelled() { break .None }
         let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
         match try Frontend.poll_workflow_task_queue(req) {
-            .Ok(.Some(task)) => {
-                r.tasks += 1
-                break .Some(task)
-            },
+            .Ok(.Some(task)) => break .Some(task),
             .Ok(.None) => b = Backoff {},
             .Err(e) => if stop.is_cancelled() || quit.is_cancelled() || !poll_failed(mut r, mut b, move e) { break .None },
         }

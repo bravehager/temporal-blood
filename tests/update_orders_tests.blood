@@ -1,0 +1,137 @@
+/// Every order in which an update can cross with signals, workflow tasks,
+/// activities, a cancel and the workflow's end.
+namespace temporal.update_orders_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Printer { fn label(name: str) -> str; }
+pub layer Printer.Live: Printer { fn label(name: str) -> str { "<$name>" } }
+
+pub struct Shelf { pub labels: Vec<str> = [], pub pending: u64 = 0, pub closed: bool = false }
+@derive(temporal.WorkflowDefinition)
+pub service ShelfWorkflow {
+    /// Waits for the updates' handlers before it ends.
+    @temporal.run    fn run(state: temporal.State<Shelf>) -> str fails { temporal.Suspend, temporal.Canceled };
+    /// Prints a label with an activity, and returns it.
+    @temporal.update fn put(state: temporal.State<Shelf>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "put") fn check_put(s: Shelf, name: str) fails { temporal.Failure };
+    @temporal.signal fn close(mut s: Shelf);
+}
+pub layer ShelfWorkflow.Live: ShelfWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Shelf>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.closed && s.pending == 0 }?
+        state.read { s => std.text.join(s.labels, " ") }
+    }
+    fn put(state: temporal.State<Shelf>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.update { mut s => s.pending += 1 }
+        defer { state.update { mut s => s.pending -= 1 } }
+        let label = Printer.execute_label(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+        state.update { mut s => s.labels.push(label.clone()) }
+        label
+    }
+    fn check_put(s: Shelf, name: str) fails { temporal.Failure } { if s.closed { fail temporal.Failure.from_kind("Closed", "too late for $name") } }
+    fn close(mut s: Shelf) { s.closed = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn shelf(state: temporal.State<Shelf>) -> temporal.Served<ShelfWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { ShelfWorkflow.Live } { ShelfWorkflow.serve(state)? } }
+
+/// What became of an update, or that the server didn't take it.
+priv fn told(h: Option<temporal.UpdateHandle<str>>) -> str needs { temporal.Frontend } {
+    let .Some(u) = h else { return "refused" }
+    try { u.outcome()? ?? "waiting" } catch {
+        temporal.Failure { kind, .. } => kind.clone(),
+        temporal.Error { kind, .. } => "$kind".replace("Kind.", ""),
+    }
+}
+
+/// How often `name` is in history.
+priv fn times(events: [temporal.api.history.v1.HistoryEvent], ty: temporal.api.enums.v1.EventType) -> u64 {
+    let n: u64 = 0
+    for e in events { if e.event_type == ty { n += 1 } }
+    n
+}
+
+/// Sends an update. `.None` if the workflow has ended.
+priv fn put(h: ShelfWorkflow.Handle, name: str) -> Option<temporal.UpdateHandle<str>> needs { temporal.Frontend, std.sys.Random } fails { temporal.Error } {
+    try { .Some(h.handle.send_update(ShelfWorkflow.updates().put, name)?) } catch { temporal.Error { kind, .. } if kind == .NotFound => .None, _ => ? }
+}
+
+/// Counts each different ending in `seen`.
+priv fn note(mut seen: Vec<str>, what: str) { if !seen.contains(what) { seen.push(what.clone()) } }
+
+test "whatever an update that was answered did is in the workflow's result" {
+    let orders = temporal.testing.each_order()
+    let seen: Vec<str> = []
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Printer.Live, Printer.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(shelf_workflow).register_activities(Printer.activities())
+            let h = temporal.start_workflow(ShelfWorkflow.definition(), temporal.NoValue {}, id: "s", task_queue: "q")?
+            orders.meanwhile(w)?
+            let first = put(h, "jam")?
+            orders.meanwhile(w)?
+            let second = put(h, "tea")?
+            orders.meanwhile(w)?
+            h.close()?
+            orders.finish(w, "s")?
+            let (a, b) = (told(first), told(second))
+            let kept: Vec<str> = [x.clone() for x in [a.clone(), b.clone()] if x.starts_with("<")]
+            // Activities finish in the order they were scheduled here.
+            assert h.result()? == std.text.join(kept, " ")
+            let events = temporal.server.whole_history("s")?
+            assert times(events, .WorkflowExecutionUpdateAccepted) == kept.len()
+            assert times(events, .WorkflowExecutionUpdateCompleted) == kept.len()
+            note(mut seen, "$a $b")
+        }
+    }
+    std.test.assert_eq("endings", std.text.join(seen, " | "), "<jam> <tea> | <jam> Closed | Closed Closed")
+    assert orders.count() == 56
+}
+
+test "a cancel ends every update, and none is left waiting" {
+    let orders = temporal.testing.each_order()
+    let seen: Vec<str> = []
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Printer.Live, Printer.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(shelf_workflow).register_activities(Printer.activities())
+            let h = temporal.start_workflow(ShelfWorkflow.definition(), temporal.NoValue {}, id: "s", task_queue: "q")?
+            orders.meanwhile(w)?
+            let first = put(h, "jam")?
+            orders.meanwhile(w)?
+            h.cancel("enough")?
+            orders.meanwhile(w)?
+            let second = put(h, "tea")?
+            orders.finish(w, "s")?
+            let (a, b) = (told(first), told(second))
+            assert a != "waiting" && b != "waiting"
+            note(mut seen, "$a $b")
+        }
+    }
+    std.test.assert_eq("endings", std.text.join(seen, " | "), "<jam> refused | <jam> CanceledFailure | CanceledFailure refused | CanceledFailure CanceledFailure")
+    assert orders.count() == 20
+}
+
+test "a terminated workflow answers no update it hadn't, and takes no more" {
+    let orders = temporal.testing.each_order()
+    let seen: Vec<str> = []
+    while orders.next() {
+        provide { temporal.testing.AnyOrder, Printer.Live, Printer.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(shelf_workflow).register_activities(Printer.activities())
+            let h = temporal.start_workflow(ShelfWorkflow.definition(), temporal.NoValue {}, id: "s", task_queue: "q")?
+            orders.meanwhile(w)?
+            let first = put(h, "jam")?
+            orders.meanwhile(w)?
+            temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "s" }), reason: "test" })?
+            let events = temporal.server.whole_history("s")?
+            let late = put(h, "tea")?
+            orders.finish(w, "s")?
+            assert late.is_none()
+            assert temporal.server.whole_history("s")?.len() == events.len()
+            assert events[events.len() - 1].event_type == .WorkflowExecutionTerminated
+            let a = told(first)
+            // It has an answer only if history has one.
+            assert a.starts_with("<") == (times(events, .WorkflowExecutionUpdateCompleted) == 1)
+            note(mut seen, a)
+        }
+    }
+    std.test.assert_eq("endings", std.text.join(seen, " | "), "<jam> | AcceptedUpdateCompletedWorkflow | NotFound")
+    assert orders.count() == 8
+}
