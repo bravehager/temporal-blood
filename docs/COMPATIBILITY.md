@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 19 | 0 | 115 | 7 |
+| Features | 141 | 23 | 0 | 111 | 7 |
 | Python hello samples | 22 | 12 | 0 | 9 | 1 |
 | Rust tests, in groups | 116 | 23 | 4 | 89 | 0 |
 | Rust tests, one by one | 285 | 58 | 7 | 220 | 0 |
@@ -35,9 +35,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| payload conversion | SDK | Encodings other than JSON, custom converters, codecs, serialization context | 21 | 7 | 6 | 2 |
 | child workflows | both | Starting, awaiting and canceling a child | 18 | 10 | 34 | 19 |
 | local activities | both | Running them in the worker and recording markers | 17 | 14 | 73 | 61 |
+| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 3 | 6 | 2 |
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 3 | 0 |
@@ -105,13 +105,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | continue_as_new/continue_as_same | blocked | continue-as-new, workflow context, memo and user metadata, describe and list |
 | continue_as_new/signals_block_continue_as_new (specification only) | blocked | continue-as-new |
 | continue_as_new/updates_do_not_block_continue_as_new | blocked | continue-as-new, updates, workflow context |
-| data_converter/binary | blocked | payload conversion |
-| data_converter/binary_protobuf | blocked | payload conversion |
+| data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
+| data_converter/binary_protobuf | works | "binary_protobuf: a message is the same binary/protobuf payload in the argument and the result" |
 | data_converter/codec | blocked | payload conversion |
-| data_converter/empty | blocked | payload conversion. Expects a `binary/null` payload, which we read but never write |
+| data_converter/empty | works | "empty: an activity's null argument is a binary/null payload" |
 | data_converter/failure | blocked | payload conversion, failure details |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
-| data_converter/json_protobuf | blocked | payload conversion |
+| data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
 | data_converter/transfer_types | blocked | payload conversion, describe and list |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | blocked | worker versioning |

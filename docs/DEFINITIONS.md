@@ -115,7 +115,20 @@ the compiler checks that a layer matches its service, and the layer can
 
 Each parameter of an operation is one activity argument, as it is on the
 wire in every SDK. That lets us declare activities written in Go or Java,
-which often take several arguments.
+which often take several arguments. An operation can also take nothing, or
+return nothing; its result is then sent as `null`.
+
+Values are sent as JSON, except bytes (`Vec<u8>`), which are sent as they are.
+A protobuf message goes in a `temporal.Protobuf`, or in a
+`temporal.ProtobufJson` for the JSON form that the SDKs other than Rust send:
+
+```blood
+@derive(temporal.ActivityDefinitions)
+pub service Orders { fn store(order: temporal.Protobuf<acme.v1.Order>); }
+```
+
+`acme.v1.Order` needs an `impl` of `temporal.ProtoMessage`, whose comment has
+an example. It must be in the package of the message or of a type that wraps it.
 
 Workflows call activities explicitly, as in Rust:
 
@@ -263,7 +276,7 @@ is. A layer implements them. Clients need only the service, so the workflow
 can be in another program or written in another language.
 
 - `@temporal.run` marks the main function. There is exactly one. It can
-  return nothing, and the workflow then completes without a payload.
+  return nothing, and the workflow then completes with `null`.
 - `@temporal.signal` marks a handler that returns nothing and can't fail. It
   catches its activities' failures itself, as in Rust, since no one is there
   to receive them. The compiler refuses one that lists a failure other than

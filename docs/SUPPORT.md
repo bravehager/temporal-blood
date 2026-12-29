@@ -113,9 +113,13 @@ A start option that asks for something not modeled is refused the same way (`uns
 |---|---|---|
 | One payload per argument | yes | workflow, activity and signal inputs are argument lists |
 | `json/plain` | yes | the default for everything we write |
-| `binary/null` | read only | read as JSON `null`; we never write it |
-| `binary/plain`, `json/protobuf`, `binary/protobuf` | no | other SDKs' converters write these; we read them as JSON |
-| Payload codecs (encryption, compression) | no | |
+| `binary/null` | yes | JSON `null`, and the result of a function that returns nothing. No payload at all also reads as nothing |
+| `binary/plain` | yes | `Vec<u8>` and `Option<Vec<u8>>`. They also read from a JSON array of numbers |
+| `binary/protobuf`, `json/protobuf` | yes | for a message in `temporal.Protobuf` or `temporal.ProtobufJson`. The message's JSON form is written by hand (`temporal.ProtoJson`). We name the message in `messageType`, which Rust leaves out, because Python and TypeScript need it to read one |
+| Other encodings | no | reading one is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
+| Custom payload converters | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Payload codecs (encryption, compression) | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Encoded failure attributes, serialization context | no | [how other SDKs do it](survey/payload-conversion.md) |
 | Workflow type names | yes | the name as written; no case changes |
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |

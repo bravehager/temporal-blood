@@ -95,7 +95,7 @@ In a handler, each branch has its own list of what it has done, by its place in 
 
 ### Arguments
 
-Each argument is its own payload, encoded as `json/plain`, as other SDKs do by default. A `binary/null` payload reads as JSON `null`. Other encodings aren't supported.
+Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.
 
 A worker that serves several workflows can declare their inputs as one enum and derive the dispatch:
 
