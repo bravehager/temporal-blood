@@ -314,6 +314,7 @@ Every run is checked for these:
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
 - An update runs once for its ID, however often it is sent. An accepted one completes once, or the run closes. A rejected one leaves nothing in history.
 - Runs that follow one another say so, and name the first of them. A run that continues as new waits as long as it was asked to, and no signal or update is lost between two runs.
+- A run that a signal started has it before its first workflow task, and the run before it doesn't have that signal.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
 - A worker can go on with every history, unless its code is older than the history.

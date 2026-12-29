@@ -112,7 +112,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Cancel timers | yes | `take_timer` | `TimerInfo` and `TimerCanceled` |
 | Signals, buffered during a task | yes | `Buffered.Signal` | `buffered_events` |
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
-| Signal-with-start | no | | |
+| Signal-with-start | yes | `pkg/server/signal_with_start.blood`. The start options it refuses are those that a start refuses | one write, with the signal before the first workflow task |
 | Queries | yes | `Queries` (`pkg/server/queries.blood`), in memory: sent directly, or with the next workflow task while one is pending. One buffered query per run, as Temporal's default is. The failure behind a failed query keeps only its message | not persisted |
 | Updates | yes | `UpdateInfo` once accepted, `RunMemory.updates` before (`pkg/server/updates.blood`, `run_memory.blood`): stages, IDs, messages, speculative tasks, and the limits of 10 in flight, 20 MB in flight and 2000 in a run. No completion callbacks. One that a reset carried over may never end, [as on Temporal](TEMPORAL_BUGS.md#an-update-that-a-reset-carried-over-never-ends) | `UpdateInfo`; those not accepted yet are only in memory |
 

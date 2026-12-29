@@ -33,6 +33,7 @@ The model is ahead of the code.
 | A workflow's memo | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
+| Signal-with-start from a client | built |
 | Child workflows, dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -1025,6 +1026,20 @@ kind, has `h.signal(def, value)` and
 `h.query(def, args)`, for `temporal.Signal` and `temporal.Query` constants
 declared under the workflow's name. A signal or query without a value uses
 `temporal.NoValue`, which sends no payload.
+
+`CartWorkflow.signals()` has a `temporal.Signal` for each signal of a workflow
+with handlers. Use it to signal a workflow that may not be running yet:
+
+```blood
+let h = temporal.signal_with_start_workflow(CartWorkflow.definition(), temporal.NoValue {}, CartWorkflow.signals().check_out, temporal.NoValue {}, id: "cart-ann", task_queue: "carts")?
+```
+
+As in Rust, it takes the workflow and its input, the signal and its value, and
+the options of a start. If the workflow is running, it gets the signal and the
+input is ignored. If not, it is started, and has the signal in its first
+workflow task. `id_conflict_policy` is `.UseExisting` unless you say
+`.TerminateExisting`; the server refuses `.Fail`. A signal that another
+workflow declares is a compile error.
 
 `h.query(.., reject: .NotOpen)` refuses to ask a workflow that has closed, and
 `.NotCompletedCleanly` one that closed other than by completing. A query

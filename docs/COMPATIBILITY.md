@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 33 | 0 | 101 | 7 |
+| Features | 141 | 34 | 0 | 100 | 7 |
 | Python hello samples | 22 | 15 | 0 | 6 | 1 |
 | Rust tests, in groups | 118 | 34 | 4 | 80 | 0 |
 | Rust tests, one by one | 285 | 83 | 7 | 195 | 0 |
@@ -45,10 +45,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker` | 5 | 3 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
-| headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 1 | 23 | 20 |
+| headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 1 | 24 | 21 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
 | async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
-| signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
@@ -188,9 +187,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signal/child_workflow | blocked | child workflows, external workflows |
 | signal/external | works | demo `signals`; "signals are buffered and delivered in order" |
 | signal/prevent_close | works | "seeded runs under faults keep every invariant" covers a signal arriving during the completing task (`UnhandledCommand`) |
-| signal/signal_with_start | blocked | signal-with-start |
+| signal/signal_with_start | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" |
 | signal/workflow_to_workflow (specification only) | blocked | external workflows |
-| system_nexus/signal_with_start | blocked | Nexus, signal-with-start, start options |
+| system_nexus/signal_with_start | blocked | Nexus, start options |
 | telemetry/metrics | blocked | metrics |
 | timer (specification only) | works | demo `timer`; "canceling a scope stops what is in it, and what is in scopes inside it" |
 | tracing/encoded_headers | blocked | headers and interceptors, payload conversion |
@@ -346,7 +345,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | resets.rs: Reset a workflow | works | "reset_workflow: a reset workflow runs again from its first task" | `reset_workflow` |
 | resets.rs: Random seeds after a reset | blocked | workflow context | `reset_randomseed` |
 | signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
-| signals.rs: Signal-with-start from a workflow test | blocked | signal-with-start | `sends_signal_with_create_wf` |
+| signals.rs: Signal-with-start from a workflow test | blocked | headers and interceptors. Without them it works: "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" | `sends_signal_with_create_wf` |
 | signals.rs: Signal a child | blocked | external workflows, child workflows | `sends_signal_to_child` |
 | signals.rs: Cancel a signal before it is sent | blocked | external workflows | `cancels_before_sending` |
 | signals.rs: A signal that fails to serialize | blocked | external workflows, payload conversion | `signal_serialization_failure` |
