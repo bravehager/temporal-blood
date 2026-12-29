@@ -75,6 +75,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `ScheduleActivityTask` | yes | see Activities |
 | `StartTimer` | yes | |
 | Summary and details of any command | yes | copied to its event. The SDK sets the summary of timers and activities |
+| Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
