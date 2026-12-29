@@ -56,7 +56,7 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 
 `blood test` runs the test for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--seeds 0:500`. Faults stop after a while, so a correct workflow always finishes.
 
-By default anything can go wrong: each seed picks a few of the faults and how often they strike. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
+By default anything can go wrong. In half of the runs, each seed picks a few of the faults and how often they strike. In the other half only workers fail, but often, because many mistakes show only after several lost attempts in a row. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
 
 ```blood
 simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Conditions {
