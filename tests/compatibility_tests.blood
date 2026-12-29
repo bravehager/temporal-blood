@@ -454,10 +454,10 @@ priv fn workflow_poll() -> Option<temporal.api.workflowservice.v1.PollWorkflowTa
     temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })?
 }
 
-/// Sends the commands `signaled_around` comes to on `task`. Returns how the
-/// server took them.
-priv fn answer_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str needs { temporal.Frontend } {
-    match temporal.handle_workflow_task(signaled_around_workflow, task, "w") {
+/// Sends the commands `w` comes to on `task`. Returns how the server took
+/// them.
+priv fn answer_task<W: temporal.WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str needs { temporal.Frontend } {
+    match temporal.handle_workflow_task(w, task, "w") {
         .Completed(r) => match try temporal.Frontend.respond_workflow_task_completed(r) { .Ok(_) => "taken", .Err(e) => "${e.kind}" },
         .Failed(_) => "the task failed",
         .Query(_) => "a query",
@@ -468,7 +468,7 @@ test "wft_timeout_doesnt_create_unsolvable_autocomplete: signals survive a workf
     provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Echoes.Live, Echoes.Worker } {
         let h = temporal.start_workflow(signaled_around_workflow, temporal.NoValue {}, id: "s", task_queue: "q")?
         let first = workflow_poll()? ?? fail temporal.Error { kind: .Internal, message: "no first task" }
-        assert answer_task(first) == "taken"
+        assert answer_task(signaled_around_workflow, first) == "taken"
         let activity = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? ?? fail temporal.Error { kind: .Internal, message: "no activity task" }
         h.signal(signaled_around.note, "at-start")?
         match temporal.handle_activity_task(activity, "q", "w") {
@@ -481,9 +481,9 @@ test "wft_timeout_doesnt_create_unsolvable_autocomplete: signals survive a workf
         // The default workflow task timeout passes before the worker answers.
         std.sys.Clock.Test.advance(std.time.seconds(11))
         temporal.server.tick(std.sys.Clock.wall())?
-        assert answer_task(late) == "Kind.NotFound"
+        assert answer_task(signaled_around_workflow, late) == "Kind.NotFound"
         let again = workflow_poll()? ?? fail temporal.Error { kind: .Internal, message: "the task was not scheduled again" }
-        assert answer_task(again) == "taken"
+        assert answer_task(signaled_around_workflow, again) == "taken"
         std.test.assert_eq("result", h.result()?, "done, at-start, at-complete")
         let events = temporal.tests.final_history("s")?
         assert events.filter({ e => e.attributes is .Some(.WorkflowTaskTimedOutEventAttributes(_)) }).len() == 1
@@ -824,5 +824,60 @@ test "test_untyped_update: an update by name takes and gives plain JSON" {
         let u = h.handle.send_update(add, std.json.decode<std.json.Value>("50")?)?
         temporal.registry_tests.work(w)?
         assert std.json.encode(u.outcome()?) == "50"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sdk-rust, continue_as_new.rs, continue_as_new_multiple_concurrent
+
+@derive(temporal.WorkflowFunction)
+pub fn five_runs(run_ct: u64) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.millis(500))?
+    if run_ct < 5 { fail temporal.Workflow.continue_as_new(five_runs_workflow, run_ct + 1) }
+}
+
+test "continue_as_new: twenty workflows of five runs each on one worker" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom, temporal.Worker.Live, Echoes.Live, Echoes.Worker, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.SlowCompletes } {
+        let ids = ["continue_as_new-$i" for i in 1..=20]
+        for id in ids { let _ = temporal.start_workflow(five_runs_workflow, 1, id: id.clone(), task_queue: "q")? }
+        std.test.assert_eq("completed", serve_until_closed(five_runs_workflow, ids)?, 20u64)
+        for id in ids { std.test.assert_eq("runs", temporal.server.whole_chain(id)?.len(), 5u64) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// features, continue_as_new/signals_block_continue_as_new
+
+@derive(temporal.WorkflowDefinition)
+pub service Blocked {
+    @temporal.run    fn run(state: temporal.State<Heard>, handled: u64) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn hear(mut s: Heard);
+}
+@derive(Copy) pub struct Heard { pub count: u64 = 0 }
+pub layer Blocked.Live: Blocked needs { temporal.Workflow } {
+    fn run(state: temporal.State<Heard>, handled: u64) -> str fails { temporal.Suspend, temporal.Canceled } {
+        if handled > 0 { return "the first run handled $handled" }
+        fail temporal.Workflow.continue_as_new(Blocked.definition(), state.read { s => s.count } + 1)
+    }
+    fn hear(mut s: Heard) { s.count += 1 }
+}
+@derive(temporal.WorkflowWorker)
+pub fn blocked(state: temporal.State<Heard>) -> temporal.Served<Blocked.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Blocked.Live } { Blocked.serve(state)? } }
+
+test "signals_block_continue_as_new: a signal in time is handled before the run ends" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(Blocked.definition(), 0, id: "b", task_queue: "q")?
+        let held = workflow_poll()? ?? fail temporal.Error { kind: .Internal, message: "no first task" }
+        h.hear()?
+        // The worker's answer doesn't know the signal, so the server wants another.
+        std.test.assert_eq("first answer", answer_task(blocked_workflow, held), "Kind.InvalidArgument")
+        let again = workflow_poll()? ?? fail temporal.Error { kind: .Internal, message: "the task was not scheduled again" }
+        assert answer_task(blocked_workflow, again) == "taken"
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(blocked_workflow))?
+        std.test.assert_eq("result", h.result()?, "the first run handled 2")
+        let runs = temporal.server.whole_chain("b")?
+        assert runs.len() == 2
+        assert runs[0].events.any { e => e.attributes is .Some(.WorkflowTaskFailedEventAttributes(a)) && a.cause == .UnhandledCommand }
+        assert runs[0].events.any { e => e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(_)) }
     }
 }
