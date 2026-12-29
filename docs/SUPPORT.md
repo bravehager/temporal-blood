@@ -29,7 +29,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. It isn't stored apart from the events, which have all of it. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
-| Eager start, links, user metadata | no | accepted and ignored: the first task comes from a poll | same request |
+| Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
+| Eager start, links | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
 | Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
 | One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
@@ -73,6 +74,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 |---|---|---|
 | `ScheduleActivityTask` | yes | see Activities |
 | `StartTimer` | yes | |
+| Summary and details of any command | yes | copied to its event. The SDK sets the summary of timers and activities |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
@@ -122,7 +124,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
 | Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
-| A memo for the workflows it starts | SDK only | `StartWorkflowOptions.memo`, in the action | `NewWorkflowExecutionInfo.memo` |
+| Memo, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `user_metadata` |
 | The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |
 
 ## Arguments and payloads

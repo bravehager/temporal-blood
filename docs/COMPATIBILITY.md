@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 23 | 0 | 111 | 7 |
 | Python hello samples | 22 | 13 | 0 | 8 | 1 |
-| Rust tests, in groups | 118 | 29 | 4 | 85 | 0 |
-| Rust tests, one by one | 285 | 73 | 7 | 205 | 0 |
+| Rust tests, in groups | 118 | 31 | 4 | 83 | 0 |
+| Rust tests, one by one | 285 | 75 | 7 | 203 | 0 |
 
 ## Blockers
 
@@ -35,12 +35,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| child workflows | both | Starting, awaiting and canceling a child | 18 | 10 | 34 | 19 |
-| local activities | both | Running them in the worker and recording markers | 17 | 14 | 73 | 61 |
-| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 3 | 6 | 2 |
+| child workflows | both | Starting, awaiting and canceling a child | 18 | 10 | 34 | 20 |
+| local activities | both | Running them in the worker and recording markers | 17 | 14 | 74 | 62 |
+| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 3 | 7 | 2 |
 | updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 14 | 6 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 8 | 1 | 0 |
-| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 4 | 1 |
+| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 4 | 2 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
 | workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 5 |
 | continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
@@ -53,14 +53,14 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
 | signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
-| memo and user metadata | both | Static summary and details, summaries of timers and activities, current details, event group markers | 1 | 0 | 26 | 8 |
-| activity options | both | Task queue, activity ID, priority and summary. The server honors the task queue, but the SDK can't set it | 1 | 0 | 3 | 1 |
+| activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
+| event group markers | both | Groups that a workflow puts its commands in, on the commands and their events. Experimental in the Rust SDK | 0 | 0 | 19 | 5 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| built-in queries | SDK | `__temporal_workflow_metadata` and `__stack_trace` | 0 | 0 | 2 | 0 |
+| built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details, and `__stack_trace` | 0 | 0 | 2 | 2 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
@@ -184,7 +184,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | serialization_context/external_signal | blocked | payload conversion, external workflows |
 | serialization_context/failure | blocked | payload conversion, failure details, activity options |
 | serialization_context/local_activity_payloads | blocked | payload conversion, local activities |
-| serialization_context/workflow_payloads | blocked | payload conversion, memo and user metadata, workflow context, updates |
+| serialization_context/workflow_payloads | blocked | payload conversion, workflow context, updates |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
 | signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
 | signal/child_workflow | blocked | child workflows, external workflows |
@@ -250,7 +250,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | workflow_tests.rs: Deployment version in workflow info | blocked | worker versioning, workflow context | `deployment_version_correct_in_wf_info` |
 | workflow_tests.rs: Fail the workflow on nondeterminism, as configured | blocked | worker execution and options | `nondeterminism_errors_fail_workflow_when_configured_to` |
 | workflow_tests.rs: Out-of-order history after a restart | blocked | local activities, worker execution and options | `history_out_of_order_on_restart` |
-| workflow_tests.rs: Timer summary | blocked | memo and user metadata | `pass_timer_summary_to_metadata` |
+| workflow_tests.rs: Timer summary | works | "a summary goes out with the command" | `pass_timer_summary_to_metadata` |
 | activities.rs: Run activities, with several arguments or untyped | works | demo `hello`; "a workflow and an activity take two arguments each" | `multi_arg_activity`, `one_activity_only`, `untyped_activity_only`, `activity_workflow` |
 | activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
 | activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
@@ -268,7 +268,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: Activity interceptors | blocked | headers and interceptors | `activity_interceptor_wraps_activity_execution`, `activity_inbound_interceptor_can_mutate_activity_input`, `activity_interceptor_observes_activity_error` |
 | activities.rs: Activity interceptors around local activities and panics | blocked | headers and interceptors, local activities, worker execution and options | `activity_interceptor_wraps_local_activity_execution`, `activity_interceptor_observes_activity_panic` |
 | activities.rs: Completing an activity later | blocked | async activity completion | `async_activity_completion_workflow` |
-| activities.rs: Activity summary | blocked | activity options, memo and user metadata | `pass_activity_summary_to_metadata` |
+| activities.rs: Activity summary | works | "a summary goes out with the command" | `pass_activity_summary_to_metadata` |
 | cancel_external.rs: Cancel another workflow from a workflow | blocked | external workflows | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
 | cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | blocked | child workflows, local activities | `workflow_cancellation_propagates_to_operations` |
 | cancel_wf.rs: Workflow cancellation: details, shielded cleanup, how the run closes | works | "a canceled workflow cleans up, wherever the cancel comes", "a cancel lasts, so the next wait raises it too", "workflow code cancels, is canceled and cleans up, on a real server" | `workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details`, `wf_completing_with_cancelled` |
@@ -278,13 +278,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | child_workflows.rs: Signal a child | blocked | child workflows, external workflows | `signal_child_workflow` |
 | child_workflows.rs: Cancel after continue-as-new | blocked | child workflows, continue-as-new | `cancel_child_workflow_after_continue_as_new` |
 | child_workflows.rs: Cancel a child after canceling an external workflow | blocked | child workflows, external workflows | `cancel_child_after_cancel_external_uses_correct_seq` |
-| child_workflows.rs: Child summary | blocked | child workflows, memo and user metadata | `pass_child_workflow_summary_to_metadata` |
+| child_workflows.rs: Child summary | blocked | child workflows | `pass_child_workflow_summary_to_metadata` |
 | child_workflows.rs: Child cancellation, abandonment and reasons | blocked | child workflows | `abandoned_child_bug_repro`, `abandoned_child_resolves_post_cancel`, `cancelled_child_gets_reason`, `cancel_child_workflow`, `cancel_child_workflow_runtime_shape`, `child_workflow_cancellation_propigates`, `cancel_child_workflow_lang_thinks_not_started_but_is`, `cancel_already_complete_child_ignored`, `single_child_workflow_cancel_before_sent`, `cancel_child_before_started_event`, `cancel_child_before_started_event_exposes_cancelled_error`, `cancel_child_wf_before_started_event_real_server`, `cancel_child_result_future_does_not_fail_wft` |
 | chunking.rs: Task chunking with local activity heartbeats | blocked | local activities | `workflow_task_chunking_replays_compatible_histories` |
 | client_interactions.rs: Typed signals and queries, and a query that fails | works | "a workflow receives typed signals in order, and skips what it can't read"; "a query that can't be answered says why, and leaves the workflow alone" | `test_typed_signal`, `test_typed_query`, `test_fallible_query` |
 | client_interactions.rs: Typed and untyped updates and validators | blocked | updates | `test_typed_update`, `test_typed_signal_query_update`, `test_untyped_signal_query_update`, `test_update_validation` |
 | client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
-| client_interactions.rs: Static summary and details | blocked | memo and user metadata, describe and list | `static_summary_and_details_visible_after_start` |
+| client_interactions.rs: Static summary and details | blocked | describe and list. They are in the started event | `static_summary_and_details_visible_after_start` |
 | client_interactions.rs: Client interceptors | blocked | headers and interceptors | `client_interceptors_respect_registration_order` |
 | continue_as_new.rs: Random streams after continue-as-new | blocked | continue-as-new, workflow context | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | continue-as-new, workflow context | `continue_as_new_suggested_flag_exposed` |
@@ -301,20 +301,20 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: The replaying flag after a panic | blocked | workflow context, worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | untested | Tried: the compiler refuses a workflow that needs `std.sys.Clock`. Test that | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | blocked | eager execution | `eager_wf_start`, `eager_wf_start_different_clients` |
-| event_groups.rs: Event group markers on child workflow commands | blocked | memo and user metadata, child workflows | `pass_event_group_markers_on_start_child_workflow`, `event_groups_child_workflow_cancel`, `event_groups_child_workflow_signal`, `event_groups_child_workflow_cancel_handle` |
-| event_groups.rs: Event group markers on local activities | blocked | memo and user metadata, local activities | `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
-| event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | memo and user metadata, local activities, child workflows | `event_groups_attach_to_timer_activity_la_and_child` |
-| event_groups.rs: Event group markers from signal and update handlers | blocked | memo and user metadata, updates | `event_groups_implicit_signal_and_update_handlers` |
-| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | memo and user metadata, external workflows, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
-| event_groups.rs: Event group markers on Nexus cancellation | blocked | memo and user metadata, Nexus | `event_groups_nexus_operation_cancel` |
-| event_groups.rs: Event group markers across continue-as-new | blocked | memo and user metadata, continue-as-new | `event_groups_continue_as_new` |
-| event_groups.rs: Event group labels through a codec | blocked | memo and user metadata, payload conversion | `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
-| event_groups.rs: Event group markers on activities and timers | blocked | memo and user metadata | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_group_markers_persist_to_history_events`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_label_payload_uses_default_converter`, `event_groups_timer_commands` |
+| event_groups.rs: Event group markers on child workflow commands | blocked | event group markers, child workflows | `pass_event_group_markers_on_start_child_workflow`, `event_groups_child_workflow_cancel`, `event_groups_child_workflow_signal`, `event_groups_child_workflow_cancel_handle` |
+| event_groups.rs: Event group markers on local activities | blocked | event group markers, local activities | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
+| event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | event group markers, local activities, child workflows | `event_groups_attach_to_timer_activity_la_and_child` |
+| event_groups.rs: Event group markers from signal and update handlers | blocked | event group markers, updates | `event_groups_implicit_signal_and_update_handlers` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, external workflows, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on Nexus cancellation | blocked | event group markers, Nexus | `event_groups_nexus_operation_cancel` |
+| event_groups.rs: Event group markers across continue-as-new | blocked | event group markers, continue-as-new | `event_groups_continue_as_new` |
+| event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers, payload conversion | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
+| event_groups.rs: Event group markers on activities and timers | blocked | event group markers | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_timer_commands` |
 | interceptors.rs: Interceptors with signal and update handlers | blocked | headers and interceptors, updates | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `workflow_context_is_branch_and_handler_local_during_replay`, `rejected_update_does_not_leave_a_handler_in_progress`, `nondeterministic_future_detection_is_respected_for_async_signal_interceptors`, `nondeterministic_future_detection_is_respected_for_async_update_interceptors` |
 | interceptors.rs: Interceptors around child workflows | blocked | headers and interceptors, child workflows | `workflow_outbound_interceptors_wrap_child_start_and_completion` |
 | interceptors.rs: Workflow interceptors | blocked | headers and interceptors | `workflow_interceptors_mutate_inputs_and_replace_outputs`, `workflow_interceptors_wrap_execute_in_order`, `workflow_initialize_interceptor_mutates_init_input`, `sdk_future_before_next_produces_an_activation`, `nondeterministic_future_detection_is_respected_for_interceptors`, `workflow_interceptors_are_polled_once_during_construction`, `workflow_interceptor_constructors_create_unified_per_instance_interceptors`, `inbound_interceptor_context_operations_use_the_outbound_chain_around_next`, `workflow_outbound_interceptors_mutate_activity_calls_and_results` |
 | local_activities.rs: Local activities during updates | blocked | local activities, updates | `long_local_activity_with_update` |
-| local_activities.rs: Local activity summary | blocked | local activities, memo and user metadata | `local_activity_with_summary` |
+| local_activities.rs: Local activity summary | blocked | local activities | `local_activity_with_summary` |
 | local_activities.rs: Local activity cancellation | blocked | local activities | `cancel_immediate`, `ordinary_failure_after_local_activity_cancel_does_not_retry`, `cancel_after_act_starts`, `la_resolve_same_time_as_other_cancel`, `immediate_cancel`, `cancel_after_act_starts_canned` |
 | local_activities.rs: Queries while local activities run | blocked | local activities | `query_during_wft_heartbeat_doesnt_accidentally_fail_to_continue_heartbeat`, `la_resolved_while_answering_attached_query_replays_like_live`, `attached_query_completion_without_response_fails_task`, `attached_query_on_heartbeat_task_forces_replacement`, `local_activity_results_across_attached_query`, `legacy_query_before_forced_task_leaves_la_result_held`, `la_resolve_during_legacy_query_does_not_combine`, `legacy_query_must_not_execute_local_activity`, `legacy_query_while_waiting_on_la_is_buffered`, `queries_can_be_received_while_heartbeating` |
 | local_activities.rs: Queries and cancellation together | blocked | local activities | `la_cancelled_with_query_responses_forces_new_task` |
@@ -337,7 +337,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | priority.rs: Priority on workflows, children and activities | blocked | start options, activity options, child workflows, workflow context. The server copies a start's priority to history; the SDK can't set it | `priority_values_sent_to_server` |
 | queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
 | queries.rs: Workflow info inside a query | blocked | workflow context | `query_returns_workflow_context_view_info` |
-| queries.rs: The workflow metadata query | blocked | built-in queries, memo and user metadata | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
+| queries.rs: The workflow metadata query | blocked | built-in queries | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
 | rejected_update_persistence.rs: A rejected update leaves no trace | blocked | updates | `rejected_update_on_forced_task_replays_real_history` |
 | replay.rs: The replaying flag | blocked | workflow context | `replay_flag_is_correct`, `replay_flag_is_correct_partial_history` |
 | replay.rs: Replay a history, and report changed code | works | "our SDK replays the Rust SDK's histories"; "replaying with changed code reports nondeterminism" | `timer_workflow_replay`, `workflow_nondeterministic_replay`, `replay_using_wf_function` |

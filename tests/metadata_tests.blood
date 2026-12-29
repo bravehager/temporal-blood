@@ -1,0 +1,175 @@
+/// Summaries and details, for people to read: which command or event has
+/// them, and that nothing depends on them.
+namespace temporal.metadata_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Shop { fn ship(order: u64) -> str; }
+pub layer Shop.Live: Shop { fn ship(order: u64) -> str { "shipped $order" } }
+priv fn once(summary: Option<str>) -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), summary: summary.clone() } }
+
+/// `name: summary | details` for each event with user metadata.
+priv fn described(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { if e.user_metadata is .Some(m) { out.push("${e.event_type}: ${shown(m.summary)} | ${shown(m.details)}") } }
+    out
+}
+priv fn shown(p: Option<temporal.api.common.v1.Payload>) -> str { if p is .Some(x) { temporal.Payload.from_wire(x).json } else { "none" } }
+priv fn timer(seconds: i64, summary: str) -> temporal.TimerOptions { temporal.TimerOptions { duration: std.time.seconds(seconds), summary: .Some(summary.clone()) } }
+
+@derive(temporal.WorkflowFunction)
+pub fn ships(order: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    temporal.Workflow.sleep_with(duration: std.time.seconds(1), summary: .Some("Time to cancel"))?
+    let reminder = temporal.Workflow.start_timer_with(timer(1, "Reminder"))?
+    let _ = temporal.Workflow.wait(reminder)?
+    let _ = Shop.execute_ship(order, once(.None))?
+    Shop.execute_ship(order, once(.Some("Ship \"it\"")))?
+}
+/// The same, with other summaries.
+@derive(temporal.WorkflowFunction)
+pub fn ships_reworded(order: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep_with(timer(1, "New"))?
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    temporal.Workflow.sleep_with(timer(1, "Changed"))?
+    let _ = Shop.execute_ship(order, once(.Some("Also new")))?
+    Shop.execute_ship(order, once(.None))?
+}
+
+test "summaries of a workflow, its timers and its activities are on their events" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Shop.Live, Shop.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(ships_workflow).register_activities(Shop.activities())
+        let h = temporal.start_workflow(ships_workflow, 7, id: "a", task_queue: "q", static_summary: .Some("Order 7"), static_details: .Some("Two\nlines"))?
+        temporal.handlers_tests.work_through_time(w)?
+        assert h.result()? == "shipped 7"
+        let events = temporal.tests.final_history("a")?
+        std.test.assert_eq("events", described(events), [
+            "EventType.WorkflowExecutionStarted: \"Order 7\" | \"Two\\nlines\"",
+            "EventType.TimerStarted: \"Time to cancel\" | none",
+            "EventType.TimerStarted: \"Reminder\" | none",
+            "EventType.ActivityTaskScheduled: \"Ship \\\"it\\\"\" | none",
+        ])
+        assert temporal.replay(ships_workflow, events.view_of()) == .None
+        // They can be reworded while runs are open.
+        assert temporal.replay(ships_reworded_workflow.named("ships"), events.view_of()) == .None
+    }
+}
+
+test "a workflow started with one of the two has only that, and one without has neither" {
+    provide { temporal.registry_tests.OwnServer } {
+        let _ = temporal.start_workflow(ships_workflow, 1, id: "summary", task_queue: "q", static_summary: .Some("Order 1"))?
+        let _ = temporal.start_workflow(ships_workflow, 1, id: "details", task_queue: "q", static_details: .Some("More"))?
+        let _ = temporal.start_workflow(ships_workflow, 1, id: "neither", task_queue: "q")?
+        std.test.assert_eq("summary", described(temporal.tests.final_history("summary")?), ["EventType.WorkflowExecutionStarted: \"Order 1\" | none"])
+        std.test.assert_eq("details", described(temporal.tests.final_history("details")?), ["EventType.WorkflowExecutionStarted: none | \"More\""])
+        assert described(temporal.tests.final_history("neither")?).is_empty()
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn both_at_once(order: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = temporal.Workflow.start_timer_with(timer(1, "timer summary"))?
+    Shop.execute_ship(order, once(.Some("activity summary")))?
+}
+/// `pass_timer_summary_to_metadata` and `pass_activity_summary_to_metadata`
+/// in the Rust SDK look at the command.
+test "a summary goes out with the command" {
+    provide { temporal.registry_tests.OwnServer } {
+        let _ = temporal.start_workflow(both_at_once_workflow, 1, id: "a", task_queue: "q")?
+        let events = temporal.tests.final_history("a")?
+        events.push(temporal.api.history.v1.HistoryEvent { event_id: 3, attributes: .Some(.WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { scheduled_event_id: 2 })) })
+        let sent: Vec<Option<temporal.api.sdk.v1.UserMetadata>> = match temporal.activate(both_at_once_workflow, events.view_of()) { .Commands(cs) => [c.user_metadata.clone() for c in cs], .Failed { .. } => [] }
+        assert sent == [
+            .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(temporal.text("timer summary").to_wire()) }),
+            .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(temporal.text("activity summary").to_wire()) }),
+        ]
+    }
+}
+
+/// Each layer that puts work in a scope passes the summary on.
+@derive(temporal.WorkflowFunction)
+pub fn scoped(order: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let scope = temporal.CancellationScope.new()
+    provide { temporal.Workflow.In(scope) } {
+        temporal.Workflow.sleep_with(timer(1, "in, slept"))?
+        let _ = temporal.Workflow.start_timer_with(timer(9, "in, started"))?
+    }
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    scope.cancel("done with it")
+    provide { temporal.Workflow.Detached } {
+        temporal.Workflow.sleep_with(timer(1, "detached, slept"))?
+        let _ = temporal.Workflow.start_timer_with(timer(1, "detached, started"))?
+    }
+    provide { temporal.Workflow.In(scope) } { temporal.Workflow.sleep_with(timer(1, "never")) catch { temporal.Canceled { reason, .. } => return reason.clone(), _ => ? } }
+    "slept"
+}
+test "a timer with a summary belongs to its scope like any other" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(scoped_workflow, 1, id: "a", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(scoped_workflow))?
+        assert h.result()? == "done with it"
+        let events = temporal.tests.final_history("a")?
+        std.test.assert_eq("events", described(events), [
+            "EventType.TimerStarted: \"in, slept\" | none", "EventType.TimerStarted: \"in, started\" | none",
+            "EventType.TimerStarted: \"detached, slept\" | none", "EventType.TimerStarted: \"detached, started\" | none",
+        ])
+        assert events.filter({ e => e.attributes is .Some(.TimerCanceledEventAttributes(_)) }).len() == 1
+        assert temporal.replay(scoped_workflow, events.view_of()) == .None
+    }
+}
+
+@derive(temporal.WorkflowDefinition)
+pub service NapWorkflow {
+    @temporal.run    fn run(state: temporal.State<Nap>, seconds: u64) -> u64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn poke(mut s: Nap);
+}
+@derive(Copy) pub struct Nap { pub pokes: u64 = 0 }
+pub layer NapWorkflow.Live: NapWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Nap>, seconds: u64) -> u64 fails { temporal.Suspend, temporal.Canceled } {
+        temporal.Workflow.sleep_with(timer(seconds.to_i64(), "Nap"))?
+        state.read { s => s.pokes }
+    }
+    fn poke(mut s: Nap) { s.pokes += 1 }
+}
+@derive(temporal.WorkflowWorker)
+pub fn nap(state: temporal.State<Nap>) -> temporal.Served<NapWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { NapWorkflow.Live } { NapWorkflow.serve(state)? }
+}
+test "handlers run during a sleep with a summary" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_workflow(nap_workflow)
+        let h = temporal.start_workflow(NapWorkflow.definition(), 5, id: "a", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        h.poke()?
+        h.poke()?
+        temporal.handlers_tests.work_through_time(w)?
+        assert h.result()? == 2
+        std.test.assert_eq("events", described(temporal.tests.final_history("a")?), ["EventType.TimerStarted: \"Nap\" | none"])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The server
+
+/// As it came, whatever is in it, and for each kind of command.
+test "the server copies metadata from each command to its event" {
+    provide { temporal.registry_tests.OwnServer } {
+        let odd = temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("binary/encrypted") }], data: std.bytes.of_str("xyz") }
+        let both: Option<temporal.api.sdk.v1.UserMetadata> = .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(odd.clone()), details: .Some(odd.clone()) })
+        let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            workflow_id: "a", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "w" }), task_queue: temporal.task_queue("q"), request_id: "a", user_metadata: both.clone(),
+        })?
+        let task = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}
+        let one = temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "1", start_to_fire_timeout: .Some(google.protobuf.Duration { seconds: 5 }) }
+        let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), identity: "w", commands: [
+            temporal.api.command.v1.Command { command_type: .StartTimer, user_metadata: both.clone(), attributes: .Some(.StartTimerCommandAttributes(one.clone())) },
+            temporal.api.command.v1.Command { command_type: .StartTimer, attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "2", ..one.clone() })) },
+            temporal.api.command.v1.Command { command_type: .CancelTimer, user_metadata: both.clone(), attributes: .Some(.CancelTimerCommandAttributes(temporal.api.command.v1.CancelTimerCommandAttributes { timer_id: "1" })) },
+            temporal.api.command.v1.Command { command_type: .RecordMarker, user_metadata: both.clone(), attributes: .Some(.RecordMarkerCommandAttributes(temporal.api.command.v1.RecordMarkerCommandAttributes { marker_name: "m" })) },
+            temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, user_metadata: both.clone(), attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) },
+        ] })?
+        let events = temporal.tests.final_history("a")?
+        let has: Vec<str> = []
+        for e in events { if e.user_metadata.is_some() { has.push("${e.event_type}"); assert e.user_metadata == both } }
+        std.test.assert_eq("events", has, ["EventType.WorkflowExecutionStarted", "EventType.TimerStarted", "EventType.TimerCanceled", "EventType.MarkerRecorded", "EventType.WorkflowExecutionCompleted"])
+    }
+}

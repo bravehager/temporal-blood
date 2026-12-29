@@ -29,6 +29,7 @@ The model is ahead of the code.
 | Cancellation in workflow code | built |
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
+| Summaries of workflows, timers and activities | built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -409,6 +410,19 @@ the memo larger than that, terminates the workflow.
 A replay checks that the memo changed at this point, and not to what. A query
 handler can read it but not change it, and a branch of `temporal.all` can
 change it but not read it.
+
+### Summaries
+
+A timer or an activity can say what it is for, in one line that Temporal's UI
+shows beside it:
+
+```blood
+temporal.Workflow.sleep_with(duration: std.time.seconds(3600), summary: .Some("Time to change your mind"))?
+Shop.execute_ship(order, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)), summary: .Some("Ship order 7") })?
+```
+
+`Workflow.start_timer_with` is the same for a timer that is waited for later.
+A replay doesn't compare summaries, so they can be reworded at any time.
 
 ## Several things at once
 
@@ -821,6 +835,12 @@ memo.insert("items", 3u64)
 let h = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", memo: memo)?
 ```
 
+`static_summary` and `static_details` say what the workflow is for, to people
+who look at it in Temporal's UI: the first in one line, the second in as many
+as it takes. They can't be changed later. A workflow can't set the current
+details that other SDKs have, as they can only be seen with a query that ours
+doesn't answer.
+
 A workflow with handlers is given as `ApprovalWorkflow.definition()`, which
 the derive on its service writes. The other SDKs pass the class or its main
 function, but a Blood function can't be passed as a value that knows its
@@ -906,6 +926,9 @@ handle of a schedule that exists, and `temporal.list_schedules()` a list that
 fetches a page when `next` needs one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
+
+The workflows start with the `memo`, `static_summary` and `static_details`
+given to `start_workflow_action`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
