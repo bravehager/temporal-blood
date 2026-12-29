@@ -1,0 +1,362 @@
+# Compatibility
+
+Which programs from Temporal's own test suites and samples can be written and run with this SDK and server. The rows come from Temporal's sources, not from our tests, so they also show what is missing. [SUPPORT.md](SUPPORT.md) lists what the server models, feature by feature.
+
+"Works" means that we can write the same behavior. It doesn't mean that our code passes Temporal's own test harness, whose workers are written in other languages.
+
+## Sources
+
+- **Features:** [temporalio/features](https://github.com/temporalio/features/tree/57e79c636e13a487ffec8adf9207e4e51f5594b0/features), the suite Temporal runs against every SDK. One row per folder with a feature in it. Those marked "specification only" describe a feature that no SDK implements there.
+- **Python hello samples:** [temporalio/samples-python](https://github.com/temporalio/samples-python/tree/54c984d4dc8456d29ced8c65304a61e0e4e6b41d/hello). One row per sample.
+- **Rust SDK workflow tests:** the [workflow tests of release 1.4.0](https://github.com/temporalio/sdk-rust/tree/v1.4.0/crates/sdk-core/tests/integ_tests/workflow_tests), and [workflow_tests.rs](https://github.com/temporalio/sdk-rust/blob/v1.4.0/crates/sdk-core/tests/integ_tests/workflow_tests.rs) beside them. One row per behavior, naming the tests it stands for.
+
+## Statuses
+
+- **works**: a test or sample of ours shows it. Names in quotes are tests in `tests/`, `samples/` or `pkg/`. A demo is a scenario in `tests/demo.blood`. Programs ported for this list are in `tests/compatibility_tests.blood`.
+- **untested**: nothing seems to be missing, but no test shows it. The row says what to test. "Tried" means it ran once, in a test that wasn't kept.
+- **blocked**: something is missing, and the row names all of it. A program that works only when restructured around what we lack counts as blocked.
+- **not planned**: outside what this server and SDK are for.
+
+When something is built, go through the rows that name it, then run `tools/count-compatibility.py` to update the two tables below. When moving to newer sources, add a row for each new feature, sample or test.
+
+## Totals
+
+| Source | Entries | works | untested | blocked | not planned |
+|---|---|---|---|---|---|
+| Features | 141 | 9 | 5 | 120 | 7 |
+| Python hello samples | 22 | 10 | 1 | 10 | 1 |
+| Rust tests, in groups | 113 | 15 | 8 | 90 | 0 |
+| Rust tests, one by one | 285 | 32 | 14 | 239 | 0 |
+
+## Blockers
+
+What is missing, by how many features and samples need it. "Only" counts those that need nothing else. The Rust columns count tests, not rows.
+
+| Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
+|---|---|---|---|---|---|---|
+| Nexus | both | Operations, endpoints, handlers | 27 | 18 | 13 | 6 |
+| cancellation | SDK | Asking a workflow to cancel, canceling an activity or timer, scopes, and telling a running activity. The server does its part | 22 | 6 | 54 | 21 |
+| payload conversion | SDK | Encodings other than JSON, custom converters, codecs, serialization context | 21 | 7 | 6 | 2 |
+| child workflows | both | Starting, awaiting and canceling a child | 18 | 6 | 34 | 6 |
+| local activities | both | Running them in the worker and recording markers | 17 | 10 | 73 | 54 |
+| updates | both | Update requests, validators, handlers and their history events | 14 | 11 | 13 | 5 |
+| worker versioning | both | Routing tasks by build ID and deployments | 10 | 7 | 1 | 0 |
+| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 3 | 0 |
+| schedules and cron | both | The schedule RPCs and cron schedules | 7 | 6 | 0 | 0 |
+| workflow context | SDK | Workflow and run IDs and other info, deterministic random and UUIDs, the replaying flag, history size and the continue-as-new hint | 6 | 0 | 10 | 4 |
+| continue-as-new | both | The command, the new run and the client following it | 6 | 2 | 8 | 3 |
+| external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 4 |
+| worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown, calling `ShutdownWorker`, more than one workflow task at a time | 4 | 0 | 15 | 5 |
+| activity options | both | Task queue, activity ID, schedule-to-close and schedule-to-start timeouts, priority and summary. The server honors the task queue, but the SDK can't set it | 4 | 0 | 3 | 1 |
+| start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
+| search attributes | both | Setting at start, upserting and reading | 3 | 0 | 6 | 2 |
+| memo and user metadata | both | Memo, static summary and details, current details, event group markers | 2 | 0 | 28 | 10 |
+| headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 0 | 23 | 14 |
+| eager execution | both | Eager workflow start and eager activity dispatch | 2 | 1 | 2 | 2 |
+| async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
+| signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
+| failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
+| patching | both | Patch markers in history | 1 | 1 | 17 | 14 |
+| reset | both | Resetting a run to an earlier event, and deleting it | 1 | 0 | 2 | 1 |
+| metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
+| standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
+| TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
+| concurrency in a workflow | SDK | Running several multi-step sequences side by side in one function. Handlers do run alongside the main function | 0 | 0 | 7 | 1 |
+| built-in queries | SDK | `__temporal_workflow_metadata` and `__stack_trace` | 0 | 0 | 2 | 0 |
+| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
+
+## Features
+
+| Feature | Status | Evidence or blockers |
+|---|---|---|
+| activity/basic_no_workflow_timeout | works | `samples/hello_world`, "the workflow returns its activity's result" (an implementation that sets schedule-to-close would need activity options; start-to-close covers the behavior) |
+| activity/cancel_abandon (specification only) | blocked | cancellation |
+| activity/cancel_try_cancel | blocked | cancellation |
+| activity/cancel_wait_cancel (specification only) | blocked | cancellation |
+| activity/heartbeating (specification only) | works | "heartbeats are throttled, and the last one reaches the retry" |
+| activity/retry_on_error | works | demo `exhausted`: retries run out and the workflow sees the failure |
+| activity/running_concurrently (specification only) | works | demo `parallel` |
+| activity/shutdown | blocked | cancellation, worker execution and options, activity options |
+| activity/standalone | blocked | standalone activities |
+| bugs/go/activity_start_race | not planned | Reproduces a Go SDK replay bug (its workflow also needs cancellation) |
+| bugs/go/child_workflow_cancel_panic | not planned | Reproduces a Go SDK panic (its workflow also needs child workflows and cancellation) |
+| build_id_versioning/activity_and_child_on_correct_version | blocked | worker versioning, child workflows |
+| build_id_versioning/continues_as_new_on_correct_version | blocked | worker versioning, continue-as-new |
+| build_id_versioning/only_appropriate_worker_gets_task | blocked | worker versioning |
+| build_id_versioning/unversioned_worker_gets_unversioned_task | blocked | worker versioning |
+| build_id_versioning/unversioned_worker_no_task | blocked | worker versioning |
+| build_id_versioning/versions_added_while_worker_polling | blocked | worker versioning, cancellation |
+| child_workflow/cancel_abandon | blocked | child workflows, cancellation |
+| child_workflow/cancel_try_cancel (specification only) | blocked | child workflows, cancellation |
+| child_workflow/cancel_wait_completed (specification only) | blocked | child workflows, cancellation |
+| child_workflow/cancel_wait_requested (specification only) | blocked | child workflows, cancellation |
+| child_workflow/handle (specification only) | blocked | child workflows |
+| child_workflow/result | blocked | child workflows |
+| child_workflow/retry (specification only) | blocked | child workflows, start options |
+| child_workflow/signal | blocked | child workflows, external workflows |
+| child_workflow/start (specification only) | blocked | child workflows |
+| child_workflow/throws_on_execute | blocked | child workflows |
+| child_workflow/throws_on_start (specification only) | blocked | child workflows, start options |
+| child_workflow/throws_on_termination (specification only) | blocked | child workflows |
+| child_workflow/throws_on_timeout (specification only) | blocked | child workflows, start options |
+| client/http_proxy | not planned | HTTP proxy support in the client's transport |
+| client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
+| client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
+| client/http_proxy_nativeconn_auth | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
+| continue_as_new/continue_as_same | blocked | continue-as-new, workflow context, memo and user metadata, describe and list |
+| continue_as_new/signals_block_continue_as_new (specification only) | blocked | continue-as-new |
+| continue_as_new/updates_do_not_block_continue_as_new | blocked | continue-as-new, updates, workflow context |
+| data_converter/binary | blocked | payload conversion |
+| data_converter/binary_protobuf | blocked | payload conversion |
+| data_converter/codec | blocked | payload conversion |
+| data_converter/empty | blocked | payload conversion. Expects a `binary/null` payload, which we read but never write |
+| data_converter/failure | blocked | payload conversion, failure details |
+| data_converter/json | untested | Tried: a workflow that returns the struct it was given. Test that the argument and result payloads in history are `json/plain` and equal |
+| data_converter/json_protobuf | blocked | payload conversion |
+| data_converter/transfer_types | blocked | payload conversion, describe and list |
+| deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
+| deployment_versioning/routing_auto_upgrade | blocked | worker versioning |
+| deployment_versioning/routing_pinned | blocked | worker versioning |
+| deployment_versioning/routing_with_override | blocked | worker versioning |
+| deployment_versioning/routing_with_ramp | blocked | worker versioning |
+| eager_activity/non_remote_activities_worker | blocked | eager execution, activity options |
+| eager_workflow/successful_start | blocked | eager execution |
+| external_storage (specification only) | blocked | payload conversion |
+| local_activity/backoff_with_persistent_timer (specification only) | blocked | local activities |
+| local_activity/cancel_abandon (specification only) | blocked | local activities, cancellation |
+| local_activity/cancel_failing (specification only) | blocked | local activities, cancellation |
+| local_activity/cancel_try_cancel (specification only) | blocked | local activities, cancellation |
+| local_activity/cancel_wait_completed (specification only) | blocked | local activities, cancellation |
+| local_activity/complete_after_shutdown (specification only) | blocked | local activities, worker execution and options |
+| local_activity/complete_eventually (specification only) | blocked | local activities |
+| local_activity/complete_immediately (specification only) | blocked | local activities |
+| local_activity/concurrent (specification only) | blocked | local activities |
+| local_activity/non_retryable_error_from_activity (specification only) | blocked | local activities |
+| local_activity/non_retryable_error_in_options (specification only) | blocked | local activities |
+| local_activity/one_success_one_fail (specification only) | blocked | local activities |
+| local_activity/retry_on_error (specification only) | blocked | local activities |
+| local_activity/serial (specification only) | blocked | local activities |
+| local_activity/shutdown_sends_cancellation (specification only) | blocked | local activities, cancellation, worker execution and options |
+| nexus/async_cancellation | blocked | Nexus, cancellation |
+| nexus/async_cancellation_abandon | blocked | Nexus, cancellation |
+| nexus/async_cancellation_try_cancel | blocked | Nexus, cancellation |
+| nexus/async_cancellation_wait_requested | blocked | Nexus, cancellation |
+| nexus/async_operation_error | blocked | Nexus |
+| nexus/async_schedule_to_close_timeout | blocked | Nexus |
+| nexus/async_start_to_close_timeout | blocked | Nexus |
+| nexus/async_success | blocked | Nexus |
+| nexus/operation_not_found | blocked | Nexus |
+| nexus/parallel_sync_operations | blocked | Nexus |
+| nexus/schedule_to_close_timeout | blocked | Nexus |
+| nexus/schedule_to_start_timeout | blocked | Nexus |
+| nexus/service_not_found | blocked | Nexus |
+| nexus/standalone/async_failure | blocked | Nexus |
+| nexus/standalone/async_success | blocked | Nexus |
+| nexus/standalone/sync_failure | blocked | Nexus |
+| nexus/standalone/sync_handler_error_non_retryable | blocked | Nexus |
+| nexus/standalone/sync_success | blocked | Nexus |
+| nexus/sync_handler_error_non_retryable | blocked | Nexus |
+| nexus/sync_operation_canceled | blocked | Nexus, cancellation |
+| nexus/sync_operation_error | blocked | Nexus |
+| nexus/sync_operation_error_codec | blocked | Nexus, payload conversion |
+| nexus/sync_success | blocked | Nexus |
+| nexus/sync_success_codec | blocked | Nexus, payload conversion |
+| nexus/sync_success_codec_retry | blocked | Nexus, payload conversion |
+| nexus/sync_unexpected_handler_error | blocked | Nexus |
+| query/successful_query | works | "successful_query: a query between signals sees each count" |
+| query/timeout_due_to_no_active_workers | untested | Test: a query with no worker polling ends in an error within its deadline |
+| query/unexpected_arguments | untested | Tried: a missing argument or wrong type fails; an extra argument is dropped, as Go drops it. Test those three cases |
+| query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
+| query/unexpected_return_type | untested | Tried: reading a text answer as a number failed with `QueryError.Failed`. Test that |
+| reset/reset_and_delete | blocked | reset, describe and list |
+| schedule/backfill | blocked | schedules and cron |
+| schedule/basic | blocked | schedules and cron |
+| schedule/cron | blocked | schedules and cron, describe and list |
+| schedule/duplicate_error | blocked | schedules and cron |
+| schedule/pause | blocked | schedules and cron |
+| schedule/trigger | blocked | schedules and cron |
+| search_attributes/set (specification only) | blocked | search attributes, describe and list, workflow context |
+| search_attributes/upsert (specification only) | blocked | search attributes, describe and list, workflow context |
+| serialization_context/activity_payloads | blocked | payload conversion |
+| serialization_context/async_activity_completion | blocked | payload conversion, async activity completion |
+| serialization_context/child_workflow_payloads | blocked | payload conversion, child workflows |
+| serialization_context/child_workflow_payloads_default_id | blocked | payload conversion, child workflows |
+| serialization_context/continue_as_new | blocked | payload conversion, continue-as-new |
+| serialization_context/external_signal | blocked | payload conversion, external workflows |
+| serialization_context/failure | blocked | payload conversion, failure details, activity options |
+| serialization_context/local_activity_payloads | blocked | payload conversion, local activities |
+| serialization_context/workflow_payloads | blocked | payload conversion, memo and user metadata, workflow context, updates |
+| signal/activities | untested | Tried: a workflow that receives the signal and then runs five activities. Test the same |
+| signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
+| signal/child_workflow | blocked | child workflows, external workflows |
+| signal/external | works | demo `signals`; "signals are buffered and delivered in order" |
+| signal/prevent_close | works | "seeded runs under faults keep every invariant" covers a signal arriving during the completing task (`UnhandledCommand`) |
+| signal/signal_with_start | blocked | signal-with-start |
+| signal/workflow_to_workflow (specification only) | blocked | external workflows |
+| system_nexus/signal_with_start | blocked | Nexus, signal-with-start, start options |
+| telemetry/metrics | blocked | metrics |
+| timer (specification only) | blocked | cancellation. Timers fire; one can't be canceled |
+| tracing/encoded_headers | blocked | headers and interceptors, payload conversion |
+| update/activities | blocked | updates |
+| update/async_accepted | blocked | updates |
+| update/basic | blocked | updates |
+| update/basic_async | blocked | updates |
+| update/client_interceptor | blocked | updates, headers and interceptors |
+| update/deduplication | blocked | updates |
+| update/non_durable_reject | blocked | updates |
+| update/self | blocked | updates |
+| update/task_failure | blocked | updates |
+| update/validation_replay | blocked | updates |
+| update/worker_restart | blocked | updates |
+| worker_shutdown/poll_complete_on_shutdown | blocked | worker execution and options, activity options. The SDK never calls `ShutdownWorker`; the workflow sets a schedule-to-close timeout |
+| workflow_cancellation/reason | blocked | cancellation |
+
+## Python hello samples
+
+| Sample | Status | Evidence or blockers |
+|---|---|---|
+| hello_activity | works | `samples/hello_world` |
+| hello_activity_async | works | `samples/hello_world`; activities are ordinary functions |
+| hello_activity_choice | untested | Tried: a workflow that picks an activity per item. Test the same |
+| hello_activity_heartbeat | works | demo `heartbeat`; "a worker's heartbeats reach our server over gRPC" |
+| hello_activity_method | works | "an order is charged once": the activities' layer `needs` a ledger service |
+| hello_activity_multiprocess | works | Its workflow is the heartbeat sample: demo `heartbeat`. The process pool is particular to Python |
+| hello_activity_retry | works | `samples/hello_activity_retry`, "the activity succeeds on its fourth attempt" |
+| hello_async_activity_completion | blocked | async activity completion |
+| hello_cancellation | blocked | cancellation |
+| hello_change_log_level | not planned | Configures Python's logging of workflow task failures |
+| hello_child_workflow | blocked | child workflows |
+| hello_continue_as_new | blocked | continue-as-new |
+| hello_cron | blocked | schedules and cron |
+| hello_exception | works | "a failure a workflow lets through says which activity it was" |
+| hello_local_activity | blocked | local activities |
+| hello_mtls | blocked | TLS |
+| hello_parallel_activity | works | demo `parallel` |
+| hello_patch | blocked | patching |
+| hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
+| hello_search_attributes | blocked | search attributes, describe and list, workflow context |
+| hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
+| hello_update | blocked | updates |
+
+## Rust SDK workflow tests
+
+| File and behavior | Status | Evidence or blockers | Tests |
+|---|---|---|---|
+| workflow_tests.rs: Several runs on one task queue | untested | Test: many runs of one workflow served by one worker at once | `parallel_workflows_same_queue`, `slow_completes_with_small_cache` |
+| workflow_tests.rs: Shutdown ends a blocked poll | works | "a worker that shuts down gets no more tasks" | `shutdown_aborts_actively_blocked_poll` |
+| workflow_tests.rs: A failed workflow task is retried | works | demo `task_failure`; "an unknown workflow type fails the workflow task and leaves the run open" | `fail_wf_task` |
+| workflow_tests.rs: A workflow that fails | works | demo `uncaught_failure` | `fail_workflow_execution` |
+| workflow_tests.rs: Signals, including one that arrives as the workflow completes | works | "signals are buffered and delivered in order"; "seeded runs under faults keep every invariant" | `signal_workflow`, `signal_workflow_signal_not_handled_on_workflow_completion` |
+| workflow_tests.rs: A task timeout with signals arriving | untested | Test: two signals around a workflow task that times out | `wft_timeout_doesnt_create_unsolvable_autocomplete` |
+| workflow_tests.rs: Deployment version in workflow info | blocked | worker versioning, workflow context | `deployment_version_correct_in_wf_info` |
+| workflow_tests.rs: Fail the workflow on nondeterminism, as configured | blocked | worker execution and options | `nondeterminism_errors_fail_workflow_when_configured_to` |
+| workflow_tests.rs: Out-of-order history after a restart | blocked | local activities, worker execution and options | `history_out_of_order_on_restart` |
+| workflow_tests.rs: Timer summary | blocked | memo and user metadata | `pass_timer_summary_to_metadata` |
+| activities.rs: Run activities, with several arguments or untyped | works | demo `hello`; "a workflow and an activity take two arguments each" | `multi_arg_activity`, `one_activity_only`, `untyped_activity_only`, `activity_workflow` |
+| activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
+| activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
+| activities.rs: An activity type the worker does not serve | works | "a worker runs only the activities registered on it" | `unregistered_activity_type_fails_activity_task_not_worker` |
+| activities.rs: An argument that fails to serialize | blocked | payload conversion. Arguments are encoded with `std.Json`, which can't fail; there is no custom converter | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
+| activities.rs: Start-to-close timeout reaches the workflow | works | "a timeout keeps saying which timeout it was" | `started_activity_timeout` |
+| activities.rs: A long activity past its timeout | untested | Test: an activity that outlasts start-to-close on a running worker | `long_activity_timeout_repro` |
+| activities.rs: A retry sees the latest heartbeat details | works | "heartbeats are throttled, and the last one reaches the retry" | `activity_failure_includes_latest_heartbeat_on_retry` |
+| activities.rs: Activity cancellation: every cancellation type, local timeouts, late completions | blocked | cancellation | `activity_cancellation_try_cancel`, `activity_cancellation_plus_complete_doesnt_double_resolve`, `activity_cancellation_wait_cancellation_completed`, `activity_cancellation_abandon`, `activity_cancelled_after_heartbeat_times_out`, `one_activity_abandon_cancelled_before_started`, `one_activity_abandon_cancelled_after_complete`, `one_activity_abandon_cancelled_then_fails`, `activity_can_be_cancelled_by_local_timeout`, `abandoned_activities_ignore_start_and_complete`, `immediate_activity_cancelation` |
+| activities.rs: Cancellation delivered without a heartbeat | blocked | cancellation, worker execution and options | `activity_cancel_delivered_without_heartbeat` |
+| activities.rs: Graceful shutdown cancels running activities | blocked | cancellation, worker execution and options | `graceful_shutdown` |
+| activities.rs: Activity interceptors | blocked | headers and interceptors | `activity_interceptor_wraps_activity_execution`, `activity_inbound_interceptor_can_mutate_activity_input`, `activity_interceptor_observes_activity_error` |
+| activities.rs: Activity interceptors around local activities and panics | blocked | headers and interceptors, local activities, worker execution and options | `activity_interceptor_wraps_local_activity_execution`, `activity_interceptor_observes_activity_panic` |
+| activities.rs: Completing an activity later | blocked | async activity completion | `async_activity_completion_workflow` |
+| activities.rs: Activity summary | blocked | activity options, memo and user metadata | `pass_activity_summary_to_metadata` |
+| cancel_external.rs: Cancel another workflow from a workflow | blocked | external workflows, cancellation | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
+| cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | blocked | cancellation, child workflows, local activities | `workflow_cancellation_propagates_to_operations` |
+| cancel_wf.rs: Workflow cancellation: details, shielded cleanup, how the run closes | blocked | cancellation | `workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details`, `wf_completing_with_cancelled` |
+| child_workflows.rs: Start a child and get its result | blocked | child workflows | `child_workflow_happy_path`, `untyped_child_workflow_happy_path`, `single_child_workflow_until_completion`, `child_workflow_unit_result_none_payload` |
+| child_workflows.rs: A child that fails to start | blocked | child workflows | `single_child_workflow_start_fail` |
+| child_workflows.rs: Child arguments or signals that fail to serialize | blocked | child workflows, payload conversion, external workflows | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
+| child_workflows.rs: Signal a child | blocked | child workflows, external workflows | `signal_child_workflow` |
+| child_workflows.rs: Cancel after continue-as-new | blocked | child workflows, cancellation, continue-as-new | `cancel_child_workflow_after_continue_as_new` |
+| child_workflows.rs: Cancel a child after canceling an external workflow | blocked | child workflows, cancellation, external workflows | `cancel_child_after_cancel_external_uses_correct_seq` |
+| child_workflows.rs: Child summary | blocked | child workflows, memo and user metadata | `pass_child_workflow_summary_to_metadata` |
+| child_workflows.rs: Child cancellation, abandonment and reasons | blocked | child workflows, cancellation | `abandoned_child_bug_repro`, `abandoned_child_resolves_post_cancel`, `cancelled_child_gets_reason`, `cancel_child_workflow`, `cancel_child_workflow_runtime_shape`, `child_workflow_cancellation_propigates`, `cancel_child_workflow_lang_thinks_not_started_but_is`, `cancel_already_complete_child_ignored`, `single_child_workflow_cancel_before_sent`, `cancel_child_before_started_event`, `cancel_child_before_started_event_exposes_cancelled_error`, `cancel_child_wf_before_started_event_real_server`, `cancel_child_result_future_does_not_fail_wft` |
+| chunking.rs: Task chunking with local activity heartbeats | blocked | local activities | `workflow_task_chunking_replays_compatible_histories` |
+| client_interactions.rs: Typed signals and queries, and a query that fails | works | "a workflow receives typed signals in order, and skips what it can't read"; "a query that can't be answered says why, and leaves the workflow alone" | `test_typed_signal`, `test_typed_query`, `test_fallible_query` |
+| client_interactions.rs: Typed and untyped updates and validators | blocked | updates | `test_typed_update`, `test_typed_signal_query_update`, `test_untyped_signal_query_update`, `test_update_validation` |
+| client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
+| client_interactions.rs: Static summary and details | blocked | memo and user metadata, describe and list | `static_summary_and_details_visible_after_start` |
+| client_interactions.rs: Client interceptors | blocked | headers and interceptors | `client_interceptors_respect_registration_order` |
+| continue_as_new.rs: Random streams after continue-as-new | blocked | continue-as-new, workflow context | `continue_as_new_reseeds_named_random_streams` |
+| continue_as_new.rs: The continue-as-new hint | blocked | continue-as-new, workflow context | `continue_as_new_suggested_flag_exposed` |
+| continue_as_new.rs: Clearing search attributes | blocked | continue-as-new, search attributes | `clear_search_attributes_on_continue_as_new` |
+| continue_as_new.rs: Continue as new and close | blocked | continue-as-new | `continue_as_new_happy_path`, `continue_as_new_multiple_concurrent`, `wf_completing_with_continue_as_new` |
+| determinism.rs: Changed code fails the task, and recovers when fixed | works | "replaying with changed code reports nondeterminism"; "every kind of code change is caught on replay" | `test_determinism_error_then_recovers`, `test_wf_task_rejected_properly_due_to_nondeterminism` |
+| determinism.rs: Changed code around a patch marker | blocked | patching | `repro_channel_missing_because_nondeterminism` |
+| determinism.rs: Fail the workflow, not the task, on nondeterminism | blocked | worker execution and options | `changed_code_before_a_replayed_timer_fails_the_workflow_with_langs_error`, `changed_code_that_core_finds_fails_the_workflow_with_cores_error` |
+| determinism.rs: The same, at a local activity | blocked | worker execution and options, local activities | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
+| determinism.rs: A changed activity ID or type | blocked | activity options. A changed type is caught; an activity ID can't be set | `activity_id_or_type_change_is_nondeterministic` |
+| determinism.rs: A changed child ID or type | blocked | child workflows | `child_wf_id_or_type_change_is_nondeterministic` |
+| determinism.rs: Deterministic random in workflows | blocked | workflow context | `random_workflow_replays` |
+| determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
+| determinism.rs: The replaying flag after a panic | blocked | workflow context, worker execution and options | `task_fail_causes_replay_unset_too_soon` |
+| determinism.rs: A nondeterministic future in a workflow | untested | Tried: the compiler refuses a workflow that needs `std.sys.Clock`. Test that | `nondeterministic_future_detection_fails_wft` |
+| eager.rs: Eager workflow start | blocked | eager execution | `eager_wf_start`, `eager_wf_start_different_clients` |
+| event_groups.rs: Event group markers on child workflow commands | blocked | memo and user metadata, child workflows | `pass_event_group_markers_on_start_child_workflow`, `event_groups_child_workflow_cancel`, `event_groups_child_workflow_signal`, `event_groups_child_workflow_cancel_handle` |
+| event_groups.rs: Event group markers on local activities | blocked | memo and user metadata, local activities | `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
+| event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | memo and user metadata, local activities, child workflows | `event_groups_attach_to_timer_activity_la_and_child` |
+| event_groups.rs: Event group markers from signal and update handlers | blocked | memo and user metadata, updates | `event_groups_implicit_signal_and_update_handlers` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | memo and user metadata, external workflows, search attributes, patching | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on Nexus cancellation | blocked | memo and user metadata, Nexus, cancellation | `event_groups_nexus_operation_cancel` |
+| event_groups.rs: Event group markers across continue-as-new | blocked | memo and user metadata, continue-as-new | `event_groups_continue_as_new` |
+| event_groups.rs: Event group labels through a codec | blocked | memo and user metadata, payload conversion | `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
+| event_groups.rs: Event group markers on activities and timers | blocked | memo and user metadata | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_group_markers_persist_to_history_events`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_label_payload_uses_default_converter`, `event_groups_timer_commands` |
+| interceptors.rs: Interceptors with signal and update handlers | blocked | headers and interceptors, updates, concurrency in a workflow | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `workflow_context_is_branch_and_handler_local_during_replay`, `rejected_update_does_not_leave_a_handler_in_progress`, `nondeterministic_future_detection_is_respected_for_async_signal_interceptors`, `nondeterministic_future_detection_is_respected_for_async_update_interceptors` |
+| interceptors.rs: Interceptors around child workflows | blocked | headers and interceptors, child workflows | `workflow_outbound_interceptors_wrap_child_start_and_completion` |
+| interceptors.rs: Workflow interceptors | blocked | headers and interceptors | `workflow_interceptors_mutate_inputs_and_replace_outputs`, `workflow_interceptors_wrap_execute_in_order`, `workflow_initialize_interceptor_mutates_init_input`, `sdk_future_before_next_produces_an_activation`, `nondeterministic_future_detection_is_respected_for_interceptors`, `workflow_interceptors_are_polled_once_during_construction`, `workflow_interceptor_constructors_create_unified_per_instance_interceptors`, `inbound_interceptor_context_operations_use_the_outbound_chain_around_next`, `workflow_outbound_interceptors_mutate_activity_calls_and_results` |
+| local_activities.rs: Local activities during updates | blocked | local activities, updates | `long_local_activity_with_update` |
+| local_activities.rs: Local activity summary | blocked | local activities, memo and user metadata | `local_activity_with_summary` |
+| local_activities.rs: Local activity cancellation | blocked | local activities, cancellation | `cancel_immediate`, `ordinary_failure_after_local_activity_cancel_does_not_retry`, `cancel_after_act_starts`, `la_resolve_same_time_as_other_cancel`, `immediate_cancel`, `cancel_after_act_starts_canned` |
+| local_activities.rs: Queries while local activities run | blocked | local activities | `query_during_wft_heartbeat_doesnt_accidentally_fail_to_continue_heartbeat`, `la_resolved_while_answering_attached_query_replays_like_live`, `attached_query_completion_without_response_fails_task`, `attached_query_on_heartbeat_task_forces_replacement`, `local_activity_results_across_attached_query`, `legacy_query_before_forced_task_leaves_la_result_held`, `la_resolve_during_legacy_query_does_not_combine`, `legacy_query_must_not_execute_local_activity`, `legacy_query_while_waiting_on_la_is_buffered`, `queries_can_be_received_while_heartbeating` |
+| local_activities.rs: Queries and cancellation together | blocked | local activities, cancellation | `la_cancelled_with_query_responses_forces_new_task` |
+| local_activities.rs: Workflow task heartbeating | blocked | local activities | `local_act_two_wfts_before_marker`, `local_act_heartbeat`, `two_las_with_heartbeat`, `one_la_heartbeating_wft_failure_still_executes`, `local_activity_with_heartbeat_only_causes_one_wakeup`, `heartbeat_timeout_does_not_overlap_local_activity_resolution_activation`, `wft_failure_cancels_running_las`, `resolved_las_not_recorded_if_wft_fails_many_times` |
+| local_activities.rs: Retries, backoff timers and timeouts | blocked | local activities | `local_act_retry_timer_backoff`, `local_act_retry_long_backoff_uses_timer`, `local_act_fail_and_retry`, `local_act_retry_explicit_delay`, `local_act_records_nonfirst_attempts_ok`, `timer_backoff_concurrent_with_non_timer_backoff`, `x_to_close_timeout`, `schedule_to_close_timeout_across_timer_backoff`, `test_schedule_to_start_timeout`, `test_schedule_to_start_timeout_not_based_on_original_time`, `start_to_close_timeout_allows_retries` |
+| local_activities.rs: Replay of local activity markers | blocked | local activities | `replay_after_heartbeat_keeps_local_activity_origin`, `repro_nondeterminism_with_timer_bug`, `weird_la_nondeterminism_repro`, `second_weird_la_nondeterminism_repro`, `third_weird_la_nondeterminism_repro`, `eviction_while_la_result_held_executes_la_again`, `zero_cache_doesnt_evict_before_wft_is_answered`, `eviction_with_buffered_la_marker_replays_only_completed_la`, `old_batched_local_activity_history_replays`, `replay_out_of_order_local_activity_markers_is_deterministic` |
+| local_activities.rs: Delivery during shutdown, and after the workflow closes | blocked | local activities, worker execution and options | `local_activities_can_be_delivered_during_shutdown`, `local_activity_after_wf_complete_is_discarded` |
+| local_activities.rs: Run local activities, in series, in parallel and between timers | blocked | local activities | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
+| modify_wf_properties.rs: Change the memo from a workflow | blocked | memo and user metadata | `sends_modify_wf_props`, `workflow_modify_props` |
+| nexus.rs: Nexus operation cancellation | blocked | Nexus, cancellation | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
+| nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
+| nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
+| nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus, describe and list | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
+| nexus_typed.rs: Typed Nexus operations | blocked | Nexus | `nexus_typed`, `nexus_typed_async` |
+| nexus_workers.rs: Nexus worker | blocked | Nexus | `nexus_worker` |
+| patches.rs: Patch markers together with search attributes | blocked | patching, search attributes | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |
+| patches.rs: Patching: markers, replay, deprecation and rollout | blocked | patching | `writes_change_markers`, `can_add_change_markers`, `replaying_with_patch_marker`, `patch_activation_callback_is_memoized_across_replay`, `declined_patch_can_roll_out_to_old_worker`, `activated_patch_replays_without_consulting_declining_callback`, `patched_on_second_workflow_task_is_deterministic`, `can_remove_deprecated_patch_near_other_patch`, `deprecated_patch_removal`, `v1_and_v4_changes`, `v2_and_v3_changes`, `same_change_multiple_spots` |
+| priority.rs: Priority on workflows, children and activities | blocked | start options, activity options, child workflows, workflow context. The server copies a start's priority to history; the SDK can't set it | `priority_values_sent_to_server` |
+| queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
+| queries.rs: Workflow info inside a query | blocked | workflow context | `query_returns_workflow_context_view_info` |
+| queries.rs: The workflow metadata query | blocked | built-in queries, memo and user metadata | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
+| rejected_update_persistence.rs: A rejected update leaves no trace | blocked | updates | `rejected_update_on_forced_task_replays_real_history` |
+| replay.rs: The replaying flag | blocked | workflow context | `replay_flag_is_correct`, `replay_flag_is_correct_partial_history` |
+| replay.rs: Replay a history, and report changed code | works | "our SDK replays the Rust SDK's histories"; "replaying with changed code reports nondeterminism" | `timer_workflow_replay`, `workflow_nondeterministic_replay`, `replay_using_wf_function` |
+| replay.rs: Histories that end part way, terminated, timed out or with an empty task | untested | Test: `temporal.replay` on a history of each shape | `replay_ending_wft_complete_with_commands_but_no_scheduled_started`, `replay_ok_ending_with_terminated`, `replay_ok_ending_with_timed_out`, `replay_ends_with_empty_wft` |
+| replay.rs: Replay many histories | untested | Test: `temporal.replay` over several histories, including repeats | `multiple_histories_replay`, `multiple_histories_can_handle_dupe_run_ids` |
+| replay.rs: A replay worker's shutdown hook | blocked | headers and interceptors | `replay_shutdown_worker` |
+| replay.rs: An older patch marker format | blocked | patching | `replay_old_patch_format` |
+| resets.rs: Reset a workflow | blocked | reset | `reset_workflow` |
+| resets.rs: Random seeds after a reset | blocked | reset, workflow context | `reset_randomseed` |
+| signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
+| signals.rs: Signal-with-start from a workflow test | blocked | signal-with-start | `sends_signal_with_create_wf` |
+| signals.rs: Signal a child | blocked | external workflows, child workflows | `sends_signal_to_child` |
+| signals.rs: Cancel a signal before it is sent | blocked | external workflows, cancellation | `cancels_before_sending` |
+| signals.rs: A signal that fails to serialize | blocked | external workflows, payload conversion | `signal_serialization_failure` |
+| stickyness.rs: A workflow that never sticks, and one replayed after a cache miss | untested | Every task replays the whole history here. Test: name the scenario that shows it | `timer_workflow_not_sticky`, `cache_miss_ok` |
+| stickyness.rs: Task timeout on a sticky queue | blocked | sticky execution | `timer_workflow_timeout_on_sticky` |
+| timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |
+| timers.rs: A history whose timer does not match the code | untested | Test: replay a history whose timer ID differs | `mismatched_timer_ids_errors` |
+| timers.rs: Cancel a timer | blocked | cancellation | `timer_cancel_workflow`, `timer_immediate_cancel_workflow`, `cancel_unpolled_timer_after_both_timers_fire_same_activation`, `incremental_cancellation`, `cancel_before_sent_to_server` |
+| timers.rs: Several branches each waiting on a condition | blocked | concurrency in a workflow | `wait_condition_waker_in_futures_unordered` |
+| upsert_search_attrs.rs: Upsert search attributes | blocked | search attributes | `sends_upsert`, `upsert_search_attrs_from_workflow` |
+
+## Gaps no row shows
+
+- `wait_until` has no time limit, so a workflow can't wait for a signal for at most an hour, as Python's `wait_condition(timeout=..)` does. That needs a timer and a wait to run side by side.
+- A workflow with handlers, and each handler, takes one input. Several values go in a struct, so a handler can't take a signal that another SDK sends with several arguments.
