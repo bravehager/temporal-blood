@@ -73,6 +73,8 @@ A handler that has to wait stops with `temporal.Suspend` and later runs again fr
 
 So a handler with many waits runs once for each, and the state is copied once for each use a handler makes of it. The main function uses the state directly, because it never runs again within a task.
 
+Updates come after the signals of the same workflow task. A new one reaches the worker as a message beside the history. The engine asks its validator, which can only read the state, then accepts or rejects it and makes a handler for it, which runs like a signal's. An accepted update is an event, so a replay finds it in history, in the task that accepted it, and skips the validator. Accepting and completing each have a command that names a message, and are checked against history like other commands. A rejection has only the message, and changes nothing the workflow can see.
+
 Queries run last, on the state as the main function and handlers left it.
 
 ### Cancellation
@@ -142,6 +144,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Activity timeouts.** Schedule-to-close covers all attempts. It limits the other timeouts, and fills in for schedule-to-start and start-to-close if they are unset. Once a retry would start after it, there are no more. An attempt that timed out then ends the activity as a schedule-to-close timeout, whichever timeout it hit. Schedule-to-start is how long an attempt may wait for a worker, not counting its backoff, and it isn't retried. If several are due together, the order is by time, then by activity, then start-to-close, schedule-to-start, schedule-to-close, heartbeat.
 - **Heartbeats.** A heartbeat puts off the activity's heartbeat timeout, and its details go to the next attempt.
 - **Queries.** They are held in memory and never written. While a workflow task is waiting or running, a query goes out with the next one, so its answer reflects every earlier event. Otherwise the next poll gets it with the whole history.
+- **Updates.** An update goes to a worker as a message with the next workflow task. If none is waiting, the server makes a speculative one, whose events aren't in history. They are written if the worker accepts the update or issues a command, or if another event comes first. If all the worker did was reject updates, they are dropped. A speculative task that no worker takes within 5 seconds times out, and an ordinary one follows. A client's call waits up to 20 seconds for the stage it asked for, and then gets the stage reached.
 - **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is.
 - **Task tokens.** They hold the run, the event and the attempt. An answer for an attempt that is over gets `NotFound`.
 
@@ -151,7 +154,7 @@ The server scans its open runs to find tasks and timers. Temporal has queues and
 
 A write names the version of the run it expects, and fails if the stored one differs. Both stores share that check, so they refuse the same writes.
 
-`Store.Sqlite` keeps the run's state as one encoded record, defined in `schema/temporal/persistence/v1/mutable_state.proto`, and history as one row per event. Temporal splits activities, timers and buffered events into their own tables. SQLite here is written in Blood, so tests can run it on a simulated disk.
+`Store.Sqlite` keeps the run's state as one encoded record, defined in `schema/temporal/persistence/v1/mutable_state.proto`, and history as one row per event. Temporal splits activities, timers and buffered events into their own tables. The record also has the updates that aren't accepted yet and the speculative workflow task. Temporal keeps those in memory and loses them when it restarts, so its clients have to send the update again. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
 ### Matching
 

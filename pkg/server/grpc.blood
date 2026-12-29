@@ -47,10 +47,13 @@ priv enum Parked {
     History { stream: u32, req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, until: u64 }
     /// A query a worker has yet to answer. The server times it out itself.
     Query { stream: u32, query_id: str }
+    /// A call that waits for an update, which the server ends in time too.
+    /// `polled` if it is a `PollWorkflowExecutionUpdate`.
+    Update { stream: u32, wait_id: str, polled: bool }
 }
 
 priv fn Parked.stream(p: Parked) -> u32 {
-    match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .History { stream, .. } => stream, .Query { stream, .. } => stream }
+    match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .History { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
 }
 
 /// One client connection and the polls parked on it.
@@ -166,6 +169,20 @@ priv fn answer(mut queries: Queries, mut shutdowns: Shutdowns, method: str, stre
                 .Waiting { query_id } => return .Park(.Query { stream, query_id: query_id.clone() }),
             }
         },
+        "UpdateWorkflowExecution" => {
+            let req = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            match update_workflow_execution(mut queries, req, now) catch { e => fail e.to_status() } {
+                .Done(resp) => update_reply(resp, false),
+                .Waiting { wait_id } => return .Park(.Update { stream, wait_id: wait_id.clone(), polled: false }),
+            }
+        },
+        "PollWorkflowExecutionUpdate" => {
+            let req = temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            match poll_workflow_execution_update(mut queries, req, now) catch { e => fail e.to_status() } {
+                .Done(resp) => update_reply(resp, true),
+                .Waiting { wait_id } => return .Park(.Update { stream, wait_id: wait_id.clone(), polled: true }),
+            }
+        },
         "RespondQueryTaskCompleted" => {
             let req = temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             respond_query_task_completed(mut queries, req, now) catch { e => fail e.to_status() }
@@ -209,6 +226,10 @@ priv fn answer(mut queries: Queries, mut shutdowns: Shutdowns, method: str, stre
     .Reply(out)
 }
 
+priv fn update_reply(r: temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse, polled: bool) -> Vec<u8> {
+    if polled { temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateResponse.encode(poll_update_response(r)) } else { temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse.encode(r) }
+}
+
 /// The method name of a WorkflowService path, or fails `Unimplemented`.
 priv fn method_of(path: str) -> str fails { grpc.Status } {
     path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
@@ -234,7 +255,7 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, stre
 }
 
 /// Answers parked polls that now have a task, or whose minute is up or
-/// worker has shut down, and queries that have an answer.
+/// worker has shut down, and queries and updates that have an answer.
 priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mono_now: u64) needs { Store, Bugs, Dispatch, std.sys.Clock } fails { http.H2Error } {
     let now = std.sys.Clock.wall()
     let waiting: Vec<Parked> = []
@@ -247,8 +268,16 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
             }
             continue
         }
+        if p is .Update { stream, wait_id, polled } {
+            match try update_outcome(mut queries, wait_id, now) {
+                .Ok(.Done(resp)) => respond(mut c.socket, stream, grpc.Status.ok(), update_reply(resp, polled).view_of())?,
+                .Ok(.Waiting { .. }) => waiting.push(p.clone()),
+                .Err(e) => respond(mut c.socket, stream, e.to_status(), [])?,
+            }
+            continue
+        }
         let reply: Option<Vec<u8>> = match p {
-            .Query { .. } => .None,
+            .Query { .. } | .Update { .. } => .None,
             .Workflow { req, .. } if shutdowns.has(req.worker_instance_key, mono_now) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})),
             .Workflow { req, until, .. } => match try poll_workflow_or_query(mut queries, req, now) {
                 .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)),
@@ -293,7 +322,11 @@ priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) 
             .Some(.Message { stream, message }) => (try handle(mut c, mut queries, mut shutdowns, stream, message, mono_now)).is_ok(),
             .Some(.Reset { stream, .. }) => {
                 // The client gave up. A query it was waiting on is dropped too.
-                for p in c.parked { if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) } }
+                // An update goes on, and only the wait ends.
+                for p in c.parked {
+                    if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
+                    if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
+                }
                 c.parked.retain { p => p.stream() != stream }
                 true
             },

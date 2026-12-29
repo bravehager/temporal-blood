@@ -3,8 +3,8 @@
 How workflows and activities are written, registered and called. This is the
 one description of the model. The surveys hold the research behind it:
 [definitions](survey/definitions.md), [handlers](survey/handlers.md),
-[concurrency](survey/concurrency.md) and
-[cancellation](survey/cancellation.md).
+[concurrency](survey/concurrency.md), [cancellation](survey/cancellation.md)
+and [updates](survey/updates.md).
 
 One rule governs the design. Behavior follows Temporal: what is retried,
 when a failure reaches the workflow, what goes on the wire, how names
@@ -24,7 +24,8 @@ The model is ahead of the code.
 | Workflows with signal and query handlers, `temporal.State` | built |
 | `temporal.Worker`, `register_workflow`, `register_activity` | built |
 | `temporal.all`, `temporal.both` | built |
-| Updates, validators, state from the input | designed only in outline |
+| Updates and validators, on the server, in workflows and from a client | built |
+| State from the input | designed only in outline |
 | Canceling a workflow from a client, and activities that stop | built |
 | Cancellation in workflow code | built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
@@ -273,8 +274,9 @@ can be in another program or written in another language.
   starts an activity or a timer and drops the failure, the workflow task
   fails.
 - `@temporal.update` marks one that may change the state and returns an
-  answer. A validator runs first, and can reject the update before anything
-  is written to history.
+  answer, or fails. What it fails with goes to the client, and the workflow
+  goes on. See [Updates](#updates).
+- `@temporal.validator(of: "add")` marks the validator of update `add`.
 
 A handler takes the [state](#state) if it wants it, and at most one input,
 for the same reason a workflow does. One
@@ -291,6 +293,52 @@ workflow waits for a worker that can read it. A query whose input can't be
 read fails by itself. A signal without a handler is kept, and the main
 function or a handler can receive it with [`recv`](#receiving-signals-in-order).
 
+### Updates
+
+```blood
+@derive(Eq, Show, temporal.FailureType) pub enum CartError { Full { limit: u64 } }
+
+@derive(temporal.WorkflowDefinition)
+pub service CartWorkflow {
+    @temporal.run    fn run(state: temporal.State<Cart>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn add(mut s: Cart, item: str) -> u64;
+    @temporal.validator(of: "add") fn check_add(s: Cart, item: str) fails { CartError };
+}
+
+pub layer CartWorkflow.Live: CartWorkflow needs { temporal.Workflow } {
+    fn add(mut s: Cart, item: str) -> u64 { s.items.push(item.clone()); s.items.len() }
+    fn check_add(s: Cart, item: str) fails { CartError } { if s.items.len() >= 3 { fail CartError.Full { limit: 3 } } }
+    ...
+}
+
+let count = h.add("tea")?
+```
+
+The validator is optional. It takes the same input as its update and reads the
+state, and it rejects the update by failing. A rejected update leaves nothing in
+history. The compiler refuses a validator that changes the state, waits or
+returns something. If one starts an activity or a timer and drops the failure,
+the workflow task fails. A replay doesn't ask it again, so a stricter validator
+doesn't break workflows that are open.
+
+An accepted update is in history, and so is its result. Its handler can wait,
+as a signal's can, if it lists `temporal.Suspend` and takes a
+`temporal.State`. It can list `temporal.Failure`, `temporal.Canceled` and its own failure
+enums. Any of them fails the update and not the workflow. What the handler
+changed before it failed stays changed.
+
+These follow the Rust SDK where the SDKs differ:
+
+- In a workflow task, signals are handled before updates.
+- All the updates of a task are validated, and handlers that can't wait run in
+  their turn. Handlers that can wait start after that. So a validator doesn't
+  see what such a handler of the same task changes.
+- An update nobody handles is rejected. So is one whose input its validator
+  can't read. Without a validator it is accepted, and then fails.
+- If the workflow ends while a handler waits, the client's call fails with type
+  `AcceptedUpdateCompletedWorkflow`. Wait for the handlers in the main function
+  if that matters, by counting them in the state. Nothing warns you.
+
 ### State
 
 Handlers and the main function share a plain struct. Each operation takes it
@@ -298,7 +346,7 @@ first, in a form that says what it may do:
 
 | Parameter | For | May |
 |---|---|---|
-| `s: S` | queries | read |
+| `s: S` | queries and validators | read |
 | `mut s: S` | handlers that can't wait | read and change |
 | `state: temporal.State<S>` | the main function, and handlers that can wait | use it between waits |
 
@@ -726,7 +774,7 @@ its `reason` is empty, since the event that closes the workflow doesn't have it.
 The handle of a workflow with
 handlers also has a function for each of them, as in Java: `h.approve("Bob")`
 sends the signal and `h.approver()` asks the query. So a handler can't be named
-`result` or `cancel`, nor the main function `cancel`. A wrong input, or a
+`result`, `cancel` or `updates`, nor the main function `cancel`. A wrong input, or a
 signal the workflow doesn't have, is a compile error. The main function's own
 name, `h.run()`, does the same as `h.result()`, because a derive can't leave
 one operation out.
@@ -734,6 +782,27 @@ one operation out.
 `temporal.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
 gives the handle of a workflow that is already started. A workflow whose main
 function takes nothing is started with `temporal.NoValue {}`.
+
+`h.add("tea")` sends an update and waits for its result. It fails with
+`temporal.Failure` both if the update is rejected and if its handler fails, as
+Rust's client does. The handle also has a function named after each validator,
+because a derive can't leave one operation out. Calling it doesn't compile.
+
+`CartWorkflow.updates()` has a `temporal.Update` for each, for when you don't
+want to wait for the result, or want to choose the ID:
+
+```blood
+let u = h.handle.start_update(CartWorkflow.updates().add, "tea", id: "order-1")?   // until it is accepted or rejected
+let count = u.result()?                                                             // until it is done
+let same = h.handle.get_update_handle(CartWorkflow.updates().add, "order-1")        // by ID, without asking the server
+```
+
+Within a run, an ID is one update however often it is sent. Without one you
+get a new ID. A worker has to be running for any of these to return. The server
+forgets an update it rejected, so only the handle that sent it knows why. A
+workflow that has closed takes no new updates, but gives the results it has. A
+test that runs its worker in the same task uses `h.handle.send_update`, then
+`outcome()` once the worker has run.
 
 The handle of a plain workflow, which is also the `handle` field of the other
 kind, has `h.signal(def, value)` and
@@ -781,6 +850,7 @@ Which mistakes are caught at compile time:
 | Wrong input to an activity or workflow | runtime | compile | compile | optional checker | compile | compile |
 | Result read as the wrong type | runtime | compile | compile | optional checker | compile | compile |
 | Signal sent to the wrong workflow | runtime | compile | runtime | optional checker | compile | compile |
+| Validator changes the state | not caught | not caught | not caught | not caught | compile | compile |
 | Activity failure read as the wrong type | runtime | runtime | runtime | runtime | runtime | compile |
 | Workflow reads the clock, network or randomness | optional checker | Java: beta checker | bundle isolation | sandbox | runtime detector | compile |
 

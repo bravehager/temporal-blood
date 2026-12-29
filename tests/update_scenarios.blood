@@ -1,0 +1,324 @@
+/// Conformance scenarios for workflow updates. As for cancellation, the
+/// driver answers workflow tasks with commands and messages written here. A
+/// client's call lasts until the update gets somewhere, so it is made from a
+/// task of its own.
+namespace temporal.tests
+
+pub fn update_types() -> [str; 17] {
+    ["update_completed", "update_rejected", "update_first_task", "update_in_flight", "update_in_two_tasks", "update_with_signal", "update_unprocessed",
+     "update_accepted_then_closed", "update_and_close", "update_unhandled", "update_closed", "update_terminated", "update_accepted_then_terminated",
+     "update_task_failed", "update_bad_message", "update_failing", "update_overdue"]
+}
+
+/// What a worker does with each update a task brings.
+@derive(Copy, Eq) priv enum Say { Accept, Complete, Fail, Reject, AcceptWrong }
+
+/// One workflow task, as the worker answers it.
+priv struct Turn {
+    says: Vec<Say> = []
+    commands: Vec<temporal.api.command.v1.Command> = []
+    /// Fail the task instead.
+    fails: bool = false
+    /// First let this many seconds pass.
+    after: i64 = 0
+}
+
+priv fn update_url(name: str) -> str { "type.googleapis.com/temporal.api.update.v1.$name" }
+
+priv fn update_request(workflow_id: str, id: str, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
+        wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: stage }),
+        request: .Some(temporal.api.update.v1.Request {
+            meta: .Some(temporal.api.update.v1.Meta { update_id: id.clone(), identity: conformance_identity() }),
+            input: .Some(temporal.api.update.v1.Input { name: "add", args: temporal.to_wire_args([temporal.text(id)]) }),
+        }),
+    }
+}
+
+priv fn update_id_of(req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> str {
+    if req.request is .Some(r) && r.meta is .Some(m) { m.update_id.clone() } else { "" }
+}
+
+priv fn update_text(id: str, got: Result<temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse, temporal.Error>) -> str {
+    let what = match got {
+        .Ok(r) => {
+            let link = if r.link is .Some(l) { match l.variant {
+                .Some(.WorkflowEvent(e)) => if e.reference is .Some(.EventRef(x)) { " (event ${x.event_id})" } else { " (an event)" },
+                .Some(.Workflow(w)) => " (${w.reason})",
+                _ => " (another link)",
+            } } else { "" }
+            let outcome = if r.outcome is .Some(o) { match o.value {
+                .Some(.Success(p)) => "answered ${std.text.join([x.json.clone() for x in temporal.from_wire_args(.Some(p.clone()))], ", ")}",
+                .Some(.Failure(f)) => "failed ${temporal.Failure.from_wire(.Some(f.clone())).kind}: ${f.message}",
+                .None => "empty outcome",
+            } } else { "no outcome" }
+            "${r.stage}, $outcome$link"
+        },
+        .Err(e) => "${e.kind}: ${bare_message(e)}",
+    }
+    "update $id: $what"
+}
+
+/// The worker's messages for the requests in `task`, and the commands that
+/// name them.
+priv fn say(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, says: [Say]) -> (Vec<temporal.api.protocol.v1.Message>, Vec<temporal.api.command.v1.Command>) {
+    let messages: Vec<temporal.api.protocol.v1.Message> = []
+    let commands: Vec<temporal.api.command.v1.Command> = []
+    for m in task.messages { for s in says {
+        let at = if m.sequencing_id is .Some(.EventId(e)) { e } else { 0 }
+        let meta: Option<temporal.api.update.v1.Meta> = .Some(temporal.api.update.v1.Meta { update_id: m.protocol_instance_id.clone(), identity: conformance_identity() })
+        let (id, name, value) = match s {
+            .Accept => ("${m.id}/accept", "Acceptance", temporal.api.update.v1.Acceptance { accepted_request_message_id: m.id.clone(), accepted_request_sequencing_event_id: at }.encode()),
+            .AcceptWrong => ("${m.id}/accept", "Acceptance", temporal.api.update.v1.Acceptance { accepted_request_message_id: m.id.clone() }.encode()),
+            .Reject => ("${m.id}/reject", "Rejection", temporal.api.update.v1.Rejection {
+                rejected_request_message_id: m.id.clone(), rejected_request_sequencing_event_id: at, failure: .Some(temporal.Failure.application("no").to_wire()),
+            }.encode()),
+            .Complete => ("${m.id}/complete", "Response", temporal.api.update.v1.Response {
+                meta, outcome: .Some(temporal.api.update.v1.Outcome { value: .Some(.Success(temporal.to_wire_args([temporal.text("done")]) ?? temporal.api.common.v1.Payloads {})) }),
+            }.encode()),
+            .Fail => ("${m.id}/complete", "Response", temporal.api.update.v1.Response {
+                meta, outcome: .Some(temporal.api.update.v1.Outcome { value: .Some(.Failure(temporal.Failure.application("broken").to_wire())) }),
+            }.encode()),
+        }
+        messages.push(temporal.api.protocol.v1.Message { id: id.clone(), protocol_instance_id: m.protocol_instance_id.clone(), body: .Some(google.protobuf.Any { type_url: update_url(name), value }) })
+        if s != .Reject { commands.push(temporal.api.command.v1.Command {
+            command_type: .ProtocolMessage, attributes: .Some(.ProtocolMessageCommandAttributes(temporal.api.command.v1.ProtocolMessageCommandAttributes { message_id: id.clone() })),
+        }) }
+    } }
+    (messages, commands)
+}
+
+/// What else happens while a client's update is out: a signal comes before
+/// the worker does, or the workflow is terminated in the end.
+@derive(Copy, Eq) priv enum Also { Nothing, Signal, Terminate }
+
+/// Notes what `task` brings, and answers it.
+priv fn Script.answer_turn(mut s: Script, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, turn: Turn) needs { temporal.Frontend } {
+    let events = (task.history ?? temporal.api.history.v1.History {}).events.len()
+    let brought: Vec<str> = []
+    for m in task.messages { brought.push("${m.id} at ${if m.sequencing_id is .Some(.EventId(e)) { e } else { 0 }}") }
+    s.replies.push("task: attempt ${task.attempt}, started ${task.started_event_id}, before ${task.previous_started_event_id}, $events events, messages [${std.text.join(brought, ", ")}]")
+    if turn.fails {
+        let got: Result<str, temporal.Error> = try {
+            temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
+                task_token: task.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, identity: conformance_identity(),
+                failure: .Some(temporal.Failure.application("worker trouble").to_wire()),
+            })?
+            "accepted"
+        }
+        s.note("task failed", got)
+        return
+    }
+    let (messages, commands) = say(task, turn.says)
+    for c in turn.commands { commands.push(c.clone()) }
+    let what = "${commands.len()} commands, ${messages.len()} messages"
+    let got: Result<str, temporal.Error> = try {
+        let r = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+            task_token: task.task_token.clone(), commands, messages, identity: conformance_identity(),
+            capabilities: .Some(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_Capabilities { discard_speculative_workflow_task_with_events: true }),
+        })?
+        "accepted, reset to ${r.reset_history_event_id}"
+    }
+    s.note(what, got)
+}
+
+priv fn Script.turn(mut s: Script, turn: Turn) needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    if turn.after > 0 { Idle.pass(std.time.seconds(turn.after))? }
+    loop {
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(s.queue), identity: conformance_identity() }
+        if temporal.Frontend.poll_workflow_task_queue(req)? is .Some(task) { s.answer_turn(task, turn); break }
+        Idle.idle()?
+    }
+}
+
+/// A client sends update `id` and waits for `stage`. Once the request has
+/// arrived the worker answers `held`, a task it has already, and takes and
+/// answers more, by `turns`.
+priv fn Script.update(mut s: Script, id: str, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, held: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, turns: [Turn], also: Also = .Nothing) needs { temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let req = update_request(s.id, id, stage)
+    scope {
+        let calling = fork { Asker.update(req) }
+        let worked = try {
+            Asker.arrived()?
+            if also == .Signal { s.signal(1)? }
+            for i in 0..turns.len() {
+                if i == 0 && held is .Some(task) { s.answer_turn(task, turns[0]) } else { s.turn(turns[i])? }
+            }
+            if also == .Terminate { terminate(s.id)? }
+        }
+        let called = calling.join()
+        worked?
+        let text = match called {
+            .Ok(.Ended(text)) => text.clone(),
+            .Ok(.Waiting { query_id }) => update_outcome_text(id, query_id)?,
+            .Err(_) => "update $id: no outcome",
+        }
+        s.replies.push(text)
+    }
+}
+
+/// How the update went that wait `wait_id` is for. Lets time pass if a real
+/// server's call would last longer.
+priv fn update_outcome_text(id: str, wait_id: str) -> str needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    for tries in 0..2u64 {
+        if tries == 1 { Idle.pass(std.time.seconds(20))? }
+        match try temporal.Frontend.update_outcome(wait_id) {
+            .Ok(.Done(r)) => return update_text(id, .Ok(r.clone())),
+            .Ok(.Waiting { .. }) => {},
+            .Err(e) => return update_text(id, .Err(e.clone())),
+        }
+    }
+    "update $id: still waiting"
+}
+
+/// A client asks for the outcome of update `id`, which has one or never will.
+priv fn Script.poll_update(mut s: Script, id: str) needs { temporal.Frontend } {
+    let got: Result<temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse, temporal.Error> = try {
+        match temporal.Frontend.poll_workflow_execution_update(temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {
+            update_ref: .Some(temporal.api.update.v1.UpdateRef { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: s.id.clone() }), update_id: id.clone() }),
+            wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Completed }),
+        })? {
+            // Over the wire this answer has no link.
+            .Done(r) => temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse { link: .None, ..r },
+            .Waiting { .. } => fail temporal.Error { kind: .Internal, message: "still waiting" },
+        }
+    }
+    s.replies.push("polled, ${update_text(id, got)}")
+}
+
+/// Plays scenario `ty` to its close. Returns what the server said on the way.
+pub fn play_updates(ty: str, id: str, queue: str) -> Vec<str> needs { temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let s = Script { id: id.clone(), queue: queue.clone() }
+    let done: [Say; 2] = [Say.Accept, Say.Complete]
+    let hour = std.time.seconds(3600)
+    match ty {
+        // With nothing going on. The second has the first one's ID.
+        "update_completed" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: done.to_vec() }])?
+            s.update("u1", .Completed, .None, [])?
+            s.poll_update("u1")
+            s.update("u2", .Accepted, .None, [Turn { says: [.Accept, .Fail] }])?
+            s.signal(1)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // Nothing is left of the first. The second comes with a signal, whose
+        // task stays.
+        "update_rejected" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: [.Reject] }])?
+            s.poll_update("u1")
+            s.signal(1)?
+            s.update("u2", .Completed, .None, [Turn { says: [.Reject] }])?
+            s.update("u1", .Completed, .None, [Turn { says: [.Reject] }])?
+            s.signal(2)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        "update_first_task" => s.update("u1", .Completed, .None, [Turn { says: done.to_vec(), commands: [complete()] }])?,
+        // The worker has a task that began before.
+        "update_in_flight" => {
+            let first = held_task(queue)?
+            s.update("u1", .Completed, .Some(first), [Turn {}, Turn { says: done.to_vec() }])?
+            s.signal(1)?
+            let next = held_task(queue)?
+            s.update("u2", .Completed, .Some(next), [Turn { commands: [start_timer("a", hour)] }, Turn { says: [.Reject] }])?
+            s.signal(2)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // Accepted by one task, done by another.
+        "update_in_two_tasks" => {
+            s.turn(Turn {})?
+            s.update("u1", .Accepted, .None, [Turn { says: [.Accept], commands: [start_timer("a", std.time.seconds(1))] }])?
+            Idle.pass(std.time.seconds(3))?
+            s.complete_later("u1", [complete()])?
+            s.poll_update("u1")
+        },
+        // The signal comes while the update's task waits for a worker.
+        "update_with_signal" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: done.to_vec(), commands: [complete()] }], .Signal)?
+        },
+        "update_unprocessed" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn {}])?
+            s.poll_update("u1")
+            s.signal(1)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // The workflow closes with the update accepted and not done.
+        "update_accepted_then_closed" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: [.Accept], commands: [complete()] }])?
+            s.poll_update("u1")
+        },
+        "update_and_close" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: done.to_vec(), commands: [complete()] }])?
+            s.poll_update("u1")
+        },
+        // The workflow closes, and there is an update it hasn't seen.
+        "update_unhandled" => {
+            let first = held_task(queue)?
+            s.update("u1", .Completed, .Some(first), [Turn { commands: [complete()] }])?
+        },
+        "update_closed" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: done.to_vec(), commands: [complete()] }])?
+            s.update("u1", .Completed, .None, [])?
+            s.update("u2", .Completed, .None, [])?
+            s.poll_update("u2")
+        },
+        // Before a worker has the update. What a later poll is told depends
+        // on whether the real server still has the run in its cache.
+        "update_terminated" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [], .Terminate)?
+        },
+        "update_accepted_then_terminated" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: [.Accept] }], .Terminate)?
+            s.poll_update("u1")
+        },
+        // The worker fails the task that brought it.
+        "update_task_failed" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { fails: true }])?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // The worker's answer isn't one the server takes.
+        "update_bad_message" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: [.AcceptWrong] }])?
+            s.update("u2", .Completed, .None, [Turn { says: [.Complete] }])?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        "update_failing" => {
+            for _ in 0..2u64 { s.turn(Turn { fails: true })? }
+            s.update("u1", .Completed, .None, [])?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // No worker takes the update's task within five seconds.
+        "update_overdue" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { after: 7, says: done.to_vec(), commands: [complete()] }])?
+        },
+        _ => {},
+    }
+    s.replies
+}
+
+/// A worker completes update `id` with a task that didn't bring it.
+priv fn Script.complete_later(mut s: Script, id: str, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    let task = held_task(s.queue)?
+    let from = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { messages: [temporal.api.protocol.v1.Message { id: "$id/request", protocol_instance_id: id.clone() }] }
+    let (messages, all) = say(from, [Say.Complete])
+    for c in commands { all.push(c.clone()) }
+    let got: Result<str, temporal.Error> = try {
+        let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+            task_token: task.task_token.clone(), commands: all, messages, identity: conformance_identity(),
+        })?
+        "accepted"
+    }
+    s.note("completed $id with ${task.messages.len()} messages", got)
+}

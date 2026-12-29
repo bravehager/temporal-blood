@@ -43,7 +43,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
 | Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
-| Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
+| Speculative tasks | yes | `MutableState.speculative`, for updates; kept in the store, where Temporal keeps them in memory | `WorkflowExecutionInfo.workflow_task_type` |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
@@ -73,7 +73,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `ContinueAsNewWorkflowExecution` | no | |
 | `RecordMarker` (side effects, versioning) | no | |
 | `UpsertWorkflowSearchAttributes`, `ModifyWorkflowProperties` | no | |
-| `ProtocolMessage` (updates) | no | |
+| `ProtocolMessage` (updates) | yes | names a message that accepts or completes an update |
 
 ## Activities
 
@@ -103,7 +103,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
 | Signal-with-start | no | | |
 | Queries | yes | `Queries` (`pkg/server/queries.blood`), in memory: sent directly, or with the next workflow task while one is pending. One buffered query per run, as Temporal's default is. The failure behind a failed query keeps only its message | not persisted |
-| Updates | no | | `UpdateInfo` |
+| Updates | yes | `WorkflowUpdate` (`pkg/server/updates.blood`): stages, IDs, the limits of 10 in flight and 2000 in a run, messages, speculative tasks. No completion callbacks, and no limit on their size. Waiting for `Admitted` is refused with `InvalidArgument`, where Temporal says `PermissionDenied` | `UpdateInfo`; those not accepted yet are only in memory |
 
 ## Arguments and payloads
 
@@ -123,7 +123,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)); not in `temporal.testing.simulate` yet |
 | Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
-| Update handlers and validators | no | |
+| Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)); not in `temporal.testing.simulate` yet |
+| Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)) |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |

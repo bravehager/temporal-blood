@@ -163,7 +163,7 @@ pub service Workflow {
     fn call_done(result: Payload);
     /// The call can't be made: its input isn't what the workflow declares.
     fn call_refused(message: str);
-    /// The activity failures the workflow has been given, in order.
+    /// The activity failures this code has been given, in order.
     fn delivered() -> Vec<Failure>;
 }
 
@@ -232,7 +232,7 @@ pub layer Workflow.On(engine: Engine): Workflow {
     fn call() -> Call { engine.ctx.with { c => c.call.clone() } }
     fn call_done(result: Payload) { engine.ctx.with { c => c.call_done(result) } }
     fn call_refused(message: str) { engine.ctx.with { c => c.call_refused(message) } }
-    fn delivered() -> Vec<Failure> { engine.ctx.with { c => c.delivered.clone() } }
+    fn delivered() -> Vec<Failure> { engine.ctx.with { c => if c.running is .Some(i) { c.handlers[i].delivered.clone() } else { c.delivered.clone() } } }
 }
 
 @derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
@@ -338,7 +338,7 @@ pub struct Context {
     priv answers: Map<str, QueryAnswer>
     /// The query names the workflow has said it answers.
     priv answerable: Vec<str> = []
-    /// The activity failures the workflow has been given, in order.
+    /// The activity failures the main function has been given, in order.
     priv delivered: Vec<Failure> = []
     /// The signals given to handlers, in the order they came.
     priv handlers: Vec<Handler> = []
@@ -374,6 +374,14 @@ pub struct Context {
     priv result: Payload
     /// The query being answered. The state must not change then.
     priv answering: Option<str> = .None
+    /// The updates, in the order they are handled.
+    priv updates: Vec<ReceivedUpdate> = []
+    /// Whether an update's validator is running, which can only read. If its
+    /// input can't be read, `misread` says why.
+    priv validating: bool = false
+    priv misread: Option<str> = .None
+    /// What the worker tells the server about updates in this task.
+    priv messages: Vec<temporal.api.protocol.v1.Message> = []
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -433,6 +441,12 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
     } } }
     let resolutions: Map<Handle, Resolution> = Map.new()
     let signals: Vec<Received> = []
+    // Those that a worker accepted, with the task it did that in.
+    let updates: Vec<ReceivedUpdate> = []
+    for k in 0..tasks.len() { for e in tasks[k].commands { if e.attributes is .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) { updates.push(ReceivedUpdate {
+        id: a.protocol_instance_id.clone(), message_id: a.accepted_request_message_id.clone(), sequencing_id: a.accepted_request_sequencing_event_id,
+        request: a.accepted_request.clone() ?? temporal.api.update.v1.Request {}, visible_in: k + 1, is_new: false,
+    }) } } }
     let scheduled: Map<i64, Scheduled> = Map.new()
     let scheduled_ids: Map<Handle, i64> = Map.new()
     let whole = Scope {}
@@ -468,7 +482,20 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
-        call: Call { key: "", args: [] }, result: Payload.empty(),
+        call: Call { key: "", args: [] }, result: Payload.empty(), updates,
+    }
+}
+
+/// Adds the updates that came with the task in flight. History has nothing of
+/// them yet.
+priv fn Context.receive(mut c: Context, messages: [temporal.api.protocol.v1.Message]) {
+    for m in messages {
+        let body = m.body ?? google.protobuf.Any {}
+        // The protocol has no other message for a worker.
+        if body.type_url != update_type("Request") { continue }
+        let request = temporal.api.update.v1.Request.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => { c.broken("can't read update ${m.protocol_instance_id}"); return } }
+        let sequencing_id = if m.sequencing_id is .Some(.EventId(id)) { id } else { 0 }
+        c.updates.push(ReceivedUpdate { id: m.protocol_instance_id.clone(), message_id: m.id.clone(), sequencing_id, request, visible_in: c.tasks.len(), is_new: true })
     }
 }
 
@@ -517,6 +544,7 @@ pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
     e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_)) | .Some(.TimerStartedEventAttributes(_))
         | .Some(.TimerCanceledEventAttributes(_)) | .Some(.ActivityTaskCancelRequestedEventAttributes(_)) | .Some(.WorkflowExecutionCanceledEventAttributes(_))
         | .Some(.WorkflowExecutionCompletedEventAttributes(_)) | .Some(.WorkflowExecutionFailedEventAttributes(_))
+        | .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(_)) | .Some(.WorkflowExecutionUpdateCompletedEventAttributes(_))
 }
 
 /// Whether `cmd` is what wrote `e`, judged like Core: command type plus key fields.
@@ -531,6 +559,10 @@ pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.his
         (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
         (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
         (.Some(.CancelWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCanceledEventAttributes(_))) => true,
+        (.Some(.ProtocolMessageCommandAttributes(c)), .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a))) => c.message_id == "${a.accepted_request_message_id}/accept",
+        // The event doesn't have the message's ID, but it begins with the update's.
+        (.Some(.ProtocolMessageCommandAttributes(c)), .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a))) =>
+            c.message_id.ends_with("/complete") && c.message_id.starts_with("${(a.meta ?? temporal.api.update.v1.Meta {}).update_id}/"),
         _ => false,
     }
 }
@@ -544,6 +576,7 @@ pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
         .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "CompleteWorkflowExecution",
         .Some(.FailWorkflowExecutionCommandAttributes(_)) => "FailWorkflowExecution",
         .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "CancelWorkflowExecution",
+        .Some(.ProtocolMessageCommandAttributes(c)) => "ProtocolMessage(${c.message_id})",
         _ => "Command",
     }
 }
@@ -557,6 +590,8 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
         .Some(.WorkflowExecutionCompletedEventAttributes(_)) => "WorkflowExecutionCompleted",
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => "WorkflowExecutionUpdateAccepted(${a.protocol_instance_id})",
+        .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => "WorkflowExecutionUpdateCompleted(${(a.meta ?? temporal.api.update.v1.Meta {}).update_id})",
         _ => "event ${e.event_id}",
     }
 }
@@ -622,7 +657,7 @@ priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Fail
         .Fired => Payload.empty(),
         .Completed(p) => p,
         .Failed(f) => {
-            if c.running.is_none() { c.delivered.push(f.clone()) }
+            if c.running is .Some(i) { c.handlers[i].delivered.push(f.clone()) } else { c.delivered.push(f.clone()) }
             fail f
         },
         .Canceled(why) => fail why,
@@ -699,6 +734,7 @@ priv fn Context.in_branch(c: Context) -> bool { match c.running { .Some(i) => !c
 /// void: it runs again from its start when it can go on. So each call that
 /// can stop stops again, whatever the code did with the first `Suspend`.
 priv fn Context.halted(mut c: Context) fails { Suspend } {
+    if c.validating { c.refuse("the validator of an update waited, or started something: it can only read the state")? }
     if c.holds > 0 && !c.has_stopped() && c.answering.is_none() { c.refuse("the workflow waited, or started something, inside state.read or state.update: do that outside, and use what they return")? }
     if c.answering.is_some() || !(c.has_stopped() || c.error.is_some()) { return }
     c.void_calls += 1
@@ -851,6 +887,7 @@ priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command, 
     // A `defer` also runs when a wait stops the workflow, which is no time
     // for cleanup: the workflow isn't leaving that code.
     if c.answering is .Some(_) { c.broken("a query handler issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "query" } }
+    if c.validating { c.broken("the validator of an update issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "validator" } }
     if c.has_stopped() {
         fail Suspend { reason: "stopped" }
     }
@@ -901,19 +938,31 @@ pub fn activate<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryE
 /// The answers are in the order of `queries`. If the task fails, so does
 /// every query.
 pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], queries: [AskedQuery]) -> (Completion, Vec<QueryAnswer>) {
-    activate_heard(w, history, queries, .None)
+    let done = activate_heard(w, history, [], queries, .None)
+    (done.completion, done.answers)
 }
 
-/// `activate_with_queries`, telling `listener` if the workflow's code never
-/// ends. Then this doesn't return.
-pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], queries: [AskedQuery], move listener: Option<Listener>) -> (Completion, Vec<QueryAnswer>) {
+/// What running one workflow task comes to.
+pub struct Activation {
+    pub completion: Completion
+    /// What to tell the server about updates: which are accepted, rejected
+    /// or done. Commands name those that become events.
+    pub messages: Vec<temporal.api.protocol.v1.Message> = []
+    pub answers: Vec<QueryAnswer>
+}
+
+/// `activate_with_queries`, also handling the updates in `messages`, and
+/// telling `listener` if the workflow's code never ends. Then this doesn't
+/// return.
+pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>) -> Activation {
     let start = Context.from_history(history)
     start.queries = queries.to_vec()
+    start.receive(messages)
     let ty = start.workflow_type.clone()
     if !w.handles(ty) {
         release(move listener)
         let message = "workflow type $ty is not registered on this worker"
-        return (.Failed { cause: .WorkflowWorkerUnhandledFailure, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries])
+        return Activation { completion: .Failed { cause: .WorkflowWorkerUnhandledFailure, message: message.clone() }, answers: [QueryAnswer.Failed { message: message.clone() } for _ in queries] }
     }
     let args = start.args.clone()
     let engine = Engine.new(move start, move listener)
@@ -926,8 +975,12 @@ pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.Hi
     // Queries are answered before the workflow's own end is noted.
     c.answering = .None
     match finished(mut c, exit) {
-        .Commands(cmds) => (.Commands(cmds.clone()), [c.answer_to(q) for q in queries]),
-        .Failed { cause, message } => (.Failed { cause, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries]),
+        .Commands(cmds) => {
+            // A workflow without handlers takes no updates.
+            for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
+            Activation { completion: .Commands(cmds.clone()), messages: c.messages.clone(), answers: [c.answer_to(q) for q in queries] }
+        },
+        .Failed { cause, message } => Activation { completion: .Failed { cause, message: message.clone() }, answers: [QueryAnswer.Failed { message: message.clone() } for _ in queries] },
     }
 }
 
@@ -1287,7 +1340,7 @@ priv fn Context.arrive(mut c: Context) fails { Suspend } {
 }
 
 // ---------------------------------------------------------------------------
-// Signal handlers
+// Signal and update handlers
 //
 // A handler runs while the main function waits. One that has to wait itself
 // stops, and runs again from its start once it can go on. `Handler.did` makes
@@ -1320,9 +1373,15 @@ priv fn Context.arrive(mut c: Context) fails { Suspend } {
     Group
 }
 
-/// One signal's handler.
+/// The handler of one signal or update.
 priv struct Handler {
     priv name: str
+    /// What `serve` calls it.
+    priv key: str
+    /// The one of `Context.updates` it handles. `.None` for a signal.
+    priv update: Option<u64> = .None
+    /// How the update went, once it has.
+    priv outcome: Option<temporal.api.update.v1.Outcome_Value> = .None
     priv args: Vec<Payload>
     priv did: Vec<Did> = []
     /// How much of `did` this run has repeated.
@@ -1332,6 +1391,8 @@ priv struct Handler {
     priv place: str = ""
     priv others: Map<str, Vec<Did>>
     priv groups: Vec<HandlerGroup> = []
+    /// The activity failures it has been given in this run.
+    priv delivered: Vec<Failure> = []
     /// It has stopped to wait, in this run.
     priv stopped: bool = false
     /// What it waits for, if that is one timer or activity.
@@ -1423,6 +1484,10 @@ priv fn Context.state_access(mut c: Context, changes: bool) -> StateAccess {
         if changes { c.broken("a query handler changed the workflow's state: it can only read it") }
         return as_it_is
     }
+    if c.validating {
+        if changes { c.broken("the validator of an update changed the workflow's state: it can only read it") }
+        return as_it_is
+    }
     if c.has_stopped() { return StateAccess { copy: .None, first: false, void: .Some(c.runs) } }
     if c.in_branch() { c.broken("a branch used the workflow's state: give it what it needs, and use what it returns"); return as_it_is }
     if c.recall() is .Some(.Used(n)) { return StateAccess { copy: .Some(n), first: false } }
@@ -1444,18 +1509,34 @@ priv fn Context.step(mut c: Context) fails { Suspend, Canceled } {
 }
 
 priv fn Context.call_done(mut c: Context, result: Payload) {
-    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Answered(result.clone())) } else { c.result = result.clone() }
+    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Answered(result.clone())); return }
+    if c.running is .Some(i) { if !c.handlers[i].stopped { c.handlers[i].outcome = .Some(.Success(result.to_wire_result() ?? temporal.api.common.v1.Payloads {})) }; return }
+    c.result = result.clone()
 }
 
 priv fn Context.call_refused(mut c: Context, message: str) {
-    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Failed { message: message.clone() }) } else { c.broken(message) }
+    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Failed { message: message.clone() }); return }
+    if c.validating { c.misread = .Some(message.clone()); return }
+    // As in the Rust SDK, this fails the update, which was accepted.
+    if c.running is .Some(i) && c.handlers[i].update.is_some() { c.handlers[i].outcome = .Some(.Failure(Failure.application(message).to_wire())); return }
+    c.broken(message)
 }
 
-/// A workflow's signal handlers. `@derive(temporal.WorkflowWorker)` writes
-/// the layer.
+/// How a workflow handles an update.
+@derive(Eq, Show) pub struct UpdateHandler {
+    pub name: str
+    pub has_validator: bool
+    /// Whether the handler may wait.
+    pub waits: bool
+}
+
+/// A workflow's signal and update handlers. `@derive(temporal.WorkflowWorker)`
+/// writes the layer.
 pub service Handlers {
-    fn handles(name: str) -> bool;
-    fn handle(engine: Engine, name: str, args: Vec<Payload>) fails { Suspend, Failure, Canceled };
+    fn handles_signal(name: str) -> bool;
+    fn updates() -> Vec<UpdateHandler>;
+    /// Runs `signal:NAME`, `update:NAME` or `validator:NAME`.
+    fn handle(engine: Engine, key: str, args: Vec<Payload>) fails { Suspend, Failure, Canceled };
 }
 
 /// Gives each signal that has come by now to its handler, if it has one.
@@ -1463,8 +1544,110 @@ priv fn Context.take_signals(mut c: Context, handled: (str) -> bool) {
     for i in 0..c.signals.len() {
         if c.signals[i].taken || c.signals[i].visible_in > c.horizon || !handled(c.signals[i].name) { continue }
         c.signals[i].taken = true
-        c.handlers.push(Handler { name: c.signals[i].name.clone(), args: c.signals[i].args.clone(), others: Map.new() })
+        c.handlers.push(Handler { name: c.signals[i].name.clone(), key: "signal:${c.signals[i].name}", args: c.signals[i].args.clone(), others: Map.new() })
     }
+}
+
+/// An update a client sent.
+priv struct ReceivedUpdate {
+    priv id: str
+    /// The message that brought it, and the event it came after.
+    priv message_id: str
+    priv sequencing_id: i64
+    priv request: temporal.api.update.v1.Request
+    /// The workflow task it came with.
+    priv visible_in: u64
+    /// It came with the task in flight. History has accepted the others.
+    priv is_new: bool
+    priv taken: bool = false
+}
+priv fn ReceivedUpdate.name(u: ReceivedUpdate) -> str { if u.request.input is .Some(i) { i.name.clone() } else { "" } }
+priv fn ReceivedUpdate.args(u: ReceivedUpdate) -> Vec<Payload> { if u.request.input is .Some(i) { from_wire_args(i.args) } else { [] } }
+
+priv fn update_type(name: str) -> str { "type.googleapis.com/temporal.api.update.v1.$name" }
+
+/// Tells the server something about update `i`.
+priv fn Context.say(mut c: Context, i: u64, id: str, type_name: str, move value: Vec<u8>) {
+    c.messages.push(temporal.api.protocol.v1.Message {
+        id: id.clone(), protocol_instance_id: c.updates[i].id.clone(), body: .Some(google.protobuf.Any { type_url: update_type(type_name), value }),
+    })
+}
+/// Issues the command that makes an event of message `id`.
+priv fn Context.record_message(mut c: Context, id: str) {
+    // It is refused only if `c.error` says why.
+    let _ = try c.emit(temporal.api.command.v1.Command {
+        command_type: .ProtocolMessage, attributes: .Some(.ProtocolMessageCommandAttributes(temporal.api.command.v1.ProtocolMessageCommandAttributes { message_id: id.clone() })),
+    })
+}
+
+priv fn Context.reject(mut c: Context, i: u64, why: Failure) {
+    let u = c.updates[i].clone()
+    c.updates[i].taken = true
+    c.say(i, "${u.message_id}/reject", "Rejection", temporal.api.update.v1.Rejection {
+        rejected_request_message_id: u.message_id.clone(), rejected_request_sequencing_event_id: u.sequencing_id, rejected_request: .Some(u.request.clone()), failure: .Some(why.to_wire()),
+    }.encode())
+}
+priv fn Context.reject_unknown(mut c: Context, i: u64) { let name = c.updates[i].name(); c.reject(i, Failure.application("No update handler registered for update name $name")) }
+
+/// Accepts update `i`, and makes a handler for it.
+priv fn Context.accept(mut c: Context, i: u64) {
+    let u = c.updates[i].clone()
+    let id = "${u.message_id}/accept"
+    if u.is_new { c.say(i, id, "Acceptance", temporal.api.update.v1.Acceptance {
+        accepted_request_message_id: u.message_id.clone(), accepted_request_sequencing_event_id: u.sequencing_id, accepted_request: .Some(u.request.clone()),
+    }.encode()) }
+    c.record_message(id)
+    c.handlers.push(Handler { name: u.name(), key: "update:${u.name()}", update: .Some(i), args: u.args(), others: Map.new() })
+}
+/// Tells the server how update `i` went.
+priv fn Context.complete(mut c: Context, i: u64, move outcome: temporal.api.update.v1.Outcome_Value) {
+    let u = c.updates[i].clone()
+    let id = "${u.message_id}/complete"
+    if c.horizon > c.completed { c.say(i, id, "Response", temporal.api.update.v1.Response {
+        meta: .Some(u.request.meta ?? temporal.api.update.v1.Meta { update_id: u.id.clone() }), outcome: .Some(temporal.api.update.v1.Outcome { value: .Some(outcome) }),
+    }.encode()) }
+    c.record_message(id)
+}
+
+/// The next update that has come by now, and how it is handled. Rejects
+/// those that aren't.
+priv fn Context.take_update(mut c: Context, known: [UpdateHandler]) -> Option<(u64, UpdateHandler)> {
+    for i in 0..c.updates.len() {
+        if c.updates[i].taken || c.updates[i].visible_in > c.horizon { continue }
+        c.updates[i].taken = true
+        let name = c.updates[i].name()
+        if known.find_index({ h => h.name == name }) is .Some(k) { return .Some((i, known[k].clone())) }
+        // One that history has accepted is missed when its event is checked.
+        if c.updates[i].is_new { c.reject_unknown(i) }
+    }
+    .None
+}
+
+/// Whether the workflow takes update `i`, which it is asked only once: a
+/// replay takes what history has accepted.
+priv fn Context.is_valid(mut c: Context, i: u64, verdict: Option<Failure>) -> bool {
+    c.validating = false
+    let misread = std.mem.replace(mut c.misread, .None)
+    if c.error.is_some() { return false }
+    let why: Option<Failure> = if misread is .Some(m) { .Some(Failure.application(m)) } else { verdict.clone() }
+    let .Some(f) = why else { return true }
+    c.reject(i, f)
+    false
+}
+
+/// Asks the validator of update `i`, and accepts the update or rejects it.
+/// The place of its handler, if it has one.
+priv fn admit_update(engine: Engine, i: u64, h: UpdateHandler) -> Option<u64> needs { Handlers } {
+    if h.has_validator && engine.ctx.with({ c => c.updates[i].is_new }) {
+        let args = engine.ctx.with { c => { c.validating = true; c.updates[i].args() } }
+        let verdict: Option<Failure> = try { Handlers.handle(engine, "validator:${h.name}", args)?; .None } catch {
+            Failure { message, kind, non_retryable, details, activity } => .Some(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
+            // `Context` has why.
+            Suspend { .. } | Canceled { .. } => .None,
+        }
+        if !engine.ctx.with({ c => c.is_valid(i, verdict) }) { return .None }
+    }
+    .Some(engine.ctx.with { c => { c.accept(i); c.handlers.len() - 1 } })
 }
 
 /// Makes handler `i` the one that runs. `.None` if it can't get further.
@@ -1475,6 +1658,7 @@ priv fn Context.resume(mut c: Context, i: u64) -> Option<Call> {
     c.void_calls = 0
     c.handlers[i].go_to("", 0)
     c.handlers[i].groups = []
+    c.handlers[i].delivered = []
     c.handlers[i].stopped = false
     c.handlers[i].waits_for = .None
     c.running = .Some(i)
@@ -1482,32 +1666,69 @@ priv fn Context.resume(mut c: Context, i: u64) -> Option<Call> {
     c.main_entered = c.entered
     c.scope = .Some(0)
     c.entered = 0
-    .Some(Call { key: c.handlers[i].name.clone(), args: c.handlers[i].args.clone() })
+    .Some(Call { key: c.handlers[i].key.clone(), args: c.handlers[i].args.clone() })
 }
 
-/// Handler `i` left, by returning or not.
+/// Handler `i` left, by returning or not. An update's is done once it has an
+/// outcome.
 priv fn Context.left(mut c: Context, i: u64, returned: bool) {
     c.running = .None
     c.scope = c.main_scope
     c.entered = c.main_entered
-    if returned && !c.handlers[i].stopped { c.handlers[i].done = true }
+    if c.handlers[i].stopped { return }
+    if c.handlers[i].update is .Some(u) {
+        if c.error.is_none() && c.handlers[i].outcome is .Some(outcome) {
+            c.handlers[i].done = true
+            c.complete(u, outcome.clone())
+        }
+    } else if returned { c.handlers[i].done = true }
+}
+/// The running handler raised a failure. That is how an update fails, but
+/// nobody would receive a signal's.
+priv fn Context.handler_failed(mut c: Context, why: temporal.api.failure.v1.Failure, told: str) {
+    let .Some(i) = c.running else { return }
+    if c.handlers[i].stopped { return }
+    if c.handlers[i].update.is_some() { c.handlers[i].outcome = .Some(.Failure(why.clone())) } else { c.broken("the handler of ${c.handlers[i].name} $told") }
 }
 
-/// Runs every handler that can go on, once, in the order their signals came.
-/// Whether any issued a command or changed the state. The Rust SDK does the
-/// same before each time it polls the main function.
-priv fn run_handlers(engine: Engine) -> bool needs { Handlers } fails { Suspend } {
-    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => Handlers.handles(n) }) } }
-    let n = engine.ctx.with { c => c.handlers.len() }
-    for i in 0..n {
-        let .Some(call) = engine.ctx.with({ c => c.resume(i) }) else { continue }
-        let returned = try { Handlers.handle(engine, call.key, call.args)?; true } catch {
-            Suspend { .. } => false,
-            Canceled { .. } => { engine.ctx.with { c => if !c.has_stopped() { c.broken("the handler of ${call.key} raised temporal.Canceled") } }; false },
-            Failure { message, .. } => { engine.ctx.with { c => if !c.has_stopped() { c.broken("the handler of ${call.key} failed: $message") } }; false },
-        }
-        engine.ctx.with { c => c.left(i, returned) }
+/// Runs handler `i`, if it can go on.
+priv fn run_handler(engine: Engine, i: u64) needs { Handlers } {
+    let .Some(call) = engine.ctx.with({ c => c.resume(i) }) else { return }
+    let returned = try { Handlers.handle(engine, call.key, call.args)?; true } catch {
+        Suspend { .. } => false,
+        Canceled { reason, details } => {
+            let why = temporal.api.failure.v1.Failure { message: if reason.is_empty() { "canceled" } else { reason }, failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo { details: to_wire_args(details) })) }
+            engine.ctx.with { c => c.handler_failed(why, "raised temporal.Canceled") }
+            false
+        },
+        Failure { message, kind, non_retryable, details, activity } => {
+            let why = Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }
+            engine.ctx.with { c => c.handler_failed(why.to_wire(), "failed: $message") }
+            false
+        },
     }
+    engine.ctx.with { c => c.left(i, returned) }
+}
+
+/// Runs every handler that can go on, once: those of signals in the order
+/// they came, then those of the updates that have just come. Whether any
+/// issued a command or changed the state. The Rust SDK does the same before
+/// each time it polls the main function.
+///
+/// As there, an update is validated and accepted in its turn, and a handler
+/// that can't wait runs then. One that can starts once all have had theirs.
+priv fn run_handlers(engine: Engine) -> bool needs { Handlers } fails { Suspend } {
+    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => Handlers.handles_signal(n) }) } }
+    let n = engine.ctx.with { c => c.handlers.len() }
+    for i in 0..n { run_handler(engine, i) }
+    let known = Handlers.updates()
+    let later: Vec<u64> = []
+    while engine.ctx.with({ c => c.error.is_none() }) {
+        let .Some((u, how)) = engine.ctx.with({ c => c.take_update(known.view_of()) }) else { break }
+        let .Some(i) = admit_update(engine, u, how) else { continue }
+        if how.waits { later.push(i) } else { run_handler(engine, i) }
+    }
+    for i in later { run_handler(engine, i) }
     if engine.ctx.with({ c => c.error.is_some() }) { fail Suspend { reason: "handler" } }
     engine.ctx.with { c => c.moved }
 }
@@ -1567,9 +1788,6 @@ pub fn Engine.queries(e: Engine, known: [str]) -> Vec<AskedQuery> {
         c.queries.filter { q => known.any({ n => n == q.name }) }
     } }
 }
-
-/// Makes signal `name` the call.
-pub fn Engine.set_signal(e: Engine, name: str, args: [Payload]) { e.set_call("signal:$name", args) }
 
 /// Makes `q` the call.
 pub fn Engine.set_query(e: Engine, q: AskedQuery) {

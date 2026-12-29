@@ -99,9 +99,9 @@ An outage starts at a different moment for each seed, and in some runs the workf
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
-Not simulated yet: signals and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: signals, updates and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
-## Try every order of signals
+## Try every order of signals and updates
 
 A workflow with handlers can fail because of when a signal arrives. `each_order` runs a test once for every order in which the client's calls, workflow tasks and activities can fall:
 
@@ -123,6 +123,8 @@ test "no guest is lost" {
 }
 ```
 
+Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for its `outcome()` after `finish`. [update_orders_tests.blood](../tests/update_orders_tests.blood) crosses updates with signals, a cancel and a termination.
+
 With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
 
 ## Which test to write
@@ -131,7 +133,7 @@ With two invitations there are 56 orders. The number grows fast with each call a
 |---|---|
 | An activity on its own | Provide its layer and call it |
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
-| What a workflow with handlers does in every order of signals | `each_order` |
+| What a workflow with handlers does in every order of signals and updates | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
 | What must hold when several do, in any order | `simulate` |
 | What must hold when Temporal is slow or down | `simulate` with `during` |
