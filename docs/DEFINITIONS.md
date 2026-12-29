@@ -905,6 +905,25 @@ Tests that run activities without a worker, such as
 nothing. They fail at once if a workflow calls an activity nobody provides,
 as Go's test environment does, where a worker would retry it.
 
+### Logs
+
+The worker logs to Blood's `std.Log`, so the layer provided around it decides
+where that goes. Blood's `log` package has some, and any other layer of
+`std.Log` will do. A program that provides none logs nothing.
+
+```
+INFO  temporal.worker: Worker starting task_queue=orders namespace=default server=127.0.0.1:7233
+WARN  temporal.worker: Activity failed error=no address workflow_id=order-7 run_id=01a2c288-3f82-746e-bad7-4d099b3b88a5 workflow_type=order activity_id=1 activity_type=ship attempt=1
+```
+
+Its lines have the target `temporal.worker`. They say when it starts and
+stops, when the server can't be reached, and why a workflow task or an activity
+failed.
+
+Code that traps stops the worker. At the level `Debug` it logs
+`Running workflow task` or `Running activity` before the code starts, so the
+last of those point at the culprit.
+
 ### Names
 
 A name on the wire defaults to the Blood name: a function's or operation's

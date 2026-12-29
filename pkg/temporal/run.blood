@@ -48,6 +48,9 @@ priv fn Backoff.pause(mut b: Backoff) -> bool needs { std.tasks.Tasks } {
     (try std.tasks.sleep(std.time.millis(ms.to_i64()))).is_ok()
 }
 
+/// Whether a try has failed already.
+fn has_failed(b: Backoff) -> bool { b.ms > Backoff {}.ms }
+
 /// How many times an answer is sent before the worker gives up on it: about
 /// a minute, by when the server has likely timed the task out.
 priv const SEND_TRIES: u64 = 16
@@ -63,10 +66,13 @@ priv fn Backoff.again(mut b: Backoff, e: temporal.Error, tries: u64) -> bool nee
 /// SDKs' workers do.
 priv fn is_fatal(e: Error) -> bool { e.kind == .NotFound || e.kind == .InvalidArgument || e.kind == .FailedPrecondition }
 
-/// After a failed poll: records it unless it is routine, and waits. False
-/// if the poller should stop.
-priv fn poll_failed(mut r: PollerReport, mut b: Backoff, move e: Error) -> bool needs { std.tasks.Tasks } {
+/// After a failed poll of `queue`: records it unless it is routine, and
+/// waits. False if the poller should stop. `warn` is false if it isn't worth
+/// a warning: a server closes each connection now and then, which fails one
+/// poll, and an outage fails many.
+priv fn poll_failed(mut r: PollerReport, mut b: Backoff, move e: Error, queue: str, warn: bool) -> bool needs { std.tasks.Tasks, std.Log } {
     let fatal = is_fatal(e)
+    std.Log.log(if warn || fatal { .Warn } else { .Debug }, WORKER_LOG_TARGET, if fatal { "Polling failed, stopping the worker" } else { "Polling failed, trying again" }, [.Str("task_queue", queue), .Str("error", e.message)])
     if !e.is_transient() { r.errors.push(e) }
     if fatal { r.stopped = true }
     !fatal && b.pause()
@@ -79,7 +85,8 @@ priv fn no_errors() -> std.sync.Mutex<Vec<Error>> { std.sync.Mutex.new([]) }
 /// `NotFound` means the task timed out or was already answered, which a
 /// worker just drops, `UnhandledCommand` that the workflow gets another task,
 /// and `Unavailable` that the server was down too long.
-priv fn send_failed(unsent: std.sync.Mutex<Vec<Error>>, e: Error) {
+priv fn send_failed(unsent: std.sync.Mutex<Vec<Error>>, e: Error) needs { std.Log } {
+    std.Log.log(.Warn, WORKER_LOG_TARGET, "A task's answer was not taken", [.Str("error", e.message)])
     if e.kind != .NotFound && !e.is_unhandled_command() && !e.is_transient() { unsent.with { mut all => all.push(e.clone()) } }
 }
 
@@ -145,7 +152,7 @@ priv fn read_page(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHisto
 
 /// Runs the activity `task` asks for and sends its result, also while the
 /// worker is being canceled (see `fetch_workflow_task`).
-priv fn finish_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, unsent: std.sync.Mutex<Vec<Error>>) needs { Frontend, Activities, Activity, std.tasks.Tasks } {
+priv fn finish_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, unsent: std.sync.Mutex<Vec<Error>>) needs { Frontend, Activities, Activity, std.tasks.Tasks, std.Log } {
     defer {
         scope {
             if (try send_activity_reply(run_activity_task(task, queue, identity))) is .Err(e) { send_failed(unsent, e) }
@@ -155,8 +162,9 @@ priv fn finish_activity_task(task: temporal.api.workflowservice.v1.PollActivityT
 
 /// Polls `queue` until there is an activity task. `.None` once `stop` is
 /// cancelled or a poll fails for good.
-priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { Frontend, std.tasks.Tasks } {
+priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { Frontend, std.tasks.Tasks, std.Log } {
     let b = Backoff {}
+    let failing = false
     loop {
         if stop.is_cancelled() { break .None }
         let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
@@ -165,8 +173,12 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
                 r.tasks += 1
                 break .Some(task)
             },
-            .Ok(.None) => b = Backoff {},
-            .Err(e) => if stop.is_cancelled() || !poll_failed(mut r, mut b, move e) { break .None },
+            .Ok(.None) => { b = Backoff {}; failing = false },
+            .Err(e) => {
+                let again = has_failed(b)
+                if stop.is_cancelled() || !poll_failed(mut r, mut b, move e, queue, again && !failing) { break .None }
+                failing = again
+            },
         }
     }
 }
@@ -176,7 +188,7 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// a poll fails for good. If `stop` belongs to a scope this runs in, a poll
 /// already waiting on the server is cut short. Then it waits for the
 /// activities still running, however long they take, and sends their answers.
-pub fn poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks }
+pub fn poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.Log }
     requires options.max_concurrent_activities > 0 {
     let r = PollerReport {}
     let slots = std.sync.Semaphore.new(options.max_concurrent_activities)
@@ -212,7 +224,7 @@ pub struct WorkerReport {
 }
 
 priv fn activity_poller(at: Endpoint, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport
-    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } fails { Error } {
     let host = at.host.clone()
     let ns = at.temporal_namespace.clone()
     provide { Frontend.Grpc(host, at.port, ns) } { poll_activity_tasks(queue, identity, stop, options) }
@@ -229,9 +241,10 @@ priv fn activity_poller(at: Endpoint, queue: str, identity: str, stop: std.tasks
 /// activities, each on its own connections. Then it stops polling, and
 /// returns once the tasks it has taken are finished and answered. Fails
 /// before it polls if `check` does, and later if the server refuses its
-/// polls, as for a namespace that doesn't exist.
+/// polls, as for a namespace that doesn't exist. What it logs goes to the
+/// `std.Log` provided.
 pub fn Worker.run<W: WorkflowSet + Registrable>(w: Worker<W>, at: Endpoint, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> WorkerReport
-    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } fails { Error } {
     w.check()?
     let polls = Polls { workflows: !w.workflows.names().is_empty(), activities: !w.activities.is_empty() }
     let registered = w.activities.clone()
@@ -241,15 +254,19 @@ pub fn Worker.run<W: WorkflowSet + Registrable>(w: Worker<W>, at: Endpoint, iden
 /// `Worker.run` for a hand-written set of workflows, with whatever
 /// `Activities` is provided. It polls for both.
 pub fn run_worker<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> WorkerReport
-    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } fails { Error } {
     run_pollers(at, w, queue, identity, stop, options, Polls { workflows: true, activities: true })?
 }
 
 priv fn run_pollers<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
-    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { Activities, Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } fails { Error } {
     if options.max_concurrent_activities == 0 { fail error(.InvalidArgument, "max_concurrent_activities must be at least 1") }
     if options.max_outstanding_workflow_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_workflow_tasks must be at least 1") }
     if options.workflow_task_poller_behavior.polls() == 0 { fail error(.InvalidArgument, "SimpleMaximum poller behavior must be at least 1") }
+    let server = "${at.host}:${at.port}"
+    let where: [std.log.Field; 3] = [.Str("task_queue", queue), .Str("namespace", at.temporal_namespace), .Str("server", server)]
+    std.Log.log(.Info, WORKER_LOG_TARGET, "Worker starting", where)
+    defer std.Log.log(.Info, WORKER_LOG_TARGET, "Worker stopped", where)
     let activities_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move activities_done)
     scope {

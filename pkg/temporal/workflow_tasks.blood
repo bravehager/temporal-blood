@@ -61,6 +61,8 @@ priv struct Board {
     reports: Vec<PollerReport> = []
     /// Why the first poller that couldn't connect couldn't.
     refused: Option<Error> = .None
+    /// Whether polls keep failing.
+    failing: bool = false
 }
 
 /// What to do with a task that was just polled.
@@ -145,6 +147,8 @@ priv service WorkflowWork {
     fn wake_all();
     fn listener(number: u64) -> Listener;
     fn next_end() -> TaskEnd;
+    /// A poller's polls keep failing, or one succeeded. Whether that is news.
+    fn poll_went(failed: bool) -> bool;
     /// `send_failed`.
     fn send_failed(e: Error);
     /// What all of the pollers saw, once they have returned.
@@ -174,7 +178,7 @@ priv fn close_sink(move s: std.sync.Sink<TaskEnd>) { std.sync.Sink.release(move 
 priv fn close_ends(move ends: std.sync.Channel<TaskEnd>) { std.sync.Channel.release(move ends) }
 priv fn drop_stopping(move stopping: std.sync.Shared<std.sync.Atomic<u64>>) { std.sync.Shared.release_atomic(move stopping) }
 
-priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork {
+priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork needs { std.Log } {
     let slots: std.sync.Semaphore = workflow_slots(options)
     let board: std.sync.Mutex<Board> = new_board(options)
     let failures: std.sync.Mutex<Vec<Error>> = no_errors()
@@ -235,6 +239,7 @@ priv layer WorkflowWork.Of(options: WorkerOptions): WorkflowWork {
             let _ = never.wait_timeout(5_000_000)
         }
     }
+    fn poll_went(failed: bool) -> bool { board.with { mut b => std.mem.replace(mut b.failing, failed) != failed } }
     fn send_failed(e: Error) { send_failed(failures, e) }
     fn report() -> PollerReport fails { Error } {
         let unsent = failures.with { all => all.clone() }
@@ -285,7 +290,7 @@ priv fn answer_workflow_task(reply: WorkflowReply, task: temporal.api.workflowse
 /// Does task `number`. `next` is as for `answer_workflow_task`. False if its
 /// workflow never ends: then `watch_endless` has answered it, and this returns
 /// only once the worker stops.
-priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> bool needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> bool needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     if WorkflowWork.is_endless(task) {
         answer_workflow_task(endless_reply(task, identity), task, mut next)
         return true
@@ -294,7 +299,7 @@ priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservic
     fetch_workflow_task(task, mut fetched)
     let .Some(full) = fetched else { return true }
     let listener: Option<Listener> = if has_threads() { .Some(WorkflowWork.listener(number)) } else { .None }
-    let reply = handle_heard(w, full, identity, move listener)
+    let reply = run_workflow_task(w, full, identity, move listener)
     if WorkflowWork.woke_up(number) { return false }
     answer_workflow_task(reply, task, mut next)
     true
@@ -303,7 +308,7 @@ priv fn do_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservic
 /// Does task `number`, and then those of the same run that came meanwhile or
 /// with its answer. Each gives back its slot, or leaves it to the one that
 /// came with its answer.
-priv fn do_run<W: WorkflowSet>(w: W, first: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+priv fn do_run<W: WorkflowSet>(w: W, first: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, identity: str) needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     let task = first.clone()
     let inline: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
     while do_workflow_task(w, task, number, identity, mut inline) {
@@ -319,7 +324,7 @@ priv fn do_run<W: WorkflowSet>(w: W, first: temporal.api.workflowservice.v1.Poll
 /// Answers for the workflows that never end, whose own threads can't, until
 /// every task is answered and no poller is left. If there were any, it then
 /// waits for `rest_done`, the rest of the worker, and stops the program.
-priv fn watch_endless<W: WorkflowSet>(w: W, identity: str, rest_done: std.sync.WaitFlag) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+priv fn watch_endless<W: WorkflowSet>(w: W, identity: str, rest_done: std.sync.WaitFlag) needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     loop {
         let .Endless(number) = WorkflowWork.next_end() else { break }
         // Its run is among the endless ones now, so this runs no code.
@@ -337,15 +342,18 @@ priv fn watch_endless<W: WorkflowSet>(w: W, identity: str, rest_done: std.sync.W
 
 /// Polls `queue` until there is a workflow task. `.None` once `stop` or
 /// `quit` is cancelled or a poll fails for good.
-priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Frontend, std.tasks.Tasks } {
+priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     let b = Backoff {}
     loop {
         if stop.is_cancelled() || quit.is_cancelled() { break .None }
         let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: task_queue(queue), identity: identity.clone() }
         match try Frontend.poll_workflow_task_queue(req) {
-            .Ok(.Some(task)) => break .Some(task),
-            .Ok(.None) => b = Backoff {},
-            .Err(e) => if stop.is_cancelled() || quit.is_cancelled() || !poll_failed(mut r, mut b, move e) { break .None },
+            .Ok(.Some(task)) => { let _ = WorkflowWork.poll_went(false); break .Some(task) },
+            .Ok(.None) => { let _ = WorkflowWork.poll_went(false); b = Backoff {} },
+            .Err(e) => {
+                let warn = has_failed(b) && WorkflowWork.poll_went(true)
+                if stop.is_cancelled() || quit.is_cancelled() || !poll_failed(mut r, mut b, move e, queue, warn) { break .None }
+            },
         }
     }
 }
@@ -353,7 +361,7 @@ priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// One of the pollers: takes tasks until `stop` is cancelled or a poll fails
 /// for good, which stops the others too, by `quit`. Returns once the tasks it
 /// took are answered.
-priv fn workflow_poller<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+priv fn workflow_poller<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     let r = PollerReport {}
     // Tasks on their way to the threads that run them.
     let taken: std.sync.Mutex<Vec<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)>> = std.sync.Mutex.new([])
@@ -390,7 +398,7 @@ priv fn workflow_poller<W: WorkflowSet>(w: W, queue: str, identity: str, stop: s
 
 /// Poller `i` of a worker. The first also answers for workflows that never
 /// end.
-priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { WorkflowWork, Frontend, std.tasks.Tasks } {
+priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { WorkflowWork, Frontend, std.tasks.Tasks, std.Log } {
     if i > 0 || !has_threads() { workflow_poller(w, queue, identity, stop, quit); return }
     scope {
         let watcher = fork { watch_endless(w, identity, rest_done) }
@@ -410,7 +418,7 @@ priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, w: W, queue: str, identity:
 /// A workflow whose code never ends, because a loop catches every wait, fails
 /// its own tasks and no others. But it can't be stopped, so if it is still at
 /// it a second after everything else is done, the program stops with a trap.
-pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> PollerReport needs { Frontend, std.tasks.Tasks }
+pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}) -> PollerReport needs { Frontend, std.tasks.Tasks, std.Log }
     requires options.max_outstanding_workflow_tasks > 0 && options.workflow_task_poller_behavior.polls() > 0 {
     let nothing_else = std.sync.WaitFlag.new()
     nothing_else.notify_all()
@@ -434,7 +442,7 @@ pub fn poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop
 /// poll keeps one busy. None polls until all are connected. The rest of the
 /// worker has finished once `rest_done` is set.
 priv fn workflow_pollers<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, rest_done: std.sync.WaitFlag) -> PollerReport
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } fails { Error } {
     let polls = options.workflow_task_poller_behavior.polls()
     let connecting = std.sync.Latch.new(polls)
     provide { WorkflowWork.Of(options) } {
@@ -452,7 +460,7 @@ priv fn workflow_pollers<W: WorkflowSet>(at: Endpoint, w: W, queue: str, identit
 /// Connects poller `i`, waits until `connecting` says that all are, and
 /// serves. If it can't connect, none of them polls.
 priv fn connected_poller<W: WorkflowSet>(i: u64, at: Endpoint, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, connecting: std.sync.Latch, rest_done: std.sync.WaitFlag)
-    needs { WorkflowWork, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    needs { WorkflowWork, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, http.HostLookup } {
     let host = at.host.clone()
     let ns = at.temporal_namespace.clone()
     let r = try {
