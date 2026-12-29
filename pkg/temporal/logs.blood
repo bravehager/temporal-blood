@@ -1,10 +1,15 @@
-/// What the worker logs, to the `std.Log` provided around it, with fields that
-/// say which run or attempt it is about.
+/// Logs. Workflow and activity code logs with `std.Log`, and the worker
+/// passes that on to the `std.Log` provided around it, with fields that say
+/// which run or attempt it came from. A line has the target it was given, or
+/// else `temporal.workflow` or `temporal.activity`. The worker's own lines
+/// have `temporal.worker`.
 namespace temporal
 
+pub const WORKFLOW_LOG_TARGET: str = "temporal.workflow"
+pub const ACTIVITY_LOG_TARGET: str = "temporal.activity"
 pub const WORKER_LOG_TARGET: str = "temporal.worker"
 
-/// The value of a `LogField`.
+/// The value of a field of a `WorkflowLog`.
 @derive(Eq, Show) pub enum LogValue {
     Str(str)
     Int(i64)
@@ -18,6 +23,15 @@ pub const WORKER_LOG_TARGET: str = "temporal.worker"
     pub value: LogValue
 }
 
+priv fn LogField.of(f: std.log.Field) -> LogField {
+    match f {
+        .Str(k, v) => LogField { key: k.to_owned(), value: .Str(v.to_owned()) },
+        .Int(k, v) => LogField { key: k.to_owned(), value: .Int(v) },
+        .Uint(k, v) => LogField { key: k.to_owned(), value: .Uint(v) },
+        .Float(k, v) => LogField { key: k.to_owned(), value: .Float(v) },
+        .Bool(k, v) => LogField { key: k.to_owned(), value: .Bool(v) },
+    }
+}
 priv fn LogField.view(f: LogField) -> std.log.Field {
     match f.value {
         .Str(v) => .Str(f.key, v),
@@ -26,6 +40,87 @@ priv fn LogField.view(f: LogField) -> std.log.Field {
         .Float(v) => .Float(f.key, v),
         .Bool(v) => .Bool(f.key, v),
     }
+}
+
+/// A line that workflow code logged in a workflow task. Workflow code can't
+/// reach a logger, so the worker writes it once the code has run.
+@derive(Eq, Show) pub struct WorkflowLog {
+    pub level: std.log.Level
+    pub target: str
+    pub message: str
+    pub fields: Vec<LogField>
+}
+
+/// The message and the fields, for a person to read: `charged order=7`.
+pub fn WorkflowLog.text(l: WorkflowLog) -> str {
+    let words: Vec<str> = [l.message.clone()]
+    for f in l.fields {
+        words.push(match f.value {
+            .Str(v) => "${f.key}=$v",
+            .Int(v) => "${f.key}=$v",
+            .Uint(v) => "${f.key}=$v",
+            .Float(v) => "${f.key}=$v",
+            .Bool(v) => "${f.key}=$v",
+        })
+    }
+    std.text.join(words, " ")
+}
+
+/// How far the logs of a handler have got at one place in its code. It runs
+/// again from its start after each wait, and must not repeat them.
+priv struct Logging {
+    priv place: str = ""
+    /// How much the handler had done, in `Handler.did`, and how many lines it
+    /// has logged since.
+    priv at: u64 = 0
+    priv lines: u64 = 0
+}
+
+/// Whether what the code does now is new: no worker has done it in an earlier
+/// task. The answer to a query always is.
+priv fn Context.is_new(c: Context) -> bool { c.answering.is_some() || (c.horizon > c.completed && !c.has_stopped()) }
+
+/// Whether to pass a line of `level` to `log`. A handler has to count its
+/// lines also when they aren't new.
+fn Context.takes_log(c: Context, level: std.log.Level) -> bool {
+    let .Some(from) = c.log_from else { return false }
+    level.severity() >= from.severity() && (c.running.is_some() || c.is_new())
+}
+
+fn Context.log(mut c: Context, level: std.log.Level, target: str, message: str, fields: [std.log.Field]) {
+    if !c.takes_log(level) || c.repeats_log() || !c.is_new() { return }
+    let all = [LogField.of(f) for f in fields]
+    if c.running is .Some(i) && c.handlers[i].update is .Some(u) {
+        all.push(LogField { key: "update_id", value: .Str(c.updates[u].id.clone()) })
+        all.push(LogField { key: "update_name", value: .Str(c.handlers[i].name.clone()) })
+    }
+    c.logs.push(WorkflowLog { level, target: if target.is_empty() { WORKFLOW_LOG_TARGET.clone() } else { target.clone() }, message: message.clone(), fields: all })
+}
+
+/// Counts a line of the running handler. Whether an earlier run of it logged
+/// that.
+priv fn Context.repeats_log(mut c: Context) -> bool {
+    let .Some(i) = c.running else { return false }
+    if c.handlers[i].stopped { return true }
+    let (place, at) = (c.handlers[i].place.clone(), c.handlers[i].at)
+    let now = c.handlers[i].logging.clone()
+    let lines = if now.at == at && now.place == place { now.lines + 1 } else { 1 }
+    c.handlers[i].logging = Logging { place: place.clone(), at, lines }
+    let .Some(k) = c.handlers[i].logged.find_index { l => l.place == place } else {
+        c.handlers[i].logged.push(Logging { place, at, lines })
+        return false
+    }
+    let last = c.handlers[i].logged[k].at
+    if at < last || (at == last && lines <= c.handlers[i].logged[k].lines) { return true }
+    c.handlers[i].logged[k].at = at
+    c.handlers[i].logged[k].lines = lines
+    false
+}
+
+/// The lowest level that the `std.Log` provided takes from `target`.
+priv fn lowest_level(target: str) -> Option<std.log.Level> needs { std.Log } {
+    for level in [std.log.Level.Trace, .Debug, .Info, .Warn, .Error] { if std.Log.enabled(level, target) { return .Some(level) } }
+    .None
 }
 
 /// Which run `task` is of, as fields.
@@ -48,11 +143,25 @@ priv fn emit_log(level: std.log.Level, target: str, message: str, own: [std.log.
     std.Log.emit(level, target, .None, message, all)
 }
 
-/// `handle_heard`, logging that the task starts, since code that traps ends
-/// the whole program, and why it failed if it did.
+/// Passes on `l`, with the fields that say which run it is from.
+priv fn WorkflowLog.pass_on(l: WorkflowLog, run: [LogField]) needs { std.Log } {
+    if !std.Log.enabled(l.level, l.target) { return }
+    let all: Vec<std.log.Field> = Vec.with_capacity(l.fields.len() + run.len())
+    for i in 0..l.fields.len() { all.push(l.fields[i].view()) }
+    for i in 0..run.len() { all.push(run[i].view()) }
+    std.Log.emit(l.level, l.target, .None, l.message, all)
+}
+
+/// `handle_heard`, passing on what the workflow logs. It logs that the task
+/// starts, since code that traps ends the whole program, and why it failed if
+/// it did.
 pub fn run_workflow_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, move listener: Option<Listener>) -> WorkflowReply needs { std.Log } {
     if std.Log.enabled(.Debug, WORKER_LOG_TARGET) { emit_log(.Debug, WORKER_LOG_TARGET, "Running workflow task", [], run_fields(task)) }
-    let reply = handle_heard(w, task, identity, move listener)
+    let (reply, logs) = handle_logged(w, task, identity, move listener, lowest_level(WORKFLOW_LOG_TARGET))
+    if !logs.is_empty() {
+        let run = run_fields(task)
+        for l in logs { l.pass_on(run) }
+    }
     log_failed_task(reply, task)
     reply
 }
@@ -89,4 +198,17 @@ priv fn ActivityInfo.log_fields(i: ActivityInfo) -> Vec<LogField> {
         LogField { key: "activity_type", value: .Str(i.activity_type.clone()) },
         LogField { key: "attempt", value: .Uint(i.attempt) },
     ]
+}
+
+/// Adds which attempt of an activity it is to what that logs, from the task
+/// it was started on. What is logged elsewhere passes through as it is.
+/// Provide it after a logger and `Worker.Live`, and before the activities:
+///
+///     provide { std.Log.Null, log.Stderr(log.Stderr.Config {}), temporal.Worker.Live, temporal.Activity.Logs, Greetings.Live, Greetings.Worker } { .. }
+pub layer Activity.Logs: std.Log needs { std.Log, Activity } {
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let .Some(info) = Activity.current() else { std.Log.emit(level, target, ctx, msg, fields); return }
+        emit_log(level, if target.is_empty() { ACTIVITY_LOG_TARGET } else { target }, msg, fields, info.log_fields())
+    }
+    ..
 }

@@ -77,6 +77,10 @@ Updates come after the signals of the same workflow task. A new one reaches the 
 
 Queries run last, on the state as the main function and handlers left it.
 
+### Logs
+
+`Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+
 ### Cancellation
 
 Every timer and activity belongs to a scope, and the workflow itself is the outermost one. The engine notes the workflow task in which a scope is canceled. For the workflow's own scope, that is the first task that sees the client's request in history. Each wait compares two tasks: the one in which what it waits for ends, and the one in which its scope is canceled. The earlier wins, and in the same task the result does.

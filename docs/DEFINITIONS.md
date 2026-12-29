@@ -571,7 +571,7 @@ instead (`a_loop_catches_every_wait`). A wait with `?` in the loop fixes it,
 such as a sleep between tries.
 
 **`dbg` prints from code that doesn't count**, so a line can appear several
-times, or with a default in it.
+times, or with a default in it. [`std.Log`](#logs) doesn't.
 
 ## Changing a workflow
 
@@ -907,22 +907,51 @@ as Go's test environment does, where a worker would retry it.
 
 ### Logs
 
-The worker logs to Blood's `std.Log`, so the layer provided around it decides
-where that goes. Blood's `log` package has some, and any other layer of
-`std.Log` will do. A program that provides none logs nothing.
+Workflows and activities log with Blood's `std.Log`:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn order(id: str) -> str needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    std.Log.info("received", [.Str("order", id)])
+    Shop.execute_charge(id, options())?
+}
+```
+
+The layer provided around the worker decides where that goes. Blood's `log`
+package has some, and any other layer of `std.Log` will do:
+
+```blood
+provide { std.Log.Null, log.Stderr(log.Stderr.Config {}), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+```
 
 ```
 INFO  temporal.worker: Worker starting task_queue=orders namespace=default server=127.0.0.1:7233
-WARN  temporal.worker: Activity failed error=no address workflow_id=order-7 run_id=01a2c288-3f82-746e-bad7-4d099b3b88a5 workflow_type=order activity_id=1 activity_type=ship attempt=1
+INFO  temporal.workflow: received order=7 workflow_id=order-7 run_id=01a2c288-3f82-746e-bad7-4d099b3b88a5 workflow_type=order attempt=1
 ```
 
-Its lines have the target `temporal.worker`. They say when it starts and
-stops, when the server can't be reached, and why a workflow task or an activity
-failed.
+The worker adds which run a workflow's line is from, and in an update's handler
+which update. `temporal.Activity.Logs` does the same for the attempt an
+activity is running. A line has the target `temporal.workflow` or
+`temporal.activity` unless the code gives it another.
 
-Code that traps stops the worker. At the level `Debug` it logs
+A workflow's code runs again and again, but logs each line once: a replay is
+silent, and so is a handler that repeats what it did before a wait. As in the
+other SDKs, there are cases where you see a line twice:
+
+- A workflow task that failed, timed out or was lost with its worker is done
+  again, and logs again. The `attempt` tells them apart.
+- An activity that is tried again logs again.
+- A condition of `wait_until` is checked many times.
+- A query logs each time it is asked.
+
+The lines of a workflow task are written once its code has run. If the code
+traps, they are lost, and the worker stops. At the level `Debug` it logs
 `Running workflow task` or `Running activity` before the code starts, so the
 last of those point at the culprit.
+
+The worker's own lines have the target `temporal.worker`: when it starts and
+stops, when the server can't be reached, and why a workflow task or an activity
+failed. A program that provides no logger logs nothing.
 
 ### Names
 

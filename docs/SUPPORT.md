@@ -67,7 +67,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
 | Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
-| Logs of the worker | yes | `std.Log` ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
+| Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands

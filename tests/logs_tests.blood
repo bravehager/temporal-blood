@@ -1,4 +1,4 @@
-/// What the worker logs.
+/// What workflows, activities and the worker log.
 namespace temporal.logs_tests
 
 /// Keeps what is logged from `min` up, for a test to look at.
@@ -35,17 +35,26 @@ pub service Shop {
     fn charge(order: str) -> str;
     fn ship(order: str) -> str fails { temporal.Failure };
 }
-pub layer Shop.Live: Shop {
-    fn charge(order: str) -> str { "paid" }
+pub layer Shop.Live: Shop needs { std.Log } {
+    fn charge(order: str) -> str {
+        std.Log.info("charging", [.Str("order", order)])
+        "paid"
+    }
     fn ship(order: str) -> str fails { temporal.Failure } { fail temporal.Failure { message: "no address", non_retryable: true } }
 }
 
 priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
 
 @derive(temporal.WorkflowFunction)
-pub fn order(id: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+pub fn order(id: str) -> str needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    std.Log.info("received", [.Str("order", id)])
+    std.Log.debug("a detail")
+    // Also runs each time the code stops to wait.
+    defer std.Log.info("leaves")
     temporal.Workflow.sleep(std.time.seconds(60))?
-    Shop.execute_charge(id, quick())?
+    let got = Shop.execute_charge(id, quick())?
+    std.Log.log(.Warn, "shop", got, [.Uint("cents", 500)])
+    got
 }
 
 /// Does the tasks there are for `w`, until none is left.
@@ -73,16 +82,140 @@ priv fn work<W: temporal.WorkflowSet>(w: W) needs { temporal.Frontend, temporal.
     }
 }
 
+/// `work`, moving time to the next timer until the workflow has closed.
+priv fn finish<W: temporal.WorkflowSet>(w: W, id: str) needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.Log } fails { temporal.Error } {
+    for _ in 0..50u64 {
+        work(w)?
+        if temporal.server.describe_run(id)?.status != .Running { return }
+        if temporal.server.next_wakeup()? is .Some(at) {
+            std.sys.Clock.Test.advance(std.time.between(std.sys.Clock.wall(), at))
+            temporal.server.tick(std.sys.Clock.wall())?
+        }
+    }
+    fail temporal.Error { kind: .Internal, message: "$id never closed" }
+}
+
 /// The lines of `target`, without the run ID, which is random.
 priv fn lines_of(target: str) -> Vec<str> needs { Lines } {
     [std.text.join([w.clone() for w in std.text.split(l, " ") if !w.starts_with("run_id=")], " ") for l in Lines.all() if l.contains(" $target: ")]
 }
 
+test "workflows and activities log once, with what they belong to" {
+    provide { temporal.registry_tests.OwnServer, Lines.From(.Info), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+        let h = temporal.start_workflow(order_workflow, "7", id: "a", task_queue: "q")?
+        finish(order_workflow, "a")?
+        assert h.result()? == "paid"
+        std.test.assert_eq("workflow", std.text.join(lines_of("temporal.workflow"), "\n"), "info temporal.workflow: received order=7 workflow_id=a workflow_type=order attempt=1\ninfo temporal.workflow: leaves workflow_id=a workflow_type=order attempt=1")
+        std.test.assert_eq("its own target", std.text.join(lines_of("shop"), "\n"), "warn shop: paid cents=500 workflow_id=a workflow_type=order attempt=1")
+        std.test.assert_eq("activity", std.text.join(lines_of("temporal.activity"), "\n"), "info temporal.activity: charging order=7 workflow_id=a workflow_type=order activity_id=1 activity_type=charge attempt=1")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers and branches, whose code runs again and again
+
+@derive(temporal.WorkflowDefinition)
+pub service TallyWorkflow {
+    @temporal.run    fn run(state: temporal.State<Tally>, want: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn add(state: temporal.State<Tally>, n: u64) fails { temporal.Suspend };
+    @temporal.query  fn count(s: Tally) -> u64;
+}
+pub struct Tally { pub added: u64 = 0 }
+
+priv fn napping(name: str, seconds: i64) -> u64 needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Canceled } {
+    std.Log.info("$name sleeps")
+    temporal.Workflow.sleep(std.time.seconds(seconds))?
+    std.Log.info("$name slept")
+    1
+}
+
+pub layer TallyWorkflow.Live: TallyWorkflow needs { temporal.Workflow, std.Log } {
+    fn run(state: temporal.State<Tally>, want: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        std.Log.info("begins")
+        let _ = temporal.both({ => napping("long", 30)? }, { => napping("short", 10)? })?
+        std.Log.info("naps are over")
+        state.wait_until { s => s.added == want }?
+        std.Log.info("has all")
+        want
+    }
+    fn add(state: temporal.State<Tally>, n: u64) fails { temporal.Suspend } {
+        std.Log.info("$n came")
+        defer std.Log.info("$n leaves")
+        try {
+            // Handlers take turns, and what they wait for ends in any order.
+            state.wait_until { s =>
+                std.Log.info("$n looks")
+                s.added >= n
+            }?
+            std.Log.info("$n has its turn")
+            std.Log.info("$n has its turn")
+            let _ = Shop.execute_charge("$n", quick())?
+            std.Log.info("$n paid")
+            let _ = temporal.both({ => napping("$n long", 9)? }, { => napping("$n short", 3)? })?
+            std.Log.info("$n is done")
+            state.update { mut s => s.added += 1 }
+        } catch { temporal.Failure { .. } | temporal.Canceled { .. } => std.Log.warn("$n failed"), _ => ? }
+    }
+    fn count(s: Tally) -> u64 { std.Log.info("counted"); s.added }
+}
+@derive(temporal.WorkflowWorker)
+pub fn tally(state: temporal.State<Tally>) -> temporal.Served<TallyWorkflow.Workflow> needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { TallyWorkflow.Live } { TallyWorkflow.serve(state)? }
+}
+
+/// Everything `tally` logs for `n` signals, sorted.
+priv fn expected(n: u64) -> Vec<str> {
+    let all = ["begins", "long sleeps", "long slept", "short sleeps", "short slept", "naps are over", "has all"]
+    for i in 0..n {
+        for what in ["came", "looks", "has its turn", "has its turn", "paid", "long sleeps", "long slept", "short sleeps", "short slept", "is done", "leaves"] { all.push("$i $what") }
+    }
+    all.sort()
+    all
+}
+
+/// A worker has no memory of a run between its tasks, so a line that any
+/// replay repeats shows here.
+test "no replay repeats a line or leaves one out" (seed: u64) {
+    provide { temporal.registry_tests.OwnServer, Lines.From(.Info), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+        let h = temporal.start_workflow(TallyWorkflow.definition(), 3, id: "t", task_queue: "q")?
+        for i in 0..3u64 {
+            if seed / (1u64 << i) % 2 == 1 { work(tally_workflow)? }
+            h.add((i + seed / 8) % 3)?
+        }
+        finish(tally_workflow, "t")?
+        assert h.result()? == 3
+        let got = [std.text.split(std.text.replace(l, "info temporal.workflow: ", ""), " workflow_id=")[0].clone() for l in lines_of("temporal.workflow")]
+        got.sort()
+        std.test.assert_eq("lines", std.text.join(got, "\n"), std.text.join(expected(3), "\n"))
+    }
+}
+
+priv const count_query: temporal.Query<TallyWorkflow.Workflow, temporal.NoValue, u64> = temporal.Query { name: "count" }
+
+test "a query's lines are logged each time it is asked, and nothing else then" {
+    provide { temporal.registry_tests.OwnServer, Lines.From(.Info), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+        let h = temporal.start_workflow(TallyWorkflow.definition(), 0, id: "t", task_queue: "q")?
+        finish(tally_workflow, "t")?
+        let before = Lines.all().len()
+        for _ in 0..2u64 {
+            let q = h.handle.start_query(count_query, temporal.NoValue {})?
+            work(tally_workflow)?
+            assert q.answer()? == .Some(0)
+        }
+        let more = Lines.all()
+        assert more.len() == before + 2
+        assert more[before].starts_with("info temporal.workflow: counted ") && more[before + 1].starts_with("info temporal.workflow: counted ")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The worker's own lines
+
 @derive(temporal.WorkflowFunction)
 pub fn lost(id: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { id.clone() }
 
 test "the worker says why a workflow task failed, and what it runs" {
-    provide { temporal.registry_tests.OwnServer, Lines.From(.Debug), temporal.Worker.Live, Shop.Live, Shop.Worker } {
+    provide { temporal.registry_tests.OwnServer, Lines.From(.Debug), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
         let _ = temporal.start_workflow(lost_workflow, "7", id: "a", task_queue: "q")?
         work(order_workflow)?
         let l = lines_of("temporal.worker")
@@ -98,5 +231,16 @@ test "the worker says why an activity failed" {
         let _ = temporal.start_workflow(delivery_workflow, "7", id: "a", task_queue: "q")?
         work(delivery_workflow)?
         std.test.assert_eq("lines", std.text.join(lines_of("temporal.worker"), "\n"), "warn temporal.worker: Activity failed error=no address workflow_id=a workflow_type=delivery activity_id=1 activity_type=ship attempt=1")
+    }
+}
+
+/// `Null` is what a program gets that provides no logger.
+test "nothing is kept when nothing is logged" {
+    provide { temporal.registry_tests.OwnServer, std.Log.Null, temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+        let _ = temporal.start_workflow(order_workflow, "7", id: "a", task_queue: "q")?
+        let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { std.test.fail_msg("no task"); return }
+        assert temporal.handle_logged(order_workflow, task, "w", .None, .None).1.is_empty()
+        assert temporal.handle_logged(order_workflow, task, "w", .None, .Some(.Info)).1.len() == 1
+        assert temporal.handle_logged(order_workflow, task, "w", .None, .Some(.Debug)).1.len() == 2
     }
 }

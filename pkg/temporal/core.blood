@@ -28,15 +28,17 @@ pub trait WorkflowSet {
     fn run(w: Self, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure, Canceled };
 }
 
-/// The engine's state for one workflow task, handed to `WorkflowSet.run`.
-pub linear struct Engine {
+/// The engine's state for one workflow task, handed to `WorkflowSet.run`. Not
+/// marked `linear`, as a layer of `std.Log` can't hold a struct that is. The
+/// mutexes make it so.
+pub struct Engine {
     priv ctx: std.sync.Mutex<Context>
     /// Who to tell that the workflow's code never ends.
-    priv listener: Option<Listener>
+    priv listener: std.sync.Mutex<Option<Listener>>
 }
 
 priv fn Engine.new(move c: Context, move listener: Option<Listener>) -> Engine {
-    Engine { ctx: std.sync.Mutex.new(move c), listener: move listener }
+    Engine { ctx: std.sync.Mutex.new(move c), listener: std.sync.Mutex.new(move listener) }
 }
 
 /// What a worker that runs each workflow task on a thread of its own hears
@@ -74,7 +76,10 @@ priv const MAX_VOID_CALLS: u64 = 100_000
 priv fn Engine.check_ends(e: Engine) {
     let calls = e.ctx.with { c => c.void_calls }
     if calls < MAX_VOID_CALLS { return }
-    let .Some(l) = e.listener else { a_loop_catches_every_wait(calls); return }
+    e.listener.with { l => if l is .Some(who) { who.wait_for_stop() } else { a_loop_catches_every_wait(calls) } }
+}
+/// Tells the worker that the task doesn't end, and sleeps until it stops.
+priv fn Listener.wait_for_stop(l: Listener) {
     if l.is_stopping() { return }
     let _ = l.ends.try_send(.Endless(l.task))
     let pause = std.sync.WaitFlag.new()
@@ -220,8 +225,14 @@ pub service Workflow {
     Failed { message: str }
 }
 
-/// The `Workflow` the worker provides while it runs a workflow task.
-pub layer Workflow.On(engine: Engine): Workflow {
+/// The `Workflow` the worker provides while it runs a workflow task. What
+/// the code logs is kept for the worker, and nothing is logged twice because
+/// the code runs again (logs.blood). There are no spans.
+pub layer Workflow.On(engine: Engine): Workflow, std.Log {
+    fn enabled(level: std.log.Level, target: str) -> bool { engine.ctx.with { c => c.takes_log(level) } }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) { engine.ctx.with { c => c.log(level, target, msg, fields) } }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
     fn now() -> std.time.Timestamp { engine.ctx.with { c => c.now() } }
     fn sleep(d: std.time.Duration) fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.sleep(TimerOptions { duration: d })? } }
     fn start_timer(d: std.time.Duration) -> Handle fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.start_timer(TimerOptions { duration: d })? } }
@@ -416,6 +427,9 @@ pub struct Context {
     priv misread: Option<str> = .None
     /// What the worker tells the server about updates in this task.
     priv messages: Vec<temporal.api.protocol.v1.Message> = []
+    /// The lowest level to log, if any is, and what the code logged.
+    priv log_from: Option<std.log.Level> = .None
+    priv logs: Vec<WorkflowLog> = []
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -1025,19 +1039,22 @@ pub struct Activation {
     /// or done. Commands name those that become events.
     pub messages: Vec<temporal.api.protocol.v1.Message> = []
     pub answers: Vec<QueryAnswer>
+    /// What the workflow logged for the first time.
+    pub logs: Vec<WorkflowLog> = []
 }
 
 /// `activate_with_queries`, also handling the updates in `messages`, and
 /// telling `listener` if the workflow's code never ends. Then this doesn't
-/// return.
-pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>) -> Activation {
-    activate_denied(w, history, messages, queries, move listener, [])
+/// return. It keeps what is logged at level `log_from` or above.
+pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>, log_from: Option<std.log.Level> = .None) -> Activation {
+    activate_denied(w, history, messages, queries, move listener, log_from, [])
 }
 
 /// `activate_heard`, with the answer `false` for the patches `denied`.
-priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>, denied: Vec<str>) -> Activation {
+priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], move listener: Option<Listener>, log_from: Option<std.log.Level>, denied: Vec<str>) -> Activation {
     let start = context_of(history, denied.view_of())
     start.queries = queries.to_vec()
+    start.log_from = log_from
     start.receive(messages)
     let ty = start.workflow_type.clone()
     if !w.handles(ty) {
@@ -1052,24 +1069,26 @@ priv fn activate_denied<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.
         Canceled { reason, details } => .Canceled(Canceled { reason: reason.clone(), details: details.clone() }),
         Failure { message, kind, non_retryable, details, activity } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
     }
-    let Engine { ctx, listener: heard } = move engine
+    let Engine { ctx, listener: who } = move engine
+    let heard = std.sync.Mutex.into_inner(move who)
     let c = std.sync.Mutex.into_inner(move ctx)
     if c.patches.denied is .Some(id) {
         let more = denied.clone()
         more.push(id.clone())
-        return activate_denied(w, history, messages, queries, move heard, more)
+        return activate_denied(w, history, messages, queries, move heard, log_from, more)
     }
     release(move heard)
     // Queries are answered before the workflow's own end is noted.
     c.answering = .None
+    let logs = std.mem.take(mut c.logs)
     match move finished(mut c, exit) {
         .Commands(cmds) => {
             // A workflow without handlers takes no updates.
             for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
             let answers = [c.answer_to(q) for q in queries]
-            Activation { completion: .Commands(cmds), messages: std.mem.take(mut c.messages), answers }
+            Activation { completion: .Commands(cmds), messages: std.mem.take(mut c.messages), answers, logs }
         },
-        .Failed { cause, message } => Activation { completion: .Failed { cause, message: message.clone() }, answers: [QueryAnswer.Failed { message: message.clone() } for _ in queries] },
+        .Failed { cause, message } => Activation { completion: .Failed { cause, message: message.clone() }, answers: [QueryAnswer.Failed { message: message.clone() } for _ in queries], logs },
     }
 }
 
@@ -1494,6 +1513,9 @@ priv struct Handler {
     /// What it waits for, if that is one timer or activity.
     priv waits_for: Option<Handle> = .None
     priv done: bool = false
+    /// How far its logs have got at each place, and how far this run is.
+    priv logged: Vec<Logging> = []
+    priv logging: Logging = Logging {}
 }
 
 /// Branches in a handler. They need no turning back, since a handler gets no
@@ -1757,6 +1779,7 @@ priv fn Context.resume(mut c: Context, i: u64) -> Option<Call> {
     c.handlers[i].delivered = []
     c.handlers[i].stopped = false
     c.handlers[i].waits_for = .None
+    c.handlers[i].logging = Logging {}
     c.running = .Some(i)
     c.main_scope = c.scope
     c.main_entered = c.entered
