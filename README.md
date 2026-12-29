@@ -143,7 +143,7 @@ blood test --tag live --skip-tag record
 
 - [Design](docs/DESIGN.md): how the server and the replay engine work
 - [Testing](docs/TESTING.md): simulating your workflows, and how we test ourselves
-- [Definitions](docs/DEFINITIONS.md): how workflows and activities are declared
+- [The programming model](docs/DEFINITIONS.md): how workflows and activities are written, registered and called
 - [Support](docs/SUPPORT.md): what the server models, feature by feature
 
 ## License
