@@ -127,21 +127,15 @@ The starter prints `Hello Temporal!`. The worker logs that it started, and later
 
 ### Use it in your own project
 
-Blood can't fetch these packages into another project yet. Clone this repository into yours and make its packages members of your workspace:
+[`template`](template) is a small project with a workflow, its test, a worker and a starter. Copy it, or copy the `deps`, `test_deps` and `grants` of its [`package.blood`](template/package.blood) into yours. Then fetch everything:
 
-```blood
-Workspace {
-    members: ["app", "temporal-blood/pkg/*"]
-    toolchain: "0.0.26"
-    grants: [
-        Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
+```sh
+blood pkg lock
 ```
 
-[`samples/package.blood`](samples/package.blood) is an example of the `package.blood` that `app` needs.
+`package.lock` keeps the commit you got. `blood pkg update` moves to a newer one.
+
+The `grants` are long because Blood asks you to approve what each package below ours may use. In a workspace they go in `workspace.blood`. If you only need the SDK, leave out `temporal.testing` and the three grants that start with it.
 
 ## Development
 
@@ -161,10 +155,12 @@ blood test --tag live --skip-tag record
 
 | Path | |
 |---|---|
+| [`template`](template) | A project that uses the SDK, to copy |
 | [`pkg/server`](pkg/server) | The server |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
 | [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
 | [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
+| [`pkg/protobuf`](pkg/protobuf) | Protobuf's own types, such as `google.protobuf.Timestamp`, generated the same way |
 | [`cmd/server`](cmd/server) | The server as a program |
 | [`harness/rust`](harness/rust) | Temporal's Rust SDK, run against the server in Docker to check it |
 | [`samples`](samples) | Temporal's samples, ported |

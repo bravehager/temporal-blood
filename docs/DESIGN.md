@@ -27,9 +27,11 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
+A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and a `Store`. Whoever calls them decides when time passes.
 
-The wire types in `pkg/api` are generated from Temporal's protos, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
+The wire types in `pkg/api` are generated from Temporal's protos, and the server's own records in `pkg/server/gen` too, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
 
 ## Why Blood
 
