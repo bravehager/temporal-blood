@@ -8,6 +8,11 @@
 /// An update that finds no workflow task pending gets a speculative one. Its
 /// events are written only once something has to be: another event, or a
 /// completion that does more than reject updates.
+///
+/// Only accepted updates are stored. The others, and speculative workflow
+/// tasks, are in memory (run_memory.blood). When that is lost, the server
+/// takes the updates whose clients still wait again, as if they had just
+/// come, so a worker may get one twice; by its ID it is the same update.
 namespace temporal.server
 
 /// The most updates of one run that may be unfinished, and that it may have
@@ -15,12 +20,20 @@ namespace temporal.server
 priv const MAX_IN_FLIGHT: u64 = 10
 priv const MAX_UPDATES: u64 = 2000
 
+/// The most bytes a run's unfinished updates may take together.
+priv const MAX_IN_FLIGHT_SIZE: u64 = 20 * 1024 * 1024
+
+/// The largest message a worker may send. A larger one terminates the
+/// workflow, as any payload over Temporal's limit does.
+priv const MAX_MESSAGE_SIZE: u64 = 2 * 1024 * 1024
+
+/// How many times the server takes an update again when it was lost. Its
+/// frontend, the frontend's history client and the history service each try
+/// twice.
+priv const UPDATE_TRIES: u64 = 8
+
 /// How long a call waits for an update before it returns the stage reached.
 priv const UPDATE_WAIT: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
-
-/// How long a speculative workflow task may wait for a worker. Matching
-/// keeps no record of it, so Temporal schedules an ordinary one after this.
-priv const SPECULATIVE_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
 
 /// How many events a speculative workflow task that is dropped may have
 /// shown the worker for the first time, if the worker allows any.
@@ -30,10 +43,18 @@ priv const MAX_DROPPED_EVENTS: u64 = 10
 pub struct Rejected {
     pub update_id: str
     pub failure: temporal.api.failure.v1.Failure
+    /// The `RunMemory` that had it.
+    pub memory: u64
+}
+
+/// How a wait for an update ended, when no state tells it.
+enum WaitEnding {
+    Rejected(temporal.api.failure.v1.Failure)
+    Failed(temporal.Error)
 }
 
 /// A client's call that waits for an update.
-priv struct UpdateWait {
+struct UpdateWait {
     id: str
     run_id: str
     workflow_id: str
@@ -42,73 +63,46 @@ priv struct UpdateWait {
     /// The stage it waits for.
     stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage
     until: std.time.Timestamp
-    /// Why the update was rejected, once it was.
-    rejected: Option<temporal.api.failure.v1.Failure> = .None
+    /// The `RunMemory` that had the update.
+    memory: u64
+    /// The request, or `.None` if this only polls: then nothing can bring
+    /// back an update that is lost.
+    request: Option<temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest>
+    tries: u64 = 1
+    ended: Option<WaitEnding> = .None
 }
 
 priv fn type_url(name: str) -> str { "type.googleapis.com/temporal.api.update.v1.$name" }
 
-priv fn UpdateStage.name(s: UpdateStage) -> str {
-    match s { .Admitted => "Admitted", .Sent => "Sent", .Accepted { .. } => "Accepted", .Completed { .. } => "Completed" }
-}
-
-priv fn UpdateStage.answered(s: UpdateStage) -> bool { s is .Accepted { .. } | .Completed { .. } }
-
 priv fn update_index(state: MutableState, id: str) -> Option<u64> { state.updates.find_index { u => u.id == id } }
 
-/// Whether an update waits for a workflow task that hasn't started.
-fn MutableState.has_admitted(m: MutableState) -> bool { m.updates.any { u => u.stage == .Admitted } }
+priv fn RunMemory.index_of(m: RunMemory, id: str) -> Option<u64> { m.updates.find_index { u => u.id == id } }
 
-// ---------------------------------------------------------------------------
-// Speculative workflow tasks
+/// Whether an update waits for a workflow task or for a worker's answer.
+fn Transaction.has_unanswered(t: Transaction) -> bool { t.memory.updates.any { u => u.stage != .Aborted } }
 
-/// Schedules a workflow task whose events aren't written.
-fn Transaction.schedule_speculative_task(mut t: Transaction) needs { Dispatch } {
-    let id = t.state.next_event_id
-    let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: "", ready_at: t.now })
-    t.state.workflow_task = .Scheduled { scheduled_id: id, attempt: 1, scheduled_at: t.now, placement }
-    t.state.speculative = true
-    t.state.start_by = .Some(temporal.later(t.now, SPECULATIVE_WAIT))
-}
+/// The updates a worker has.
+fn Transaction.sent_updates(t: Transaction) -> Vec<str> { [u.id.clone() for u in t.memory.updates if u.stage == .Sent] }
 
-/// Writes the speculative workflow task's events, if there is one. It is an
-/// ordinary task from then on. `identity` is the worker's, if it is at hand.
-fn Transaction.settle(mut t: Transaction, identity: str) {
-    if !t.state.speculative { return }
-    t.write_unwritten(identity, .None)
-    t.state.speculative = false
-}
-
-/// Writes the events of a workflow task that history doesn't hold yet.
-fn Transaction.write_unwritten(mut t: Transaction, identity: str, worker_version: Option<temporal.api.common.v1.WorkerVersionStamp>) {
-    let now = t.now
-    for e in unwritten_events(t.state, identity, worker_version) {
-        if e.attributes is .Some(attrs) { let _ = t.add_at(temporal.from_wire_timestamp(e.event_time) ?? now, e.event_type, attrs.clone()) }
+/// What Temporal calls the state update `id` is in while a workflow task's
+/// messages are taken. `Provisionally`: by a message of this same task.
+priv fn Transaction.state_name(t: Transaction, id: str) -> str {
+    let provisional = if t.changed.contains(id) { "Provisionally" } else { "" }
+    if update_index(t.state, id) is .Some(i) {
+        return if t.state.updates[i].stage is .Accepted { .. } { "${provisional}Accepted" } else { "${provisional}Completed" }
     }
-}
-
-/// Fails a workflow task no worker started in time, and schedules another.
-/// Only one that began as a speculative task has a limit.
-fn Transaction.start_overdue(mut t: Transaction) -> bool needs { Dispatch } {
-    let .Some(due) = t.state.start_by else { return false }
-    let .Scheduled { scheduled_id, .. } = t.state.workflow_task else { return false }
-    if due > t.now { return false }
-    let _ = t.add(.WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
-        scheduled_event_id: scheduled_id.to_i64(), timeout_type: .ScheduleToStart,
-    }))
-    t.schedule_workflow_task(1)
-    true
+    if t.memory.index_of(id) is .Some(i) { last_part("${t.memory.updates[i].stage}", ".") } else { "ProvisionallyCompleted" }
 }
 
 /// Whether the workflow task being completed leaves no trace: it is
 /// speculative and did nothing but reject updates. `last` is the last
 /// completed task's started event. Events between the two would be shown to
 /// a worker again, so only a worker that says so may drop many.
-priv fn leaves_nothing(state: MutableState, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, last: u64) -> bool {
-    if !state.speculative || !req.commands.is_empty() || req.force_create_new_workflow_task { return false }
+priv fn leaves_nothing(t: Transaction, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, last: u64) -> bool {
+    if !req.commands.is_empty() || req.force_create_new_workflow_task { return false }
     if !req.messages.all({ m => m.body is .Some(b) && b.type_url == type_url("Rejection") }) { return false }
     let may_drop = req.capabilities is .Some(c) && c.discard_speculative_workflow_task_with_events
-    state.next_event_id <= last + 2 + (if may_drop { MAX_DROPPED_EVENTS } else { 0 })
+    t.state.next_event_id <= last + 2 + (if may_drop { MAX_DROPPED_EVENTS } else { 0 })
 }
 
 // ---------------------------------------------------------------------------
@@ -116,22 +110,36 @@ priv fn leaves_nothing(state: MutableState, req: temporal.api.workflowservice.v1
 
 /// The requests that go out with the workflow task a worker just started, in
 /// the order they were admitted. One that was sent before and not answered
-/// goes out again.
-fn Transaction.send_updates(mut t: Transaction, started_id: u64) -> Vec<temporal.api.protocol.v1.Message> {
+/// goes out again if `resend`.
+fn Transaction.send_updates(mut t: Transaction, started_id: u64, resend: bool) -> Vec<temporal.api.protocol.v1.Message> {
     let out: Vec<temporal.api.protocol.v1.Message> = []
-    for i in 0..t.state.updates.len() {
-        if t.state.updates[i].stage.answered() { continue }
-        t.state.updates[i].stage = .Sent
-        let u = t.state.updates[i]
+    for i in 0..t.memory.updates.len() {
+        let stage = t.memory.updates[i].stage
+        if stage == .Aborted || (stage == .Sent && !resend) { continue }
+        t.memory.updates[i].stage = .Sent
+        let u = t.memory.updates[i]
         out.push(temporal.api.protocol.v1.Message {
             id: "${u.id}/request",
             protocol_instance_id: u.id.clone(),
             sequencing_id: .Some(.EventId(started_id.to_i64() - 1)),
-            body: .Some(google.protobuf.Any { type_url: type_url("Request"), value: u.request.clone() }),
+            body: .Some(request_body(u.request)),
         })
     }
     out
 }
+
+priv fn request_body(request: Vec<u8>) -> google.protobuf.Any { google.protobuf.Any { type_url: type_url("Request"), value: request.clone() } }
+
+/// What is wrong with a worker's message.
+struct WrongMessage {
+    why: str
+    /// It is so large that the workflow is terminated.
+    fatal: bool = false
+}
+
+fn wrong_message(e: WrongMessage) -> BadCommands { BadCommands { cause: .BadUpdateWorkflowExecutionMessage, message: "BadUpdateWorkflowExecutionMessage: ${e.why}", fatal: e.fatal } }
+
+priv fn wrong(why: str) -> WrongMessage { WrongMessage { why: why.clone() } }
 
 /// What a worker's message says.
 priv enum UpdateMessage {
@@ -140,101 +148,118 @@ priv enum UpdateMessage {
     Response(temporal.api.update.v1.Response)
 }
 
-priv fn read_message(body: google.protobuf.Any) -> UpdateMessage fails { BadAttributes } {
+priv fn read_message(body: google.protobuf.Any) -> UpdateMessage fails { WrongMessage } {
     let b = body.value.view_of()
     try {
         if body.type_url == type_url("Acceptance") { UpdateMessage.Acceptance(temporal.api.update.v1.Acceptance.decode(b, proto.Options {})?) }
         else if body.type_url == type_url("Rejection") { UpdateMessage.Rejection(temporal.api.update.v1.Rejection.decode(b, proto.Options {})?) }
         else if body.type_url == type_url("Response") { UpdateMessage.Response(temporal.api.update.v1.Response.decode(b, proto.Options {})?) }
-        else { fail BadAttributes { why: "Message type ${body.type_url} not supported" } }
+        else { fail wrong("Message type ${body.type_url} not supported") }
     } catch {
-        proto.Error { .. } => fail BadAttributes { why: "unable to unmarshal request" },
-        BadAttributes { why } => fail BadAttributes { why },
+        proto.Error { .. } => fail wrong("unable to unmarshal request"),
+        WrongMessage { why, .. } => fail wrong(why),
     }
 }
 
 priv fn UpdateMessage.name(m: UpdateMessage) -> str { match m { .Acceptance(_) => "Acceptance", .Rejection(_) => "Rejection", .Response(_) => "Response" } }
 
-/// Takes one of a worker's messages. Fails with what is wrong with it: then
-/// the workflow task fails.
-priv fn Transaction.take_message(mut t: Transaction, m: temporal.api.protocol.v1.Message) fails { BadAttributes } {
-    let id = m.protocol_instance_id
-    let body = m.body ?? fail BadAttributes { why: "Update $id received message with nil body" }
+/// The protocol and the message type in `body`'s type, as in
+/// `temporal.api.update.v1` and `temporal.api.update.v1.Response`. A message
+/// without them fails the request, not the workflow task.
+priv fn message_type(m: temporal.api.protocol.v1.Message) -> (str, str) fails { temporal.Error } {
+    let body = m.body ?? fail error(.InvalidArgument, "no body found in message $m")
+    let name = last_part(body.type_url, "/")
+    let parts = name.split(".")
+    if parts.len() < 2 { fail error(.InvalidArgument, "no protocol found in message type $name") }
+    (name[0..name.len() - last_part(name, ".").len() - 1].clone(), name)
+}
+
+/// Takes one of a worker's messages. The result has what is wrong with it, if
+/// anything: then the workflow task fails.
+priv fn Transaction.take_message(mut t: Transaction, m: temporal.api.protocol.v1.Message) -> Result<(), WrongMessage> needs { Bugs } fails { temporal.Error } {
+    let (protocol, name) = message_type(m)?
+    let body = m.body ?? google.protobuf.Any {}
+    if google.protobuf.Any.encoded_len(body) > MAX_MESSAGE_SIZE { return .Err(WrongMessage { why: "Message type $name exceeds size limit.", fatal: true }) }
+    if protocol != "temporal.api.update.v1" { return .Err(wrong("unsupported protocol type $protocol")) }
+    try { t.take_update_message(m.protocol_instance_id, body)? }
+}
+
+priv fn Transaction.take_update_message(mut t: Transaction, id: str, body: google.protobuf.Any) needs { Bugs } fails { WrongMessage } {
     let said = read_message(body)?
-    if update_index(t.state, id) is .None {
-        // The server gave up on it, but the message has the request in it.
+    let known = update_index(t.state, id).is_some() || t.memory.index_of(id).is_some() || t.changed.contains(id)
+    if !known {
+        // The server has forgotten it, but the message has the request in it.
         let request: Option<temporal.api.update.v1.Request> = match said { .Acceptance(a) => a.accepted_request.clone(), .Rejection(r) => r.rejected_request.clone(), .Response(_) => .None }
-        let r = request ?? fail BadAttributes { why: "update $id wasn't found on the server. This is most likely a transient error which will be resolved automatically by retries" }
-        t.state.updates.push(WorkflowUpdate { id: id.clone(), request: r.encode(), stage: .Sent })
+        if t.total_updates() >= MAX_UPDATES { fail wrong(too_many_updates()) }
+        let r = request ?? fail wrong("update $id wasn't found on the server. This is most likely a transient error which will be resolved automatically by retries")
+        t.memory.updates.push(HeldUpdate { id: id.clone(), request: r.encode() })
     }
-    let .Some(i) = update_index(t.state, id) else { return }
-    let stage = t.state.updates[i].stage
-    if t.state.status != .Running && !(said is .Rejection(_)) {
-        // Too late to add an event. `abort_updates` does the rest.
-        return
-    }
-    let expected = match said { .Acceptance(_) | .Rejection(_) => !stage.answered(), .Response(_) => stage is .Accepted { .. } }
-    if !expected { fail BadAttributes { why: "invalid state transition attempted for Update $id: received *update.${said.name()} message while in state ${stage.name()}" } }
+    // Too late to add an event. `abort_updates` does the rest.
+    if t.state.status != .Running && !(said is .Rejection(_)) { return }
+    let held = t.memory.index_of(id)
+    let accepted_id: Option<u64> = if update_index(t.state, id) is .Some(i) && t.state.updates[i].stage is .Accepted { accepted_id } { .Some(accepted_id) } else { .None }
+    let expected = if said is .Response(_) { accepted_id.is_some() } else { held is .Some(i) && t.memory.updates[i].stage != .Aborted }
+    if !expected { fail wrong("invalid state transition attempted for Update $id: received *update.${said.name()} message while in state ${t.state_name(id)}") }
     match said {
         .Acceptance(a) => {
-            if a.accepted_request_sequencing_event_id == 0 { fail BadAttributes { why: "invalid *update.Acceptance: accepted_request_sequencing_event_id is not set" } }
-            if a.accepted_request_message_id.is_empty() { fail BadAttributes { why: "invalid *update.Acceptance: accepted_request_message_id is not set" } }
-            let request = temporal.api.update.v1.Request.decode(t.state.updates[i].request.view_of(), proto.Options {}) catch { proto.Error { .. } => fail BadAttributes { why: "unable to unmarshal original request" } }
-            let accepted_id = t.add(.WorkflowExecutionUpdateAccepted, .WorkflowExecutionUpdateAcceptedEventAttributes(temporal.api.history.v1.WorkflowExecutionUpdateAcceptedEventAttributes {
+            if a.accepted_request_sequencing_event_id == 0 { fail wrong("invalid *update.Acceptance: accepted_request_sequencing_event_id is not set") }
+            if a.accepted_request_message_id.is_empty() { fail wrong("invalid *update.Acceptance: accepted_request_message_id is not set") }
+            let .Some(i) = held else { return }
+            let request = temporal.api.update.v1.Request.decode(t.memory.updates[i].request.view_of(), proto.Options {}) catch { proto.Error { .. } => fail wrong("unable to unmarshal original request") }
+            let event = t.add(.WorkflowExecutionUpdateAccepted, .WorkflowExecutionUpdateAcceptedEventAttributes(temporal.api.history.v1.WorkflowExecutionUpdateAcceptedEventAttributes {
                 protocol_instance_id: id.clone(), accepted_request_message_id: "$id/request",
                 accepted_request_sequencing_event_id: a.accepted_request_sequencing_event_id, accepted_request: .Some(request),
             }))
-            t.state.updates[i].stage = .Accepted { accepted_id }
-            t.state.updates[i].request = []
+            t.memory.updates.retain { u => u.id != id }
+            t.state.updates.push(UpdateInfo { id: id.clone(), stage: .Accepted { accepted_id: event } })
         },
         .Rejection(r) => t.reject_update(id, r.failure ?? temporal.api.failure.v1.Failure {}),
         .Response(r) => {
-            let meta = r.meta ?? fail BadAttributes { why: "invalid *update.Response: meta is not set" }
-            if meta.update_id.is_empty() { fail BadAttributes { why: "invalid *update.Response: meta.update_id is not set" } }
-            if meta.update_id != id { fail BadAttributes { why: "invalid *update.Response: meta.update_id != $id" } }
-            if r.outcome.is_none() { fail BadAttributes { why: "invalid *update.Response: outcome is not set" } }
-            let .Accepted { accepted_id } = stage else { return }
+            let meta = r.meta ?? fail wrong("invalid *update.Response: meta is not set")
+            if meta.update_id.is_empty() { fail wrong("invalid *update.Response: meta.update_id is not set") }
+            if meta.update_id != id { fail wrong("invalid *update.Response: meta.update_id != $id") }
+            if r.outcome.is_none() { fail wrong("invalid *update.Response: outcome is not set") }
+            if Bugs.planted(.UpdateResultLost) { return }
             let completed_id = t.add(.WorkflowExecutionUpdateCompleted, .WorkflowExecutionUpdateCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionUpdateCompletedEventAttributes {
-                meta: .Some(meta.clone()), accepted_event_id: accepted_id.to_i64(), outcome: r.outcome.clone(),
+                meta: .Some(meta.clone()), accepted_event_id: (accepted_id ?? 0).to_i64(), outcome: r.outcome.clone(),
             }))
-            t.state.updates[i].stage = .Completed { accepted_id, completed_id }
+            if update_index(t.state, id) is .Some(i) { t.state.updates[i].stage = .Completed { completed_id } }
         },
     }
+    t.changed.push(id.clone())
 }
 
 /// Carries out a `ProtocolMessage` command: takes the message it names.
-fn Transaction.take_message_named(mut t: Transaction, id: str) fails { BadAttributes } {
-    if id.is_empty() { fail BadAttributes { why: "MessageID is not set on ProtocolMessageCommand." } }
-    let .Some(i) = t.messages.find_index { m => m.id == id } else { fail BadAttributes { why: "ProtocolMessageCommand referenced absent message ID $id" } }
+fn Transaction.take_message_named(mut t: Transaction, id: str) -> Result<(), WrongMessage> needs { Bugs } fails { temporal.Error } {
+    if id.is_empty() { return .Err(wrong("MessageID is not set on ProtocolMessageCommand.")) }
+    let .Some(i) = t.messages.find_index { m => m.id == id } else { return .Err(wrong("ProtocolMessageCommand referenced absent message ID $id")) }
     let m = t.messages[i].clone()
     t.messages.retain { x => x.id != id }
     t.take_message(m)?
 }
 
 /// Takes the messages no command named, in order.
-fn Transaction.take_other_messages(mut t: Transaction) fails { BadAttributes } {
-    for m in std.mem.take(mut t.messages) { t.take_message(m)? }
+fn Transaction.take_other_messages(mut t: Transaction) -> Result<(), WrongMessage> needs { Bugs } fails { temporal.Error } {
+    for m in std.mem.take(mut t.messages) { if t.take_message(m)? is .Err(e) { return .Err(e) } }
+    .Ok(())
 }
 
 priv fn Transaction.reject_update(mut t: Transaction, id: str, move failure: temporal.api.failure.v1.Failure) {
-    t.state.updates.retain { u => u.id != id }
-    t.rejected.push(Rejected { update_id: id.clone(), failure })
+    t.memory.updates.retain { u => u.id != id }
+    t.rejected.push(Rejected { update_id: id.clone(), failure, memory: t.memory.id })
 }
 
 /// Rejects what the worker had and said nothing about, as one that doesn't
 /// know updates does.
 fn Transaction.reject_unprocessed(mut t: Transaction) {
-    let ids: Vec<str> = [u.id.clone() for u in t.state.updates if u.stage == .Sent]
-    for id in ids {
+    for id in t.sent_updates() {
         t.reject_update(id, server_failure("UnprocessedUpdate", "Workflow Update is rejected because it wasn't processed by worker. Probably, Workflow Update is not supported by the worker."))
     }
 }
 
-/// Forgets the updates a worker had: it is unclear what became of them.
-fn Transaction.forget_sent(mut t: Transaction) { t.state.updates.retain { u => u.stage != .Sent } }
-
-/// Forgets what a closed run never accepted.
-fn Transaction.abort_updates(mut t: Transaction) { t.state.updates.retain { u => u.stage.answered() } }
+/// Ends what a closed run never accepted. Clients can still ask for it while
+/// it is in memory.
+fn Transaction.abort_updates(mut t: Transaction) { for i in 0..t.memory.updates.len() { t.memory.updates[i].stage = .Aborted } }
 
 priv fn server_failure(kind: str, message: str) -> temporal.api.failure.v1.Failure {
     temporal.api.failure.v1.Failure {
@@ -248,48 +273,68 @@ priv fn server_failure(kind: str, message: str) -> temporal.api.failure.v1.Failu
 
 /// Takes an update, or finds the one with its ID, and waits for the stage
 /// the client asked for. `.Waiting` if a worker has to run first: then
-/// `update_outcome` tells how it went.
-pub fn update_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store, Dispatch } fails { temporal.Error } {
+/// `update_outcome` tells how it went. The frontend service checks the
+/// request, and gives one without an ID a new one.
+pub fn update_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
     let ex = req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
     if ex.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
     let request = (req.request ?? temporal.api.update.v1.Request {}).clone()
     let meta = (request.meta ?? fail error(.InvalidArgument, "Update meta is not set on request.")).clone()
     if meta.update_id.len() > 1000 { fail error(.InvalidArgument, "UpdateId length exceeds limit.") }
+    if meta.update_id.is_empty() { meta.update_id = new_id()? }
     let input = request.input ?? fail error(.InvalidArgument, "Update input is not set on request.")
     if input.name.is_empty() { fail error(.InvalidArgument, "Update name is not set on request.") }
-    if !request.completion_callbacks.is_empty() { fail error(.InvalidArgument, "unsupported update option: completion_callbacks asks for something the temporal-blood server does not do") }
     let stage = wanted_stage(req.wait_policy)
-    if stage is .Admitted { fail error(.InvalidArgument, "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.") }
     if stage is .Unspecified { stage = .Completed }
+    if stage is .Admitted { fail error(.PermissionDenied, "UpdateWorkflowExecution issued asynchronously and waiting on update admitted is not supported.") }
+    if !request.completion_callbacks.is_empty() { fail error(.InvalidArgument, "unsupported update option: completion_callbacks asks for something the temporal-blood server does not do") }
+    request.meta = .Some(meta.clone())
+    let checked = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .Some(request), ..req.clone() }
 
-    let run_id = resolve_run(ex)?
-    let t = load(run_id, now)?
+    let (run_id, memory) = qs.take_update(checked, meta.update_id, now)?
+    qs.wait_for_update(UpdateWait {
+        id: "", run_id, workflow_id: ex.workflow_id.clone(), temporal_namespace: req.r#namespace.clone(), update_id: meta.update_id.clone(),
+        stage, until: temporal.later(now, UPDATE_WAIT), memory, request: .Some(checked),
+    }, now)?
+}
+
+/// Sees that the update `req` asks for is with the run. Returns the run, and
+/// the `RunMemory` that has the update if it isn't stored.
+priv fn Queries.take_update(mut qs: Queries, req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest, id: str, now: std.time.Timestamp) -> (str, u64) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
+    let t = qs.load(run_id, now)?
     // A run is never a continuation of another here, so it is its own first.
     if !req.first_execution_run_id.is_empty() && req.first_execution_run_id != run_id { fail error(.NotFound, "workflow execution not found") }
-    if meta.update_id.is_empty() {
-        let seq = Store.next_seq() catch { e => fail error_from_store(e) }
-        meta.update_id = "$run_id/update-$seq"
-        request.meta = .Some(meta.clone())
-    }
-    if update_index(t.state, meta.update_id) is .None {
-        if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
-        t.admit(meta.update_id, request.encode())?
-        t.commit()?
-    } else if t.state.status == .Running && is_failing(t.state) { fail failing() }
-    qs.wait_for_update(req.r#namespace, UpdateOf { run_id, workflow_id: ex.workflow_id.clone(), update_id: meta.update_id.clone() }, stage, now)?
+    let known = (update_index(t.state, id).is_some() && !Bugs.planted(.NoUpdateDedupe)) || t.memory.index_of(id).is_some()
+    if t.state.status == .Running {
+        if is_failing(t.state) { fail error(.FailedPrecondition, "Unable to perform workflow execution update due to Workflow Task in failed state.") }
+        if t.is_closing() { fail closing() }
+        if !known { t.admit(id, req.request ?? temporal.api.update.v1.Request {})? }
+    } else if !known { fail error(.NotFound, "workflow execution already completed") }
+    let memory = t.memory.id
+    qs.keep_for_wait(move t)
+    (run_id, memory)
 }
 
 /// `PollWorkflowExecutionUpdate`: waits for an update sent before. Asking for
 /// no stage, or for `Admitted`, tells the one it has reached.
-pub fn poll_workflow_execution_update(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store } fails { temporal.Error } {
+pub fn poll_workflow_execution_update(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store, Bugs, Dispatch } fails { temporal.Error } {
     let r = req.update_ref ?? fail error(.InvalidArgument, "UpdateRef is not set on request.")
     let ex = r.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
     if ex.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
     let run_id = resolve_run(ex)?
-    let state = Store.load(run_id) catch { e => fail error_from_store(e) }
-    if update_index(state, r.update_id) is .None { fail error(.NotFound, "update \"${r.update_id}\" not found") }
-    qs.wait_for_update(req.r#namespace, UpdateOf { run_id, workflow_id: ex.workflow_id.clone(), update_id: r.update_id.clone() }, wanted_stage(req.wait_policy), now)?
+    let t = qs.load(run_id, now)?
+    let known = update_index(t.state, r.update_id).is_some() || t.memory.index_of(r.update_id).is_some()
+    let memory = t.memory.id
+    if !known { qs.keep(move t); fail update_not_found(r.update_id) }
+    qs.keep_for_wait(move t)
+    qs.wait_for_update(UpdateWait {
+        id: "", run_id, workflow_id: ex.workflow_id.clone(), temporal_namespace: req.r#namespace.clone(), update_id: r.update_id.clone(),
+        stage: wanted_stage(req.wait_policy), until: temporal.later(now, UPDATE_WAIT), memory, request: .None,
+    }, now)?
 }
+
+priv fn update_not_found(id: str) -> temporal.Error { error(.NotFound, "update \"$id\" not found") }
 
 priv fn wanted_stage(p: Option<temporal.api.update.v1.WaitPolicy>) -> temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage { if p is .Some(w) { w.lifecycle_stage } else { .Unspecified } }
 
@@ -299,46 +344,56 @@ priv fn is_failing(state: MutableState) -> bool {
     attempt >= FAILING_ATTEMPT
 }
 
-priv fn failing() -> temporal.Error { error(.FailedPrecondition, "Unable to perform workflow execution update due to Workflow Task in failed state.") }
+/// A workflow that tried to close, and was told it had news, is trying
+/// again. It gets no more news until then.
+fn Transaction.is_closing(t: Transaction) -> bool { t.memory.close_attempted && t.state.workflow_task is .Started { .. } }
+
+fn closing() -> temporal.Error { error(.ResourceExhausted, "workflow operation can not be applied because workflow is closing") }
+
+priv fn too_many_updates() -> str {
+    "The limit on the total number of distinct updates in this workflow has been reached ($MAX_UPDATES). Make sure any duplicate updates share an Update ID so the server can deduplicate them, and consider rejecting updates that you aren't going to process. You can also Continue-as-New to avoid this; we recommend you check Continue-as-New Suggested in your Workflow."
+}
+
+/// How many updates the run has or had. One that was rejected doesn't count.
+priv fn Transaction.total_updates(t: Transaction) -> u64 { t.memory.updates.len() + t.state.updates.len() }
 
 /// Keeps a new update, and sees that a workflow task takes it to a worker.
-priv fn Transaction.admit(mut t: Transaction, id: str, move request: Vec<u8>) needs { Dispatch } fails { temporal.Error } {
-    if is_failing(t.state) { fail failing() }
-    let in_flight = t.state.updates.filter({ u => !(u.stage is .Completed { .. }) }).len()
-    if in_flight >= MAX_IN_FLIGHT { fail error(.ResourceExhausted, "limit on number of concurrent in-flight updates has been reached ($MAX_IN_FLIGHT)") }
-    if t.state.updates.len() >= MAX_UPDATES {
-        fail error(.FailedPrecondition, "The limit on the total number of distinct updates in this workflow has been reached ($MAX_UPDATES). Make sure any duplicate updates share an Update ID so the server can deduplicate them, and consider rejecting updates that you aren't going to process. You can also Continue-as-New to avoid this; we recommend you check Continue-as-New Suggested in your Workflow.")
-    }
-    t.state.updates.push(WorkflowUpdate { id: id.clone(), request })
+priv fn Transaction.admit(mut t: Transaction, id: str, request: temporal.api.update.v1.Request) needs { Dispatch } fails { temporal.Error } {
+    let accepted: Vec<str> = [u.id.clone() for u in t.state.updates if u.stage is .Accepted { .. }]
+    if t.memory.updates.len() + accepted.len() >= MAX_IN_FLIGHT { fail error(.ResourceExhausted, "limit on number of concurrent in-flight updates has been reached ($MAX_IN_FLIGHT)") }
+    if t.total_updates() >= MAX_UPDATES { fail error(.FailedPrecondition, too_many_updates()) }
+    // Temporal counts an ID twice, and an accepted update's request no more.
+    let size = temporal.api.update.v1.Request.encoded_len(request)
+    for x in accepted { size += 2 * x.len() }
+    for u in t.memory.updates { size += 2 * u.id.len() + google.protobuf.Any.encoded_len(request_body(u.request)) }
+    if size + 2 * id.len() >= MAX_IN_FLIGHT_SIZE { fail error(.ResourceExhausted, "limit on total payload size of in-flight updates has been reached ($MAX_IN_FLIGHT_SIZE bytes)") }
+    t.memory.updates.push(HeldUpdate { id: id.clone(), request: request.encode() })
     // A scheduled task takes it along. A started one is followed by another.
     if t.state.workflow_task == .Idle { t.schedule_speculative_task() }
 }
 
-/// One run's update.
-priv struct UpdateOf {
-    run_id: str
-    workflow_id: str
-    update_id: str
+priv fn Queries.wait_for_update(mut qs: Queries, move w: UpdateWait, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let id = "update-${qs.fresh_id()}"
+    w.id = id.clone()
+    // A client that went away never asks how its update went.
+    qs.updates.retain { x => temporal.later(x.until, UPDATE_WAIT) > now }
+    qs.updates.push(move w)
+    update_outcome(mut qs, id, now)?
 }
 
-priv fn Queries.wait_for_update(mut qs: Queries, temporal_namespace: str, u: UpdateOf, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store } fails { temporal.Error } {
-    let id = "update-${qs.next}"
-    qs.next += 1
-    // A client that went away never asks how its update went.
-    qs.updates.retain { w => temporal.later(w.until, UPDATE_WAIT) > now }
-    qs.updates.push(UpdateWait {
-        id: id.clone(), run_id: u.run_id.clone(), workflow_id: u.workflow_id.clone(), temporal_namespace: temporal_namespace.clone(),
-        update_id: u.update_id.clone(), stage, until: temporal.later(now, UPDATE_WAIT),
-    })
-    update_outcome(mut qs, id, now)?
+/// Ends the waits for update `id` that `memory` has.
+fn Queries.end_waits(mut qs: Queries, memory: u64, id: str, how: WaitEnding) {
+    for i in 0..qs.updates.len() {
+        if qs.updates[i].memory == memory && qs.updates[i].update_id == id && qs.updates[i].ended.is_none() { qs.updates[i].ended = .Some(how.clone()) }
+    }
 }
 
 /// How the update that `wait_id` waits for went, or `.Waiting`. The wait is
 /// over once this says anything else.
-pub fn update_outcome(mut qs: Queries, wait_id: str, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store } fails { temporal.Error } {
-    let .Some(i) = qs.updates.find_index { w => w.id == wait_id } else { fail error(.NotFound, "no such wait for an update: $wait_id") }
+pub fn update_outcome(mut qs: Queries, wait_id: str, now: std.time.Timestamp) -> temporal.UpdateProgress needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let .Some(i) = qs.updates.find_index { w => w.id == wait_id } else { fail qs.unknown("wait for an update", wait_id) }
     let w = qs.updates[i].clone()
-    let r = try { w.progress(now)? } catch { e => { forget_update_wait(mut qs, wait_id); fail e } }
+    let r = try { qs.progress(w, now)? } catch { e => { forget_update_wait(mut qs, wait_id); fail e } }
     let .Some(resp) = r else { return .Waiting { wait_id: wait_id.clone() } }
     forget_update_wait(mut qs, wait_id)
     .Done(resp)
@@ -348,37 +403,59 @@ pub fn update_outcome(mut qs: Queries, wait_id: str, now: std.time.Timestamp) ->
 pub fn forget_update_wait(mut qs: Queries, wait_id: str) { qs.updates.retain { w => w.id != wait_id } }
 
 /// The response to `w`, or `.None` if it has to wait longer.
-priv fn UpdateWait.progress(w: UpdateWait, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse> needs { Store } fails { temporal.Error } {
-    if w.rejected is .Some(f) { return .Some(w.response(.Completed, .Some(failed_outcome(f)), .None)) }
-    let state = Store.load(w.run_id) catch { e => fail error_from_store(e) }
-    let open = state.status == .Running
-    let .Some(i) = update_index(state, w.update_id) else {
-        if !open { fail error(.NotFound, "workflow update was aborted by closing workflow") }
-        fail error(.FailedPrecondition, "Unable to perform workflow execution update due to unexpected workflow task failure.")
+priv fn Queries.progress(mut qs: Queries, w: UpdateWait, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse> needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    match w.ended {
+        .Some(.Rejected(f)) => return .Some(w.response(.Completed, .Some(failed_outcome(f)), .None)),
+        .Some(.Failed(e)) => fail e.clone(),
+        .None => {},
     }
     let overdue = now >= w.until || w.stage is .Unspecified | .Admitted
-    match state.updates[i].stage {
-        .Completed { accepted_id, completed_id } => {
-            let events = Store.history(w.run_id) catch { e => fail error_from_store(e) }
-            let outcome: Option<temporal.api.update.v1.Outcome> = if events[completed_id - 1].attributes is .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) { a.outcome.clone() } else { .None }
-            .Some(w.response(.Completed, outcome, .Some(accepted_id)))
-        },
-        .Accepted { accepted_id } => {
-            if !open {
-                let f = server_failure("AcceptedUpdateCompletedWorkflow", "Workflow Update failed because the Workflow completed before the Update completed.")
-                return .Some(w.response(.Completed, .Some(failed_outcome(f)), .Some(accepted_id)))
-            }
-            if overdue || w.stage is .Accepted { .Some(w.response(.Accepted, .None, .Some(accepted_id))) } else { .None }
-        },
-        .Admitted | .Sent => if overdue { .Some(w.response(.Admitted, .None, .None)) } else { .None },
+    // The wait itself doesn't read the store on Temporal's server.
+    let state = Store.load(w.run_id) catch { e => { if overdue { fail error_from_store(e) }; return .None } }
+    let memory = qs.held_run(state)
+    let lost = if memory is .Some(m) { m.id != w.memory } else { true }
+    if update_index(state, w.update_id) is .Some(i) {
+        match state.updates[i].stage {
+            .Completed { completed_id } => {
+                let events = Store.history(w.run_id) catch { e => { if overdue { fail error_from_store(e) }; return .None } }
+                let .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) = events[completed_id - 1].attributes else { fail error(.Internal, "event $completed_id doesn't complete an update") }
+                return .Some(w.response(.Completed, a.outcome, .Some(a.accepted_event_id.to_u64())))
+            },
+            .Accepted { accepted_id } => {
+                if state.status != .Running {
+                    let f = server_failure("AcceptedUpdateCompletedWorkflow", "Workflow Update failed because the Workflow completed before the Update completed.")
+                    return .Some(w.response(.Completed, .Some(failed_outcome(f)), .Some(accepted_id)))
+                }
+                return if overdue || lost || w.stage is .Accepted { .Some(w.response(.Accepted, .None, .Some(accepted_id))) } else { .None }
+            },
+        }
     }
+    if memory is .Some(m) && !lost && m.index_of(w.update_id) is .Some(i) {
+        if m.updates[i].stage == .Aborted { fail error(.NotFound, "workflow update was aborted by closing workflow") }
+        return if overdue { .Some(w.response(.Admitted, .None, .None)) } else { .None }
+    }
+    qs.send_again(w, now)?
+    .None
+}
+
+/// Takes the update `w` waits for again, as it is lost: the server retries
+/// such a request itself, a few times.
+priv fn Queries.send_again(mut qs: Queries, w: UpdateWait, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let req = w.request ?? fail update_not_found(w.update_id)
+    if w.tries >= UPDATE_TRIES { fail error(.Unavailable, "workflow update was aborted") }
+    let .Some(i) = qs.updates.find_index { x => x.id == w.id } else { return }
+    qs.updates[i].tries += 1
+    let (run_id, memory) = qs.take_update(req, w.update_id, now) catch { e => { if e.kind is .Unavailable | .Internal { return }; fail e } }
+    qs.updates[i].run_id = run_id
+    qs.updates[i].memory = memory
+    qs.updates[i].until = temporal.later(now, UPDATE_WAIT)
 }
 
 priv fn failed_outcome(f: temporal.api.failure.v1.Failure) -> temporal.api.update.v1.Outcome { temporal.api.update.v1.Outcome { value: .Some(.Failure(f.clone())) } }
 
 /// A response, linked to the event that accepted the update, or to the
 /// workflow if it was rejected.
-priv fn UpdateWait.response(w: UpdateWait, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, move outcome: Option<temporal.api.update.v1.Outcome>, accepted_id: Option<u64>) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse {
+priv fn UpdateWait.response(w: UpdateWait, stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage, outcome: Option<temporal.api.update.v1.Outcome>, accepted_id: Option<u64>) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse {
     let link: Option<temporal.api.common.v1.Link> = if accepted_id is .Some(id) {
         .Some(temporal.api.common.v1.Link { variant: .Some(.WorkflowEvent(temporal.api.common.v1.Link_WorkflowEvent {
             r#namespace: w.temporal_namespace.clone(), workflow_id: w.workflow_id.clone(), run_id: w.run_id.clone(),
@@ -394,7 +471,7 @@ priv fn UpdateWait.response(w: UpdateWait, stage: temporal.api.enums.v1.UpdateWo
             workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: w.workflow_id.clone(), run_id: w.run_id.clone() }),
             update_id: w.update_id.clone(),
         }),
-        outcome, stage, link,
+        outcome: outcome.clone(), stage, link,
     }
 }
 

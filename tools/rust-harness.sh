@@ -27,7 +27,7 @@ command -v "$docker" >/dev/null 2>&1 || { echo "rust-harness: no $docker; instal
 port=$1 suffix=$2 dir=$3
 shift 3
 [ $# -gt 0 ] || set -- hello timer parallel signals retry race repeat exhausted \
-  terminated task_failure bad_command long long_interval
+  terminated task_failure bad_command long long_interval activity_timeouts TallyWorkflow
 mkdir -p "$dir"
 dir=$(CDPATH='' cd -- "$dir" && pwd -P)
 

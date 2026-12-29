@@ -51,13 +51,23 @@ namespace temporal.tests.sim
     /// An answer reflects everything that happened before the query, and is
     /// what the workflow's code gives at some point of the final history.
     AnswersAreCurrent
+    /// The workflow accepts an update with one ID once, however often a
+    /// client sent it.
+    UpdatesRunOnce
+    /// An accepted update completes once, or its workflow closes first. A
+    /// client is told what history has.
+    UpdatesComplete
+    /// A rejected update isn't in history, and neither is a workflow task
+    /// that did nothing but reject it.
+    RejectionsLeaveNoTrace
 }
 
-pub fn all_invariants() -> [Invariant; 23] {
+pub fn all_invariants() -> [Invariant; 26] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
-     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
+     .NoWorkflowFails, .CanceledWhenAsked, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent,
+     .UpdatesRunOnce, .UpdatesComplete, .RejectionsLeaveNoTrace]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -93,12 +103,26 @@ pub fn all_invariants() -> [Invariant; 23] {
     QueryWaitedForTask
     /// A query asked after the workflow closed was answered.
     QueryAfterClose
+    UpdateRejected
+    /// The server restarted while a client waited for an update that no
+    /// worker had accepted.
+    UpdateLost
+    /// A client that waited for the result was told only that the update was
+    /// accepted, so it asked again.
+    UpdateAcceptedFirst
+    /// The workflow closed before it accepted an update.
+    UpdateAborted
+    /// It closed before it completed one it had accepted.
+    UpdateCutShort
+    /// Two clients sent one update, and both got its result.
+    UpdateShared
 }
 
-pub fn all_coverage() -> [Coverage; 20] {
+pub fn all_coverage() -> [Coverage; 26] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
-     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled]
+     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled,
+     .UpdateRejected, .UpdateLost, .UpdateAcceptedFirst, .UpdateAborted, .UpdateCutShort, .UpdateShared]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -131,6 +155,20 @@ priv enum Delivery {
     Cancel { workflow_id: str, reason: str }
     /// Asks this workflow what signals it has `seen`.
     Query(str)
+    Update(Change)
+}
+
+/// An update a client wants made, and how far it got.
+priv struct Change {
+    priv workflow_id: str
+    priv id: str
+    /// The server's name for the call that waits.
+    priv wait_id: str = ""
+    priv gives_up: std.time.Timestamp = temporal.epoch()
+    /// The client was told it is accepted, so it only asks for the result.
+    priv accepted: bool = false
+    /// The result, or the failure's message after `!`.
+    priv told: str = ""
 }
 
 /// A query a client is waiting on, or its answer.
@@ -180,6 +218,9 @@ priv struct Sim {
     /// Queries without an answer yet, and those with one.
     priv asked: Vec<Question> = []
     priv answered: Vec<Question> = []
+    /// Updates clients wait for, and those they know the end of.
+    priv changing: Vec<Change> = []
+    priv changed: Vec<Change> = []
     /// When the server last finished firing everything due.
     priv ticked_at: std.time.Timestamp
     priv violations: Vec<Violation>
@@ -263,7 +304,7 @@ priv fn Sim.outcome(mut s: Sim, what: str, e: temporal.Error) -> Outcome needs {
             s.note("$what: UnhandledCommand")
             .Stale
         }
-        .AlreadyExists | .InvalidArgument | .FailedPrecondition | .QueryFailed | .ResourceExhausted | .Internal => {
+        .AlreadyExists | .InvalidArgument | .FailedPrecondition | .PermissionDenied | .QueryFailed | .ResourceExhausted | .Internal => {
             s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}")
             .Bug
         },
@@ -295,7 +336,7 @@ priv fn Sim.start(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflow
 }
 
 priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
-    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow"]
+    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow", "TallyWorkflow"]
     for i in 0..n {
         let ty = types[i % types.len()]
         let id = "wf-$i-$ty"
@@ -317,6 +358,8 @@ priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.te
             s.pending.push(Pending { due: early(150_000), what: .Cancel { workflow_id: id.clone(), reason: "$id-cancel-$k" } })
         } }
         if ty == "GuestsWorkflow" { for k in 1..=3 { s.pending.push(Pending { due: early(120_000), what: .Signal(signal(id, "invite", "$id-$k")) }) } }
+        // The first one is sent by two clients.
+        if ty == "TallyWorkflow" { for k in ["1", "1", "2", "bad"] { s.pending.push(Pending { due: early(60_000), what: .Update(Change { workflow_id: id.clone(), id: "$id-$k" }) }) } }
         if ty == "signals" {
             let dues: Vec<std.time.Timestamp> = [early(120_000), early(120_000), early(120_000)]
             dues.sort()
@@ -445,7 +488,7 @@ priv fn Sim.query_failed(mut s: Sim, workflow_id: str, e: temporal.Error) needs 
             let open = match try temporal.server.describe_run(workflow_id) { .Ok(m) => m.status == .Running, .Err(_) => true }
             if open { s.retry_later(.Query(workflow_id.clone())) }
         },
-        .AlreadyExists | .InvalidArgument | .QueryFailed | .Internal => s.violate(.NoUnexpectedErrors, "query $workflow_id: ${e.kind}: ${e.message}"),
+        .AlreadyExists | .InvalidArgument | .PermissionDenied | .QueryFailed | .Internal => s.violate(.NoUnexpectedErrors, "query $workflow_id: ${e.kind}: ${e.message}"),
     }
 }
 
@@ -466,6 +509,99 @@ priv fn Sim.read_answers(mut s: Sim) needs { temporal.Frontend, temporal.testing
     }
 }
 
+/// A client sends an update, or asks again for the result of one that was
+/// accepted.
+priv fn Sim.change(mut s: Sim, move c: Change) needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+    let execution: Option<temporal.api.common.v1.WorkflowExecution> = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: c.workflow_id.clone() })
+    let wait_policy: Option<temporal.api.update.v1.WaitPolicy> = .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Completed })
+    let got = if c.accepted {
+        try temporal.Frontend.poll_workflow_execution_update(temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {
+            update_ref: .Some(temporal.api.update.v1.UpdateRef { workflow_execution: execution, update_id: c.id.clone() }), wait_policy,
+        })
+    } else {
+        try temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+            workflow_execution: execution, wait_policy,
+            request: .Some(temporal.api.update.v1.Request {
+                meta: .Some(temporal.api.update.v1.Meta { update_id: c.id.clone() }),
+                input: .Some(temporal.api.update.v1.Input { name: "add", args: temporal.to_wire_args([temporal.text(c.id)]) }),
+            }),
+        })
+    }
+    c.gives_up = temporal.later(now(), std.time.seconds(20))
+    s.change_went(move c, got)
+}
+
+/// The result, or the failure's message after `!`.
+priv fn outcome_text(o: Option<temporal.api.update.v1.Outcome>) -> str {
+    let .Some(known) = o else { return "nothing" }
+    match known.value { .Some(.Success(p)) => first_arg(.Some(p.clone())), .Some(.Failure(f)) => "!${f.message}", .None => "nothing" }
+}
+
+/// What the client does with the server's answer: it keeps to the same
+/// update ID until it knows how the update went.
+priv fn Sim.change_went(mut s: Sim, move c: Change, got: Result<temporal.UpdateProgress, temporal.Error>) needs { temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+    match got {
+        .Ok(.Waiting { wait_id }) => {
+            c.wait_id = wait_id.clone()
+            s.changing.push(move c)
+        },
+        .Ok(.Done(r)) => {
+            let .Some(o) = r.outcome else {
+                if r.stage is .Accepted { s.cover(.UpdateAcceptedFirst); c.accepted = true }
+                s.note("update ${c.id}: only ${r.stage} so far")
+                s.pending.push(Pending { due: now(), what: .Update(c) })
+                return
+            }
+            c.told = outcome_text(.Some(o.clone()))
+            s.note("update ${c.id}: ${c.told}")
+            if c.told == "!not welcome" { s.cover(.UpdateRejected) }
+            if s.changed.any({ x => x.id == c.id }) { s.cover(.UpdateShared) }
+            s.changed.push(move c)
+        },
+        .Err(e) => {
+            s.note("update ${c.id}: ${e.kind}: ${e.message}")
+            match e.kind {
+                .Unavailable | .ResourceExhausted | .FailedPrecondition => s.retry_later(.Update(c)),
+                // `.None` if a fault hides whether it is closed.
+                .NotFound => match (try temporal.server.describe_run(c.workflow_id)).ok() {
+                    .Some(m) => if m.status == .Running { s.violate(.NoUnexpectedErrors, "update ${c.id}: ${e.message}, but the workflow runs") } else { s.cover(.UpdateAborted) },
+                    .None => s.retry_later(.Update(c)),
+                },
+                .AlreadyExists | .InvalidArgument | .PermissionDenied | .QueryFailed | .Internal => s.violate(.NoUnexpectedErrors, "update ${c.id}: ${e.kind}: ${e.message}"),
+            }
+        },
+    }
+}
+
+/// Asks how the updates clients wait for went.
+priv fn Sim.read_changes(mut s: Sim) needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+    for c in move std.mem.replace(mut s.changing, []) {
+        let got = try temporal.Frontend.update_outcome(c.wait_id)
+        s.change_went(c, got)
+    }
+}
+
+/// The server may restart. Its clients and workers find out by themselves.
+priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, temporal.server.Store, std.sys.Clock } {
+    if !temporal.server.has_unstored() || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
+    for c in s.changing.clone() {
+        if !c.accepted && (try temporal.server.describe_run(c.workflow_id)) is .Ok(m) && m.status == .Running && !(m.updates.any { u => u.id == c.id }) { s.cover(.UpdateLost) }
+    }
+    temporal.server.restart()
+    s.note("the server restarted")
+}
+
+/// The next event ID of the run `r` answers for, if `r` only rejects updates
+/// and nothing else happened since the last workflow task: then nothing may
+/// be written. Asked before `r` is sent.
+priv fn rejects_only(r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> Option<(str, u64)> needs { temporal.server.Store } {
+    if r.messages.is_empty() || !r.commands.is_empty() || !(r.messages.all { m => m.id.ends_with("/reject") }) { return .None }
+    let t = token_of(r.task_token.view_of())?
+    let m = (try temporal.server.Store.load(t.run_id)).ok()?
+    let events = (try temporal.server.Store.history(t.run_id)).ok()?
+    if m.workflow_task == .Idle && events[events.len() - 1].event_type is .WorkflowTaskCompleted { .Some((t.run_id.clone(), m.next_event_id)) } else { .None }
+}
+
 priv fn token_of(task_token: [u8]) -> Option<temporal.server.TaskToken> { (try temporal.server.TaskToken.decode(task_token)).ok() }
 
 priv fn key_of(t: temporal.server.TaskToken) -> ActivityKey { ActivityKey { run_id: t.run_id.clone(), scheduled_id: t.scheduled_id } }
@@ -483,12 +619,20 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         s.ask(id)
         return
     }
+    if what is .Update(c) {
+        s.change(c.clone())
+        return
+    }
     let retry = what.clone()
     let err: Option<(str, temporal.Error)> = match what {
         .WorkflowTask(.Completed(r)) => {
             let n = r.commands.len()
+            let rejects = rejects_only(r)
             match try temporal.Frontend.respond_workflow_task_completed(r) {
                 .Ok(_) => {
+                    if rejects is .Some((run_id, next)) && (try temporal.server.Store.load(run_id)) is .Ok(m) && m.next_event_id != next {
+                        s.violate(.RejectionsLeaveNoTrace, "$run_id: a workflow task only rejected updates, and wrote events $next to ${m.next_event_id - 1}")
+                    }
                     s.note("workflow task completed: $n commands")
                     .None
                 },
@@ -534,7 +678,7 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         },
         // No activity here looks for a request to stop.
         .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err().map { move e => ("RespondActivityTaskCanceled", e) },
-        .Signal(_) | .Query(_) | .Cancel { .. } => .None,
+        .Signal(_) | .Query(_) | .Cancel { .. } | .Update(_) => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move retry) }
@@ -718,7 +862,7 @@ priv fn Sim.terminate_one(mut s: Sim) needs { temporal.Frontend, temporal.testin
 
 /// Moves the clock to the next thing that can happen, maybe late, and fires
 /// what is due. False if nothing is scheduled.
-priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
+priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
     let wake: Option<std.time.Timestamp> = (try temporal.server.next_wakeup()).ok() ?? .None
     let target = loop (i: u64 = 0, m: Option<std.time.Timestamp> = wake) {
         if i >= s.pending.len() { break m }
@@ -726,6 +870,7 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
         continue(i + 1, if m is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
     }
     for q in s.asked { target = if target is .Some(x) { .Some(std.num.min(x, q.gives_up)) } else { .Some(q.gives_up) } }
+    for c in s.changing { target = if target is .Some(x) { .Some(std.num.min(x, c.gives_up)) } else { .Some(c.gives_up) } }
     let .Some(target) = target else { return false }
     let late = if temporal.testing.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.Chaos.pick(30_000).to_i64()) } else { std.time.seconds(0) }
     let to = temporal.later(std.num.max(now(), target), late)
@@ -778,7 +923,7 @@ pub fn check_histories(o: Observed) -> Vec<Violation> needs { temporal.server.St
 
 /// Runs one simulation: `n` workflows, faults on for `chaos_steps` steps and
 /// then healed, and a liveness failure if work remains after `max_steps`.
-pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
+pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
     let s = new_sim()
     let faults = temporal.testing.Chaos.describe()
     s.start_all(n)
@@ -793,7 +938,9 @@ pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.
         }
         s.step += 1
         if temporal.testing.Chaos.strikes(.Terminate) && temporal.testing.Chaos.pick(10) == 0 { s.terminate_one() }
+        s.may_restart()
         s.read_answers()
+        s.read_changes()
         // Try the actors in a random order; advance time when none can act.
         let first = temporal.testing.Chaos.pick(3)
         let acted = loop (k: u64 = 0) {
@@ -807,7 +954,7 @@ pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.
             continue(k + 1)
         }
         if acted { continue(0) }
-        if !s.pending.is_empty() || !s.asked.is_empty() || !s.all_closed() {
+        if !s.pending.is_empty() || !s.asked.is_empty() || !s.changing.is_empty() || !s.all_closed() {
             if s.advance() { continue(0) }
             // Nothing timed is pending, or a fault hid it: poll again. Only a
             // healed run that idles this long is stuck.
@@ -855,6 +1002,9 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
     let run = ""
     let seen: Set<str> = Set.new()
     let cancels: Vec<str> = []
+    // Each accepted update's event, and each completed one's result.
+    let accepted: Map<str, i64> = Map.new()
+    let completed: Map<str, str> = Map.new()
     for e in events {
         let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
         match e.attributes {
@@ -889,6 +1039,17 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
                 if !seen.insert(v.clone()) { s.violate(.SignalsExactlyOnce, "$id: signal $v applied twice") }
             },
             .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => cancels.push(a.cause.clone()),
+            .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
+                let u = a.protocol_instance_id
+                if accepted.contains(u) { s.violate(.UpdatesRunOnce, "$id: update $u accepted twice") }
+                if u.ends_with("bad") { s.violate(.RejectionsLeaveNoTrace, "$id: update $u should be rejected, and is in history") }
+                accepted.insert(u.clone(), e.event_id)
+            },
+            .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => {
+                let u = if a.meta is .Some(m) { m.update_id.clone() } else { "" }
+                if completed.contains(u) || accepted.get_cloned(u) != .Some(a.accepted_event_id) { s.violate(.UpdatesComplete, "$id: update $u completed twice, or not where it was accepted") }
+                completed.insert(u.clone(), outcome_text(a.outcome))
+            },
             _ => {},
         }
     }
@@ -915,6 +1076,19 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
             } else { s.violate(.CanceledWhenAsked, "$id: closed as canceled, but nobody asked") }
         },
         _ => s.violate(.Liveness, "$id: not closed (last: ${temporal.describe_event(last)})"),
+    }
+    let finished = last.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_))
+    for u in accepted.keys() {
+        if completed.contains(u) { continue }
+        if finished { s.violate(.UpdatesComplete, "$id: completed, but accepted update $u didn't") } else { s.cover(.UpdateCutShort) }
+    }
+    for c in s.changed.clone() {
+        if c.workflow_id != id { continue }
+        let want = match completed.get_cloned(c.id) {
+            .Some(result) => result.clone(),
+            .None => if accepted.contains(c.id) { "!Workflow Update failed because the Workflow completed before the Update completed." } else { "!not welcome" },
+        }
+        if c.told != want { s.violate(.UpdatesComplete, "$id: a client was told ${c.told} of update ${c.id}, and history says $want") }
     }
     // Every answer is the first few `add` signals in history, and at least
     // those acknowledged before the query. What a terminated or canceled

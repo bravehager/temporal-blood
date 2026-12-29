@@ -206,6 +206,8 @@ impl Wire {
 #[derive(Debug, Default)]
 pub struct Progress {
     pub closed: bool,
+    /// A worker has answered a workflow task.
+    pub began: bool,
     open_activity: bool,
     /// A worker holds the workflow task. A retry's task isn't in history.
     task_held: bool,
@@ -228,9 +230,12 @@ impl Progress {
                     open.retain(|id| *id != a.scheduled_event_id)
                 }
                 Some(Attributes::WorkflowTaskStartedEventAttributes(_)) => out.task_held = true,
+                Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => {
+                    out.task_held = false;
+                    out.began = true;
+                }
                 Some(
-                    Attributes::WorkflowTaskCompletedEventAttributes(_)
-                    | Attributes::WorkflowTaskFailedEventAttributes(_)
+                    Attributes::WorkflowTaskFailedEventAttributes(_)
                     | Attributes::WorkflowTaskTimedOutEventAttributes(_),
                 ) => out.task_held = false,
                 Some(

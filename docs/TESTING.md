@@ -93,13 +93,14 @@ An outage starts at a different moment for each seed, and in some runs the workf
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
+| The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions | Work starts in any order |
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
-Not simulated yet: updates and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
 ## Stop it at every moment
 
@@ -144,7 +145,7 @@ test "a canceled order is refunded, wherever the cancel comes" {
 
 Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/testing/stops_tests.blood) has workflows that pass and ones that are caught.
 
-## With signals
+## With signals and updates
 
 A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation` and `execute_locally` each have a form that takes one:
 
@@ -162,7 +163,20 @@ test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
 
 The calls stay in order. `simulate_with_client` makes each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
 
-The client only says which signals and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
+The client only says which signals, updates and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
+
+Send an update with `h.handle.send_update(..)`, which doesn't wait. The simulated client then does what a real one does: it waits, asks again, and sends the update again if the server lost it. The next call is made once the update is answered. Ask the update's handle for its `outcome()` after the simulation:
+
+```blood
+let sent: Vec<temporal.UpdateHandle<str>> = []
+let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h =>
+    sent.push(h.handle.send_update(TabWorkflow.updates().buy, "tea")?)
+    h.close()?
+})?
+assert sent[0].outcome()? is .Some(_)
+```
+
+A real client gives up after ten tries or ten seconds of failed calls. `outcome()` then fails as its call did. [client_tests.blood](../pkg/testing/client_tests.blood) has more.
 
 ## Try every order of signals and updates
 
@@ -209,7 +223,7 @@ With two invitations there are 56 orders. The number grows fast with each call a
 
 ### Simulation
 
-`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -230,6 +244,7 @@ Every run is checked for these:
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
+- An update runs once for its ID, however often it is sent. An accepted one completes once, or the run closes. A rejected one leaves nothing in history.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
 
@@ -272,7 +287,7 @@ It doesn't cover a worker that dies in the middle of a task, which the larger si
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`).
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`).
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 

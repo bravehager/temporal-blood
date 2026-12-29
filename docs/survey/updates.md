@@ -186,7 +186,7 @@ one task. The flag has to be checked in the handler too.
 
 - **State per update.** An accepted update has to survive with the run, as a pending activity does. A completed one is an ID and an event. An admitted one is in memory in Temporal. Queries here are kept the same way ([DESIGN.md](../DESIGN.md)).
 - **Waiting clients.** An update has a client waiting on a workflow task, as a buffered query has. Unlike a query, it changes the run, and it outlives the client's call.
-- **Nothing gets lost.** Temporal's rules for forgotten tasks and rebuilt updates come from a cache that drops runs. This server has no such cache, so they apply only when it restarts.
+- **Updates get lost.** Temporal's rules for forgotten tasks and rebuilt updates come from a cache that drops runs: in a restart, after an hour, and when a request fails while it changes the run. A client has to send the update again. The simulator should show users that.
 - **The reset to an earlier task** isn't needed by our own worker, which reads the whole history each time. Other SDKs need it from any server that drops tasks.
 - **Timing decides the outcome** in three places a simulator can control: whether two updates share a task, whether an event arrives before a rejection, and whether the workflow closes between accepting and completing.
 

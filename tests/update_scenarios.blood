@@ -4,14 +4,83 @@
 /// task of its own.
 namespace temporal.tests
 
-pub fn update_types() -> [str; 17] {
+pub fn update_types() -> [str; 29] {
     ["update_completed", "update_rejected", "update_first_task", "update_in_flight", "update_in_two_tasks", "update_with_signal", "update_unprocessed",
      "update_accepted_then_closed", "update_and_close", "update_unhandled", "update_closed", "update_terminated", "update_accepted_then_terminated",
-     "update_task_failed", "update_bad_message", "update_failing", "update_overdue"]
+     "update_task_failed", "update_bad_message", "update_failing", "update_overdue",
+     "update_polled_after_terminated", "update_two_at_once", "update_second_rejected", "update_accepted_and_done", "update_next_task", "update_heartbeat", "update_heartbeat_with_events",
+     "update_task_timeout", "update_closing", "update_bad_answers", "update_bad_requests", "update_shared_task"]
 }
 
 /// What a worker does with each update a task brings.
 @derive(Copy, Eq) priv enum Say { Accept, Complete, Fail, Reject, AcceptWrong }
+
+/// What is wrong with a worker's messages.
+@derive(Copy, Eq, Show) priv enum Spoil {
+    Nothing
+    /// They are about an update the server doesn't know.
+    Stranger
+    /// So are they, but they have its request with them.
+    StrangerWithRequest
+    /// A command names a message that isn't there, or none.
+    WrongName
+    NoName
+    /// No command names them. Nothing is wrong with that.
+    NoCommands
+    /// The commands name them last to first.
+    Reversed
+    NoBody
+    NoProtocol
+    OtherProtocol
+    OtherMessage
+    Garbled
+    /// A result without its update's ID, with another's, and without an outcome.
+    NoMeta
+    NoMetaId
+    OtherMetaId
+    NoOutcome
+    /// An acceptance that doesn't say what it accepts.
+    NoRequestId
+}
+
+priv const ALL_SPOILS: [Spoil; 16] = [.Stranger, .StrangerWithRequest, .WrongName, .NoName, .NoCommands, .Reversed, .NoBody, .NoProtocol, .OtherProtocol, .OtherMessage, .Garbled, .NoMeta, .NoMetaId, .OtherMetaId, .NoOutcome, .NoRequestId]
+
+/// Spoils what a worker says about the one update it has.
+priv fn Spoil.spoil(how: Spoil, request: Option<google.protobuf.Any>, mut messages: Vec<temporal.api.protocol.v1.Message>, mut commands: Vec<temporal.api.command.v1.Command>) {
+    if messages.is_empty() { return }
+    if how is .NoCommands { commands.retain { _c => false } }
+    if how is .Reversed { commands.reverse() }
+    if how is .NoName { commands[0].attributes = .Some(.ProtocolMessageCommandAttributes(temporal.api.command.v1.ProtocolMessageCommandAttributes {})) }
+    if how is .WrongName { messages[0].id = "another" }
+    if how is .Stranger | .StrangerWithRequest { messages[0].protocol_instance_id = "stranger" }
+    let id = messages[0].protocol_instance_id.clone()
+    let of_result = how is .NoMeta | .NoMetaId | .OtherMetaId | .NoOutcome
+    let at = if of_result { messages.len() - 1 } else { 0 }
+    messages[at].body = match how {
+        .StrangerWithRequest => {
+            let asked: Option<temporal.api.update.v1.Request> = if request is .Some(r) { (try temporal.api.update.v1.Request.decode(r.value.view_of(), proto.Options {})).ok() } else { .None }
+            .Some(google.protobuf.Any { type_url: update_url("Acceptance"), value: temporal.api.update.v1.Acceptance { accepted_request_message_id: "stranger/request", accepted_request_sequencing_event_id: 1, accepted_request: asked }.encode() })
+        },
+        .NoBody => .None,
+        .NoProtocol => .Some(google.protobuf.Any { type_url: "nonsense" }),
+        .OtherProtocol => .Some(google.protobuf.Any { type_url: "type.googleapis.com/temporal.api.query.v1.WorkflowQuery" }),
+        .OtherMessage => .Some(google.protobuf.Any { type_url: update_url("Request") }),
+        .Garbled => .Some(google.protobuf.Any { type_url: update_url("Acceptance"), value: [255, 255, 255] }),
+        .NoMeta => .Some(response_body(.None, true)),
+        .NoMetaId => .Some(response_body(.Some(""), true)),
+        .OtherMetaId => .Some(response_body(.Some("another"), true)),
+        .NoOutcome => .Some(response_body(.Some(id), false)),
+        .NoRequestId => .Some(google.protobuf.Any { type_url: update_url("Acceptance"), value: temporal.api.update.v1.Acceptance { accepted_request_sequencing_event_id: 1 }.encode() }),
+        .Nothing | .Stranger | .WrongName | .NoName | .NoCommands | .Reversed => messages[at].body.clone(),
+    }
+}
+
+priv fn response_body(update_id: Option<str>, outcome: bool) -> google.protobuf.Any {
+    google.protobuf.Any { type_url: update_url("Response"), value: temporal.api.update.v1.Response {
+        meta: if update_id is .Some(id) { .Some(temporal.api.update.v1.Meta { update_id: id.clone() }) } else { .None },
+        outcome: if outcome { .Some(temporal.api.update.v1.Outcome { value: .Some(.Success(temporal.to_wire_args([temporal.text("done")]) ?? temporal.api.common.v1.Payloads {})) }) } else { .None },
+    }.encode() }
+}
 
 /// One workflow task, as the worker answers it.
 priv struct Turn {
@@ -19,6 +88,13 @@ priv struct Turn {
     commands: Vec<temporal.api.command.v1.Command> = []
     /// Fail the task instead.
     fails: bool = false
+    /// Take the task and never answer.
+    silent: bool = false
+    /// Ask for another task at once: with the answer, or because there is
+    /// more to do.
+    next: bool = false
+    more: bool = false
+    spoils: Spoil = .Nothing
     /// First let this many seconds pass.
     after: i64 = 0
 }
@@ -90,15 +166,18 @@ priv fn say(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse,
 }
 
 /// What else happens while a client's update is out: a signal comes before
-/// the worker does, or the workflow is terminated in the end.
-@derive(Copy, Eq) priv enum Also { Nothing, Signal, Terminate }
+/// the worker does or while it has the task, or the workflow is terminated in
+/// the end.
+@derive(Copy, Eq) priv enum Also { Nothing, Signal, SignalDuring, Terminate }
 
-/// Notes what `task` brings, and answers it.
-priv fn Script.answer_turn(mut s: Script, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, turn: Turn) needs { temporal.Frontend } {
+/// Notes what `task` brings, and answers it. Returns the task that came with
+/// the server's reply, if one did.
+priv fn Script.answer_turn(mut s: Script, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, turn: Turn) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.Frontend } {
     let events = (task.history ?? temporal.api.history.v1.History {}).events.len()
     let brought: Vec<str> = []
     for m in task.messages { brought.push("${m.id} at ${if m.sequencing_id is .Some(.EventId(e)) { e } else { 0 }}") }
     s.replies.push("task: attempt ${task.attempt}, started ${task.started_event_id}, before ${task.previous_started_event_id}, $events events, messages [${std.text.join(brought, ", ")}]")
+    if turn.silent { return .None }
     if turn.fails {
         let got: Result<str, temporal.Error> = try {
             temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
@@ -108,26 +187,33 @@ priv fn Script.answer_turn(mut s: Script, task: temporal.api.workflowservice.v1.
             "accepted"
         }
         s.note("task failed", got)
-        return
+        return .None
     }
     let (messages, commands) = say(task, turn.says)
+    turn.spoils.spoil(if task.messages.is_empty() { .None } else { task.messages[0].body.clone() }, mut messages, mut commands)
     for c in turn.commands { commands.push(c.clone()) }
+    let next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
     let what = "${commands.len()} commands, ${messages.len()} messages"
     let got: Result<str, temporal.Error> = try {
         let r = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
             task_token: task.task_token.clone(), commands, messages, identity: conformance_identity(),
             capabilities: .Some(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_Capabilities { discard_speculative_workflow_task_with_events: true }),
+            return_new_workflow_task: turn.next, force_create_new_workflow_task: turn.more,
         })?
-        "accepted, reset to ${r.reset_history_event_id}"
+        next = r.workflow_task.clone()
+        "accepted, reset to ${r.reset_history_event_id}${if next.is_some() { ", with a task" } else { "" }}"
     }
     s.note(what, got)
+    next
 }
 
-priv fn Script.turn(mut s: Script, turn: Turn) needs { temporal.Frontend, Idle } fails { temporal.Error } {
+priv fn Script.turn(mut s: Script, turn: Turn) needs { temporal.Frontend, Idle } fails { temporal.Error } { let _ = s.next_turn(turn)? }
+
+priv fn Script.next_turn(mut s: Script, turn: Turn) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.Frontend, Idle } fails { temporal.Error } {
     if turn.after > 0 { Idle.pass(std.time.seconds(turn.after))? }
     loop {
         let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(s.queue), identity: conformance_identity() }
-        if temporal.Frontend.poll_workflow_task_queue(req)? is .Some(task) { s.answer_turn(task, turn); break }
+        if temporal.Frontend.poll_workflow_task_queue(req)? is .Some(task) { break s.answer_turn(task, turn) }
         Idle.idle()?
     }
 }
@@ -141,9 +227,15 @@ priv fn Script.update(mut s: Script, id: str, stage: temporal.api.enums.v1.Updat
         let calling = fork { Asker.update(req) }
         let worked = try {
             Asker.arrived()?
+            let at_hand = held.clone()
             if also == .Signal { s.signal(1)? }
-            for i in 0..turns.len() {
-                if i == 0 && held is .Some(task) { s.answer_turn(task, turns[0]) } else { s.turn(turns[i])? }
+            if also == .SignalDuring {
+                let task = held_task(s.queue)?
+                s.signal(1)?
+                at_hand = .Some(task)
+            }
+            for turn in turns {
+                at_hand = match at_hand.clone() { .Some(task) => s.answer_turn(task, turn), .None => s.next_turn(turn)? }
             }
             if also == .Terminate { terminate(s.id)? }
         }
@@ -170,6 +262,79 @@ priv fn update_outcome_text(id: str, wait_id: str) -> str needs { temporal.Front
         }
     }
     "update $id: still waiting"
+}
+
+/// Updates `TallyWorkflow` four times while our worker runs it to its close:
+/// one it takes, one it refuses, another it takes, and the first again.
+pub fn tally_guests(workflow_id: str, queue: str) -> Vec<str> needs { temporal.Activities, temporal.Activity, temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let out: Vec<str> = []
+    // An activity between two workflow tasks, unless it is refused or done.
+    for (id, who, steps) in [("one", "1", 3u64), ("bad", "bad", 1u64), ("two", "2", 3u64), ("one", "1", 0u64)] {
+        let req = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+            request: .Some(temporal.api.update.v1.Request {
+                meta: .Some(temporal.api.update.v1.Meta { update_id: id.clone() }),
+                input: .Some(temporal.api.update.v1.Input { name: "add", args: temporal.to_wire_args([temporal.text("TallyWorkflow-$who")]) }),
+            }),
+            ..update_request(workflow_id, id, .Completed)
+        }
+        scope {
+            let calling = fork { Asker.update(req) }
+            let worked = try {
+                Asker.arrived()?
+                for i in 0..steps {
+                    let ran = if i == 1 { activity_step(queue)? } else { workflow_step(queue)? }
+                    if !ran { fail temporal.Error { kind: .Internal, message: "$workflow_id: no task for update $id" } }
+                }
+            }
+            let called = calling.join()
+            worked?
+            out.push(match called {
+                .Ok(.Ended(text)) => text.clone(),
+                .Ok(.Waiting { query_id }) => update_outcome_text(id, query_id)?,
+                .Err(_) => "update $id: no outcome",
+            })
+        }
+    }
+    out
+}
+
+/// A signal to a workflow that may refuse it.
+priv fn Script.try_signal(mut s: Script, n: u64) needs { temporal.Frontend } {
+    let got: Result<str, temporal.Error> = try { s.signal(n)?; "accepted" }
+    s.note("signal $n", got)
+}
+
+/// Sends requests that the server refuses, and one that it takes: with an
+/// ID of its own.
+priv fn Script.bad_requests(mut s: Script) needs { temporal.Frontend } {
+    let good = update_request(s.id, "u1", .Completed)
+    let long: Vec<str> = ["x" for _ in 0..1001]
+    let bad: Vec<(str, temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest)> = [
+        ("no workflow", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { workflow_execution: .None, ..good.clone() }),
+        ("no request", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .None, ..good.clone() }),
+        ("no meta", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .Some(temporal.api.update.v1.Request { input: .Some(temporal.api.update.v1.Input { name: "add" }) }), ..good.clone() }),
+        ("no input", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u1" }) }), ..good.clone() }),
+        ("no name", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u1" }), input: .Some(temporal.api.update.v1.Input {}) }), ..good.clone() }),
+        ("a long ID", update_request(s.id, std.text.join(long, ""), .Completed)),
+        ("waiting for admitted", update_request(s.id, "u1", .Admitted)),
+        ("another first run", temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { first_execution_run_id: "01890a5d-ac96-774b-bcce-b302099a8057", ..good.clone() }),
+    ]
+    for (what, req) in bad {
+        let got: Result<str, temporal.Error> = try { let _ = temporal.Frontend.update_workflow_execution(req)?; "accepted" }
+        s.note(what, got)
+    }
+    for stage in [temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage.Unspecified, .Admitted, .Accepted, .Completed] {
+        let got: Result<str, temporal.Error> = try {
+            let _ = temporal.Frontend.poll_workflow_execution_update(temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {
+                update_ref: .Some(temporal.api.update.v1.UpdateRef { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: s.id.clone() }), update_id: "nobody" }),
+                wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: stage }),
+            })?
+            "accepted"
+        }
+        s.note("polling one that isn't there, for $stage", got)
+    }
+    let got: Result<str, temporal.Error> = try { let _ = temporal.Frontend.poll_workflow_execution_update(temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest {})?; "accepted" }
+    s.note("polling nothing", got)
 }
 
 /// A client asks for the outcome of update `id`, which has one or never will.
@@ -302,6 +467,101 @@ pub fn play_updates(ty: str, id: str, queue: str) -> Vec<str> needs { temporal.F
         "update_overdue" => {
             s.turn(Turn {})?
             s.update("u1", .Completed, .None, [Turn { after: 7, says: done.to_vec(), commands: [complete()] }])?
+        },
+        // It ended without an answer, and stays known for as long as the
+        // server has the run in memory.
+        "update_polled_after_terminated" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [], .Terminate)?
+            s.poll_update("u1")
+            s.update("u1", .Completed, .None, [])?
+            s.update("u2", .Completed, .None, [])?
+        },
+        // The first is accepted first and done last.
+        "update_two_at_once" => {
+            s.turn(Turn {})?
+            s.update("u1", .Accepted, .None, [Turn { says: [.Accept] }])?
+            s.update("u2", .Completed, .None, [Turn { says: done.to_vec() }])?
+            s.signal(1)?
+            s.complete_later("u1", [complete()])?
+            s.poll_update("u1")
+            s.poll_update("u2")
+        },
+        "update_second_rejected" => {
+            s.turn(Turn {})?
+            s.update("u1", .Accepted, .None, [Turn { says: [.Accept] }])?
+            s.update("u2", .Completed, .None, [Turn { says: [.Reject] }])?
+            s.signal(1)?
+            s.complete_later("u1", [complete()])?
+        },
+        // The client waits for less than it gets.
+        "update_accepted_and_done" => {
+            s.turn(Turn {})?
+            s.update("u1", .Accepted, .None, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // The update comes while the worker has a task, and goes to it with
+        // the server's reply. Then an ordinary task does.
+        "update_next_task" => {
+            let first = held_task(queue)?
+            s.update("u1", .Completed, .Some(first), [Turn { next: true }, Turn { next: true, says: done.to_vec() }])?
+            s.signal(1)?
+            let second = held_task(queue)?
+            s.signal(2)?
+            if s.answer_turn(second, Turn { next: true }) is .Some(third) { let _ = s.answer_turn(third, Turn { next: true, commands: [complete()] }) }
+        },
+        // The worker has an update's task and needs more time.
+        "update_heartbeat" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { next: true, more: true, says: [.Accept] }, Turn { next: true, more: true }, Turn { says: [.Complete] }])?
+            s.signal(1)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        "update_heartbeat_with_events" => {
+            let first = held_task(queue)?
+            s.update("u1", .Completed, .Some(first), [Turn { next: true, more: true }, Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // A worker takes the update's task and dies.
+        "update_task_timeout" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { silent: true }, Turn { after: 12, says: done.to_vec(), commands: [complete()] }])?
+        },
+        // The workflow tried to close with a signal it hadn't seen. Until it
+        // has tried again it gets nothing new.
+        "update_closing" => {
+            let first = held_task(queue)?
+            s.signal(1)?
+            let _ = s.answer_turn(first, Turn { commands: [complete()] })
+            let second = held_task(queue)?
+            s.try_signal(2)
+            s.update("u1", .Completed, .None, [])?
+            let _ = s.answer_turn(second, Turn { commands: [complete()] })
+        },
+        "update_bad_answers" => {
+            s.turn(Turn {})?
+            for how in ALL_SPOILS {
+                s.replies.push("$how:")
+                let turns = [Turn { says: done.to_vec(), spoils: how }].to_vec()
+                // One that is refused is followed by a task that brings nothing, or it again.
+                if !(how is .StrangerWithRequest | .NoCommands) { turns.push(Turn { says: done.to_vec() }) }
+                s.update("$how", .Completed, .None, turns)?
+            }
+            s.replies.push("accepted twice:")
+            s.update("twice", .Completed, .None, [Turn { says: [.Accept, .Accept] }, Turn {}])?
+            s.signal(1)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        "update_bad_requests" => {
+            s.turn(Turn {})?
+            s.bad_requests()
+            s.signal(1)?
+            s.turn(Turn { commands: [complete()] })?
+        },
+        // A signal comes while a worker has the update's task, which then
+        // can't leave nothing.
+        "update_shared_task" => {
+            s.turn(Turn {})?
+            s.update("u1", .Completed, .None, [Turn { says: [.Reject] }], .SignalDuring)?
+            s.turn(Turn { commands: [complete()] })?
         },
         _ => {},
     }

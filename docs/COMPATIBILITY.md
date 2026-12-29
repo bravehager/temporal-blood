@@ -12,7 +12,7 @@ Which programs from Temporal's own test suites and samples can be written and ru
 
 ## Statuses
 
-- **works**: a test or sample of ours shows it. Names in quotes are tests in `tests/`, `samples/` or `pkg/`. A demo is a scenario in `tests/demo.blood`. Programs ported for this list are in `tests/compatibility_tests.blood`.
+- **works**: a test or sample of ours shows it. Names in quotes are tests in `tests/`, `samples/` or `pkg/`. A demo is a scenario in `tests/demo.blood`. Programs ported for this list are in `tests/compatibility_tests.blood` and `tests/update_compat_tests.blood`.
 - **untested**: nothing seems to be missing, but no test shows it. The row says what to test. "Tried" means it ran once, in a test that wasn't kept.
 - **blocked**: something is missing, and the row names all of it. A program that works only when restructured around what we lack counts as blocked.
 - **not planned**: outside what this server and SDK are for.
@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 26 | 2 | 106 | 7 |
+| Features | 141 | 28 | 0 | 106 | 7 |
 | Python hello samples | 22 | 13 | 0 | 8 | 1 |
-| Rust tests, in groups | 116 | 24 | 5 | 87 | 0 |
-| Rust tests, one by one | 285 | 62 | 8 | 215 | 0 |
+| Rust tests, in groups | 116 | 25 | 4 | 87 | 0 |
+| Rust tests, one by one | 285 | 63 | 7 | 215 | 0 |
 
 ## Blockers
 
@@ -202,10 +202,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | update/client_interceptor | blocked | headers and interceptors |
 | update/deduplication | works | "async_accepted, deduplication: a slow update is accepted first, and asked for by ID"; "one ID is one update" |
 | update/non_durable_reject | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
-| update/self | untested | An activity with a client of its own updates the workflow that runs it, whose ID it was given |
+| update/self | works | "update/self: an activity updates the workflow that runs it", with a client of its own |
 | update/task_failure | blocked | worker execution and options |
 | update/validation_replay | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
-| update/worker_restart | untested | Another worker takes over while the update's activity runs. A worker keeps nothing between tasks, so it is as after any other task |
+| update/worker_restart | works | "update/worker_restart: another worker finishes the update" |
 | worker_shutdown/poll_complete_on_shutdown | blocked | worker execution and options. The SDK never calls `ShutdownWorker` |
 | workflow_cancellation/reason | works | "a canceled workflow cleans up, wherever the cancel comes" |
 
@@ -259,7 +259,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: A long activity past its timeout | works | "long_activity_timeout_repro: a running worker outlasts start-to-close and carries on" | `long_activity_timeout_repro` |
 | activities.rs: A retry sees the latest heartbeat details | works | "heartbeats are throttled, and the last one reaches the retry" | `activity_failure_includes_latest_heartbeat_on_retry` |
 | activities.rs: Activity cancellation: every cancellation type, late completions, a cancel before the start is sent | works | "how an activity is canceled is an option of it", "what is canceled in the workflow task that started it is never sent", "canceling what has ended does nothing" | `activity_cancellation_try_cancel`, `activity_cancellation_plus_complete_doesnt_double_resolve`, `activity_cancellation_wait_cancellation_completed`, `activity_cancellation_abandon`, `one_activity_abandon_cancelled_before_started`, `one_activity_abandon_cancelled_after_complete`, `abandoned_activities_ignore_start_and_complete`, `immediate_activity_cancelation` |
-| activities.rs: An abandoned activity fails later | untested | An update handler abandons the activity, which then fails | `one_activity_abandon_cancelled_then_fails` |
+| activities.rs: An abandoned activity fails later | works | "one_activity_abandon_cancelled_then_fails: an abandoned activity's failure doesn't matter" | `one_activity_abandon_cancelled_then_fails` |
 | activities.rs: An activity that missed a heartbeat is told to stop | untested | An activity whose heartbeat comes too late asks `is_canceled` | `activity_cancelled_after_heartbeat_times_out` |
 | activities.rs: The worker itself tells an activity that its time is up | blocked | worker execution and options | `activity_can_be_cancelled_by_local_timeout` |
 | activities.rs: Cancellation delivered without a heartbeat | blocked | worker execution and options | `activity_cancel_delivered_without_heartbeat` |

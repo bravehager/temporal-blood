@@ -1,0 +1,386 @@
+/// What other SDKs' own tests of updates do, with ours: Temporal's features
+/// suite, and the Rust SDK's update_tests.rs and activities.rs.
+namespace temporal.update_compat_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Chores { fn echo(text: str) -> str; fn break_down() -> temporal.NoValue fails { temporal.Failure }; }
+pub layer Chores.Live: Chores {
+    fn echo(text: str) -> str { text.clone() }
+    fn break_down() -> temporal.NoValue fails { temporal.Failure } { fail temporal.Failure { non_retryable: true, ..temporal.Failure.application("failed after being abandoned") } }
+}
+priv layer Everything = { temporal.registry_tests.OwnServer, temporal.Worker.Live, Chores.Live, Chores.Worker }
+priv fn options(cancellation: temporal.ActivityCancellationType = .TryCancel) -> temporal.ActivityOptions {
+    temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)), cancellation }
+}
+
+/// Lets the workflow tasks and activities of `w` run, and time pass, until
+/// nothing is scheduled.
+priv fn work_through<W: temporal.WorkflowSet + temporal.Registrable>(w: temporal.Worker<W>) needs { temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    temporal.registry_tests.work(w)?
+    for _ in 0..20u64 {
+        let .Some(at) = temporal.server.next_wakeup()? else { break }
+        let now = std.sys.Clock.wall()
+        if at > now { std.sys.Clock.TestControl.advance(std.time.between(now, at)) }
+        temporal.server.tick(std.sys.Clock.wall())?
+        temporal.registry_tests.work(w)?
+    }
+}
+
+/// The run's events, by name.
+priv fn events_of(id: str) -> Vec<str> needs { temporal.server.Store } fails { temporal.Error } {
+    ["${e.event_type}".replace("EventType.", "") for e in temporal.server.whole_history(id)?]
+}
+
+/// Takes the workflow task and fails it, as a worker whose code panicked.
+priv fn fail_task() needs { temporal.Frontend, std.test.Asserts } fails { temporal.Error } {
+    let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { std.test.fail_msg("no workflow task"); return }
+    temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: task.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, identity: "w" })?
+}
+
+// ---------------------------------------------------------------------------
+// features, update/self
+
+pub struct Called { pub called: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service SelfUpdate {
+    @temporal.run    fn run(state: temporal.State<Called>) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.update fn call(mut s: Called);
+}
+pub layer SelfUpdate.Live: SelfUpdate needs { temporal.Workflow } {
+    fn run(state: temporal.State<Called>) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let _ = Home.execute_phone(temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })?
+        if state.read({ s => s.called }) { "called" } else { "not called" }
+    }
+    fn call(mut s: Called) { s.called = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn self_update(state: temporal.State<Called>) -> temporal.Served<SelfUpdate.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { SelfUpdate.Live } { SelfUpdate.serve(state)? } }
+
+/// Its activity updates the workflow that runs it, with a client of its own.
+@derive(temporal.ActivityDefinitions)
+pub service Home { fn phone() -> temporal.NoValue fails { temporal.Failure }; }
+pub layer Home.At(at: temporal.Endpoint): Home needs { temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    fn phone() -> temporal.NoValue fails { temporal.Failure } {
+        let host = at.host.clone()
+        let ns = at.temporal_namespace.clone()
+        let mine = temporal.Activity.info()
+        try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                let h = temporal.get_workflow_handle(SelfUpdate.definition(), mine.workflow_id)
+                h.handle.execute_update(SelfUpdate.updates().call, temporal.NoValue {})?
+            }
+        } catch {
+            temporal.Error { message, .. } => fail temporal.Failure.application(message),
+            temporal.Failure { message, .. } => fail temporal.Failure.application(message),
+        }
+    }
+}
+
+test "update/self: an activity updates the workflow that runs it" {
+    provide { temporal.Worker.Live, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.Endpoint { host: "127.0.0.1", port: std.sys.Net.local_port(listener)?, temporal_namespace: "default" }
+        let home = temporal.Endpoint { host: at.host.clone(), port: at.port, temporal_namespace: at.temporal_namespace.clone() }
+        let host = at.host.clone()
+        let ns = at.temporal_namespace.clone()
+        provide { Home.At(home), Home.Worker } { scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let w = temporal.Worker.new("q").register_workflow(self_update_workflow).register_activities(Home.activities())
+            let worker = fork { w.run(at, "w", stop)? }
+            let got = try { provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                temporal.start_workflow(SelfUpdate.definition(), temporal.NoValue {}, id: "s", task_queue: "q")?.result() catch { temporal.Failure { message, .. } => message.clone(), temporal.Canceled { .. } => "canceled", _ => ? }
+            } }
+            stop.cancel()
+            let _ = worker.join().is_ok()
+            let _ = server.join().is_ok()
+            std.test.assert_eq("result", got?, "called")
+        } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// features, update/worker_restart; update_tests.rs, worker_restarted_in_middle_of_update
+
+pub struct Sum { pub total: u64 = 0, pub done: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service Adder {
+    @temporal.run    fn run(state: temporal.State<Sum>) -> u64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn fetch_and_add(state: temporal.State<Sum>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    /// Naps twice, and ends the workflow.
+    @temporal.update fn nap_twice(state: temporal.State<Sum>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn quick() -> str;
+    @temporal.signal fn shut_down(mut s: Sum);
+}
+pub layer Adder.Live: Adder needs { temporal.Workflow } {
+    fn run(state: temporal.State<Sum>) -> u64 fails { temporal.Suspend, temporal.Canceled } { state.wait_until { s => s.done }?; state.read { s => s.total } }
+    fn fetch_and_add(state: temporal.State<Sum>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let _ = Chores.execute_echo("blocks", options())?
+        let was = state.read { s => s.total }
+        state.update { mut s => s.total += n }
+        was
+    }
+    fn nap_twice(state: temporal.State<Sum>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        for _ in 0..2u64 { temporal.Workflow.sleep(std.time.millis(1))? }
+        state.update { mut s => s.done = true }
+        "done"
+    }
+    fn quick() -> str { "done" }
+    fn shut_down(mut s: Sum) { s.done = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn adder(state: temporal.State<Sum>) -> temporal.Served<Adder.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Adder.Live } { Adder.serve(state)? } }
+
+test "update/worker_restart: another worker finishes the update" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(adder_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Adder.definition(), temporal.NoValue {}, id: "a", task_queue: "q")?
+        let u = h.handle.send_update(Adder.updates().fetch_and_add, 1u64)?
+        // The first worker accepts the update, starts its activity and dies.
+        let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "first" })? else { std.test.fail_msg("no workflow task"); return }
+        let .Completed(answer) = temporal.handle_workflow_task(w.workflows, task, "first") else { std.test.fail_msg("the workflow task failed"); return }
+        let _ = temporal.Frontend.respond_workflow_task_completed(answer)?
+        assert temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "first" })?.is_some()
+        temporal.registry_tests.work(w)?
+        assert u.outcome()? == .None
+        work_through(w)?
+        assert u.outcome()? == .Some(0)
+        h.shut_down()?
+        work_through(w)?
+        assert h.result()? == 1
+        assert temporal.replay(adder_workflow, temporal.server.whole_history("a")?) == .None
+    }
+}
+
+test "update_timer_sequence: an update with one timer after another ends the workflow" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(adder_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Adder.definition(), temporal.NoValue {}, id: "a", task_queue: "q")?
+        let u = h.handle.send_update(Adder.updates().nap_twice, temporal.NoValue {})?
+        work_through(w)?
+        assert u.outcome()? == .Some("done")
+        assert h.result()? == 0
+        assert temporal.replay(adder_workflow, temporal.server.whole_history("a")?) == .None
+    }
+}
+
+test "task_failure_during_update_handler: the update goes with the next attempt" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(adder_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Adder.definition(), temporal.NoValue {}, id: "a", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        let u = h.handle.send_update(Adder.updates().quick, temporal.NoValue {})?
+        fail_task()?
+        // Once more, and the attempt isn't in history yet.
+        fail_task()?
+        work_through(w)?
+        assert u.outcome()? == .Some("done")
+        h.shut_down()?
+        work_through(w)?
+        assert h.result()? == 0
+        assert temporal.replay(adder_workflow, temporal.server.whole_history("a")?) == .None
+    }
+}
+
+@derive(temporal.WorkflowDefinition)
+pub service Napper {
+    @temporal.run    fn run(state: temporal.State<Sum>) fails { temporal.Suspend, temporal.Canceled };
+    @temporal.update fn quick() -> str;
+}
+pub layer Napper.Live: Napper needs { temporal.Workflow } {
+    fn run(state: temporal.State<Sum>) fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.sleep(std.time.millis(1))? }
+    fn quick() -> str { "done" }
+}
+@derive(temporal.WorkflowWorker)
+pub fn napper(state: temporal.State<Sum>) -> temporal.Served<Napper.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Napper.Live } { Napper.serve(state)? } }
+
+test "task_failure_after_update: a done update stays done when a later task fails" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(napper_workflow)
+        let h = temporal.start_workflow(Napper.definition(), temporal.NoValue {}, id: "n", task_queue: "q")?
+        let u = h.handle.send_update(Napper.updates().quick, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        fail_task()?
+        work_through(w)?
+        assert u.outcome()? == .Some("done")
+        let _ = h.result()?
+        assert events_of("n")?.filter({ e => e == "WorkflowExecutionUpdateCompleted" }).len() == 1
+        assert temporal.replay(napper_workflow, temporal.server.whole_history("n")?) == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// update_tests.rs, update_after_empty_wft and update_lost_on_activity_mismatch
+
+pub struct Rounds { pub signaled: bool = false, pub echoing: bool = false, pub can_run: u64 = 1 }
+
+@derive(temporal.WorkflowDefinition)
+pub service Emptied {
+    @temporal.run    fn run(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn signal_handler(mut s: Rounds);
+    @temporal.update fn echo_unless_echoing(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+}
+pub layer Emptied.Live: Emptied needs { temporal.Workflow } {
+    fn run(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        // The timer fires while the workflow has nothing else to do.
+        temporal.Workflow.sleep(std.time.seconds(2))?
+        state.wait_until { s => s.signaled }?
+        state.update { mut s => s.echoing = true }
+        let _ = Chores.execute_echo("hi!", options())?
+        state.update { mut s => s.echoing = false }
+    }
+    fn signal_handler(mut s: Rounds) { s.signaled = true }
+    fn echo_unless_echoing(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        if !state.read({ s => s.echoing }) { let _ = Chores.execute_echo("hi!", options())? }
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn emptied(state: temporal.State<Rounds>) -> temporal.Served<Emptied.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Emptied.Live } { Emptied.serve(state)? } }
+
+test "update_after_empty_wft: an update after a task that did nothing" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(emptied_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Emptied.definition(), temporal.NoValue {}, id: "e", task_queue: "q")?
+        work_through(w)?
+        let first = h.handle.send_update(Emptied.updates().echo_unless_echoing, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert first.outcome()? == .Some(temporal.NoValue {})
+        h.signal_handler()?
+        // It comes with the signal that starts the activity.
+        let second = h.handle.send_update(Emptied.updates().echo_unless_echoing, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert second.outcome()? == .Some(temporal.NoValue {})
+        let _ = h.result()?
+        assert temporal.replay(emptied_workflow, temporal.server.whole_history("e")?) == .None
+    }
+}
+
+@derive(temporal.WorkflowDefinition)
+pub service ThreeRounds {
+    @temporal.run    fn run(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.update fn another(mut s: Rounds);
+}
+pub layer ThreeRounds.Live: ThreeRounds needs { temporal.Workflow } {
+    fn run(state: temporal.State<Rounds>) fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        for _ in 0..3u64 {
+            state.wait_until { s => s.can_run > 0 }?
+            let _ = Chores.execute_echo("hi!", options())?
+            state.update { mut s => s.can_run -= 1 }
+        }
+    }
+    fn another(mut s: Rounds) { s.can_run += 1 }
+}
+@derive(temporal.WorkflowWorker)
+pub fn three_rounds(state: temporal.State<Rounds>) -> temporal.Served<ThreeRounds.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { ThreeRounds.Live } { ThreeRounds.serve(state)? } }
+
+test "update_lost_on_activity_mismatch: updates that start the next activity, on a worker that kept nothing" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(three_rounds_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(ThreeRounds.definition(), temporal.NoValue {}, id: "r", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        for _ in 0..2u64 {
+            let u = h.handle.send_update(ThreeRounds.updates().another, temporal.NoValue {})?
+            temporal.registry_tests.work(w)?
+            assert u.outcome()? == .Some(temporal.NoValue {})
+        }
+        let _ = h.result()?
+        assert temporal.replay(three_rounds_workflow, temporal.server.whole_history("r")?) == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// activities.rs, one_activity_abandon_cancelled_then_fails
+
+pub struct Leaving { pub abandon: bool = false, pub finish: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service Abandons {
+    @temporal.run    fn run(state: temporal.State<Leaving>) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.update fn abandon(mut s: Leaving);
+    @temporal.signal fn finish(mut s: Leaving);
+}
+pub layer Abandons.Live: Abandons needs { temporal.Workflow } {
+    fn run(state: temporal.State<Leaving>) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let work = temporal.CancellationScope.new()
+        let left = provide { temporal.Workflow.In(work) } { Chores.start_break_down(options(.Abandon))? }
+        state.wait_until { s => s.abandon }?
+        work.cancel("enough")
+        let how = try { let _ = Chores.wait_break_down(left)?; "done" } catch { temporal.Canceled { .. } => "canceled", temporal.Failure { .. } => "failed", _ => ? }
+        // Still open when the activity fails.
+        state.wait_until { s => s.finish }?
+        how
+    }
+    fn abandon(mut s: Leaving) { s.abandon = true }
+    fn finish(mut s: Leaving) { s.finish = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn abandons(state: temporal.State<Leaving>) -> temporal.Served<Abandons.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Abandons.Live } { Abandons.serve(state)? } }
+
+test "one_activity_abandon_cancelled_then_fails: an abandoned activity's failure doesn't matter" {
+    provide { Everything } {
+        let w = temporal.Worker.new("q").register_workflow(abandons_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Abandons.definition(), temporal.NoValue {}, id: "l", task_queue: "q")?
+        let .Some(first) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { std.test.fail_msg("no workflow task"); return }
+        let .Completed(answer) = temporal.handle_workflow_task(w.workflows, first, "w") else { std.test.fail_msg("the workflow task failed"); return }
+        let _ = temporal.Frontend.respond_workflow_task_completed(answer)?
+        // A worker has the activity, and fails it only after it is abandoned.
+        let .Some(task) = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "w" })? else { std.test.fail_msg("no activity"); return }
+        let u = h.handle.send_update(Abandons.updates().abandon, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert u.outcome()? == .Some(temporal.NoValue {})
+        temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+            task_token: task.task_token.clone(), identity: "w",
+            failure: .Some((temporal.Failure { non_retryable: true, ..temporal.Failure.application("failed after being abandoned") }).to_wire()),
+        })?
+        // `work` stops at a workflow task that fails.
+        temporal.registry_tests.work(w)?
+        let events = events_of("l")?
+        let at = events.find_index { e => e == "ActivityTaskFailed" } ?? events.len()
+        assert events.view_of()[at..].any { e => e == "WorkflowTaskCompleted" }
+        h.finish()?
+        temporal.registry_tests.work(w)?
+        assert h.result()? == "canceled"
+        assert temporal.replay(abandons_workflow, temporal.server.whole_history("l")?) == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client
+
+priv fn answer(h: Adder.Handle) -> str needs { temporal.Frontend, std.sys.Random, std.tasks.Tasks } {
+    try { h.handle.execute_update(Adder.updates().quick, temporal.NoValue {})? } catch { temporal.Error { message, .. } => message.clone(), temporal.Failure { message, .. } => message.clone() }
+}
+
+priv fn pause(d: std.time.Duration) needs { std.tasks.Tasks } fails { temporal.Error } {
+    std.tasks.sleep(d) catch { _ => fail temporal.Error { kind: .Internal, message: "cancelled" } }
+}
+
+test "a client that waits for an update sends it again when the server has lost it" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sys.Random.Fixed, temporal.Worker.Live, Chores.Live, Chores.Worker, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess } {
+        let w = temporal.Worker.new("q").register_workflow(adder_workflow).register_activities(Chores.activities())
+        let h = temporal.start_workflow(Adder.definition(), temporal.NoValue {}, id: "a", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        scope {
+            let calling = fork { answer(h) }
+            let worked = try {
+                pause(std.time.millis(10))?
+                temporal.server.restart()
+                // The update and its task are gone, so the worker finds nothing.
+                temporal.registry_tests.work(w)?
+                let lost = temporal.server.whole_history("a")?.len()
+                pause(std.time.seconds(1))?
+                temporal.registry_tests.work(w)?
+                lost
+            }
+            let got = calling.join()
+            assert worked? == 4
+            assert got is .Ok("done")
+        }
+        assert events_of("a")?.filter({ e => e == "WorkflowExecutionUpdateAccepted" }).len() == 1
+    }
+}

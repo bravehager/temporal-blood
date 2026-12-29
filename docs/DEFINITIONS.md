@@ -800,7 +800,9 @@ let same = h.handle.get_update_handle(CartWorkflow.updates().add, "order-1")    
 Within a run, an ID is one update however often it is sent. Without one you
 get a new ID. A worker has to be running for any of these to return. The server
 forgets an update it rejected, so only the handle that sent it knows why. A
-workflow that has closed takes no new updates, but gives the results it has. A
+workflow that has closed takes no new updates, but gives the results it has. If
+the server restarts before a worker has accepted an update, it is lost, and
+`execute_update` and `start_update` send it again with the same ID. A
 test that runs its worker in the same task uses `h.handle.send_update`, then
 `outcome()` once the worker has run.
 

@@ -1,0 +1,246 @@
+/// What history keeps in memory of a run, and never stores: the updates no
+/// worker has accepted yet, a speculative workflow task, and that the
+/// workflow tried to close. Temporal's history service has it in the workflow
+/// context it caches.
+///
+/// It is lost when the server restarts, and an hour after the run was read
+/// from the store. It is also lost whenever a request that changes the run
+/// fails: history can't tell then what it holds, and reads the run again. The
+/// same goes for a write by someone else, which shows in `db_version`.
+///
+/// `Queries.load` takes a run's memory, so a function that fails has dropped
+/// it. `commit` and `keep` put it back.
+namespace temporal.server
+
+/// How long a run stays in memory.
+priv const MEMORY_TTL: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+
+/// How long a speculative workflow task may wait for a worker. Matching may
+/// have lost it, so Temporal schedules an ordinary one after this.
+priv const SPECULATIVE_WAIT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// The request ID of a workflow task that a worker got with the answer to
+/// the one before.
+priv const INLINE_REQUEST_ID: str = "request-from-RespondWorkflowTaskCompleted"
+
+/// The history size, number of events and number of updates from which a
+/// workflow is told to continue as new.
+priv const SUGGEST_SIZE: u64 = 4 * 1024 * 1024
+priv const SUGGEST_EVENTS: u64 = 4 * 1024
+priv const SUGGEST_UPDATES: u64 = 1800
+
+/// How far an update that isn't accepted has come.
+@derive(Copy, Eq, Show) enum HeldStage {
+    /// Waiting for a workflow task to go with.
+    Admitted
+    /// A worker has it, or had it and didn't answer.
+    Sent
+    /// The run closed first.
+    Aborted
+}
+
+@derive(Eq, Show) struct HeldUpdate {
+    id: str
+    /// Encoded `temporal.api.update.v1.Request`.
+    request: Vec<u8>
+    stage: HeldStage = .Admitted
+}
+
+/// A workflow task that is only there to carry updates. Its events aren't in
+/// history, and never will be if it only rejects them.
+@derive(Eq, Show) struct SpeculativeTask {
+    task: WorkflowTask
+    start_by: Option<std.time.Timestamp>
+    suggest_reasons: Vec<temporal.api.enums.v1.SuggestContinueAsNewReason>
+    /// It went to its worker with the answer to the task before.
+    inline: bool
+}
+
+@derive(Eq, Show) struct RunMemory {
+    run_id: str = ""
+    /// Differs each time the run is read again, so that a client can tell
+    /// that what it waited for is gone.
+    id: u64 = 0
+    /// The `db_version` this goes with.
+    version: u64 = 0
+    since: std.time.Timestamp = temporal.epoch()
+    /// In the order they were admitted.
+    updates: Vec<HeldUpdate> = []
+    speculative: Option<SpeculativeTask> = .None
+    /// The last workflow task failed because it would have closed the
+    /// workflow with events it hadn't seen.
+    close_attempted: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Transactions
+
+/// Begins a transaction, with the run's memory if there is any.
+fn Queries.load(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { Store } fails { temporal.Error } {
+    let state = Store.load(run_id) catch { e => fail error_from_store(e) }
+    qs.runs.retain { m => temporal.later(m.since, MEMORY_TTL) > now }
+    let memory: Option<RunMemory> = .None
+    if qs.runs.find_index({ m => m.run_id == run_id }) is .Some(i) {
+        if qs.runs.try_remove(i) is .Some(m) && m.version == state.db_version { memory = .Some(m.clone()) }
+    }
+    let m = memory ?? RunMemory { run_id: run_id.clone(), id: qs.fresh_id(), version: state.db_version, since: now }
+    let t = Transaction { state, events: [], now }
+    if std.mem.replace(mut m.speculative, .None) is .Some(s) {
+        t.state.workflow_task = s.task
+        t.state.start_by = s.start_by
+        t.state.suggest_reasons = s.suggest_reasons.clone()
+        t.speculative = true
+        t.inline = s.inline
+    }
+    t.memory = m
+    t
+}
+
+/// `load` for a transaction that writes events. A speculative workflow task's
+/// events go before them, as nothing else can have their IDs.
+fn Queries.begin(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { Store } fails { temporal.Error } {
+    let t = qs.load(run_id, now)?
+    t.settle("")
+    t
+}
+
+fn Queries.fresh_id(mut qs: Queries) -> u64 {
+    let id = qs.next
+    qs.next += 1
+    id
+}
+
+/// Moves a speculative workflow task out of the state, which is what the
+/// store holds, and into memory.
+priv fn Transaction.set_apart(mut t: Transaction) {
+    if !t.speculative { return }
+    t.memory.speculative = .Some(SpeculativeTask { task: t.state.workflow_task, start_by: t.state.start_by, suggest_reasons: std.mem.take(mut t.state.suggest_reasons), inline: t.inline })
+    t.state.workflow_task = .Idle
+    t.state.start_by = .None
+    t.speculative = false
+}
+
+/// Writes the transaction. If that fails, what the run had in memory is lost.
+fn Queries.commit(mut qs: Queries, move t: Transaction) needs { Store } fails { temporal.Error } {
+    t.set_apart()
+    let Transaction { state, events, memory, .. } = t
+    state.db_version += 1
+    state.history_size += batch_size(events)
+    memory.version = state.db_version
+    Store.update(move state, move events) catch { e => fail error_from_store(e) }
+    qs.hold(move memory)
+}
+
+/// Ends a transaction that changed nothing but the run's memory.
+fn Queries.keep(mut qs: Queries, move t: Transaction) {
+    t.set_apart()
+    let Transaction { memory, .. } = t
+    qs.hold(move memory)
+}
+
+/// `keep` for a client that is about to wait for one of the run's updates.
+fn Queries.keep_for_wait(mut qs: Queries, move t: Transaction) {
+    t.set_apart()
+    let Transaction { memory, .. } = t
+    qs.runs.push(move memory)
+}
+
+/// Keeps `m` if there is anything in it, or a client waits for an update of
+/// the run and has to notice when it is gone.
+priv fn Queries.hold(mut qs: Queries, move m: RunMemory) {
+    let id = m.id
+    if m.updates.is_empty() && m.speculative.is_none() && !m.close_attempted && !qs.updates.any({ w => w.memory == id }) { return }
+    qs.runs.push(move m)
+}
+
+/// What is in memory for the run with this stored state, if it still is.
+fn Queries.held_run(qs: Queries, state: MutableState) -> Option<RunMemory> {
+    let .Some(i) = qs.runs.find_index({ m => m.run_id == state.run_id && m.version == state.db_version }) else { return .None }
+    .Some(qs.runs[i].clone())
+}
+
+/// The run's state with its speculative workflow task, if it has one.
+fn Queries.with_speculative(qs: Queries, move state: MutableState) -> MutableState {
+    if qs.runs.is_empty() { return state }
+    if qs.held_run(state) is .Some(m) && m.speculative is .Some(s) {
+        state.workflow_task = s.task
+        state.start_by = s.start_by
+        state.suggest_reasons = s.suggest_reasons.clone()
+    }
+    state
+}
+
+/// Whether there is anything a restart would lose.
+fn Queries.has_unstored(qs: Queries) -> bool { !qs.held.is_empty() || !qs.updates.is_empty() || !qs.runs.is_empty() }
+
+/// The server's history service restarts: everything it has in memory is
+/// gone. Clients that were waiting lose their connection.
+pub fn Queries.restart(mut qs: Queries) {
+    // The IDs of what comes next stay new.
+    qs = Queries { next: qs.next, lost_below: qs.next }
+}
+
+// ---------------------------------------------------------------------------
+// Speculative workflow tasks
+
+/// Schedules a workflow task whose events aren't written.
+fn Transaction.schedule_speculative_task(mut t: Transaction) needs { Dispatch } {
+    let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: "", ready_at: t.now })
+    t.state.workflow_task = .Scheduled { scheduled_id: t.state.next_event_id, attempt: 1, scheduled_at: t.now, placement }
+    t.state.start_by = .Some(temporal.later(t.now, SPECULATIVE_WAIT))
+    t.speculative = true
+    t.inline = false
+}
+
+/// Writes the speculative workflow task's events, if there is one. It is an
+/// ordinary task from then on. `identity` is the worker's, if it is at hand.
+fn Transaction.settle(mut t: Transaction, identity: str) {
+    if !t.speculative { return }
+    t.write_unwritten(identity, .None)
+    t.speculative = false
+}
+
+/// Writes the events of a workflow task that history doesn't hold yet.
+fn Transaction.write_unwritten(mut t: Transaction, identity: str, worker_version: Option<temporal.api.common.v1.WorkerVersionStamp>) {
+    let now = t.now
+    for e in unwritten_events(t.state, t.speculative, t.inline, identity, worker_version) {
+        if e.attributes is .Some(attrs) { let _ = t.add_at(temporal.from_wire_timestamp(e.event_time) ?? now, e.event_type, attrs.clone()) }
+    }
+}
+
+/// Fails a workflow task no worker started in time, and schedules another.
+/// Only one that began as a speculative task has a limit.
+fn Transaction.start_overdue(mut t: Transaction) -> bool needs { Dispatch } {
+    let .Some(due) = t.state.start_by else { return false }
+    let .Scheduled { scheduled_id, .. } = t.state.workflow_task else { return false }
+    if due > t.now { return false }
+    t.settle("")
+    let _ = t.add(.WorkflowTaskTimedOut, .WorkflowTaskTimedOutEventAttributes(temporal.api.history.v1.WorkflowTaskTimedOutEventAttributes {
+        scheduled_event_id: scheduled_id.to_i64(), timeout_type: .ScheduleToStart,
+    }))
+    t.schedule_workflow_task(1)
+    true
+}
+
+/// Notes why the workflow task that starts now tells the workflow to continue
+/// as new, if it does.
+fn Transaction.suggest(mut t: Transaction) {
+    let reasons: Vec<temporal.api.enums.v1.SuggestContinueAsNewReason> = []
+    if t.state.history_size >= SUGGEST_SIZE { reasons.push(.HistorySizeTooLarge) }
+    if t.state.next_event_id >= SUGGEST_EVENTS { reasons.push(.TooManyHistoryEvents) }
+    if t.memory.updates.len() + t.state.updates.len() >= SUGGEST_UPDATES { reasons.push(.TooManyUpdates) }
+    t.state.suggest_reasons = reasons
+}
+
+/// Starts a new workflow task for the worker that has just answered one, so
+/// it never goes through matching.
+fn Transaction.start_inline(mut t: Transaction, identity: str, worker_version: Option<temporal.api.common.v1.WorkerVersionStamp>, speculative: bool) {
+    let now = t.now
+    let scheduled_id = if speculative { t.state.next_event_id } else { t.add(.WorkflowTaskScheduled, scheduled_attributes(t.state, 1)) }
+    t.suggest()
+    let started_id = if speculative { scheduled_id + 1 } else { t.add(.WorkflowTaskStarted, started_attributes(t.state, scheduled_id, INLINE_REQUEST_ID, identity, worker_version)) }
+    t.state.workflow_task = .Started { scheduled_id, started_id, attempt: 1, scheduled_at: now, started_at: now, timeout_at: temporal.later(now, task_timeout(t.state, 1)) }
+    t.state.start_by = .None
+    t.speculative = speculative
+    t.inline = true
+}
