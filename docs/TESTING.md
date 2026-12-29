@@ -295,7 +295,7 @@ Local activities that run at once also end in every order, and calls come betwee
 
 ### Simulation
 
-`tests/sim.blood` runs 15 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. A third continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -316,6 +316,7 @@ Every run is checked for these:
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
+- The result of a local activity comes from an attempt that a worker made in time. A worker makes each attempt once, waits before a retry, and starts none after the schedule-to-close timeout.
 - An update runs once for its ID, however often it is sent. An accepted one completes once, or the run closes. A rejected one leaves nothing in history.
 - Runs that follow one another say so, and name the first of them. A run that continues as new waits as long as it was asked to, and no signal or update is lost between two runs.
 - A run that a signal started has it before its first workflow task, and the run before it doesn't have that signal.
@@ -324,7 +325,7 @@ Every run is checked for these:
 - A worker can go on with every history, unless its code is older than the history.
 - A workflow whose code changed ran either the old steps or the new ones, never some of each.
 
-Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and requires that to be caught too.
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
 
 ```sh
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
@@ -340,8 +341,9 @@ Every run is checked for these:
 
 - Every workflow finishes once the faults stop, and its history passes the checks above.
 - A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute, and a workflow task that waits for another of its run only if a newer one comes.
-- A worker never runs more activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
+- A worker never runs more activities, local activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
 - A worker never does two tasks of one run at once.
+- A worker answers a workflow task before it times out, though local activities still run. One that has run out of time is told to stop, and each result in history comes from an attempt that succeeded.
 - Faults and outages don't stop a worker, and its report counts every task it took.
 - An activity finds out that it should stop once a heartbeat's reply has said so, and not otherwise. If it then stops, it is reported as canceled, and no other is.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.

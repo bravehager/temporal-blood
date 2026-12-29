@@ -15,22 +15,26 @@ namespace temporal.tests.worker_sim
     /// the server no longer wants, or after trying for a while, or on a
     /// workflow task still waiting for another of its run when a newer comes.
     TasksAnswered
-    /// No more activities or workflow tasks run on a worker than its limits,
+    /// No more activities, local activities or workflow tasks run on a worker than its limits,
     /// it doesn't poll for another without a free slot, and no more polls
     /// for workflow tasks wait than it may have.
     WithinLimit
     /// A worker does one task of a run at a time.
     OneAtATime
+    /// A worker answers a workflow task before it times out, though local
+    /// activities still run.
+    HeldInTime
     /// A worker that was told to stop doesn't start another poll.
     StopsPolling
     /// A worker that has returned runs nothing and calls nobody.
     NothingLeftRunning
-    /// Outages and faults don't stop a worker, and it reports no errors.
+    /// Outages and faults don't stop a worker, it reports no errors, and it
+    /// can go on with every history.
     SurvivesFaults
     /// A worker's report counts the tasks it took.
     ReportsTasks
     /// An activity finds out that it should stop once a heartbeat's reply has
-    /// said so, and not otherwise.
+    /// said so, and not otherwise. A local one does once its time is up.
     ToldToStop
     /// An activity that stopped because it was told to is reported as
     /// canceled, and no other is.
@@ -75,11 +79,22 @@ namespace temporal.tests.worker_sim
     QueryAnswered
     /// A worker was told to stop while it did a workflow task.
     StoppedDuringTask
+    /// A worker ran as many local activities as it may.
+    LocalLimitReached
+    /// Local activities outlasted a workflow task, and the worker got another.
+    LocalOutlastedTask
+    /// A local activity went on after its time was up.
+    LocalRanLate
+    /// A worker was told to stop while it ran a local activity.
+    StoppedDuringLocal
+    /// An attempt at a local activity was made again, as its workflow task was lost.
+    LocalMadeAgain
 }
 
-pub fn all_seen() -> [Seen; 16] {
+pub fn all_seen() -> [Seen; 21] {
     [.AnswerSentAgain, .AnswerGivenUp, .AnswerTooLate, .LimitReached, .PageReadAgain, .StoppedWhileRunning, .StoppedInOutage, .HeartbeatTaken, .AskedToStop, .NoLongerWanted, .StopTaken,
-     .TasksOverlapped, .TaskLimitReached, .RunWasBusy, .QueryAnswered, .StoppedDuringTask]
+     .TasksOverlapped, .TaskLimitReached, .RunWasBusy, .QueryAnswered, .StoppedDuringTask,
+     .LocalLimitReached, .LocalOutlastedTask, .LocalRanLate, .StoppedDuringLocal, .LocalMadeAgain]
 }
 
 /// Mistakes a worker loop could make, for proving that the rules notice.
@@ -113,23 +128,31 @@ pub fn all_seen() -> [Seen; 16] {
     MixesUpRuns
     /// The worker returns without waiting for its workflow tasks.
     LeavesTasks
+    /// One local activity more than the limit runs.
+    RunsTooManyLocals
+    /// The worker takes a workflow task to have more time than it has.
+    HoldsTooLong
+    /// A local activity isn't told that it should stop.
+    ForgetsLocal
 }
 
-pub fn all_mistakes() -> [Mistake; 13] {
+pub fn all_mistakes() -> [Mistake; 16] {
     [.DropsAnswer, .RunsTooMany, .PollsAfterStop, .LeavesEarly, .StopsOnError, .ForgetsRequest, .InventsRequest, .CallsItFailure,
-     .DropsTaskAnswer, .RunsTooManyTasks, .PollsTooMuch, .MixesUpRuns, .LeavesTasks]
+     .DropsTaskAnswer, .RunsTooManyTasks, .PollsTooMuch, .MixesUpRuns, .LeavesTasks,
+     .RunsTooManyLocals, .HoldsTooLong, .ForgetsLocal]
 }
 
 pub fn Mistake.breaks(m: Mistake) -> Rule {
     match m {
         .None => .Liveness,
         .DropsAnswer | .DropsTaskAnswer => .TasksAnswered,
-        .RunsTooMany | .RunsTooManyTasks | .PollsTooMuch => .WithinLimit,
+        .RunsTooMany | .RunsTooManyTasks | .PollsTooMuch | .RunsTooManyLocals => .WithinLimit,
         .MixesUpRuns => .OneAtATime,
+        .HoldsTooLong => .HeldInTime,
         .PollsAfterStop => .StopsPolling,
         .LeavesEarly | .LeavesTasks => .NothingLeftRunning,
         .StopsOnError => .SurvivesFaults,
-        .ForgetsRequest | .InventsRequest => .ToldToStop,
+        .ForgetsRequest | .InventsRequest | .ForgetsLocal => .ToldToStop,
         .CallsItFailure => .StopReported,
     }
 }
@@ -141,6 +164,10 @@ priv fn patience() -> std.time.Duration { std.time.seconds(30) }
 /// How long the faults last, and how long the workflows then have to close.
 priv const FAULTY_S: i64 = 120
 priv const HEALTHY_S: i64 = 180
+
+/// The part of a workflow task's ten seconds that a worker may hold it, and a
+/// moment more.
+priv const HOLD_S: i64 = 9
 
 /// A task a worker took and hasn't had answered.
 @derive(Eq, Show) priv struct Duty {
@@ -154,8 +181,15 @@ priv const HEALTHY_S: i64 = 180
     pub query: bool = false
     /// What asks for the next page of its history.
     pub page: Vec<u8> = []
+    /// Its history doesn't begin at the start, and the worker hasn't read that yet.
+    pub partial: bool = false
     /// The worker has made a call for it.
     pub begun: bool = false
+    /// It is reading its history, or sending the answer.
+    pub busy: bool = false
+    /// When it had to have been answered, unless local activities had
+    /// nothing to do with it: `.None` if it waited for another task first.
+    pub answer_by: Option<std.time.Timestamp> = .None
     /// A newer task of its run may have taken its place.
     pub replaced: bool = false
     /// The first and last failed try to answer it, or to read its history.
@@ -172,6 +206,8 @@ priv fn Duty.tried_enough(d: Duty) -> bool {
 @derive(Copy, Eq, Show) priv struct Shift {
     pub limit: u64
     pub running: u64 = 0
+    pub local_limit: u64
+    pub locals: u64 = 0
     /// How many workflow tasks it may have, and polls for them, and how many
     /// of those are waiting.
     pub task_limit: u64
@@ -191,12 +227,18 @@ priv struct World {
     /// when. Those that did.
     pub told: Map<str, std.time.Timestamp> = Map.new()
     pub quit: Set<str> = Set.new()
+    /// Attempts at local activities that began.
+    pub locals: Set<str> = Set.new()
     pub observed: temporal.tests.sim.Observed = temporal.tests.sim.Observed {}
     pub broken: Vec<(Rule, str)> = []
     pub seen: Set<Seen> = Set.new()
     pub log: Vec<str> = []
     /// The run ends when this rule breaks, or any if there is none.
     pub until: Option<Rule> = .None
+    /// The run has shown what it was for once it has seen this.
+    pub wanted: Option<Seen> = .None
+    /// The run ends once its log is this long.
+    pub most_lines: Option<u64> = .None
     /// Every workflow has closed, or never will, or a rule broke.
     pub over: bool = false
 }
@@ -215,7 +257,10 @@ priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall
 
 priv fn World.note(mut w: World, at: std.time.Timestamp, line: str) {
     w.log.push("@${temporal.testing.seconds_text(std.time.between(temporal.epoch(), at))} $line")
+    if w.is_cut_short() { w.over = true }
 }
+/// Whether the run ends before its workflows do, though no rule broke.
+priv fn World.is_cut_short(w: World) -> bool { (w.wanted is .Some(s) && w.seen.contains(s)) || (w.most_lines is .Some(n) && w.log.len() >= n) }
 
 priv fn World.fail(mut w: World, at: std.time.Timestamp, rule: Rule, detail: str) {
     w.note(at, "FAIL $rule: $detail")
@@ -223,7 +268,10 @@ priv fn World.fail(mut w: World, at: std.time.Timestamp, rule: Rule, detail: str
     if w.until.is_none() || w.until == .Some(rule) { w.over = true }
 }
 
-priv fn World.see(mut w: World, s: Seen) { let _ = w.seen.insert(s) }
+priv fn World.see(mut w: World, s: Seen) {
+    let _ = w.seen.insert(s)
+    if w.is_cut_short() { w.over = true }
+}
 
 /// A call from worker `id`, made at `at`.
 priv fn World.called(mut w: World, id: u64, at: std.time.Timestamp, what: str) {
@@ -258,11 +306,12 @@ priv fn World.gave(mut w: World, id: u64, token: Vec<u8>, attempt: str) {
 }
 
 /// Worker `id` got the workflow task or query `task`.
-priv fn World.gave_task(mut w: World, id: u64, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) {
+priv fn World.gave_task(mut w: World, id: u64, at: std.time.Timestamp, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) {
     w.shifts[id].taken += 1
     let run = if task.workflow_execution is .Some(e) { e.run_id.clone() } else { "" }
     let query = task.query.is_some()
     let older = false
+    let waits = w.duties.any { d => d.worker == id && !d.activity && d.run == run }
     for i in 0..w.duties.len() {
         if w.duties[i].worker != id || w.duties[i].activity || w.duties[i].run != run || w.duties[i].tried_enough() { continue }
         w.see(.RunWasBusy)
@@ -271,22 +320,47 @@ priv fn World.gave_task(mut w: World, id: u64, task: temporal.api.workflowservic
         if !w.duties[i].query { older = true }
         if older { w.duties[i].replaced = true }
     }
-    w.duties.push(Duty { worker: id, activity: false, token: task.task_token.clone(), run, query, page: task.next_page_token.clone() })
+    w.duties.push(Duty { worker: id, activity: false, token: task.task_token.clone(), run, query, page: task.next_page_token.clone(),
+        partial: task.history is .Some(h) && !h.events.is_empty() && h.events[0].event_id > 1,
+        answer_by: if waits { .None } else { .Some(temporal.later(at, std.time.seconds(HOLD_S))) } })
     let limit = w.shifts[id].task_limit
     if limit > 1 && w.holding(id, false) == limit { w.see(.TaskLimitReached) }
 }
 
 /// Worker `id` makes a call for the workflow task `token`.
-priv fn World.begins(mut w: World, id: u64, at: std.time.Timestamp, token: Vec<u8>) {
+priv fn World.begins(mut w: World, id: u64, at: std.time.Timestamp, token: Vec<u8>, answer: bool) {
     if w.shifts[id].left_tasks { w.fail(at, .NothingLeftRunning, "worker $id: a call for a workflow task after it returned") }
     let .Some(i) = w.duties.find_index { d => d.token == token } else { return }
     w.duties[i].begun = true
+    w.duties[i].busy = true
+    if answer && w.duties[i].answer_by is .Some(t) {
+        if at > t { w.fail(at, .HeldInTime, "worker $id kept ${token_text(token)} ${temporal.testing.seconds_text(std.time.between(t, at))} too long") }
+        w.duties[i].answer_by = .None
+    }
     let run = w.duties[i].run.clone()
     for k in 0..w.duties.len() {
         if k == i || w.duties[k].worker != id || w.duties[k].activity || !w.duties[k].begun || w.duties[k].tried_enough() { continue }
         w.see(.TasksOverlapped)
         if w.duties[k].run == run { w.fail(at, .OneAtATime, "worker $id does two tasks of $run at once") }
     }
+}
+
+/// Worker `id` begins to run an activity.
+priv fn World.runs(mut w: World, id: u64, at: std.time.Timestamp, local: bool) {
+    if w.shifts[id].returned { w.fail(at, .NothingLeftRunning, "worker $id: an activity began after it returned") }
+    if local { w.shifts[id].locals += 1 } else { w.shifts[id].running += 1 }
+    let (running, limit) = if local { (w.shifts[id].locals, w.shifts[id].local_limit) } else { (w.shifts[id].running, w.shifts[id].limit) }
+    if running == limit { w.see(if local { .LocalLimitReached } else { .LimitReached }) }
+    if running > limit { w.fail(at, .WithinLimit, "worker $id runs $running ${if local { "local activities" } else { "activities" }} at once") }
+}
+
+/// The attempt `name` at a local activity of `run` returned after `limit`,
+/// `told` to stop or not. A worker that is busy with a call for the run tells
+/// it later.
+priv fn World.local_ran_late(mut w: World, id: u64, at: std.time.Timestamp, run: str, name: str, told: bool, limit: std.time.Timestamp) {
+    w.see(.LocalRanLate)
+    if told || at <= temporal.later(limit, std.time.seconds(1)) || w.duties.any({ d => d.worker == id && d.run == run && d.busy }) { return }
+    w.fail(at, .ToldToStop, "$name, a local activity, doesn't know that its time is up")
 }
 
 /// Names one attempt at an activity, for the worker and the activity alike.
@@ -315,6 +389,9 @@ priv fn World.tried(mut w: World, token: Vec<u8>, at: std.time.Timestamp, e: Opt
         return
     }
     if !done {
+        if e.is_none() && w.duties[i].page.is_empty() { w.duties[i].busy = false }
+        // Reading may take longer than the task may be held.
+        if w.duties[i].answer_by is .Some(t) { w.duties[i].answer_by = .Some(std.num.max(t, temporal.later(at, std.time.seconds(1)))) }
         if again && e.is_none() { w.see(.PageReadAgain) }
         // Answering starts afresh.
         w.duties[i].failed_from = .None
@@ -331,7 +408,8 @@ priv fn World.tried(mut w: World, token: Vec<u8>, at: std.time.Timestamp, e: Opt
 priv fn World.returned(mut w: World, id: u64, at: std.time.Timestamp) {
     w.note(at, "worker $id returned")
     w.shifts[id].returned = true
-    if w.shifts[id].running > 0 { w.fail(at, .NothingLeftRunning, "worker $id returned with ${w.shifts[id].running} activities running") }
+    let running = w.shifts[id].running + w.shifts[id].locals
+    if running > 0 { w.fail(at, .NothingLeftRunning, "worker $id returned with $running activities running") }
     for d in w.duties.clone() {
         if d.worker != id || (d.replaced && !d.begun) { continue }
         if d.tried_enough() { w.see(.AnswerGivenUp) } else { w.fail(at, .TasksAnswered, "worker $id dropped ${if d.activity { "an activity" } else { "a workflow task" }} taken as ${token_text(d.token)}") }
@@ -383,7 +461,10 @@ priv layer temporal.Frontend.Remote: temporal.Frontend needs { temporal.Frontend
     }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
         dawdle()
-        let (history, next_page_token) = split(Pages.read(req.next_page_token))
+        // A task that comes with an answer has only the events since the last
+        // one, so the worker reads the history from its start.
+        let events = if req.next_page_token.is_empty() { (temporal.Frontend.get_workflow_execution_history(req)?.history ?? temporal.api.history.v1.History {}).events } else { Pages.read(req.next_page_token) }
+        let (history, next_page_token) = split(events)
         temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(history), next_page_token }
     }
     fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
@@ -441,12 +522,12 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
         Worlds.with { mut w =>
             w.shifts[id].polling -= 1
             if r is .Ok(.Some(task)) {
-                w.gave_task(id, task)
+                w.gave_task(id, got, task)
                 w.note(got, "worker $id took ${if task.query.is_some() { "a query" } else { "a workflow task" }}, ${token_text(task.task_token)}")
             }
         }
         match r {
-            .Ok(.Some(task)) => .Some(if mistake == .MixesUpRuns { as_run_of_its_own(task) } else { task.clone() }),
+            .Ok(.Some(task)) => .Some(if mistake == .MixesUpRuns { as_run_of_its_own(task) } else if mistake == .HoldsTooLong { with_more_time(task) } else { task.clone() }),
             .Ok(.None) => .None,
             .Err(e) => fail misread(mistake == .StopsOnError, e, .InvalidArgument),
         }
@@ -456,9 +537,10 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
         let asked = now()
         Worlds.with { mut w =>
             w.called(id, asked, "history read")
-            if w.duties.find_index({ d => d.worker == id && !d.activity && d.page == req.next_page_token }) is .Some(i) {
+            let run = if req.execution is .Some(e) { e.run_id.clone() } else { "" }
+            if w.duties.find_index({ d => d.worker == id && !d.activity && d.page == req.next_page_token && (!d.page.is_empty() || (d.partial && d.run == run)) }) is .Some(i) {
                 token = w.duties[i].token.clone()
-                w.begins(id, asked, token)
+                w.begins(id, asked, token, false)
             }
         }
         let r = try { reach(outage)?; temporal.Frontend.get_workflow_execution_history(req)? }
@@ -467,7 +549,10 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
         let next: Vec<u8> = if r is .Ok(page) { page.next_page_token.clone() } else { req.next_page_token.clone() }
         Worlds.with { mut w =>
             w.called(id, at, "history read")
-            if w.duties.find_index({ d => d.token == token }) is .Some(i) { w.duties[i].page = next.clone() }
+            if w.duties.find_index({ d => d.token == token }) is .Some(i) {
+                w.duties[i].page = next.clone()
+                if e.is_none() { w.duties[i].partial = false }
+            }
             w.tried(token, at, e, false)
         }
         r?
@@ -479,7 +564,8 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
         if r is .Ok(x) && x.workflow_task is .Some(task) {
             let got = now()
             Worlds.with { mut w =>
-                w.gave_task(id, task)
+                w.gave_task(id, got, task)
+                if req.force_create_new_workflow_task { w.see(.LocalOutlastedTask) }
                 w.note(got, "worker $id got a workflow task with the answer, ${token_text(task.task_token)}")
             }
         }
@@ -494,6 +580,8 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
     }
     fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } {
         begins(id, req.task_token)
+        let at = now()
+        Worlds.with { mut w => w.fail(at, .SurvivesFaults, "worker $id failed a workflow task: ${temporal.Failure.from_wire(req.failure).message}") }
         let r = try { reach(outage)?; temporal.Frontend.respond_workflow_task_failed(req)? }
         answered(id, req.task_token, error_of(r), "a workflow task it failed")
         r?
@@ -554,7 +642,7 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake):
 
 priv fn begins(id: u64, token: Vec<u8>) needs { Worlds, std.sys.Clock } {
     let at = now()
-    Worlds.with { mut w => w.begins(id, at, token) }
+    Worlds.with { mut w => w.begins(id, at, token, true) }
 }
 
 /// `task`, with a run ID that no other task has.
@@ -562,6 +650,16 @@ priv fn as_run_of_its_own(task: temporal.api.workflowservice.v1.PollWorkflowTask
     let ex = task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
     let execution = temporal.api.common.v1.WorkflowExecution { workflow_id: ex.workflow_id.clone(), run_id: "${ex.run_id} ${std.text.from_utf8_lossy(task.task_token.view_of())}" }
     temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { workflow_execution: .Some(execution), ..task.clone() }
+}
+
+/// `task`, of a workflow whose tasks may take a minute.
+priv fn with_more_time(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let history = task.history ?? temporal.api.history.v1.History {}
+    let events = history.events.clone()
+    if events.len() > 0 && events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) {
+        events[0].attributes = .Some(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { workflow_task_timeout: .Some(google.protobuf.Duration { seconds: 60 }), ..a.clone() }))
+    }
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: .Some(temporal.api.history.v1.History { events }), ..task.clone() }
 }
 
 priv fn error_of<T>(r: Result<T, temporal.Error>) -> Option<temporal.Error> { match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) } }
@@ -612,20 +710,32 @@ priv fn accepted(token: Vec<u8>) needs { Worlds, std.sys.Clock } {
 
 /// The demo's activities, each taking a moment, or now and then so long that
 /// it times out. Counts how many run on worker `id`.
-priv layer temporal.Activities.Timed(id: u64): temporal.Activities needs { temporal.Activities, Worlds, temporal.testing.Chaos, std.tasks.Tasks, std.sys.Clock } {
+priv layer temporal.Activities.Timed(id: u64, mistake: Mistake): temporal.Activities needs { temporal.Activities, temporal.Activity, Worlds, temporal.testing.Chaos, std.tasks.Tasks, std.sys.Clock } {
     fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled } {
         let at = now()
-        Worlds.with { mut w =>
-            w.shifts[id].running += 1
-            let (running, limit) = (w.shifts[id].running, w.shifts[id].limit)
-            if running == limit { w.see(.LimitReached) }
-            if running > limit { w.fail(at, .WithinLimit, "worker $id runs $running activities at once") }
-        }
+        let info = temporal.Activity.info()
+        let local = info.is_local
+        let name = attempt_name(info.run_id, info.activity_id, info.attempt)
+        Worlds.with { mut w => w.runs(id, at, local); if local && !w.locals.insert(name.clone()) { w.see(.LocalMadeAgain) } }
         let longest: u64 = if temporal.testing.Chaos.strikes(.WorkerSlowActivity) { 15_000 } else { 700 }
         rest(longest)
-        defer { Worlds.with { mut w => w.shifts[id].running -= 1 } }
+        let succeeded = false
+        defer {
+            let end = now()
+            let told = temporal.Activity.is_canceled() && mistake != .ForgetsLocal
+            Worlds.with { mut w =>
+                if !local { w.shifts[id].running -= 1; return }
+                w.shifts[id].locals -= 1
+                let limit = temporal.later(at, info.start_to_close_timeout ?? std.time.seconds(0))
+                if info.schedule_to_close_timeout is .Some(d) { limit = std.num.min(limit, temporal.later(info.scheduled_at, d)) }
+                if end > limit { w.local_ran_late(id, end, info.run_id, name, told, limit); return }
+                if succeeded { let _ = w.observed.local_ran.insert(temporal.tests.sim.LocalKey { run_id: info.run_id.clone(), activity_id: info.activity_id.clone(), attempt: info.attempt }) }
+            }
+        }
         defer { rest(longest) }
-        temporal.Activities.execute(activity_type, args, attempt)?
+        let result = temporal.Activities.execute(activity_type, args, attempt)?
+        succeeded = true
+        result
     }
 }
 
@@ -673,9 +783,10 @@ priv fn poll_both(id: u64, shift: Shift, outage: Outage, mistake: Mistake, stop:
     let options = temporal.WorkerOptions {
         max_concurrent_activities: if mistake == .RunsTooMany { shift.limit + 1 } else { shift.limit },
         max_outstanding_workflow_tasks: if mistake == .RunsTooManyTasks { shift.task_limit + 1 } else { shift.task_limit },
+        max_outstanding_local_activities: if mistake == .RunsTooManyLocals { shift.local_limit + 1 } else { shift.local_limit },
         workflow_task_poller_behavior: .SimpleMaximum(if mistake == .PollsTooMuch { shift.poll_limit + 1 } else { shift.poll_limit }),
     }
-    provide { temporal.Frontend.Watched(id, outage, mistake), temporal.Activity.Live, temporal.Activities.Demo, temporal.Activities.Stopping, temporal.Activities.Timed(id) } {
+    provide { temporal.Frontend.Watched(id, outage, mistake), temporal.Activity.Live, temporal.Activities.Demo, temporal.Activities.Stopping, temporal.Activities.Timed(id, mistake) } {
         scope {
             let wf = fork { temporal.poll_workflow_tasks(temporal.tests.demo.Workflows {}, "q", "worker-$id", stop, options) }
             let act = fork { temporal.poll_activity_tasks("q", "worker-$id", stop, options) }
@@ -699,6 +810,7 @@ priv fn stop_later(id: u64, outage: Outage, mistake: Mistake, stop: std.tasks.Ca
         w.note(at, "worker $id is told to stop")
         w.shifts[id].stopping = true
         if w.shifts[id].running > 0 { w.see(.StoppedWhileRunning) }
+        if w.shifts[id].locals > 0 { w.see(.StoppedDuringLocal) }
         if outage.covers(at) { w.see(.StoppedInOutage) }
         if w.duties.any({ d => d.worker == id && d.begun }) { w.see(.StoppedDuringTask) }
         if mistake == .LeavesEarly { w.returned(id, at) }
@@ -711,13 +823,13 @@ priv fn stop_later(id: u64, outage: Outage, mistake: Mistake, stop: std.tasks.Ca
 /// Runs one worker after another until the run is over.
 priv fn staff(outage: Outage, mistake: Mistake) needs { temporal.Frontend, Worlds, temporal.testing.Chaos, std.tasks.Tasks, std.sys.Clock } {
     while !is_over() {
-        let shift = Shift { limit: 1 + temporal.testing.Chaos.pick(3), task_limit: 1 + temporal.testing.Chaos.pick(4), poll_limit: 1 + temporal.testing.Chaos.pick(3) }
+        let shift = Shift { limit: 1 + temporal.testing.Chaos.pick(3), local_limit: 1 + temporal.testing.Chaos.pick(2), task_limit: 1 + temporal.testing.Chaos.pick(4), poll_limit: 1 + temporal.testing.Chaos.pick(3) }
         let id = 0u64
         let at = now()
         Worlds.with { mut w =>
             id = w.shifts.len()
             w.shifts.push(shift)
-            w.note(at, "worker $id starts, limits ${shift.limit} activities, ${shift.task_limit} workflow tasks and ${shift.poll_limit} polls")
+            w.note(at, "worker $id starts, limits ${shift.limit} activities, ${shift.local_limit} local activities, ${shift.task_limit} workflow tasks and ${shift.poll_limit} polls")
         }
         let stop = std.tasks.CancelSource.new()
         let (wf, act) = scope {
@@ -758,11 +870,11 @@ priv fn run_clock() needs { temporal.server.Store, temporal.server.Memory, tempo
     }
 }
 
-priv const WORKFLOWS: u64 = 8
+priv const WORKFLOWS: u64 = 9
 
 /// The client: starts one workflow of each of these types and signals some of them.
 priv fn run_client() needs { temporal.Frontend, Worlds, temporal.testing.Chaos, std.tasks.Tasks } {
-    for ty in ["hello", "timer", "signals", "retry", "race", "repeat", "heartbeat", "GuestsWorkflow"] {
+    for ty in ["hello", "timer", "signals", "retry", "race", "repeat", "heartbeat", "GuestsWorkflow", "local"] {
         let id = "wf-$ty"
         Worlds.with { mut w => w.observed.started.push(temporal.tests.sim.Started { workflow_id: id.clone(), workflow_type: ty.clone() }) }
         let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
@@ -923,14 +1035,15 @@ pub fn Report.show(r: Report) -> str {
 }
 
 /// Runs two workers at a time, replaced now and then, over one workflow of
-/// each type, up to the first broken rule. With a mistake, up to its rule. The
-/// tape says how long the outage is, unless `outage_s` does.
-pub fn run(mistake: Mistake, outage_s: Option<i64> = .None) -> Report
+/// each type, up to the first broken rule. With a mistake, up to its rule. With
+/// `wanted`, up to that situation. The tape says how long the outage is, unless
+/// `outage_s` does. With `most_lines`, up to that length of the log.
+pub fn run(mistake: Mistake, outage_s: Option<i64> = .None, wanted: Option<Seen> = .None, most_lines: Option<u64> = .None) -> Report
     needs { temporal.Frontend, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, temporal.testing.Chaos, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
     let outage = draw_outage(outage_s)
     let until: Option<Rule> = if mistake == .None { .None } else { .Some(mistake.breaks()) }
     provide { Worlds.Memory, Pages.Memory, temporal.Frontend.Remote, temporal.Frontend.Faulty } {
-        Worlds.with { mut w => w.until = until }
+        Worlds.with { mut w => w.until = until; w.wanted = wanted; w.most_lines = most_lines }
         scope {
             let actors: Vec<std.tasks.Task<(), std.tasks.NoError>> = [
                 fork { run_clock() }, fork { run_client() }, fork { wait_for_end() },
@@ -942,14 +1055,16 @@ pub fn run(mistake: Mistake, outage_s: Option<i64> = .None) -> Report
         check_canceled()
         let report = Report { faults: "faults [${temporal.testing.Chaos.describe()}] outage ${temporal.testing.seconds_text(std.time.between(outage.from, outage.to))}" }
         let observed = temporal.tests.sim.Observed {}
+        let cut = false
         Worlds.with { mut w =>
             report.broken = w.broken.clone()
+            cut = w.is_cut_short()
             report.seen = w.seen.clone()
             report.log = w.log.clone()
             observed = std.mem.replace(mut w.observed, temporal.tests.sim.Observed {})
         }
         // A run cut short leaves workflows open, which isn't their fault.
-        if !report.broken.is_empty() { return report }
+        if !report.broken.is_empty() || cut { return report }
         for v in temporal.tests.sim.check_histories(observed) { report.broken.push((.Histories, "${v.invariant}: ${v.detail}")) }
         report
     }

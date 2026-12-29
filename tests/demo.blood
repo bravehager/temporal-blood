@@ -5,7 +5,7 @@ namespace temporal.tests.demo
 
 impl temporal.WorkflowSet for Workflows {
     fn handles(w: Workflows, workflow_type: str) -> bool {
-        ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "exhausted", "terminated", "task_failure", "bad_command", "long", "long_interval", "declined", "uncaught_failure", "attempts", "heartbeat", "heartbeat_lost", "undo", "activity_timeouts", "patches", "reworked", "deadline", "failing", "GuestsWorkflow", "TallyWorkflow", "RelayWorkflow"].any { t => t == workflow_type } || query_types().any({ t => t == workflow_type })
+        ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "exhausted", "terminated", "task_failure", "bad_command", "long", "long_interval", "declined", "uncaught_failure", "attempts", "heartbeat", "heartbeat_lost", "undo", "activity_timeouts", "patches", "reworked", "local", "locals", "deadline", "failing", "GuestsWorkflow", "TallyWorkflow", "RelayWorkflow"].any { t => t == workflow_type } || query_types().any({ t => t == workflow_type })
     }
     fn run(w: Workflows, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
         if guests_workflow.handles(workflow_type) { return guests_workflow.run(engine, workflow_type, args)? }
@@ -39,8 +39,10 @@ pub fn dispatch(workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Pay
         "undo" => undo(temporal.arg(args, 0)?)?,
         "activity_timeouts" => activity_timeouts(temporal.arg(args, 0)?)?,
         "patches" => patches(temporal.arg(args, 0)?)?,
+        "locals" => locals(temporal.arg(args, 0)?)?,
         "reworked" => reworked(temporal.arg(args, 0)?, .Patched)?,
         "deadline" => deadline(temporal.arg(args, 0)?)?,
+        "local" => local(temporal.arg(args, 0)?, .Right)?,
         "failing" => failing()?,
         "query" | "query_in_flight" | "query_closed" | "query_rejected" | "query_unknown" | "query_failing" | "query_never_ran" => signals()?,
         // Unreachable: `activate` checks `handles` first.
@@ -163,11 +165,12 @@ pub fn patches(input: temporal.Payload) -> temporal.Payload needs { temporal.Wor
     Unpatched
     PatchPerPlace
 }
-/// `Workflows`, with this code of `reworked`.
-@derive(Copy) pub struct Changing { pub change: Change }
+/// `Workflows`, with this code of `reworked` and of `local`.
+@derive(Copy) pub struct Changing { pub change: Change, pub local: LocalCode = .Right }
 impl temporal.WorkflowSet for Changing {
     fn handles(w: Changing, workflow_type: str) -> bool { Workflows {}.handles(workflow_type) }
     fn run(w: Changing, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        if workflow_type == "local" { return provide { temporal.Workflow.On(engine) } { local(temporal.arg(args, 0)?, w.local)? } }
         if workflow_type != "reworked" { return Workflows {}.run(engine, workflow_type, args)? }
         provide { temporal.Workflow.On(engine) } { reworked(temporal.arg(args, 0)?, w.change)? }
     }
@@ -192,6 +195,52 @@ priv fn rework_place(input: temporal.Payload, change: Change, place: str, wait_s
     if new { temporal.Workflow.sleep(std.time.seconds(1))? }
     let _ = temporal.execute_untyped_activity("greet", [input.clone()], options)?
     if new { "new" } else { "old" }
+}
+
+/// Local activities: one whose marker says all it can, one that waits for each
+/// retry in a timer, and an ordinary one after them.
+pub fn locals(input: temporal.Payload) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let noted = temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), include_arguments_in_marker: true, summary: .Some("Greeting") }
+    let first = temporal.execute_untyped_local_activity("greet", [input.clone()], noted)?.text()?
+    let retried = temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), local_retry_threshold: std.time.millis(500) }
+    let second = temporal.execute_untyped_local_activity("flaky", [input.clone()], retried)?.text()?
+    let third = temporal.execute_untyped_activity("greet", [input.clone()], temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?.text()?
+    temporal.text("$first; $second; $third")
+}
+
+/// The code of `local`, or code that leaves a timeout or the wait before a
+/// retry out. To the simulator, that is a worker that loses them.
+@derive(Copy, Eq, Show) pub enum LocalCode { Right, NoLimit, NoAttemptLimit, NoBackoff }
+
+/// How long `local`'s second activity may take in all, and one attempt.
+pub fn local_limit() -> std.time.Duration { std.time.seconds(20) }
+pub fn local_attempt_limit() -> std.time.Duration { std.time.seconds(6) }
+/// How it is retried: the worker waits before the second attempt, and the
+/// workflow before the third.
+pub fn local_retry() -> temporal.RetryPolicy { temporal.RetryPolicy { initial_interval: std.time.seconds(2) } }
+
+/// Local activities: two in branches, one of which the workflow does without
+/// if it takes too long, and one that it cancels if it still runs.
+pub fn local(input: temporal.Payload, code: LocalCode) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let plain = temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(20)) }
+    let limited = temporal.LocalActivityOptions {
+        close_timeouts: match code {
+            .NoLimit => .StartToClose(local_attempt_limit()),
+            .NoAttemptLimit => .ScheduleToClose(local_limit()),
+            .Right | .NoBackoff => .ScheduleAndStartToClose { schedule_to_close: local_limit(), start_to_close: local_attempt_limit() },
+        },
+        retry: if code == .NoBackoff { temporal.RetryPolicy { initial_interval: std.time.millis(1) } } else { local_retry() },
+        local_retry_threshold: std.time.seconds(3),
+    }
+    let (greeting, tried) = temporal.both(
+        { => temporal.execute_untyped_local_activity("greet", [input.clone()], plain)?.text()? },
+        { => (temporal.execute_untyped_local_activity("flaky", [input.clone()], limited) catch { temporal.Failure { .. } => temporal.text("gave up"), _ => ? }).text()? },
+    )?
+    let extra = temporal.Workflow.start_local_activity("greet", [temporal.text("left")], plain)?
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    temporal.Workflow.cancel(extra)
+    let _ = temporal.Workflow.wait(extra) catch { temporal.Canceled { .. } => temporal.text("gone"), _ => ? }
+    temporal.text("$greeting; $tried")
 }
 
 /// How long `deadline`'s activity may take in all, and how long an attempt
@@ -414,6 +463,7 @@ pub fn expected(workflow_type: str, input: str) -> Vec<str> {
         "declined" => ["$input: declined, insufficient_funds"],
         "heartbeat" => ["ran straight through", "resumed at 7"],
         "deadline" => ["hello, $input", "gave up"],
+        "local" => ["hello, $input; ok on attempt 3+", "hello, $input; gave up"],
         "reworked" => ["old old old", "new new new"],
         "undo" => ["kept"],
         "GuestsWorkflow" => ["hello, $input-1|hello, $input-2|hello, $input-3"],
