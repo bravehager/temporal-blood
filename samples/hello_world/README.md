@@ -3,6 +3,7 @@
 | File | What |
 |---|---|
 | [`hello_world.blood`](hello_world.blood) | The port: the activity, the workflow, and the worker's dispatch |
+| [`worker.blood`](worker.blood), [`starter.blood`](starter.blood) | Go's `worker/main.go` and `starter/main.go`, as programs |
 | [`hello_world_tests.blood`](hello_world_tests.blood) | The Go sample's tests, one for one |
 | [`go/`](go/) | The original Go sample, unmodified (Apache-2.0; [`go/LICENSE`](go/LICENSE)) |
 

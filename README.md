@@ -112,7 +112,36 @@ A workflow can't read the clock or the network by accident: a Blood function lis
 
 Activities can declare typed failures and send heartbeats, and a workflow can have typed signal and query handlers that share its state. [`docs/DEFINITIONS.md`](docs/DEFINITIONS.md) shows each one.
 
-The [samples](samples/README.md) are Temporal's own, ported with their tests and kept beside the originals. They include a worker and a client running against a real server.
+The [samples](samples/README.md) are Temporal's own, ported with their tests and kept beside the originals.
+
+### Run a worker
+
+`hello_world` above is one of them. With a server on port 7233, such as `temporal server start-dev`, run its [worker](samples/hello_world/worker.blood) and then its [starter](samples/hello_world/starter.blood) from this repository:
+
+```sh
+blood run temporal.samples.hello_world.worker.main
+blood run temporal.samples.hello_world.starter.main   # in another terminal
+```
+
+The starter prints `Hello Temporal!`. The worker logs that it started, and later whatever fails, with the run it happened in. [Logs](docs/DEFINITIONS.md#logs) shows how to log from your own code.
+
+### Use it in your own project
+
+Blood can't fetch these packages into another project yet. Clone this repository into yours and make its packages members of your workspace:
+
+```blood
+Workspace {
+    members: ["app", "temporal-blood/pkg/*"]
+    toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["grpc", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["grpc", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["grpc", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+[`samples/package.blood`](samples/package.blood) is an example of the `package.blood` that `app` needs.
 
 ## Development
 
