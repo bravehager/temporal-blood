@@ -116,7 +116,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
-| Starting multi-argument workflows from other SDKs | yes | `temporal.start_spread`, `temporal.start_untyped` |
+| Starting multi-argument workflows from other SDKs | yes | `temporal.start_workflow_spread`, `temporal.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
 

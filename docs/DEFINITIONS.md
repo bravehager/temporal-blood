@@ -2,8 +2,9 @@
 
 How workflows and activities are written, registered and called. This is the
 one description of the model. The surveys hold the research behind it:
-[definitions](survey/definitions.md), [handlers](survey/handlers.md) and
-[concurrency](survey/concurrency.md).
+[definitions](survey/definitions.md), [handlers](survey/handlers.md),
+[concurrency](survey/concurrency.md) and
+[cancellation](survey/cancellation.md).
 
 One rule governs the design. Behavior follows Temporal: what is retried,
 when a failure reaches the workflow, what goes on the wire, how names
@@ -24,7 +25,8 @@ The model is ahead of the code.
 | `temporal.Worker`, `register_workflow`, `register_activity` | prototyped; the code has `temporal.run_worker(at, workflow, queue, identity, stop)`, with one workflow |
 | `temporal.all`, `temporal.both` | prototyped |
 | Updates, validators, state from the input | designed only in outline |
-| Cancellation, child workflows, continue-as-new, dynamic handlers | not part of the model yet |
+| Cancellation | designed, not built |
+| Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 Prototyped means that it ran in a trial version, which isn't in this
 repository. Until handlers are built, a workflow answers queries with
@@ -50,7 +52,7 @@ pub layer Greetings.Live: Greetings {
 
 // Workflow
 @derive(temporal.WorkflowDefinition)
-pub service Approval {
+pub service ApprovalWorkflow {
     @temporal.run    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure };
     @temporal.signal fn approve(by: str);
     @temporal.query  fn approver() -> Option<str>;
@@ -58,7 +60,7 @@ pub service Approval {
 
 pub struct ApprovalState { pub approver: Option<str> = .None }
 
-pub layer Approval.Live(state: temporal.State<ApprovalState>): Approval needs { temporal.Workflow } {
+pub layer ApprovalWorkflow.Live(state: temporal.State<ApprovalState>): ApprovalWorkflow needs { temporal.Workflow } {
     fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure } {
         state.wait_until { s => s.approver.is_some() }?
         Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
@@ -68,8 +70,8 @@ pub layer Approval.Live(state: temporal.State<ApprovalState>): Approval needs { 
 }
 
 @derive(temporal.WorkflowWorker)
-pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<Approval.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
-    provide { Approval.Live(state) } { Approval.serve()? }
+pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { ApprovalWorkflow.Live(state) } { ApprovalWorkflow.serve()? }
 }
 
 // Worker
@@ -81,10 +83,10 @@ provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
 }
 
 // Client
-let h = Approval.start("approval-1", "approvals", "Ann")?
+let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
 h.approve("Bob")?
 let who = h.approver()?
-let said = h.run()?      // waits for the result
+let said = h.result()?
 ```
 
 What each derive goes on, and what it is for:
@@ -207,7 +209,10 @@ is. A layer implements them. Clients need only the service, so the workflow
 can be in another program or written in another language.
 
 - `@temporal.run` marks the main function. There is exactly one.
-- `@temporal.signal` marks a handler that returns nothing.
+- `@temporal.signal` marks a handler that returns nothing and can't fail. It
+  catches its activities' failures itself, as in Rust, since no one is there
+  to receive them. The compiler refuses one that lists a failure other than
+  `temporal.Suspend`.
 - `@temporal.query` marks one that reads the state and returns an answer. It
   can't wait or fail, which the compiler checks. If it changes the state, the
   workflow task fails.
@@ -251,7 +256,7 @@ something has to say which one runs. And its `needs` row lists only
 `temporal.Workflow`, so a layer that reads the clock doesn't compile:
 
 ```
-rejected service_wiring: cannot provide layer `Approval.Live` in a non-entry function without holding its service
+rejected service_wiring: cannot provide layer `ApprovalWorkflow.Live` in a non-entry function without holding its service
 ```
 
 A plain workflow function is held to the same rule:
@@ -379,6 +384,76 @@ Blood doesn't allow a type parameter in a `fails` row, so only the derived
 per-activity functions are typed. The generic `temporal.execute_activity`,
 for an `ActivityDef` written by hand, fails with `temporal.Failure`.
 
+## Cancellation
+
+A client asks a workflow to stop with `h.cancel("changed my mind")?`. From
+then on every wait in the workflow raises `temporal.Canceled`: a sleep, an
+activity, a signal or a state. If the workflow lets it through, it closes as
+Canceled, and the client's `h.result()` raises `temporal.Canceled` too. A workflow that waits lists it:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn fulfill(order: str) -> str needs { temporal.Workflow } fails { ShipError, temporal.Suspend, temporal.Canceled, temporal.Failure } {
+    let _ = Shop.execute_charge(order, quick())?
+    Shop.execute_ship(order, stoppable()) catch {
+        temporal.Canceled { reason, details } => {
+            provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick())? }
+            fail temporal.Canceled { reason: reason.clone(), details: details.clone() }
+        },
+        _ => ?,
+    }
+}
+```
+
+The other examples here leave `temporal.Canceled` out, because today's code
+doesn't have it.
+
+- It is a failure of its own. Code that handles a failed activity by catching
+  `temporal.Failure` can't swallow a cancellation by accident.
+- It lasts. Cleanup that waits goes in `provide { temporal.Workflow.Detached }`,
+  which nothing cancels. Don't put it in a `defer`: that also runs each time
+  the workflow stops to wait, and the engine then fails the workflow task.
+- A workflow closes as Canceled only if a client asked. Raised without that,
+  `temporal.Canceled` fails the workflow.
+
+`cancellation` in an activity's options says what a cancel does to it:
+
+| | Asks the activity to stop | The workflow |
+|---|---|---|
+| `TryCancel` (default) | yes | goes on at once |
+| `WaitCompleted` | yes | waits to see how the activity ends |
+| `Abandon` | no | goes on at once |
+
+`stoppable()` in the example uses `WaitCompleted`. With the default, it could
+refund an order that ships anyway. An activity finds out from its
+heartbeats, so one that doesn't send any never does.
+
+A workflow can also cancel part of its own work: one timer or activity with
+`cancel` on its handle, or everything started inside
+`provide { temporal.Workflow.In(scope) }` by canceling the scope. A branch of
+`temporal.all` can cancel only what it started itself.
+
+A handler that is waiting gets `temporal.Canceled` as well, as in Rust. A
+signal handler has to catch it, like any other failure:
+
+```blood
+fn item(name: str) fails { temporal.Suspend } {
+    let price = Shop.execute_price(name, quick()) catch {
+        temporal.Failure { .. } => return,
+        temporal.Canceled { .. } => return,
+        _ => ?,
+    }
+    state.update { mut t => t.owed += price; t.items += 1 }
+}
+```
+
+An update handler can let it through, which fails the update. Neither closes
+the workflow. Only the main function does, so its cleanup always gets to
+finish.
+
+[cancellation.md](survey/cancellation.md) compares the SDKs and explains the
+choices.
+
 ## Workers
 
 A worker has a task queue and the workflows and activities registered on it,
@@ -428,14 +503,26 @@ calls.
 
 ## Clients
 
-The derive on a workflow's service writes `Approval.start(id, queue, input)`.
-It returns a handle with a function for each operation: `h.approve("Bob")`
-sends the signal, `h.approver()` asks the query, and `h.run()` waits for the
-result. A wrong input, or a signal the workflow doesn't have, is a compile
-error.
+`temporal.start_workflow` takes the workflow, its input, and an ID and task
+queue, as in Rust and Python:
 
-A plain workflow is started with `temporal.start(def, id, queue, input)`. Its
-handle has `h.result()`, `h.signal(def, value)` and
+```blood
+let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+let g = temporal.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
+```
+
+A workflow with handlers is given as `ApprovalWorkflow.definition()`, which
+the derive on its service writes. The other SDKs pass the class or its main
+function, but a Blood function can't be passed as a value that knows its
+workflow.
+
+The handle's `result()` waits for the result. The handle of a workflow with
+handlers also has a function for each of them, as in Java: `h.approve("Bob")`
+sends the signal and `h.approver()` asks the query. So a handler can't be
+named `result` or `cancel`. A wrong input, or a signal the workflow doesn't
+have, is a compile error.
+
+The handle of a plain workflow has `h.signal(def, value)` and
 `h.query(def, args)`, for `temporal.Signal` and `temporal.Query` constants
 declared under the workflow's name. A signal or query without a value uses
 `temporal.NoValue`, which sends no payload.
@@ -464,10 +551,11 @@ pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.S
 ```
 
 If it takes several arguments, give the definition a tuple of 2 to 6 as its
-input and start it with `temporal.start_spread(def, id, queue, (a, b))`,
-which sends one payload per element. `temporal.start` refuses a tuple.
-`temporal.start_untyped(name, id, queue, payloads)` starts a workflow by
-name alone, and its handle reads the result as JSON.
+input and start it with
+`temporal.start_workflow_spread(def, (a, b), id: .., task_queue: ..)`, which
+sends one payload per element. `temporal.start_workflow` refuses a tuple.
+`temporal.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
+starts a workflow by name alone, and its handle reads the result as JSON.
 
 ## Compared with the other SDKs
 

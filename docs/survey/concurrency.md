@@ -28,8 +28,8 @@ let (paid, packed) = temporal.both({ => pay(order)? }, { => pack(order)? })?
 
 ```blood
 /// Runs when an "item" signal arrives, while `close_tab` waits.
-fn item(tab: temporal.State<Tab>, name: str) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
-    let price = Shop.execute_price(name, options())?
+fn item(tab: temporal.State<Tab>, name: str) needs { temporal.Workflow } fails { temporal.Suspend } {
+    let price = Shop.execute_price(name, options()) catch { temporal.Failure { .. } => return, _ => ? }
     tab.update { mut t => t.owed += price; t.items += 1 }
 }
 
@@ -91,8 +91,8 @@ its start, as ours does. They have met the same problems.
 Their bugs are worth testing for here:
 
 - [Cleanup that runs at every wait](https://github.com/aws/aws-durable-execution-sdk-java/issues/645),
-  because unwinding runs it. Blood's `defer` has this problem in our engine
-  today.
+  because unwinding runs it. Our engine fails the workflow task if a `defer`
+  does this.
 - [A race with a different winner on replay](https://github.com/aws/aws-durable-execution-sdk-java/issues/900).
 - [A waiter that lost its race and still takes the next message](https://github.com/microsoft/durabletask-java/issues/187).
 
@@ -207,16 +207,16 @@ Not tested: the order of commands against the Rust SDK's histories, updates,
 
 ## With cancellation
 
-Cancellation needs a scope to follow the code that entered
-it. Closures and handlers can each enter one with `provide`. Canceling one
+[cancellation.md](cancellation.md) has the design. Cancellation needs a scope
+to follow the code that entered it. Closures and handlers can each enter one with `provide`. Canceling one
 branch from another needs more: the engine learns of it after that branch has
 run, and would have to run the workflow again with that known.
 
 ## Before building
 
-- **`defer` in a branch or handler** runs each time it stops to wait. It needs
-  a fix or a refusal first, since these run again more often than a main
-  function does.
+- **`defer` in a branch or handler** runs each time it stops to wait. The
+  engine refuses a command from one in a main function. Branches and handlers
+  need the same check.
 - **Racing branches** aren't prototyped. The winner has to come from the
   order in history, and a branch that lost must not take later signals.
 
