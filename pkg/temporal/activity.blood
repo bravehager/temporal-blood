@@ -1,0 +1,198 @@
+/// What an activity can ask about the attempt it is running, and heartbeats.
+///
+/// A layer's `needs` are resolved where the layer is provided, not where it
+/// is called, so a worker can't provide each task its own `Activity`.
+/// `Activity.Live` is one layer, provided beside the activities that use it,
+/// with a slot for each task being run. A slot belongs to the Blood task the
+/// activity runs on, so activities running at once don't see each other's.
+namespace temporal
+
+/// The attempt an activity is running.
+@derive(Eq, Show) pub struct ActivityInfo {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub activity_id: str
+    pub activity_type: str
+    pub task_queue: str
+    /// Counts from 1.
+    pub attempt: u64
+    /// When the workflow scheduled the activity.
+    pub scheduled_at: std.time.Timestamp
+    /// When this attempt became ready to run.
+    pub attempt_scheduled_at: std.time.Timestamp
+    pub started_at: std.time.Timestamp
+    pub start_to_close_timeout: Option<std.time.Duration>
+    /// `.None`: the server doesn't expect heartbeats.
+    pub heartbeat_timeout: Option<std.time.Duration>
+}
+
+/// Call these from the task the activity was started on. Work it forks can
+/// be passed what it needs, and report back to it.
+pub service Activity default Activity.Live {
+    fn info() -> ActivityInfo;
+    /// Tells the server this attempt is still alive, and how far it has
+    /// got. The worker sends the latest details, no more often than 0.8 of
+    /// the heartbeat timeout. See `heartbeat` for a typed value.
+    fn heartbeat(details: Vec<Payload>);
+    /// The last details an earlier attempt sent, empty if there are none.
+    /// See `heartbeat_details` for a typed value.
+    fn heartbeat_details() -> Vec<Payload>;
+    /// Gives job `job` a slot, for the task it is about to run.
+    priv fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {}
+    /// Heartbeat details job `job` has recorded and nothing has sent.
+    priv fn take_heartbeat(job: u64) -> Option<Vec<Payload>> { .None }
+    /// Gives up job `job`'s slot.
+    priv fn close(job: u64) {}
+}
+
+/// Records `details` as this attempt's progress.
+pub fn heartbeat<T: std.Json>(details: T) needs { Activity } { Activity.heartbeat([Payload.encode(details)]) }
+
+/// The progress an earlier attempt recorded with `heartbeat`, `.None` if
+/// there is none.
+pub fn heartbeat_details<T: std.Json>() -> Option<T> needs { Activity } fails { Failure } {
+    let details = Activity.heartbeat_details()
+    if details.is_empty() { .None } else { .Some(details[0].decode<T>()?) }
+}
+
+priv struct Slot {
+    job: u64
+    info: ActivityInfo
+    /// What an earlier attempt sent.
+    details: Vec<Payload>
+    /// What this attempt recorded and nothing has sent.
+    recorded: Option<Vec<Payload>>
+}
+
+priv fn no_slots() -> std.sync.Mutex<Vec<Slot>> { std.sync.Mutex.new([]) }
+
+priv fn slot_of(slots: [Slot], job: u64) -> u64 {
+    let found = slots.find_index { s => s.job == job }
+    // `Activity` was called from outside an activity's own task.
+    assert found.is_some()
+    found ?? 0
+}
+
+pub layer Activity.Live: Activity {
+    let slots: std.sync.Mutex<Vec<Slot>> = no_slots()
+    fn info() -> ActivityInfo { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].info.clone() } }
+    fn heartbeat(details: Vec<Payload>) { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].recorded = .Some(details.clone()) } }
+    fn heartbeat_details() -> Vec<Payload> { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].details.clone() } }
+    fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {
+        slots.with { mut all => all.push(Slot { job, info: info.clone(), details: details.clone(), recorded: .None }) }
+    }
+    fn take_heartbeat(job: u64) -> Option<Vec<Payload>> {
+        slots.with { mut all =>
+            match all.find_index({ s => s.job == job }) {
+                .Some(i) => std.mem.replace(mut all[i].recorded, .None),
+                .None => .None,
+            }
+        }
+    }
+    fn close(job: u64) { slots.with { mut all => all.retain { s => s.job != job } } }
+}
+
+pub enum ActivityReply {
+    Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+    Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+}
+
+priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> ActivityInfo {
+    let ex = task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
+    let started_at = from_wire_timestamp(task.started_time) ?? epoch()
+    let scheduled_at = from_wire_timestamp(task.scheduled_time) ?? started_at
+    ActivityInfo {
+        workflow_id: ex.workflow_id.clone(),
+        run_id: ex.run_id.clone(),
+        workflow_type: if task.workflow_type is .Some(t) { t.name.clone() } else { "" },
+        activity_id: task.activity_id.clone(),
+        activity_type: if task.activity_type is .Some(t) { t.name.clone() } else { "" },
+        task_queue: queue.clone(),
+        attempt: task.attempt.to_u64(),
+        scheduled_at,
+        attempt_scheduled_at: from_wire_timestamp(task.current_attempt_scheduled_time) ?? scheduled_at,
+        started_at,
+        start_to_close_timeout: set_duration(task.start_to_close_timeout),
+        heartbeat_timeout: set_duration(task.heartbeat_timeout),
+    }
+}
+
+/// A timeout from the wire, where zero means unset.
+priv fn set_duration(d: Option<google.protobuf.Duration>) -> Option<std.time.Duration> {
+    from_wire_duration(d).filter { v => v > std.time.seconds(0) }
+}
+
+/// Runs a polled task from `queue` and returns the answer to send. A failed
+/// attempt's answer carries any heartbeat details not sent yet, so the next
+/// attempt gets them; a completed one's are dropped.
+pub fn handle_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> ActivityReply needs { Activities, Activity } {
+    let info = info_of(task, queue)
+    let ty = info.activity_type.clone()
+    let attempt = info.attempt
+    let job = std.tasks.job_id()
+    Activity.open(job, info, from_wire_args(task.heartbeat_details))
+    let r: Result<Payload, Failure> = try Activities.execute(ty, from_wire_args(task.input), attempt)
+    let unsent = Activity.take_heartbeat(job)
+    Activity.close(job)
+    match r {
+        .Ok(p) => .Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
+            task_token: task.task_token.clone(), result: p.to_wire_result(), identity: identity.clone(),
+        }),
+        .Err(f) => .Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+            task_token: task.task_token.clone(), failure: .Some(f.to_wire()), identity: identity.clone(),
+            last_heartbeat_details: if unsent is .Some(d) { to_wire_args(d) } else { .None },
+        }),
+    }
+}
+
+/// The longest wait between two heartbeats, whatever the timeout.
+priv const MAX_THROTTLE_MS: u64 = 60_000
+
+/// The wait when there is no heartbeat timeout to stay ahead of.
+priv const DEFAULT_THROTTLE_MS: u64 = 30_000
+
+/// How often the sender looks for a first heartbeat.
+priv const LOOK_MS: u64 = 50
+
+/// How long to wait after a heartbeat before the next: 0.8 of the timeout,
+/// as Temporal's SDKs do.
+pub fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Duration {
+    let ms = if timeout is .Some(t) { (t.ns / 1_000_000 * 8 / 10).to_u64() } else { DEFAULT_THROTTLE_MS }
+    std.time.millis(std.num.clamp(ms, 1, MAX_THROTTLE_MS).to_i64())
+}
+
+/// Sends the heartbeats job `job` records while it runs `task`, until
+/// `done` opens or the server no longer wants them. A heartbeat the server
+/// was too busy for is sent again, unless there is a newer one.
+priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, identity: str, done: std.sync.Latch) needs { Frontend, Activity } {
+    let throttle = heartbeat_throttle(set_duration(task.heartbeat_timeout))
+    let look = std.num.min(throttle, std.time.millis(LOOK_MS.to_i64()))
+    let held: Option<Vec<Payload>> = .None
+    while !done.try_wait() {
+        if Activity.take_heartbeat(job) is .Some(newer) { held = .Some(newer.clone()) }
+        let wait = look
+        if held is .Some(details) {
+            match try Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+                task_token: task.task_token.clone(), details: to_wire_args(details), identity: identity.clone(),
+            }) {
+                .Ok(_) => { held = .None; wait = throttle },
+                .Err(e) => if !e.is_transient() { return },
+            }
+        }
+        if done.wait_timeout(wait) { break }
+    }
+}
+
+/// `handle_activity_task`, with the activity's heartbeats sent while it runs.
+pub fn run_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> ActivityReply needs { Frontend, Activities, Activity, std.tasks.Tasks } {
+    let job = std.tasks.job_id()
+    let done = std.sync.Latch.new(1)
+    scope {
+        let sender = fork { send_heartbeats(task, job, identity, done) }
+        let reply = handle_activity_task(task, queue, identity)
+        done.count_down()
+        sender.join_ok()
+        reply
+    }
+}

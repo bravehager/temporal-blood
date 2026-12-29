@@ -1,0 +1,162 @@
+/// Queries through the typed API, on our server in this process and over
+/// gRPC. The conformance scenarios cover when the server answers each way.
+namespace temporal.testing
+
+/// A tab that stays open until it is closed, and says what is on it.
+@derive(temporal.WorkflowDefinition)
+pub fn tab(owner: str) -> u64 needs { temporal.Workflow } fails { temporal.Suspend } {
+    let items: Vec<Payment> = []
+    temporal.Workflow.answer(tab.owner) { _ => owner.clone() }
+    while items.len() < 2 {
+        temporal.Workflow.answer(tab.over) { least => [p.clone() for p in items if p.cents >= least] }
+        items.push(temporal.Workflow.recv(tab.add)?)
+    }
+    temporal.Workflow.answer(tab.over) { least => [p.clone() for p in items if p.cents >= least] }
+    let total: u64 = 0
+    for p in items { total += p.cents }
+    total
+}
+
+pub const tab.add: temporal.Signal<tab.Workflow, Payment> = temporal.Signal { name: "add" }
+pub const tab.owner: temporal.Query<tab.Workflow, temporal.NoValue, str> = temporal.Query { name: "owner" }
+/// The payments of at least this many cents.
+pub const tab.over: temporal.Query<tab.Workflow, u64, Vec<Payment>> = temporal.Query { name: "over" }
+/// `over` as a client with the wrong idea of its argument declares it.
+priv const tab.over_text: temporal.Query<tab.Workflow, str, Vec<Payment>> = temporal.Query { name: "over" }
+priv const tab.missing: temporal.Query<tab.Workflow, temporal.NoValue, str> = temporal.Query { name: "missing" }
+
+test "a query is answered from where the workflow has got to" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, InMemoryServer } {
+        let h = temporal.start(tab_workflow, "t", "q", "ann")?
+        // Asked before the workflow ever ran.
+        let early = h.start_query(tab.over, 0u64)?
+        assert early.answer()? is .None
+        run_ready(tab_workflow, "q")?
+        assert early.answer()? == .Some([])
+        h.signal(tab.add, Payment { id: "a", cents: 60 })?
+        run_ready(tab_workflow, "q")?
+        let before = temporal.server.describe_run("t")?
+        let some = h.start_query(tab.over, 50u64)?
+        let owner = h.start_query(tab.owner, temporal.NoValue {})?
+        let none = h.start_query(tab.over, 61u64)?
+        run_ready(tab_workflow, "q")?
+        assert some.answer()? == .Some([Payment { id: "a", cents: 60 }])
+        assert owner.answer()? == .Some("ann")
+        assert none.answer()? == .Some([])
+        assert temporal.server.describe_run("t")? == before
+        h.signal(tab.add, Payment { id: "b", cents: 5 })?
+        run_ready(tab_workflow, "q")?
+        assert h.result()? == 65
+        let closed = h.start_query(tab.over, 0u64, reject: .NotCompletedCleanly)?
+        run_ready(tab_workflow, "q")?
+        assert (closed.answer()? ?? []).len() == 2
+    }
+}
+
+/// How asking `q` fails.
+priv fn refusal<A: std.Json, R: std.Json>(h: temporal.WorkflowHandle<u64, tab.Workflow>, q: temporal.Query<tab.Workflow, A, R>, args: A, options: temporal.QueryOptions) -> str needs { temporal.Frontend } {
+    try {
+        let asked = h.start_query(q, args, options)?
+        run_ready(tab_workflow, "q")?
+        "answered: ${asked.answer()?.is_some()}"
+    } catch {
+        temporal.QueryError.Rejected { status } => "rejected: $status",
+        temporal.QueryError.Failed { message } => "failed: $message",
+        temporal.Error { kind, .. } => "$kind",
+    }
+}
+
+test "a query that can't be answered says why, and leaves the workflow alone" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, InMemoryServer } {
+        let h = temporal.start(tab_workflow, "t", "q", "ann")?
+        run_ready(tab_workflow, "q")?
+        std.test.assert_eq("unknown", refusal(h, tab.missing, temporal.NoValue {}, temporal.QueryOptions {}), "failed: unknown queryType missing. KnownQueryTypes=[owner over]")
+        assert refusal(h, tab.over_text, "lots", temporal.QueryOptions {}).starts_with("failed: unable to decode the input for queryType: over, with error: ")
+        for id in ["a", "b"] { h.signal(tab.add, Payment { id: id.clone(), cents: 1 })? }
+        run_ready(tab_workflow, "q")?
+        std.test.assert_eq("closed", refusal(h, tab.owner, temporal.NoValue {}, temporal.QueryOptions { reject: .NotOpen }), "rejected: WorkflowExecutionStatus.Completed")
+        assert h.result()? == 2
+    }
+}
+
+test "a run holds one query at a time behind a workflow task, and only so long" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, InMemoryServer } {
+        let h = temporal.start(tab_workflow, "t", "q", "ann")?
+        let first = h.start_query(tab.owner, temporal.NoValue {})?
+        std.test.assert_eq("second", refusal(h, tab.owner, temporal.NoValue {}, temporal.QueryOptions {}), "Kind.ResourceExhausted")
+        std.sys.Clock.Test.advance(temporal.server.QUERY_TIMEOUT)
+        let late = try { "${first.answer()?}" } catch {
+            temporal.Error { message, .. } => message.clone(),
+            temporal.QueryError.Rejected { status } => "rejected: $status",
+            temporal.QueryError.Failed { message } => "failed: $message",
+        }
+        std.test.assert_eq("first", late, "query timed out before a worker could process it")
+        std.test.assert_eq("after it lapsed", refusal(h, tab.owner, temporal.NoValue {}, temporal.QueryOptions {}), "answered: true")
+    }
+}
+
+/// What `query` returns, as JSON, or how it fails.
+priv fn said<A: std.Json, R: std.Json>(h: temporal.WorkflowHandle<u64, tab.Workflow>, q: temporal.Query<tab.Workflow, A, R>, args: A, options: temporal.QueryOptions = temporal.QueryOptions {}) -> str needs { temporal.Frontend, std.tasks.Tasks } {
+    try { temporal.Payload.encode(h.query(q, args, options)?).json } catch {
+        temporal.QueryError.Rejected { status } => "rejected: $status",
+        temporal.QueryError.Failed { message } => "failed: $message",
+        temporal.Error { message, .. } => "error: $message",
+    }
+}
+
+/// `query` waits, so it needs a worker beside it. A failed query, a rejected
+/// one and an answer each come back over the wire as themselves.
+priv fn query_over_grpc(at: temporal.Endpoint, suffix: str) -> Vec<str> needs { temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let host = at.host.clone()
+    let ns = at.temporal_namespace.clone()
+    let queue = "tab-$suffix"
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.run_worker(at, tab_workflow, queue, "w", stop)? }
+        let out = try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                let h = temporal.start(tab_workflow, "tab-$suffix", queue, "ann")?
+                let got: Vec<str> = [said(h, tab.owner, temporal.NoValue {})]
+                h.signal(tab.add, Payment { id: "a", cents: 60 })?
+                got.push(said(h, tab.over, 0u64))
+                got.push(said(h, tab.missing, temporal.NoValue {}))
+                h.signal(tab.add, Payment { id: "b", cents: 5 })?
+                let _ = temporal.wait_closed(h.workflow_id)?
+                got.push(said(h, tab.owner, temporal.NoValue {}, reject: .NotOpen))
+                got
+            }
+        }
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        out?
+    }
+}
+
+priv fn assert_answers(got: Vec<str>) needs { std.test.Asserts } {
+    std.test.assert_eq("answers", std.text.join(got, "|"), "\"ann\"|[{\"id\":\"a\",\"cents\":60}]|failed: unknown queryType missing. KnownQueryTypes=[owner over]|rejected: WorkflowExecutionStatus.Completed")
+}
+
+test "queries reach our server over gRPC" {
+    provide { temporal.Activity.Live, temporal.Activities.Demo, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try query_over_grpc(temporal.Endpoint { host: "127.0.0.1", port, temporal_namespace: "default" }, "ours")
+            stop.cancel()
+            if server.join() is .Err(e) { std.test.fail_msg("server: $e") }
+            assert_answers(got?)
+        }
+    }
+}
+
+@tag("live")
+test "queries reach a real server" {
+    provide { temporal.Activity.Live, temporal.Activities.Demo, http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.Endpoint.dev()
+        if !at.reachable() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        assert_answers(query_over_grpc(at, fresh_suffix())?)
+    }
+}

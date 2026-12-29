@@ -272,7 +272,7 @@ priv fn current_run(workflow_id: str) -> str needs { Store } fails { temporal.Er
     current ?? fail error(.NotFound, "workflow not found: $workflow_id")
 }
 
-priv fn RunStatus.to_wire(s: RunStatus) -> temporal.api.enums.v1.WorkflowExecutionStatus {
+pub fn RunStatus.to_wire(s: RunStatus) -> temporal.api.enums.v1.WorkflowExecutionStatus {
     match s { .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut }
 }
 
@@ -541,8 +541,8 @@ priv fn validate_commands(state: MutableState, cmds: [temporal.api.command.v1.Co
             .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
                 if a.activity_id.is_empty() { return bad(.BadScheduleActivityAttributes, "ActivityId is not set on ScheduleActivityTaskCommand.") }
                 if !activity_ids.insert(a.activity_id.clone()) { return bad(.ScheduleActivityDuplicateId, "ActivityId ${a.activity_id} is already in use.") }
-                if is_set(a.schedule_to_close_timeout) || is_set(a.schedule_to_start_timeout) || is_set(a.heartbeat_timeout) {
-                    fail error(.InvalidArgument, "unsupported activity timeout: the temporal-blood server has only start_to_close_timeout")
+                if is_set(a.schedule_to_close_timeout) || is_set(a.schedule_to_start_timeout) {
+                    fail error(.InvalidArgument, "unsupported activity timeout: the temporal-blood server has only start_to_close_timeout and heartbeat_timeout")
                 }
                 let timeout = temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(0)
                 if timeout <= std.time.seconds(0) { 
@@ -624,6 +624,8 @@ pub fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.Resp
                     start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? std.time.seconds(10),
                     retry: temporal.RetryPolicy.from_wire(a.retry_policy),
                     phase: .Scheduled { ready_at: now, placement: placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at: now }) },
+                    heartbeat_timeout: temporal.from_wire_duration(a.heartbeat_timeout) ?? std.time.seconds(0),
+                    first_scheduled_at: now,
                 })
             },
             .Some(.StartTimerCommandAttributes(a)) => {
@@ -684,6 +686,7 @@ pub fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivit
     let t = begin(picked.key.run_id, now)?
     let .Some(i) = activity_index(t.state, picked.key.scheduled_id) else { fail error(.Unavailable, "activity moved while polling") }
     let request_id = dispatch_request_id(t.state.run_id, picked.key.scheduled_id, t.state.activities[i].attempt)
+    let .Scheduled { ready_at, .. } = t.state.activities[i].phase else { fail error(.Unavailable, "activity moved while polling") }
     t.state.activities[i].phase = .Started { started_at: now, timeout_at: temporal.later(now, t.state.activities[i].start_to_close), identity: req.identity.clone(), request_id, worker_version: encode_version(version_stamp(req.worker_version_capabilities, req.deployment_options)) }
     let a = t.state.activities[i].clone()
     let resp = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
@@ -696,6 +699,11 @@ pub fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivit
         started_time: .Some(temporal.to_wire_timestamp(now)),
         attempt: a.attempt.to_i32(),
         start_to_close_timeout: .Some(temporal.to_wire_duration(a.start_to_close)),
+        heartbeat_timeout: .Some(temporal.to_wire_duration(a.heartbeat_timeout)),
+        heartbeat_details: decode_payloads(a.heartbeat_details.view_of()),
+        scheduled_time: .Some(temporal.to_wire_timestamp(a.first_scheduled_at)),
+        current_attempt_scheduled_time: .Some(temporal.to_wire_timestamp(ready_at)),
+        workflow_namespace: req.r#namespace.clone(),
     }
     t.commit()?
     .Some(resp)
@@ -716,6 +724,23 @@ priv fn Transaction.started_activity(t: Transaction, token: TaskToken) -> u64 ne
     i
 }
 
+/// Stores a heartbeat's time and details. The time puts off the heartbeat
+/// timeout, and the details go to the next attempt.
+priv fn Transaction.record_heartbeat(mut t: Transaction, i: u64, details: Option<temporal.api.common.v1.Payloads>) {
+    t.state.activities[i].last_heartbeat_at = .Some(t.now)
+    t.state.activities[i].heartbeat_details = encode_payloads(details)
+}
+
+/// Activities can't be canceled here, so a worker is never told to stop.
+pub fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse needs { Store, Bugs } fails { temporal.Error } {
+    let token = TaskToken.decode(req.task_token.view_of())?
+    let t = begin(token.run_id, now)?
+    let i = t.started_activity(token)?
+    t.record_heartbeat(i, req.details)
+    t.commit()?
+    temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse { cancel_requested: false }
+}
+
 pub fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
     let t = begin(token.run_id, now)?
@@ -731,18 +756,33 @@ pub fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.Resp
 /// Whether a failed attempt may be retried at all, before the retry policy decides.
 @derive(Copy, Eq, Show) priv enum Retry { Allowed, Forbidden }
 
+/// What an attempt that ran into a timeout failed with.
+priv fn timeout_failure(a: PendingActivity, timeout_type: temporal.api.enums.v1.TimeoutType) -> temporal.api.failure.v1.Failure {
+    let name = if timeout_type == .Heartbeat { "Heartbeat" } else { "StartToClose" }
+    temporal.api.failure.v1.Failure {
+        message: "activity $name timeout",
+        source: "Server",
+        failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type })),
+    }
+}
+
 /// After attempt `i` failed: retry with backoff, or close the activity.
 priv fn Transaction.activity_attempt_failed(mut t: Transaction, i: u64, move failure: temporal.api.failure.v1.Failure, kind: CloseKind, retry: Retry) needs { Bugs, Dispatch } {
     let a = t.state.activities[i].clone()
     if retry == .Allowed && a.retry.allows(a.attempt + 1) {
         t.state.activities[i].attempt = a.attempt + 1
         t.state.activities[i].last_failure = encode_failure(failure)
+        if Bugs.planted(.HeartbeatDetailsLost) { t.state.activities[i].heartbeat_details = [] }
         let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else { a.retry.backoff(a.attempt) }
         // The retry reaches matching when its backoff ends, as a new task.
         let ready_at = temporal.later(t.now, backoff)
         let placement = placement_for(ReadyTask { workflow_id: t.state.workflow_id.clone(), activity_id: a.activity_id.clone(), ready_at })
         t.state.activities[i].phase = .Scheduled { ready_at, placement }
         return
+    }
+    // The workflow gets the last heartbeat's details with a timeout.
+    if failure.failure_info is .Some(.TimeoutFailureInfo(info)) {
+        failure.failure_info = .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { last_heartbeat_details: decode_payloads(a.heartbeat_details.view_of()), ..info.clone() }))
     }
     let identity = if a.phase is .Started { identity, .. } { identity.clone() } else { "" }
     let request_id = if a.phase is .Started { request_id, .. } { request_id.clone() } else { "" }
@@ -755,6 +795,7 @@ pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.Respond
     let token = TaskToken.decode(req.task_token.view_of())?
     let t = begin(token.run_id, now)?
     let i = t.started_activity(token)?
+    if req.last_heartbeat_details.is_some() { t.record_heartbeat(i, req.last_heartbeat_details) }
     let f = req.failure ?? temporal.api.failure.v1.Failure { message: "activity failed" }
     let failure = temporal.Failure.from_wire(req.failure)
     // As Temporal's server does: a non-retryable failure, or one whose type
@@ -767,6 +808,14 @@ pub fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.Respond
 
 // ---------------------------------------------------------------------------
 // Time
+
+/// The timeout `a` has reached at `now`, if any. The one that came due
+/// first wins, as on Temporal's server.
+priv fn timed_out_activity(a: PendingActivity, now: std.time.Timestamp) -> Option<temporal.api.enums.v1.TimeoutType> needs { Bugs } {
+    let .Started { timeout_at, .. } = a.phase else { return .None }
+    if a.heartbeat_due() is .Some(due) && due <= now && due < timeout_at && !Bugs.planted(.HeartbeatTimeoutNeverFires) { return .Some(.Heartbeat) }
+    if timeout_at <= now && !Bugs.planted(.ActivityTimeoutNeverFires) { .Some(.StartToClose) } else { .None }
+}
 
 /// Fires everything due at `now`: workflow task and activity timeouts, and
 /// timers. A timer fires at or after its deadline, never before.
@@ -789,12 +838,8 @@ pub fn tick(now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { tem
         }
         loop (i: u64 = 0) {
             if i >= t.state.activities.len() { break }
-            let timed_out = t.state.activities[i].phase is .Started { timeout_at, .. } && timeout_at <= now && !Bugs.planted(.ActivityTimeoutNeverFires)
-            if timed_out {
-                let f = temporal.api.failure.v1.Failure {
-                    message: "activity StartToClose timeout",
-                    failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type: .StartToClose })),
-                }
+            if timed_out_activity(t.state.activities[i], now) is .Some(timeout_type) {
+                let f = timeout_failure(t.state.activities[i], timeout_type)
                 let before = t.state.activities.len()
                 t.activity_attempt_failed(i, f, .TimedOut, .Allowed)
                 changed = true
@@ -816,14 +861,17 @@ pub fn tick(now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { tem
 
 /// The next time `tick` has something to do, or for an activity retry to
 /// become pollable.
-pub fn next_wakeup() -> Option<std.time.Timestamp> needs { Store } fails { temporal.Error } {
+pub fn next_wakeup() -> Option<std.time.Timestamp> needs { Store, Bugs } fails { temporal.Error } {
     let best: Option<std.time.Timestamp> = .None
     for state in open_runs()? {
         if state.workflow_task is .Started { timeout_at, .. } { best = earliest(best, timeout_at) }
         for a in state.activities {
             match a.phase {
                 .Scheduled { ready_at, .. } => best = earliest(best, ready_at),
-                .Started { timeout_at, .. } => best = earliest(best, timeout_at),
+                .Started { timeout_at, .. } => {
+                    best = earliest(best, timeout_at)
+                    if a.heartbeat_due() is .Some(due) && !Bugs.planted(.HeartbeatTimeoutNeverFires) { best = earliest(best, due) }
+                },
             }
         }
         for x in state.timers { best = earliest(best, x.fire_at) }

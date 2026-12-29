@@ -20,10 +20,11 @@ pub fn history_normalize() -> Normalize {
     }
 }
 
-/// One scenario's final history.
+/// One scenario's final history, and what came of the queries it was asked.
 pub struct ScenarioHistory {
     pub workflow_type: str
     pub events: Vec<temporal.api.history.v1.HistoryEvent>
+    pub queries: Vec<str> = []
 }
 
 /// What the driver does when a poll comes back empty.
@@ -46,6 +47,85 @@ pub layer Idle.InProcess: Idle needs { temporal.server.Store, temporal.server.Bu
         if at > now { std.sys.Clock.TestControl.advance(std.time.between(now, at)) }
         temporal.server.tick(std.sys.Clock.wall())?
     }
+}
+
+/// Asks a workflow a query while the driver plays the worker.
+pub service Asker {
+    /// Asks. A real server's call lasts until there is an answer, so the
+    /// driver makes it from a task of its own.
+    fn ask(workflow_id: str, query: str, reject: temporal.api.enums.v1.QueryRejectCondition) -> Asked;
+    /// Waits until a query being asked in another task has surely arrived.
+    fn arrived() fails { temporal.Error };
+}
+
+/// What came of a query, in one line, or that it still needs a worker.
+pub enum Asked {
+    Ended(str)
+    Waiting { query_id: str }
+}
+
+priv fn query_request(workflow_id: str, query: str, reject: temporal.api.enums.v1.QueryRejectCondition) -> temporal.api.workflowservice.v1.QueryWorkflowRequest {
+    temporal.api.workflowservice.v1.QueryWorkflowRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
+        query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: query.clone() }),
+        query_reject_condition: reject,
+    }
+}
+
+priv fn outcome_text(query: str, reject: temporal.api.enums.v1.QueryRejectCondition, got: Result<temporal.api.workflowservice.v1.QueryWorkflowResponse, temporal.Error>) -> str {
+    let what = match got {
+        .Ok(r) => {
+            let link = if r.link is .Some(l) && l.variant is .Some(.Workflow(w)) { w.reason.clone() } else { "no link" }
+            if r.query_rejected is .Some(x) { "rejected, ${x.status} ($link)" } else {
+                let answers = temporal.from_wire_args(r.query_result)
+                "answered ${std.text.join([p.json.clone() for p in answers], ", ")} ($link)"
+            }
+        },
+        .Err(e) => {
+            // `Frontend.Grpc` puts the status code before the message.
+            let parts = e.message.split(": ")
+            let bare = if parts.len() > 1 && !parts[0].contains(" ") && !parts[0].starts_with("__") { e.message.strip_prefix("${parts[0]}: ") ?? e.message } else { e.message.clone() }
+            "${e.kind}: $bare"
+        },
+    }
+    "$query, reject $reject: $what"
+}
+
+/// A real server, on a connection of its own: the driver's is busy polling.
+pub layer Asker.Real(at: temporal.Endpoint): Asker needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    fn ask(workflow_id: str, query: str, reject: temporal.api.enums.v1.QueryRejectCondition) -> Asked {
+        let host = at.host.clone()
+        let ns = at.temporal_namespace.clone()
+        let got: Result<temporal.api.workflowservice.v1.QueryWorkflowResponse, temporal.Error> = try {
+            provide { temporal.Frontend.Grpc(host, at.port, ns) } {
+                match temporal.Frontend.query_workflow(query_request(workflow_id, query, reject))? {
+                    .Done(r) => r,
+                    .Waiting { .. } => fail temporal.Error { kind: .Internal, message: "still waiting" },
+                }
+            }
+        }
+        .Ended(outcome_text(query, reject, got))
+    }
+    fn arrived() fails { temporal.Error } {
+        std.tasks.sleep(std.time.millis(300)) catch { _ => fail temporal.Error { kind: .Internal, message: "cancelled" } }
+    }
+}
+
+/// Our server, which answers `.Waiting` rather than wait.
+pub layer Asker.InProcess: Asker needs { temporal.Frontend } {
+    fn ask(workflow_id: str, query: str, reject: temporal.api.enums.v1.QueryRejectCondition) -> Asked {
+        match try temporal.Frontend.query_workflow(query_request(workflow_id, query, reject)) {
+            .Ok(.Done(r)) => .Ended(outcome_text(query, reject, .Ok(r.clone()))),
+            .Ok(.Waiting { query_id }) => .Waiting { query_id: query_id.clone() },
+            .Err(e) => .Ended(outcome_text(query, reject, .Err(e.clone()))),
+        }
+    }
+    fn arrived() fails { temporal.Error } {}
+}
+
+/// Asks a query the server settles without a worker.
+priv fn ask_only(workflow_id: str, query: str, reject: temporal.api.enums.v1.QueryRejectCondition) -> str needs { Asker } {
+    match Asker.ask(workflow_id, query, reject) { .Ended(text) => text.clone(), .Waiting { .. } => "$query: still waiting" }
 }
 
 /// The order a run started its activities in, as `workflow_id/activity_id`
@@ -99,25 +179,27 @@ pub fn start_scenario(ty: str, workflow_id: str, queue: str) needs { temporal.Fr
 
 /// What goes wrong in scenario `ty` before it runs to its close: nothing,
 /// for most.
-pub fn make_trouble(ty: str, workflow_id: str, queue: str) needs { temporal.Frontend } fails { temporal.Error } {
+pub fn make_trouble(ty: str, workflow_id: str, queue: str) needs { temporal.Frontend, Idle } fails { temporal.Error } {
     match ty {
         // Terminated while a worker holds the workflow task and a signal is buffered.
         "terminated" => {
             let _ = held_task(queue)?
             signal_live(workflow_id, "$ty-1")?
-            temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
-                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
-                reason: "conformance", identity: conformance_identity(),
-            })?
+            terminate(workflow_id)?
         },
         // The worker fails the workflow task twice, then recovers. (From the
         // fourth attempt on, Temporal adds a random delay to the timeout.)
-        "task_failure" => for _ in 0..2u64 {
-            let task = held_task(queue)?
-            temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
-                task_token: task.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, identity: conformance_identity(),
-                failure: .Some(temporal.Failure.application("worker trouble").to_wire()),
+        "task_failure" => for _ in 0..2u64 { fail_workflow_task(queue)? },
+        // The worker sends one heartbeat with the activity, then goes silent.
+        "heartbeat" | "heartbeat_lost" => {
+            let _ = workflow_step(queue)?
+            let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: conformance_identity() }
+            let task = temporal.Frontend.poll_activity_task_queue(req)? ?? fail temporal.Error { kind: .Internal, message: "no activity task on $queue" }
+            let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
+                task_token: task.task_token.clone(), details: temporal.to_wire_args([temporal.Payload.encode(7u64)]), identity: conformance_identity(),
             })?
+            // With no attempts left, what comes next is a workflow task.
+            if ty == "heartbeat_lost" { while !workflow_step(queue)? { Idle.idle()? } }
         },
         // The worker sends a command the server refuses, then recovers.
         "bad_command" => {
@@ -132,6 +214,114 @@ pub fn make_trouble(ty: str, workflow_id: str, queue: str) needs { temporal.Fron
         },
         _ => {},
     }
+}
+
+/// Asks `seen` while `held`, a workflow task for the same run, is out. The
+/// query reaches the server before the task's answer does.
+priv fn ask_during(workflow_id: str, queue: str, held: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str needs { temporal.Frontend, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    ask_and_work(workflow_id, "seen", queue, .Some(held.clone()))?
+}
+
+/// Asks `query` and runs the one task that answers it, after `first`.
+priv fn ask_and_work(workflow_id: str, query: str, queue: str, first: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> str needs { temporal.Frontend, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    scope {
+        let asking = fork { Asker.ask(workflow_id, query, .None) }
+        let worked = try {
+            Asker.arrived()?
+            if first is .Some(task) { answer_workflow_task(task)? }
+            if !workflow_step(queue)? { fail temporal.Error { kind: .Internal, message: "$workflow_id: no task for a worker to answer $query with" } }
+        }
+        let asked = asking.join()
+        worked?
+        match asked {
+            .Ok(.Ended(text)) => text.clone(),
+            .Ok(.Waiting { query_id }) => match try temporal.Frontend.query_outcome(query_id) {
+                .Ok(.Done(r)) => outcome_text(query, .None, .Ok(r.clone())),
+                .Ok(.Waiting { .. }) => "$query: still waiting",
+                .Err(e) => outcome_text(query, .None, .Err(e.clone())),
+            },
+            .Err(_) => "$query: no outcome",
+        }
+    }
+}
+
+priv fn terminate(workflow_id: str) needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }),
+        reason: "conformance", identity: conformance_identity(),
+    })?
+}
+
+/// The queries scenario `ty` is asked, and what came of each.
+pub fn ask_questions(ty: str, workflow_id: str, queue: str) -> Vec<str> needs { temporal.Activities, temporal.Activity, temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let out: Vec<str> = []
+    match ty {
+        // Before the first workflow task, then with nothing going on.
+        "query" => {
+            out.push(ask_and_work(workflow_id, "seen", queue, .None)?)
+            signal_live(workflow_id, "$ty-1")?
+            let _ = workflow_step(queue)?
+            out.push(ask_and_work(workflow_id, "seen", queue, .None)?)
+            for i in [2u64, 3u64] { signal_live(workflow_id, "$ty-$i")? }
+        },
+        // While a worker holds the workflow task: once with a signal
+        // buffered behind it, and once with the task closing the workflow.
+        "query_in_flight" => {
+            let _ = workflow_step(queue)?
+            signal_live(workflow_id, "$ty-1")?
+            let first = held_task(queue)?
+            signal_live(workflow_id, "$ty-2")?
+            out.push(ask_during(workflow_id, queue, first)?)
+            signal_live(workflow_id, "$ty-3")?
+            let last = held_task(queue)?
+            out.push(ask_during(workflow_id, queue, last)?)
+        },
+        "query_closed" => {
+            for i in [1u64, 2u64, 3u64] { signal_live(workflow_id, "$ty-$i")? }
+            drive(workflow_id, queue)?
+            out.push(ask_and_work(workflow_id, "seen", queue, .None)?)
+            out.push(ask_only(workflow_id, "seen", .NotOpen))
+        },
+        // Closed, but not by completing.
+        "query_rejected" => {
+            signal_live(workflow_id, "$ty-1")?
+            let _ = workflow_step(queue)?
+            terminate(workflow_id)?
+            out.push(ask_only(workflow_id, "seen", .NotOpen))
+            out.push(ask_only(workflow_id, "seen", .NotCompletedCleanly))
+            out.push(ask_and_work(workflow_id, "seen", queue, .None)?)
+        },
+        // From a query task, and with a workflow task.
+        "query_unknown" => {
+            out.push(ask_and_work(workflow_id, "nope", queue, .None)?)
+            out.push(ask_and_work(workflow_id, "nope", queue, .None)?)
+            out.push(ask_and_work(workflow_id, "__stack_trace", queue, .None)?)
+            for i in [1u64, 2u64, 3u64] { signal_live(workflow_id, "$ty-$i")? }
+        },
+        // The workflow task has failed twice, and is on its third attempt.
+        "query_failing" => {
+            let _ = workflow_step(queue)?
+            signal_live(workflow_id, "$ty-1")?
+            for _ in 0..2u64 { fail_workflow_task(queue)? }
+            out.push(ask_only(workflow_id, "seen", .None))
+            for i in [2u64, 3u64] { signal_live(workflow_id, "$ty-$i")? }
+        },
+        "query_never_ran" => {
+            terminate(workflow_id)?
+            out.push(ask_only(workflow_id, "seen", .None))
+        },
+        _ => {},
+    }
+    out
+}
+
+/// A worker takes the workflow task and fails it.
+priv fn fail_workflow_task(queue: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let task = held_task(queue)?
+    temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
+        task_token: task.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, identity: conformance_identity(),
+        failure: .Some(temporal.Failure.application("worker trouble").to_wire()),
+    })?
 }
 
 /// An activity with no timeout, which every Temporal server refuses.
@@ -194,7 +384,7 @@ priv fn has_open_activity(events: [temporal.api.history.v1.HistoryEvent]) -> boo
 /// history what to poll: an open activity before the workflow task. A
 /// concurrent worker's timing decides how results batch into workflow
 /// tasks; this makes the same calls in the same order on either server.
-pub fn drive(workflow_id: str, queue: str) needs { temporal.Activities, temporal.Frontend, Idle } fails { temporal.Error } {
+pub fn drive(workflow_id: str, queue: str) needs { temporal.Activities, temporal.Activity, temporal.Frontend, Idle } fails { temporal.Error } {
     loop (steps: u64 = 0) {
         if steps > 1000 { fail temporal.Error { kind: .Internal, message: "$workflow_id didn't close in 1000 steps" } }
         let events = final_history(workflow_id)?
@@ -206,15 +396,16 @@ pub fn drive(workflow_id: str, queue: str) needs { temporal.Activities, temporal
 }
 
 /// Each scenario, one after another, each on its own queue.
-pub fn run_scenarios(types: [str], suffix: str) -> Vec<ScenarioHistory> needs { temporal.Activities, temporal.Frontend, Idle } fails { temporal.Error } {
+pub fn run_scenarios(types: [str], suffix: str) -> Vec<ScenarioHistory> needs { temporal.Activities, temporal.Activity, temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
     let out: Vec<ScenarioHistory> = []
     for ty in types {
         let id = "$ty-$suffix"
         let queue = "conformance-$id"
         start_scenario(ty, id, queue)?
         make_trouble(ty, id, queue)?
+        let queries = ask_questions(ty, id, queue)?
         drive(id, queue)?
-        out.push(ScenarioHistory { workflow_type: ty.clone(), events: final_history(id)? })
+        out.push(ScenarioHistory { workflow_type: ty.clone(), events: final_history(id)?, queries })
     }
     out
 }
@@ -222,17 +413,22 @@ pub fn run_scenarios(types: [str], suffix: str) -> Vec<ScenarioHistory> needs { 
 priv fn workflow_step(queue: str) -> bool needs { temporal.Frontend } fails { temporal.Error } {
     let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: conformance_identity() }
     let .Some(task) = temporal.Frontend.poll_workflow_task_queue(req)? else { return false }
-    match temporal.handle_workflow_task(temporal.testing.demo.Workflows {}, temporal.with_full_history(task)?, conformance_identity()) {
-        .Completed(r) => { let _ = temporal.Frontend.respond_workflow_task_completed(r)? },
-        .Failed(r) => temporal.Frontend.respond_workflow_task_failed(r)?,
-    }
+    answer_workflow_task(task)?
     true
 }
 
-priv fn activity_step(queue: str) -> bool needs { temporal.Activities, temporal.Frontend } fails { temporal.Error } {
+priv fn answer_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { temporal.Frontend } fails { temporal.Error } {
+    match temporal.handle_workflow_task(temporal.testing.demo.Workflows {}, temporal.with_full_history(task)?, conformance_identity()) {
+        .Completed(r) => { let _ = temporal.Frontend.respond_workflow_task_completed(r)? },
+        .Failed(r) => temporal.Frontend.respond_workflow_task_failed(r)?,
+        .Query(r) => temporal.Frontend.respond_query_task_completed(r)?,
+    }
+}
+
+priv fn activity_step(queue: str) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend } fails { temporal.Error } {
     let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: conformance_identity() }
     let .Some(task) = temporal.Frontend.poll_activity_task_queue(req)? else { return false }
-    match temporal.handle_activity_task(task, conformance_identity()) {
+    match temporal.handle_activity_task(task, queue, conformance_identity()) {
         .Completed(r) => temporal.Frontend.respond_activity_task_completed(r)?,
         .Failed(r) => temporal.Frontend.respond_activity_task_failed(r)?,
     }
@@ -309,6 +505,11 @@ pub fn compare_histories(s: Schema, real: [ScenarioHistory], ours: [ScenarioHist
         let mine: Option<ScenarioHistory> = .None
         for o in ours { if o.workflow_type == r.workflow_type { mine = .Some(o.clone()) } }
         let .Some(o) = mine else { out.push("${r.workflow_type}: no run on our server"); continue }
+        let asked = line_diff(r.queries, o.queries, 0)
+        if !asked.is_empty() {
+            out.push("${r.workflow_type}: query outcomes differ (- real server, + ours)")
+            for l in asked { out.push("  $l") }
+        }
         let d = line_diff(history_text(s, r.events)?, history_text(s, o.events)?, 3)
         if d.is_empty() { continue }
         out.push("${r.workflow_type}: histories differ (- real server, + ours)")
@@ -324,7 +525,8 @@ pub fn compare_histories(s: Schema, real: [ScenarioHistory], ours: [ScenarioHist
 pub fn recorded_dir() -> str { "pkg/testing/fixtures/conformance" }
 
 /// Writes each run's history as `<scenario>.pb` (the record replay reads)
-/// and `<scenario>.txt` (its normalized text, for review). The text leaves
+/// and `<scenario>.txt` (its normalized text, for review), and what came of
+/// its queries as `<scenario>.queries.txt`. The text leaves
 /// out `suffix`, so it changes only when the server's behavior does.
 pub fn record(s: Schema, runs: [ScenarioHistory], suffix: str) needs { std.sys.Fs } fails { std.sys.IoError, proto.Error } {
     record_in(s, recorded_dir(), runs, suffix)?
@@ -337,6 +539,7 @@ pub fn record_in(s: Schema, dir: str, runs: [ScenarioHistory], suffix: str) need
         let base = "$dir/${r.workflow_type}"
         std.sys.Fs.write("$base.pb", temporal.api.history.v1.History.encode(temporal.api.history.v1.History { events: r.events.clone() }))?
         std.sys.Fs.write("$base.txt", std.bytes.of_str("${std.text.join(history_text(s, r.events)?, "\n").replace("-$suffix", "")}\n"))?
+        if !r.queries.is_empty() { std.sys.Fs.write("$base.queries.txt", std.bytes.of_str("${std.text.join(r.queries, "\n")}\n"))? }
     }
 }
 
@@ -354,7 +557,9 @@ pub fn recorded_in(dir: str, ty: str) -> (ScenarioHistory, str) needs { std.sys.
         suffix = try std.text.strip_prefix(a.workflow_id, "$ty-")
     }
     let .Some(sfx) = suffix else { fail temporal.Error { kind: .Internal, message: "$ty.pb doesn't start with $ty's WorkflowExecutionStarted" } }
-    (ScenarioHistory { workflow_type: ty.clone(), events }, sfx)
+    let asked = "$dir/$ty.queries.txt"
+    let queries: Vec<str> = if std.sys.Fs.exists(asked)? { [l.clone() for l in std.text.from_utf8_lossy(std.sys.Fs.read(asked)?.view_of()).lines()] } else { [] }
+    (ScenarioHistory { workflow_type: ty.clone(), events, queries }, sfx)
 }
 
 priv fn start_live(workflow_id: str, workflow_type: str, queue: str, args: [temporal.Payload]) needs { temporal.Frontend } fails { temporal.Error } {

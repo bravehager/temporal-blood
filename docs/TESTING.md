@@ -8,13 +8,13 @@
 
 ```blood
 test "the workflow returns its activity's result" {
-    provide { Greetings.Fake, Greetings.Worker } {
+    provide { Greetings.Fake, Greetings.Worker, temporal.Activity.Live } {
         assert temporal.testing.execute_locally(hello_world_workflow, "Temporal")? == "Hello Temporal!"
     }
 }
 ```
 
-`Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided.
+`Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided. `temporal.Activity.Live` is what an activity asks for its attempt number and sends heartbeats through.
 
 Two functions run a workflow while things go wrong. Start with `each_fault`, which is quick and always runs the same way. Then add `simulate`, for what takes several faults or a particular situation.
 
@@ -83,7 +83,7 @@ The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differ
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
 
-`Simulated` provides the virtual clock, which your activities share, and prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Activity.Live`. It also prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### The faults
 
@@ -99,7 +99,7 @@ An outage starts at a different moment for each seed, and in some runs the workf
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
-Not simulated yet: signals from a client, several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: signals and queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, terminating the workflow, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
 ## Which test to write
 
@@ -116,7 +116,7 @@ Not simulated yet: signals from a client, several workflows in one run, terminat
 
 ### Simulation
 
-`sim.blood` runs 12 workflows at once on three workers, with a client that starts and signals them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals and queries them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -134,6 +134,8 @@ Every run is checked for these:
 - Timers never fire early, and activity retries wait out their backoff.
 - An activity's result is recorded once, for the attempt that produced it.
 - A signal the server acknowledged is applied exactly once.
+- An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
+- A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
 
 Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one.
@@ -150,7 +152,7 @@ blood test pkg/testing -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `pkg/testing/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page.
+Temporal's histories are recorded in `pkg/testing/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.queries.txt` file has the answers to the scenario's queries. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 

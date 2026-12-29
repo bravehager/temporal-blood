@@ -88,6 +88,8 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Failed workflow tasks.** The first failure is recorded. Retries aren't written to history until one completes, so a broken worker doesn't grow the history. From the fourth attempt, the task's timeout grows.
 - **Invalid commands.** They fail the workflow task with Temporal's cause and message, and nothing else from that completion is applied.
 - **Activity retries.** They happen inside the server. History shows one started event, for the last attempt.
+- **Heartbeats.** A heartbeat puts off the activity's heartbeat timeout, and its details go to the next attempt.
+- **Queries.** They are held in memory and never written. While a workflow task is waiting or running, a query goes out with the next one, so its answer reflects every earlier event. Otherwise the next poll gets it with the whole history.
 - **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is.
 - **Task tokens.** They hold the run, the event and the attempt. An answer for an attempt that is over gets `NotFound`.
 

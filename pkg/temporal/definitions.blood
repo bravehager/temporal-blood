@@ -11,19 +11,28 @@ pub struct ActivityDef<I, O> {
 /// A workflow taking `I` and returning `O`, named `name` on the wire.
 /// `worker` runs it on a worker: `@derive(temporal.WorkflowDefinition)`
 /// writes one; a workflow implemented elsewhere, by another program or SDK,
-/// has `External {}`. A `WorkflowDef` is itself a `WorkflowSet`, so it can be
+/// has `External {}`. `W` also tells workflows apart: a `Signal<W, T>` can only
+/// be sent to a `WorkflowHandle<O, W>`. A `WorkflowDef` is itself a `WorkflowSet`, so it can be
 /// passed to `run_worker` as is.
 pub struct WorkflowDef<I, O, W> {
     pub name: str
     pub worker: W
 }
 
-/// The worker of a workflow this program only starts or calls.
-@derive(Copy) pub struct External {}
+/// The worker of a workflow this program only starts or signals. `Tag` is a
+/// struct of your own that names the workflow, so that each external
+/// workflow has its own signals:
+///
+/// ```blood
+/// pub struct Shipping {}
+/// pub const ship: temporal.WorkflowDef<Order, str, temporal.External<Shipping>> = temporal.WorkflowDef { name: "Ship", worker: temporal.External {} }
+/// pub const packed: temporal.Signal<temporal.External<Shipping>, str> = temporal.Signal { name: "packed" }
+/// ```
+@derive(Copy) pub struct External<Tag> {}
 
-impl WorkflowSet for External {
-    fn handles(w: External, workflow_type: str) -> bool { false }
-    fn run(w: External, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure } {
+impl<Tag> WorkflowSet for External<Tag> {
+    fn handles(w: External<Tag>, workflow_type: str) -> bool { false }
+    fn run(w: External<Tag>, engine: Engine, workflow_type: str, args: Vec<Payload>) -> Payload fails { Suspend, Failure } {
         provide { Workflow.On(engine) } { fail Failure.from_kind("UnknownWorkflowType", "no workflow named $workflow_type") }
     }
 }
@@ -55,8 +64,34 @@ pub struct DefinitionAttrs {
 /// call, it is retried under `options.retry`, and fails with `Failure` once
 /// retries run out or the failure is non-retryable.
 pub fn execute_activity<I: std.Json, O: std.Json>(a: ActivityDef<I, O>, input: I, options: ActivityOptions) -> O needs { Workflow } fails { Suspend, Failure } {
-    let h = Workflow.start_activity(a.name, [Payload.encode(input)], options)?
-    Workflow.wait(h)?.decode<O>()?
+    start_activity(a, input, options)?.wait()?
+}
+
+/// An activity a workflow started, whose result is an `O`. `handle` goes to
+/// `Workflow.wait_any`, to race it against timers and other activities.
+@derive(Copy) pub struct ActivityHandle<O> {
+    pub handle: Handle
+}
+
+/// Starts activity `a` without waiting for it, so several can run at once.
+pub fn start_activity<I: std.Json, O>(a: ActivityDef<I, O>, input: I, options: ActivityOptions) -> ActivityHandle<O> needs { Workflow } fails { Suspend } {
+    ActivityHandle { handle: Workflow.start_activity(a.name, [Payload.encode(input)], options)? }
+}
+
+/// Waits for the activity's result. Its failures arrive as `Failure`; the
+/// `wait_<operation>` that `@derive(temporal.ActivityDefinitions)` writes
+/// raises the ones the operation declares as themselves.
+pub fn ActivityHandle.wait<O: std.Json>(h: ActivityHandle<O>) -> O needs { Workflow } fails { Suspend, Failure } {
+    Workflow.wait(h.handle)?.decode<O>()?
+}
+
+/// How activity `h` ended, for the derived `wait_<operation>` functions to
+/// read declared failures from.
+pub fn activity_outcome(h: Handle) -> Result<Payload, Failure> needs { Workflow } fails { Suspend } {
+    try { .Ok(Workflow.wait(h)?) } catch {
+        Suspend { reason } => fail Suspend { reason: reason.clone() },
+        f => .Err(f),
+    }
 }
 
 /// On a worker: if the task is activity `a`, runs `body` on its decoded
@@ -68,13 +103,65 @@ pub fn ActivityDef.serve<I: std.Json, O: std.Json>(a: ActivityDef<I, O>, activit
     .Some(Payload.encode(body(input)?))
 }
 
-/// A started workflow whose result is an `O`.
-pub struct WorkflowHandle<O> {
+/// A signal to workflow `W` carrying a `T`, named `name` on the wire. Declare
+/// it under the workflow's name, tied to the marker its derive writes:
+///
+/// ```blood
+/// pub const bill.paid: temporal.Signal<bill.Workflow, Receipt> = temporal.Signal { name: "paid" }
+/// ```
+///
+/// A signal without a value carries `NoValue`.
+pub struct Signal<W, T> {
+    pub name: str
+}
+
+/// Nothing: what a signal without an argument carries, or what a workflow
+/// without an input takes. It is sent as no payload at all, as other SDKs
+/// send it, and reads whatever arrives.
+@derive(Copy, Eq, Show) pub struct NoValue {}
+
+impl std.Json for NoValue {
+    fn to_json(x: NoValue, mut out: [u8], mut at: u64) {}
+    fn from_json(bytes: [u8], mut at: u64) -> NoValue fails { std.json.Bad } {
+        at = bytes.len()
+        NoValue {}
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> NoValue fails { std.json.Bad } { NoValue.from_json(bytes, mut at)? }
+    fn absent() -> NoValue fails { std.json.Bad } { NoValue {} }
+}
+
+/// `v` as an argument list: one payload, or none for `NoValue`.
+priv fn value_args<T: std.Json>(v: T) -> Vec<Payload> {
+    let p = Payload.encode(v)
+    if p.json.is_empty() { [] } else { [p] }
+}
+
+/// The first of `args` as a `T`. A missing one reads as `NoValue`, and is a
+/// failure for any other type.
+priv fn value_from<T: std.Json>(args: [Payload]) -> T fails { Failure } {
+    let first = if args.is_empty() { Payload.empty() } else { args[0].clone() }
+    first.decode<T>()?
+}
+
+/// Receives the next `s` signal, in delivery order, waiting for one if none
+/// has arrived. A signal whose value isn't a `T` is skipped, as other SDKs
+/// do; `recv_signal` returns the payloads as they came.
+pub fn Workflow.recv<W, T: std.Json>(s: Signal<W, T>) -> T needs { Workflow } fails { Suspend } {
+    loop {
+        match try value_from<T>(Workflow.recv_signal(s.name)?) {
+            .Ok(v) => break v,
+            .Err(_) => {},
+        }
+    }
+}
+
+/// A started workflow `W` whose result is an `O`.
+pub struct WorkflowHandle<O, W> {
     pub workflow_id: str
 }
 
-/// A new request ID: the server treats two starts with the same one as one
-/// start, retried.
+/// A new request ID: the server treats two requests with the same one as
+/// one, retried.
 priv fn new_request_id() -> str needs { std.sys.Random } fails { Error } {
     let id = std.Uuid.v4() catch { e => fail Error { kind: .Internal, message: "no randomness for a request ID: $e" } }
     id.text()
@@ -83,20 +170,183 @@ priv fn new_request_id() -> str needs { std.sys.Random } fails { Error } {
 /// Starts workflow `w` with `input` as workflow `workflow_id` on
 /// `task_queue`. Fails with `AlreadyExists` while a run of `workflow_id` is
 /// open; once it has closed, this starts a new run.
-pub fn start<I: std.Json, O, W>(w: WorkflowDef<I, O, W>, workflow_id: str, task_queue: str, input: I) -> WorkflowHandle<O> needs { Frontend, std.sys.Random } fails { Error } {
+pub fn start<I: std.Json, O, W>(w: WorkflowDef<I, O, W>, workflow_id: str, task_queue: str, input: I) -> WorkflowHandle<O, W> needs { Frontend, std.sys.Random } fails { Error } {
+    start_named(w.name, workflow_id, task_queue, value_args(input))?
+    WorkflowHandle { workflow_id: workflow_id.clone() }
+}
+
+/// `start` for a workflow that takes several arguments, as ones written for
+/// other SDKs may: `inputs` is a tuple, sent as one payload per element.
+pub fn start_spread<I: Spread, O, W>(w: WorkflowDef<I, O, W>, workflow_id: str, task_queue: str, inputs: I) -> WorkflowHandle<O, W> needs { Frontend, std.sys.Random } fails { Error } {
+    start_named(w.name, workflow_id, task_queue, inputs.to_payloads())?
+    WorkflowHandle { workflow_id: workflow_id.clone() }
+}
+
+/// The workflow of a handle from `start_untyped`.
+@derive(Copy) pub struct Untyped {}
+
+/// Starts the workflow named `workflow_type`, without a definition: for
+/// workflows whose types this code doesn't know. Its result is read as JSON.
+pub fn start_untyped(workflow_type: str, workflow_id: str, task_queue: str, args: Vec<Payload>) -> WorkflowHandle<std.json.Value, Untyped> needs { Frontend, std.sys.Random } fails { Error } {
+    start_named(workflow_type, workflow_id, task_queue, args)?
+    WorkflowHandle { workflow_id: workflow_id.clone() }
+}
+
+priv fn start_named(workflow_type: str, workflow_id: str, task_queue: str, args: Vec<Payload>) needs { Frontend, std.sys.Random } fails { Error } {
     let _ = Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
         workflow_id: workflow_id.clone(),
-        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: w.name.clone() }),
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type.clone() }),
         task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: task_queue.clone() }),
-        input: to_wire_args([Payload.encode(input)]),
+        input: to_wire_args(args),
         request_id: new_request_id()?,
     })?
-    WorkflowHandle { workflow_id: workflow_id.clone() }
+}
+
+/// A tuple of 2 to 6 values, as a workflow's arguments (`start_spread`).
+pub trait Spread {
+    /// One payload per element.
+    fn to_payloads(v: Self) -> Vec<Payload>
+}
+
+impl<A: std.Json, B: std.Json> Spread for (A, B) {
+    fn to_payloads(v: (A, B)) -> Vec<Payload> { [Payload.encode(v.0), Payload.encode(v.1)] }
+}
+
+impl<A: std.Json, B: std.Json, C: std.Json> Spread for (A, B, C) {
+    fn to_payloads(v: (A, B, C)) -> Vec<Payload> { [Payload.encode(v.0), Payload.encode(v.1), Payload.encode(v.2)] }
+}
+
+impl<A: std.Json, B: std.Json, C: std.Json, D: std.Json> Spread for (A, B, C, D) {
+    fn to_payloads(v: (A, B, C, D)) -> Vec<Payload> { [Payload.encode(v.0), Payload.encode(v.1), Payload.encode(v.2), Payload.encode(v.3)] }
+}
+
+impl<A: std.Json, B: std.Json, C: std.Json, D: std.Json, E: std.Json> Spread for (A, B, C, D, E) {
+    fn to_payloads(v: (A, B, C, D, E)) -> Vec<Payload> { [Payload.encode(v.0), Payload.encode(v.1), Payload.encode(v.2), Payload.encode(v.3), Payload.encode(v.4)] }
+}
+
+impl<A: std.Json, B: std.Json, C: std.Json, D: std.Json, E: std.Json, F: std.Json> Spread for (A, B, C, D, E, F) {
+    fn to_payloads(v: (A, B, C, D, E, F)) -> Vec<Payload> { [Payload.encode(v.0), Payload.encode(v.1), Payload.encode(v.2), Payload.encode(v.3), Payload.encode(v.4), Payload.encode(v.5)] }
+}
+
+/// A question workflow `W` answers about itself: it takes an `A` and
+/// returns an `R`, and is named `name` on the wire. Declare it like a
+/// `Signal`. A query without an argument takes `NoValue`.
+///
+/// ```blood
+/// pub const bill.status: temporal.Query<bill.Workflow, temporal.NoValue, Status> = temporal.Query { name: "status" }
+/// ```
+pub struct Query<W, A, R> {
+    pub name: str
+}
+
+/// Sets how the workflow answers `q` from here on. Call it before the
+/// workflow first waits, and again after a change the answer should show:
+///
+/// ```blood
+/// temporal.Workflow.answer(bill.status) { _ => Status { owed: left } }
+/// ```
+///
+/// `f` runs at once, and only while a client is asking `q`: the worker runs
+/// the workflow's code again up to where the workflow is now, and sends the
+/// last answer it set. So `f` can use the workflow's variables, but
+/// must not change them. An argument that isn't an `A` fails the query and
+/// not the workflow. `f` can't fail: for a question that may have no
+/// answer, let `R` say so.
+pub fn Workflow.answer<W, A: std.Json, R: std.Json>(q: Query<W, A, R>, f: A -> R) needs { Workflow } {
+    for ask in Workflow.asked(q.name) {
+        let answer = try {
+            let args = value_from<A>(ask.args.view_of()) catch { e => fail Failure.application("unable to decode the input for queryType: ${q.name}, with error: ${e.message}") }
+            Payload.encode(f(args))
+        }
+        Workflow.reply(ask.id, match answer {
+            .Ok(p) => .Answered(p),
+            .Err(e) => .Failed { message: e.message.clone() },
+        })
+    }
+}
+
+/// When a query should be refused instead of answered.
+@derive(Copy, Eq, Show) pub enum QueryReject {
+    Never
+    /// If the workflow has closed.
+    NotOpen
+    /// If the workflow closed any other way than by completing.
+    NotCompletedCleanly
+}
+
+@derive(Copy) pub struct QueryOptions {
+    pub reject: QueryReject = .Never
+}
+
+/// Why a query has no answer.
+@derive(Eq, Show) pub enum QueryError {
+    /// `QueryOptions.reject` applied: the workflow has closed, this way.
+    Rejected { status: temporal.api.enums.v1.WorkflowExecutionStatus }
+    /// The workflow doesn't answer this query, or failed to.
+    Failed { message: str }
+}
+
+/// A query on its way, from `start_query`.
+pub struct QueryHandle<R> {
+    priv progress: QueryProgress
+}
+
+/// Asks the workflow `q` and waits for the answer, which reflects
+/// everything that happened to the workflow before the call. Needs a worker
+/// to be running, even if the workflow has closed.
+pub fn WorkflowHandle.query<O, W, A: std.Json, R: std.Json>(h: WorkflowHandle<O, W>, q: Query<W, A, R>, args: A, options: QueryOptions = QueryOptions {}) -> R needs { Frontend, std.tasks.Tasks } fails { Error, QueryError } {
+    let asked = h.start_query(q, args, options)?
+    loop {
+        if asked.answer()? is .Some(r) { break r }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => fail Error { kind: .Unavailable, message: "cancelled while waiting for an answer to ${q.name}" } }
+    }
+}
+
+/// `query` in two steps, for a test that runs its worker in the same task:
+/// with a server in this process this doesn't wait, and `answer` returns
+/// `.None` until a worker has answered. With `Frontend.Grpc` this waits.
+pub fn WorkflowHandle.start_query<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, q: Query<W, A, R>, args: A, options: QueryOptions = QueryOptions {}) -> QueryHandle<R> needs { Frontend } fails { Error, QueryError } {
+    let progress = Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: h.workflow_id.clone() }),
+        query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: q.name.clone(), query_args: to_wire_args(value_args(args)) }),
+        query_reject_condition: match options.reject { .Never => .None, .NotOpen => .NotOpen, .NotCompletedCleanly => .NotCompletedCleanly },
+    }) catch { e => fail_query(e)? }
+    QueryHandle { progress }
+}
+
+/// Fails with `e`, or with the `QueryError` it stands for.
+priv fn fail_query(e: Error) -> QueryProgress fails { Error, QueryError } {
+    if e.kind == .QueryFailed { fail QueryError.Failed { message: e.message.clone() } }
+    fail e.clone()
+}
+
+/// The answer, or `.None` if no worker has answered yet. Once it has
+/// returned one, the query is over.
+pub fn QueryHandle.answer<R: std.Json>(h: QueryHandle<R>) -> Option<R> needs { Frontend } fails { Error, QueryError } {
+    let now = match h.progress {
+        .Done(_) => h.progress.clone(),
+        .Waiting { query_id } => Frontend.query_outcome(query_id) catch { e => fail_query(e)? },
+    }
+    let .Done(resp) = now else { return .None }
+    if resp.query_rejected is .Some(r) { fail QueryError.Rejected { status: r.status } }
+    let answer = value_from<R>(from_wire_args(resp.query_result).view_of()) catch { e => fail QueryError.Failed { message: "unexpected answer: ${e.message}" } }
+    .Some(answer)
+}
+
+/// Sends signal `s` carrying `value`. Fails with `NotFound` if the workflow
+/// has closed.
+pub fn WorkflowHandle.signal<O, W, T: std.Json>(h: WorkflowHandle<O, W>, s: Signal<W, T>, value: T) needs { Frontend, std.sys.Random } fails { Error } {
+    Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: h.workflow_id.clone() }),
+        signal_name: s.name.clone(),
+        input: to_wire_args(value_args(value)),
+        request_id: new_request_id()?,
+    })?
 }
 
 /// Waits for the workflow to close and returns its result. A failed,
 /// terminated, canceled or timed-out workflow fails with `Failure`.
-pub fn WorkflowHandle.result<O: std.Json>(h: WorkflowHandle<O>) -> O needs { Frontend } fails { Error, Failure } {
+pub fn WorkflowHandle.result<O: std.Json, W>(h: WorkflowHandle<O, W>) -> O needs { Frontend } fails { Error, Failure } {
     match wait_closed(h.workflow_id)? {
         .Completed(p) => p.decode<O>()?,
         .Failed(f) => fail f,

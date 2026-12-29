@@ -5,9 +5,10 @@ namespace temporal.testing.demo
 
 impl temporal.WorkflowSet for Workflows {
     fn handles(w: Workflows, workflow_type: str) -> bool {
-        ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "exhausted", "terminated", "task_failure", "bad_command", "long", "long_interval"].any { t => t == workflow_type }
+        ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "exhausted", "terminated", "task_failure", "bad_command", "long", "long_interval", "declined", "uncaught_failure", "attempts", "heartbeat", "heartbeat_lost"].any { t => t == workflow_type } || query_types().any({ t => t == workflow_type })
     }
     fn run(w: Workflows, engine: temporal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure } {
+        if uncaught_failure_workflow.handles(workflow_type) { return uncaught_failure_workflow.run(engine, workflow_type, args)? }
         provide { temporal.Workflow.On(engine) } { dispatch(workflow_type, args)? }
     }
 }
@@ -28,6 +29,11 @@ pub fn dispatch(workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Pay
         "terminated" | "task_failure" | "bad_command" => hello(temporal.arg(args, 0)?)?,
         "long" => long()?,
         "long_interval" => long_interval(temporal.arg(args, 0)?)?,
+        "declined" => temporal.text(declined(temporal.arg(args, 0)?.text()?)?),
+        "attempts" => attempts()?,
+        "heartbeat" => heartbeat()?,
+        "heartbeat_lost" => heartbeat_lost()?,
+        "query" | "query_in_flight" | "query_closed" | "query_rejected" | "query_unknown" | "query_failing" | "query_never_ran" => signals()?,
         // Unreachable: `activate` checks `handles` first.
         _ => fail temporal.Failure.from_kind("UnknownWorkflowType", "no workflow named $workflow_type"),
     }
@@ -57,12 +63,23 @@ pub fn parallel(input: temporal.Payload) -> temporal.Payload needs { temporal.Wo
     temporal.text("$ra|$rb|$rc")
 }
 
-/// Waits for three "add" signals and joins them in arrival order.
+/// The signals `signals` has received, joined with commas.
+pub const seen: temporal.Query<Workflows, temporal.NoValue, str> = temporal.Query { name: "seen" }
+
+/// `signals`, under names of their own: the conformance driver asks each of
+/// these `seen` at a different moment.
+pub fn query_types() -> [str; 7] { ["query", "query_in_flight", "query_closed", "query_rejected", "query_unknown", "query_failing", "query_never_ran"] }
+
+/// Waits for three "add" signals and joins them in arrival order. Answers
+/// `seen` all along.
 pub fn signals() -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
-    let a = temporal.arg(temporal.Workflow.recv_signal("add")?, 0)?.text()?
-    let b = temporal.arg(temporal.Workflow.recv_signal("add")?, 0)?.text()?
-    let c = temporal.arg(temporal.Workflow.recv_signal("add")?, 0)?.text()?
-    temporal.text("$a,$b,$c")
+    let got: Vec<str> = []
+    while got.len() < 3 {
+        temporal.Workflow.answer(seen) { _ => std.text.join(got, ",") }
+        got.push(temporal.arg(temporal.Workflow.recv_signal("add")?, 0)?.text()?)
+    }
+    temporal.Workflow.answer(seen) { _ => std.text.join(got, ",") }
+    temporal.text(std.text.join(got, ","))
 }
 
 /// An activity that fails its first two attempts.
@@ -82,6 +99,26 @@ pub fn exhausted(input: temporal.Payload) -> temporal.Payload needs { temporal.W
 pub fn long_interval(input: temporal.Payload) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
     let opts = temporal.ActivityOptions { retry: temporal.RetryPolicy { initial_interval: std.time.seconds(300) } }
     temporal.execute_untyped_activity("greet", [input.clone()], opts)?
+}
+
+/// An activity that fails once, then returns its attempt number.
+pub fn attempts() -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    temporal.execute_untyped_activity("attempt_number", [], temporal.ActivityOptions {})?
+}
+
+/// The heartbeat timeout of `heartbeat`'s activity.
+pub fn heartbeat_limit() -> std.time.Duration { std.time.seconds(3) }
+
+/// An activity that records its progress, and picks up from it if an
+/// attempt is lost.
+pub fn heartbeat() -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    temporal.execute_untyped_activity("resumable", [], temporal.ActivityOptions { heartbeat_timeout: .Some(heartbeat_limit()) })?
+}
+
+/// `heartbeat` with one attempt, so losing it fails the workflow.
+pub fn heartbeat_lost() -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    let opts = temporal.ActivityOptions { heartbeat_timeout: .Some(heartbeat_limit()), retry: temporal.RetryPolicy { maximum_attempts: .Some(1) } }
+    temporal.execute_untyped_activity("resumable", [], opts)?
 }
 
 /// How many signals `long` waits for: enough that its history takes more
@@ -107,6 +144,45 @@ pub fn repeat(name: str, times: u64) -> temporal.Payload needs { temporal.Workfl
     temporal.execute_untyped_activity("greet_times", [temporal.text(name), temporal.Payload.encode(times)], temporal.ActivityOptions {})?
 }
 
+/// Why a charge fails.
+@derive(Eq, Show, temporal.FailureType) pub enum ChargeError {
+    CardDeclined { code: str, message: str }
+    LimitExceeded { limit: u64, asked: u64 }
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Billing {
+    /// Charges `cents` to `customer`'s card and returns a receipt number.
+    fn charge(customer: str, cents: u64) -> str fails { ChargeError };
+}
+
+/// Every card but `broke`'s works, up to a limit.
+pub layer Billing.Demo: Billing {
+    fn charge(customer: str, cents: u64) -> str fails { ChargeError } {
+        if customer == "broke" { fail ChargeError.CardDeclined { code: "insufficient_funds", message: "the card was declined" } }
+        if cents > 1000 { fail ChargeError.LimitExceeded { limit: 1000, asked: cents } }
+        "ch_${customer}_$cents"
+    }
+}
+
+/// A declined card, which the retry policy says not to retry, caught by name.
+pub fn declined(input: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    let opts = temporal.ActivityOptions { retry: temporal.RetryPolicy { non_retryable_error_types: ["CardDeclined"] } }
+    Billing.execute_charge("broke", 5, opts) catch {
+        ChargeError.CardDeclined { code, .. } => "$input: declined, $code",
+        ChargeError.LimitExceeded { limit, .. } => "$input: over $limit",
+        _ => ?,
+    }
+}
+
+/// A declared failure the workflow lets through once its retries run out:
+/// the workflow fails with its type and details.
+@derive(temporal.WorkflowDefinition)
+pub fn uncaught_failure(input: str) -> str needs { temporal.Workflow } fails { ChargeError, temporal.Suspend, temporal.Failure } {
+    let opts = temporal.ActivityOptions { retry: temporal.RetryPolicy { maximum_attempts: .Some(2) } }
+    Billing.execute_charge(input, 5000, opts)?
+}
+
 /// What each scenario must return for `input`. `race` may return either.
 pub fn expected(workflow_type: str, input: str) -> Vec<str> {
     match workflow_type {
@@ -117,12 +193,14 @@ pub fn expected(workflow_type: str, input: str) -> Vec<str> {
         "retry" => ["ok on attempt 3+"],
         "race" => ["timer", "activity"],
         "repeat" => ["hello, $input; hello, $input"],
+        "declined" => ["$input: declined, insufficient_funds"],
+        "heartbeat" => ["ran straight through", "resumed at 7"],
         _ => [],
     }
 }
 
 /// The demo's activities.
-pub layer temporal.Activities.Demo: temporal.Activities {
+pub layer temporal.Activities.Demo: temporal.Activities needs { temporal.Activity } {
     fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
         match activity_type {
             "greet" => temporal.text("hello, ${temporal.arg(args, 0)?.text()?}"),
@@ -132,7 +210,19 @@ pub layer temporal.Activities.Demo: temporal.Activities {
                 temporal.text(std.text.join(["hello, $name" for _ in 0..times], "; "))
             },
             "flaky" => if attempt < 3 { fail temporal.Failure.application("flaky: attempt $attempt fails") } else { temporal.text("ok on attempt 3+") },
-            _ => fail temporal.Failure.from_kind("UnknownActivityType", "no activity named $activity_type"),
+            "attempt_number" => {
+                let n = temporal.Activity.info().attempt
+                if n == 1 { fail temporal.Failure.application("attempt 1 fails") }
+                temporal.Payload.encode(n)
+            },
+            "resumable" => match temporal.heartbeat_details<u64>()? {
+                .Some(at) => temporal.text("resumed at $at"),
+                .None => {
+                    temporal.heartbeat(7u64)
+                    temporal.text("ran straight through")
+                },
+            },
+            _ => provide { Billing.Demo, Billing.Worker } { temporal.Activities.execute(activity_type, args, attempt)? },
         }
     }
 }

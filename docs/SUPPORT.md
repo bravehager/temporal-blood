@@ -55,7 +55,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 
 | Command | Status | Notes |
 |---|---|---|
-| `ScheduleActivityTask` | partial | start-to-close timeout only (see Activities) |
+| `ScheduleActivityTask` | partial | start-to-close and heartbeat timeouts only (see Activities) |
 | `StartTimer` | yes | |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask` | no | |
@@ -74,7 +74,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
 | Why retries stopped (`retry_state`) | partial | attempts ran out, or not retryable | also timeouts and cancellation |
 | Schedule-to-start, schedule-to-close timeouts | no | refused with `InvalidArgument` | `ActivityInfo` timeout fields |
-| Heartbeats and heartbeat timeout | no | the timeout is refused with `InvalidArgument` | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
+| Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply never asks for cancellation | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | no | | `ActivityInfo.cancel_requested` |
 | Last failure on retries | yes | `last_failure`, in the started event | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
@@ -89,7 +89,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Signals, buffered during a task | yes | `Buffered.Signal` | `buffered_events` |
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
 | Signal-with-start | no | | |
-| Queries | no | | not persisted |
+| Queries | yes | `Queries` (`pkg/server/queries.blood`), in memory: sent directly, or with the next workflow task while one is pending. One buffered query per run, as Temporal's default is. The failure behind a failed query keeps only its message | not persisted |
 | Updates | no | | `UpdateInfo` |
 
 ## Arguments and payloads
@@ -105,7 +105,12 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
 | Workflow type name override | no | the variant name is the type name |
-| Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; failures are untyped ([DEFINITIONS.md](DEFINITIONS.md)) |
+| Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
+| Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
+| Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
+| Starting multi-argument workflows from other SDKs | yes | `temporal.start_spread`, `temporal.start_untyped` |
+| Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
+| Failure details | yes | `Failure.details`, one payload each; nested causes and stack traces are not read or written |
 
 ## Persistence layout
 

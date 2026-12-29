@@ -1,0 +1,152 @@
+/// Activities asking about their attempt and sending heartbeats, on the
+/// worker's real loop with virtual time.
+namespace temporal.testing
+
+/// When a test's server got each heartbeat, in seconds.
+priv service BeatLog {
+    fn add(line: str);
+    fn all() -> Vec<str>;
+}
+
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+priv layer BeatLog.Memory: BeatLog {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn add(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+
+priv fn seconds_in() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// Writes down each heartbeat, then refuses the first `refused`.
+priv layer temporal.Frontend.Beats(refused: u64): temporal.Frontend needs { temporal.Frontend, BeatLog, std.sys.Clock } {
+    fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { temporal.Error } {
+        BeatLog.add("${seconds_in()}")
+        if BeatLog.all().len() <= refused { fail temporal.Error { kind: .Unavailable, message: "try again" } }
+        temporal.Frontend.record_activity_task_heartbeat(req)?
+    }
+    ..
+}
+
+/// `count`: heartbeats once a second, ten times.
+/// `whoami`: its own ids, read before and after another activity runs.
+priv layer temporal.Activities.Beating: temporal.Activities needs { temporal.Activity, std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        if activity_type == "whoami" {
+            let before = temporal.Activity.info()
+            temporal.heartbeat(before.activity_id)
+            pause(3)
+            let after = temporal.Activity.info()
+            return temporal.text("${before.activity_id} ${after.activity_id} ${after.task_queue} ${after.attempt}")
+        }
+        for i in 1u64..=10u64 {
+            temporal.heartbeat(i)
+            pause(1)
+        }
+        if attempt == 1 { fail temporal.Failure.application("once more") }
+        temporal.text("resumed at ${temporal.heartbeat_details<u64>()? ?? 0u64}")
+    }
+}
+
+priv fn pause(seconds: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.seconds(seconds))).is_ok() }
+
+@derive(temporal.WorkflowDefinition)
+pub fn counting(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    let opts = temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(60), heartbeat_timeout: .Some(std.time.seconds(5)) }
+    temporal.execute_untyped_activity("count", [], opts)?.text()?
+}
+
+/// Runs `counting` on one worker and returns its result and the heartbeats.
+priv fn count(refused: u64) -> (str, Vec<str>) needs { std.sys.Clock, std.tasks.Tasks } fails { temporal.Error } {
+    provide { BeatLog.Memory, temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.Frontend.InProcess, temporal.Frontend.Beats(refused), temporal.Activity.Live, temporal.Activities.Beating } {
+        start_live("w", "counting", "q", [temporal.text("x")])?
+        let got = scope {
+            let stop = std.tasks.scope_token()
+            let wf = fork { poll_gently_for_workflows(stop) }
+            let act = fork { poll_gently_for_activities(stop) }
+            let got = loop (waited: u64 = 0) {
+                pause(1)
+                let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+                let h = try final_history("w")
+                if h is .Ok(events) && is_closed(events) {
+                    break match events[events.len() - 1].attributes {
+                        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => temporal.Payload.from_wire_result(a.result).json,
+                        _ => "failed",
+                    }
+                }
+                if waited > 120 { break "stuck" }
+                continue(waited + 1)
+            }
+            stop.cancel()
+            let _ = wf.join().is_ok()
+            let _ = act.join().is_ok()
+            got
+        }
+        (got, BeatLog.all())
+    }
+}
+
+/// Our in-process server answers a poll at once, so an idle worker waits
+/// here instead of in a long poll.
+priv layer temporal.Frontend.Patient: temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_workflow_task_queue(req)?
+        if r.is_none() { waited() }
+        r
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_activity_task_queue(req)?
+        if r.is_none() { waited() }
+        r
+    }
+    ..
+}
+
+priv fn poll_gently_for_workflows(stop: std.tasks.CancelToken) -> temporal.PollerReport needs { temporal.Frontend, std.tasks.Tasks } {
+    provide { temporal.Frontend.Patient } { temporal.poll_workflow_tasks(counting_workflow, "q", "w", stop) }
+}
+
+priv fn poll_gently_for_activities(stop: std.tasks.CancelToken) -> temporal.PollerReport needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks } {
+    provide { temporal.Frontend.Patient } { temporal.poll_activity_tasks("q", "w", stop) }
+}
+
+/// The timeout is 5 seconds, so heartbeats go out at most every 4: the
+/// first at once, then the latest. The failed attempt's answer carries the
+/// last one, so the retry resumes at 10.
+@timeout(ms: 10_000)
+test "heartbeats are throttled, and the last one reaches the retry" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let (got, beats) = count(0)?
+        std.test.assert_eq("result", got, "\"resumed at 10\"")
+        std.test.assert_eq("heartbeats at", std.text.join(beats, " "), "0 4 8 11 15 19")
+    }
+}
+
+@timeout(ms: 10_000)
+test "a heartbeat the server was too busy for is sent again" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        let (got, beats) = count(2)?
+        std.test.assert_eq("result", got, "\"resumed at 10\"")
+        std.test.assert_eq("heartbeats at", std.text.join(beats, " "), "0 0 0 4 8 11 15 19")
+    }
+}
+
+priv fn a_task(id: str) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+    temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { activity_id: id.clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: "whoami" }), attempt: 2 }
+}
+
+priv fn result_text(r: temporal.ActivityReply) -> str {
+    match r { .Completed(c) => temporal.Payload.from_wire_result(c.result).json, .Failed(_) => "failed" }
+}
+
+test "activities running at once each see their own attempt" {
+    provide { std.tasks.Tasks.Deterministic, temporal.Activity.Live, temporal.Activities.Beating } {
+        let (a, b) = scope {
+            let a = fork { temporal.handle_activity_task(a_task("a"), "qa", "w") }
+            let b = fork { temporal.handle_activity_task(a_task("b"), "qb", "w") }
+            (a.join_ok(), b.join_ok())
+        }
+        assert result_text(a) == "\"a a qa 2\""
+        assert result_text(b) == "\"b b qb 2\""
+    }
+}

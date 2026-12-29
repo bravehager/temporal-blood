@@ -57,6 +57,25 @@ pub service Workflow {
     fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend };
     /// Receives the next signal named `name`, in delivery order, and returns its arguments.
     fn recv_signal(name: str) -> Vec<Payload> fails { Suspend };
+    /// The queries named `name` that this run is answering: usually none.
+    /// Also notes that the workflow answers `name`. `Workflow.answer` uses it.
+    fn asked(name: str) -> Vec<AskedQuery>;
+    /// Sets the answer to query `id`, in place of any earlier one.
+    fn reply(id: str, answer: QueryAnswer);
+}
+
+/// A query a run is answering.
+@derive(Eq, Show) pub struct AskedQuery {
+    /// The server's ID for it. Empty for the query of a query task.
+    pub id: str
+    pub name: str
+    pub args: Vec<Payload>
+}
+
+@derive(Eq, Show) pub enum QueryAnswer {
+    Answered(Payload)
+    /// The query failed. The workflow itself is unaffected.
+    Failed { message: str }
 }
 
 /// The `Workflow` the worker provides while it runs a workflow task.
@@ -70,6 +89,8 @@ pub layer Workflow.On(engine: Engine): Workflow {
     fn wait(h: Handle) -> Payload fails { Suspend, Failure } { engine.ctx.with { c => c.wait(h)? } }
     fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend } { engine.ctx.with { c => c.wait_any(hs.view_of())? } }
     fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } { engine.ctx.with { c => c.recv_signal(name)? } }
+    fn asked(name: str) -> Vec<AskedQuery> { engine.ctx.with { c => c.asked(name) } }
+    fn reply(id: str, answer: QueryAnswer) { engine.ctx.with { c => c.answers.insert(id.clone(), answer.clone()) } }
 }
 
 @derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
@@ -98,7 +119,7 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
     pub outcome: Outcome
 }
 
-@derive(Eq, Show) pub struct Signal {
+@derive(Eq, Show) priv struct Received {
     pub name: str
     pub args: Vec<Payload>
     /// The first workflow task (1-based) that could see this.
@@ -126,7 +147,7 @@ pub struct Context {
     priv completed: u64
     priv tasks: Vec<Task>
     priv resolutions: Map<Handle, Resolution>
-    priv signals: Vec<Signal>
+    priv signals: Vec<Received>
     /// How many timers and activities the workflow has started. Each kind is
     /// numbered from 1, as other SDKs do, so their histories replay here.
     priv timers: u64
@@ -134,6 +155,11 @@ pub struct Context {
     priv new_commands: Vec<temporal.api.command.v1.Command>
     priv error: Option<str>
     priv suspended: bool
+    /// The queries to answer, and each one's latest answer by ID.
+    priv queries: Vec<AskedQuery> = []
+    priv answers: Map<str, QueryAnswer>
+    /// The query names the workflow has said it answers.
+    priv answerable: Vec<str> = []
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -182,7 +208,7 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
     }
 
     let resolutions: Map<Handle, Resolution> = Map.new()
-    let signals: Vec<Signal> = []
+    let signals: Vec<Received> = []
     let activity_ids: Map<i64, str> = Map.new()
     for e in history {
         let visible = visibility(started_ids.view_of(), e.event_id.to_u64())
@@ -196,7 +222,7 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
             .Some(.ActivityTaskTimedOutEventAttributes(a)) =>
                 resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Failed(Failure.from_wire(a.failure))),
             .Some(.WorkflowExecutionSignaledEventAttributes(a)) => {
-                if visible is .Some(v) { signals.push(Signal { name: a.signal_name.clone(), args: from_wire_args(a.input), visible_in: v, taken: false }) }
+                if visible is .Some(v) { signals.push(Received { name: a.signal_name.clone(), args: from_wire_args(a.input), visible_in: v, taken: false }) }
             },
             _ => {},
         }
@@ -204,7 +230,7 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
     Context {
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
-        resolutions, signals, timers: 0, activities: 0, new_commands: [], error: .None, suspended: false,
+        resolutions, signals, timers: 0, activities: 0, new_commands: [], error: .None, suspended: false, answers: Map.new(),
     }
 }
 
@@ -301,6 +327,7 @@ priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payloa
             task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: c.task_queue.clone(), kind: .Normal }),
             input: to_wire_args(args),
             start_to_close_timeout: .Some(to_wire_duration(options.start_to_close_timeout)),
+            heartbeat_timeout: if options.heartbeat_timeout is .Some(d) { .Some(to_wire_duration(d)) } else { .None },
             retry_policy: .Some(options.retry.to_wire()),
         })),
     })?
@@ -368,6 +395,18 @@ priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { S
     c.advance(visible_in)?
     c.signals[found].taken = true
     c.signals[found].args.clone()
+}
+
+priv fn Context.asked(mut c: Context, name: str) -> Vec<AskedQuery> {
+    if !c.answerable.contains(name) { c.answerable.push(name.clone()) }
+    c.queries.filter { q => q.name == name }
+}
+
+/// The answer to `q` once the workflow has run.
+priv fn Context.answer_to(c: Context, q: AskedQuery) -> QueryAnswer {
+    if c.answers.get_cloned(q.id) is .Some(a) { return a }
+    if q.name == "__stack_trace" { return .Failed { message: "__stack_trace is not supported: a temporal-blood workflow has no stack to show" } }
+    .Failed { message: "unknown queryType ${q.name}. KnownQueryTypes=[${std.text.join(c.answerable, " ")}]" }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,18 +491,35 @@ pub enum Completion {
 
 /// Runs one workflow task: the commands to send back, or a task failure.
 pub fn activate<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent]) -> Completion {
+    activate_with_queries(w, history, []).0
+}
+
+/// `activate`, also answering `queries` from where the workflow gets to.
+/// The answers are in the order of `queries`. If the task fails, so does
+/// every query.
+pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], queries: [AskedQuery]) -> (Completion, Vec<QueryAnswer>) {
     let start = Context.from_history(history)
+    start.queries = queries.to_vec()
     let ty = start.workflow_type.clone()
     if !w.handles(ty) {
-        return .Failed { cause: .WorkflowWorkerUnhandledFailure, message: "workflow type $ty is not registered on this worker" }
+        let message = "workflow type $ty is not registered on this worker"
+        return (.Failed { cause: .WorkflowWorkerUnhandledFailure, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries])
     }
     let args = start.args.clone()
     let engine = Engine.new(move start)
     let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
         Suspend { .. } => .Suspended,
-        Failure { message, kind, non_retryable } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable }),
+        Failure { message, kind, non_retryable, details } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone() }),
     }
     let c = engine.into_context()
+    match finished(mut c, exit) {
+        .Commands(cmds) => (.Commands(cmds.clone()), [c.answer_to(q) for q in queries]),
+        .Failed { cause, message } => (.Failed { cause, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries]),
+    }
+}
+
+/// What the task comes to after the workflow's code left with `exit`.
+priv fn finished(mut c: Context, exit: Exit) -> Completion {
     let swallowed = c.suspended && !(exit is .Suspended)
     // A `Suspend` from `finish` means nondeterminism, which `c.error` holds.
     let closed = try {
@@ -485,7 +541,7 @@ pub fn activate<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryE
     }
     if closed is .Err(_) && c.error.is_none() { c.error = .Some("closing the workflow suspended it") }
     if c.error is .Some(msg) {
-        return .Failed { cause: .NonDeterministicError, message: msg }
+        return .Failed { cause: .NonDeterministicError, message: msg.clone() }
     }
     if swallowed {
         return .Failed { cause: .NonDeterministicError, message: "workflow code caught a temporal.Suspend and kept going" }

@@ -8,7 +8,7 @@ The server runs inside your test. That puts everything around a workflow under t
 > This is early, and the API will change. The server is for testing. Don't run production workflows on it.
 
 - **Simulation.** Run your workflow through crashes, lost replies, late timers and a server outage, in virtual time.
-- **A Temporal server.** It implements the workflow, activity, timer and signal parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
+- **A Temporal server.** It implements the workflow, activity, timer, signal and query parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
 - **An SDK.** Workflows and activities are plain Blood functions. Workers and clients also run against a real Temporal server.
 - **Checked against Temporal.** The server's histories are compared, event by event, with histories recorded from Temporal v1.33.0.
 
@@ -86,7 +86,7 @@ It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
 
-[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works. Queries, updates, child workflows and cancellation don't yet.
+[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works. Updates, child workflows and cancellation don't yet.
 
 ## Use the SDK
 
@@ -109,6 +109,8 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 ```
 
 A workflow can't read the clock or the network by accident: a Blood function lists the services it needs, and `hello_world` needs only `temporal.Workflow`.
+
+Activities can declare typed failures and send heartbeats, and signals and queries are typed by their workflow. [`docs/DEFINITIONS.md`](docs/DEFINITIONS.md) shows each one.
 
 The [samples](samples/README.md) are Temporal's own, ported with their tests and kept beside the originals. They include a worker and a client running against a real server.
 

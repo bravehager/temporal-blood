@@ -1,9 +1,8 @@
 # Defining workflows and activities
 
 How workflows, activities, signals and queries are declared, and why it is
-done this way. Part of it isn't built yet: "Built so far" says which. It
-will change as we port more of Temporal's samples. Comparisons with other
-SDKs come from the [definitions survey](survey/definitions.md).
+done this way. It will change as we port more of Temporal's samples.
+Comparisons with other SDKs come from the [definitions survey](survey/definitions.md).
 
 One rule governs the design. Behavior follows Temporal: what is retried,
 when a failure reaches the workflow, what goes on the wire, how names
@@ -53,7 +52,7 @@ WorkerOptions::new("hello-world")
 client.start_workflow(HelloWorldWorkflow::run, "Temporal".to_string(), opts).await?
 ```
 
-The same program in Blood, as built (samples/hello_world):
+The same program in Blood ([samples/hello_world](../samples/hello_world/README.md)):
 
 ```blood
 @derive(temporal.ActivityDefinitions)
@@ -71,7 +70,7 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 }
 
 // worker
-provide { Greetings.Live, Greetings.Worker } { temporal.run_worker(at, hello_world_workflow, "hello-world", identity, stop)? }
+provide { Greetings.Live, Greetings.Worker, temporal.Activity.Live } { temporal.run_worker(at, hello_world_workflow, "hello-world", identity, stop)? }
 
 // client
 temporal.start(hello_world_workflow, "hello-world-workflow-id", "hello-world", "Temporal")?.result()?
@@ -95,7 +94,10 @@ the compiler checks that a layer matches its service, and the layer can
 
 `@derive(temporal.ActivityDefinitions)` on the service writes two things:
 
-- per operation, a typed call for workflows, `Greetings.execute_greet(name, options)`;
+- per operation, typed calls for workflows: `Greetings.execute_greet(name, options)`
+  runs the activity and waits for it, and `Greetings.start_greet(name, options)`
+  with `Greetings.wait_greet(handle)` do the two halves separately, so that
+  several activities can run at once;
 - `Greetings.Worker`, an `Activities` layer that routes an activity task
   named `greet` to `Greetings.greet`, decoding the arguments and encoding
   the result.
@@ -120,6 +122,43 @@ An activity's name defaults to its operation's name, and
 (Java capitalizes it, .NET drops a trailing `Async`, Rust uses
 `Type::method`).
 
+### The running attempt
+
+An activity that needs its attempt number or ids, or sends heartbeats, lists
+`temporal.Activity` in its layer's `needs`:
+
+```blood
+pub layer Imports.Live: Imports needs { temporal.Activity, Db } {
+    fn import(rows: u64) -> u64 fails { temporal.Failure } {
+        for i in (temporal.heartbeat_details<u64>()? ?? 0)..rows {
+            Db.copy(i)
+            temporal.heartbeat(i + 1)
+        }
+        temporal.Activity.info().attempt
+    }
+}
+```
+
+`Activity.info()` has the workflow's and activity's ids and types, the task
+queue, the attempt (from 1), when it was scheduled and started, and its
+timeouts. `temporal.heartbeat(v)` records progress as one JSON value, and
+`temporal.heartbeat_details<T>()` reads what an earlier attempt recorded.
+`Activity.heartbeat` and `Activity.heartbeat_details` take and return
+payloads, for details in another shape.
+
+The other SDKs pass a context argument or keep one in thread-local storage.
+A Blood layer's needs are resolved where it is provided, so the worker can't
+hand each call its own. `temporal.Activity.Live` is one layer, provided
+beside the activities, that keeps a slot for each task being run and finds it
+by the Blood task that asks. So call it from the activity's own task: a task
+the activity forks has no slot, and asking from there stops the program.
+
+Set `heartbeat_timeout` in the activity's options to have an attempt that
+goes silent retried. The worker sends the first heartbeat at once and then
+the latest one every 0.8 of the timeout, as the other SDKs do. If the
+attempt fails, its answer carries any details not sent yet. Cancellation
+isn't built, so a heartbeat never tells an activity to stop.
+
 ## Failures
 
 Retries work as in every Temporal SDK. A failed activity is retried under
@@ -129,37 +168,59 @@ non-retryable flag, or with a type listed in the policy's
 out, or immediately if it is non-retryable.
 
 What Blood adds is a typed failure on the workflow side. An operation
-declares its failures, for example
-`fn charge(inv: Invoice) -> Receipt fails { ChargeError }`. On the worker, a
-`ChargeError.CardDeclined { code }` is sent as an ApplicationFailure with
-type `CardDeclined` and the encoded value as its details, which is what Java
-and Python send for an exception. In the workflow, the handle knows the
-failure type, so the value is decoded back into `ChargeError`. In other SDKs
-the workflow receives a generic activity failure and compares type-name
-strings.
-
-Failures the activity didn't declare arrive as `temporal.Failure`: timeouts,
-cancellation, an unknown activity type, a failure type from a worker running
-different code. The compiler requires the workflow to handle them or pass
-them on.
-
-Blood doesn't allow a type parameter in a `fails` row, so a generic call
-can't raise `ChargeError` directly. There are two ways to write the call:
+declares its failures as an enum:
 
 ```blood
-// Generic: declared failures come back as a value.
-match temporal.execute_activity(charge, inv, options)? {
-    .Ok(receipt) => ...,
-    .Err(.CardDeclined { code }) => ...,
-    .Err(.PaymentsDown) => ...,
+@derive(Eq, Show, temporal.FailureType) pub enum ChargeError {
+    CardDeclined { code: str }
+    PaymentsDown
 }
 
-// Per activity, written by the derive: failures are caught by name.
+@derive(temporal.ActivityDefinitions)
+pub service Billing {
+    fn charge(inv: Invoice) -> Receipt fails { ChargeError };
+}
+```
+
+A workflow catches them by name:
+
+```blood
 let receipt = Billing.execute_charge(inv, options) catch {
     ChargeError.CardDeclined { code } => ...,
+    ChargeError.PaymentsDown => ...,
     _ => ?,
 }
 ```
+
+On the wire, `CardDeclined` is an ApplicationFailure of type `CardDeclined`,
+the bare variant name, whose details hold one payload per field. Java,
+Python and the other SDKs read and write that form, so either side can be in
+another language. The message is the variant's `message` field if it has
+one, and otherwise the variant's name. `@derive(temporal.FailureType)`
+writes the conversions both ways. It refuses variants named like Temporal's
+own failures (`TimeoutFailure`, `CanceledFailure`), and an operation can't
+declare two enums that share a variant name.
+
+Declared failures are retried like any other. To stop at one, list its type
+in the retry policy: `non_retryable_error_types: ["CardDeclined"]`.
+
+Failures the activity didn't declare arrive as `temporal.Failure`: timeouts,
+cancellation, an unknown activity type, a failure type from a worker running
+different code, or a declared type whose details don't decode. The compiler
+requires the workflow to handle them or pass them on. An operation may also
+list `temporal.Failure` in its row, to raise one itself.
+
+A workflow can declare failure enums too. One it doesn't catch fails the
+workflow as an ApplicationFailure with that type and details, so
+`fails { ChargeError, temporal.Suspend, temporal.Failure }` lets an
+activity's failure through unchanged. The other SDKs instead wrap an
+activity's failure in an ActivityFailure that says which activity it was, with
+the original as its cause. Ours doesn't yet, so a client written in another
+SDK finds the type on the failure itself rather than on its cause.
+
+Blood doesn't allow a type parameter in a `fails` row, so only the derived
+per-activity functions are typed. The generic `temporal.execute_activity`,
+for an `ActivityDef` written by hand, fails with `temporal.Failure`.
 
 ## Workflows
 
@@ -173,8 +234,8 @@ worker registers it by being handed it, and a test runs it with
 
 A workflow takes one input. Rust requires this, and Python and .NET
 recommend it, because a struct can gain fields compatibly and positional
-arguments can't. This replaces the enum written by
-`@derive(temporal.WorkflowInput)` ([DESIGN.md](DESIGN.md#arguments)).
+arguments can't. A worker can also declare its workflows' inputs as one enum
+with `@derive(temporal.WorkflowInput)` ([DESIGN.md](DESIGN.md#arguments)).
 
 Workflow code reaches the engine with `needs { temporal.Workflow }`, rather
 than a context parameter as in Go and Rust. A helper that schedules
@@ -193,41 +254,116 @@ The other SDKs check determinism at runtime or with an optional checker.
 
 ## Signals
 
+A signal is a constant under its workflow's name:
+
+```blood
+pub const bill.paid: temporal.Signal<bill.Workflow, Receipt> = temporal.Signal { name: "paid" }
+```
+
+`bill.Workflow` is the marker type `@derive(temporal.WorkflowDefinition)`
+writes for `bill`. It is also the `W` of the `WorkflowHandle<O, W>` that
+`temporal.start` returns, so sending `bill.paid` to a shipping workflow is a
+compile error, as in Rust, and so is sending it something other than a
+`Receipt`:
+
+```blood
+let h = temporal.start(bill_workflow, id, queue, invoice)?
+h.signal(bill.paid, receipt)?
+```
+
+A signal without a value carries `temporal.NoValue`:
+`temporal.Signal<bill.Workflow, temporal.NoValue>`, sent with
+`h.signal(bill.closed, temporal.NoValue {})`. It goes out with no payload,
+as in the other SDKs.
+
 A workflow receives signals by pulling them:
-`temporal.Workflow.recv(billing.paid)?` returns the next signal in delivery
-order, or suspends until one arrives. Go works this way. Java, TypeScript,
+`temporal.Workflow.recv(bill.paid)?` returns the next one in delivery order,
+or suspends until one arrives. Go works this way. Java, TypeScript,
 Python, .NET and Rust instead call a handler method when a signal arrives.
+A signal whose value isn't a `Receipt` is skipped, as Go and Python do.
+`Workflow.recv_signal("paid")` is the untyped form, returning payloads.
 
 We can't use handlers because our engine re-runs the workflow function from
 the start on each workflow task ([DESIGN.md](DESIGN.md#how-a-workflow-runs)). There is no long-lived
 workflow object for a handler to change. Delivery order, buffering and
 signal-with-start are the server's and work as usual.
 
-A signal's definition names its workflow, so sending `billing.paid` to a
-shipping workflow is a compile error, as in Rust.
-
 ## Queries
 
-A workflow sets the current answer to a query as it runs:
-`temporal.Workflow.set_query(billing.status, s)`. To answer a query, the
-worker re-runs the workflow to its latest point and returns the last answer
-set. This is close to Go's `SetQueryHandler`, where the workflow registers a
-function over its current state. To a client, a query behaves as in any SDK:
-it reads the workflow's state and writes nothing to history.
+A query is a constant like a signal, with the type of its argument and of
+its answer:
 
-Queries aren't built yet, and our server doesn't serve `QueryWorkflow`.
+```blood
+pub const bill.status: temporal.Query<bill.Workflow, temporal.NoValue, Status> = temporal.Query { name: "status" }
+```
+
+A workflow says how to answer it as it runs, once before it first waits and
+again after each change the answer should show:
+
+```blood
+while left > 0 {
+    temporal.Workflow.answer(bill.status) { _ => Status { owed: left } }
+    left -= temporal.Workflow.recv(bill.paid)?.cents
+}
+temporal.Workflow.answer(bill.status) { _ => Status { owed: 0 } }
+```
+
+The closure takes the query's argument and can read the workflow's
+variables. It runs at once, and only when the worker is answering that
+query: the worker re-runs the workflow to its latest point and returns the
+last answer set. Without a query to answer, the call does nothing. Go's
+`SetQueryHandler` registers a function once and calls it later; Blood can't
+store a closure that captures, so here the workflow sets the answer again.
+The closure can't fail. An argument of the wrong type fails the query, and
+so does a query the workflow never answers, with a message listing those it
+does. The workflow is unaffected either way. `__stack_trace` always fails.
+
+A client asks with
+
+```blood
+let status = h.query(bill.status, temporal.NoValue {})?
+let status = h.query(bill.status, temporal.NoValue {}, reject: .NotOpen)?
+```
+
+`reject` refuses to ask a workflow that has closed (`.NotOpen`), or that
+closed other than by completing (`.NotCompletedCleanly`). `query` fails with
+`temporal.QueryError` if the query is rejected or fails, and `temporal.Error`
+if the call does. It waits for a worker, even when the workflow has closed.
+A test that runs its worker in the same task uses `h.start_query`, then
+`answer()` once the worker has run.
+
+To a client, a query behaves as in any SDK: the answer reflects every event
+before it, and nothing is written to history. One case differs from a
+running workflow: events that arrived just before a workflow was terminated,
+and that no workflow task showed it, aren't in its answers.
 
 ## Updates
 
-Not planned for v0. They would be pulled like signals: the workflow receives
+Not supported. They would be pulled like signals: the workflow receives
 a request and replies once. A validator would run first and could reject the
 update without writing to history, as Temporal specifies.
 
 ## Clients
 
-`temporal.start(def, id, input, options)` returns a handle typed by the
-workflow, as in Rust. `h.signal(billing.paid, p)`, `h.query(billing.status)`
-and `h.result()` are checked against it.
+`temporal.start(def, id, queue, input)` returns a handle typed by the
+workflow, as in Rust. `h.signal(def, value)` and `h.result()` are checked
+against it.
+
+A workflow written in another SDK gets a definition with a marker of your
+own, so that it too has its own signals:
+
+```blood
+pub struct Shipping {}
+pub const ship: temporal.WorkflowDef<Order, str, temporal.External<Shipping>> =
+    temporal.WorkflowDef { name: "Ship", worker: temporal.External {} }
+pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.Signal { name: "packed" }
+```
+
+If it takes several arguments, give the definition a tuple of 2 to 6 as its
+input and start it with `temporal.start_spread(def, id, queue, (a, b))`,
+which sends one payload per element. `temporal.start` refuses a tuple.
+`temporal.start_untyped(name, id, queue, payloads)` starts a workflow by
+name alone, and its handle reads the result as JSON.
 
 ## Compared with the other SDKs
 
@@ -241,70 +377,13 @@ Which mistakes are caught at compile time:
 | Activity failure read as the wrong type | runtime | runtime | runtime | runtime | runtime | compile |
 | Workflow reads the clock, network or randomness | optional checker | Java: beta checker | bundle isolation | sandbox | runtime detector | compile |
 
-## Built so far
-
-- `needs { temporal.Workflow }`: the `Workflow` service (`core.blood`),
-  provided by the `Workflow.On(engine)` layer inside `WorkflowSet.run`.
-  Purity holds: a workflow that reads the clock doesn't compile.
-- `@derive(temporal.WorkflowDefinition)` and
-  `@derive(temporal.ActivityDefinitions)` (`derives.blood`), as described
-  above, with the name overrides. An operation's declared failures (an
-  enum) go out with the variant's name as the failure type, so a retry
-  policy's `non_retryable_error_types` can name them.
-- `temporal.WorkflowDef<I, O, W>` (`definitions.blood`), which the workflow
-  derive writes and which can be written by hand with `temporal.External {}`
-  for a workflow another program implements. `ActivityDef<I, O>` with
-  `temporal.execute_activity` and `ActivityDef.serve`, for activities a
-  service doesn't declare, and `temporal.execute_untyped_activity` for the
-  string form.
-- `temporal.start(def, id, queue, input)` returning a typed
-  `WorkflowHandle<O>`, and `WorkflowHandle.result()`.
-- `temporal.testing.execute_locally(def, input)` (`pkg/testing/local.blood`),
-  which runs a workflow in process with time skipped to each timer, under
-  whatever `Activities` the test provides.
-
-The first port, Go's helloworld, uses these; see
-[samples/hello_world/README.md](../samples/hello_world/README.md).
-`pkg/testing/definitions_tests.blood` covers the rest: renames,
-multi-argument activities, an activity type no worker serves.
-
-Not built: typed failures on the workflow side (the workflow sees a
-declared failure as `temporal.Failure` with the variant's name), activity info (the attempt number, heartbeats),
-typed signals and queries, and the signal-to-workflow binding in client
-handles. Two probes stand in for typed failures and signals:
-
-- [`definitions_probe_tests.blood`](../pkg/temporal/definitions_probe_tests.blood):
-  a signal definition tied to its workflow.
-- [`failures_probe_tests.blood`](../pkg/temporal/failures_probe_tests.blood):
-  a failure raised on the worker, sent as a type name with details, and
-  caught by name in the workflow; an undeclared failure arriving untyped.
-
-Written into code, the mistakes in the table above give:
+In Blood, the compiler reports them like this:
 
 ```
-rejected type_mismatch: expected `Signal<Shipping, ?0>`, found `Signal<Billing, Receipt>`
-rejected type_mismatch: expected `Invoice`, found `Receipt`
-rejected type_mismatch: expected `Activity<?0, Invoice>`, found `Activity<Invoice, Receipt>`
+rejected type_mismatch: expected another type, found `temporal.Signal<settle.Workflow, Payment>`
+rejected type_mismatch: expected `Payment`, found `str`
+rejected trait_impl: no impl of `std.Json` for `(str, u64)`
+rejected unhandled_failure: `ChargeError` is not handled here
 rejected service_wiring: this call needs `std.sys.Clock`, which the enclosing definition does not hold
 rejected non_exhaustive_match: this `catch` does not cover every case of `temporal.Failure`
 ```
-
-## Open questions
-
-1. Which failure call is the default: the generic `Result` or the derived
-   per-activity function. Also, what the failure type is for an operation
-   that declares none.
-2. Where signal and query definitions are declared. They could be
-   operations on a service the workflow derive reads, as Java puts them on
-   the workflow interface, or constants the derive ties to the workflow.
-3. How to call a multi-argument workflow written in another SDK.
-
-## What remains to change
-
-| Now | Planned |
-|---|---|
-| Every activity failure is `temporal.Failure` | Declared failures are typed |
-| `@derive(temporal.WorkflowInput)` enum, still used by the demo | Removed once the demo moves to `@derive(temporal.WorkflowDefinition)` |
-| Activities see no attempt number or heartbeat | Activity info, as the other SDKs give it |
-| `Workflow.recv_signal("add")` returns payloads | `recv(def)` returns the signal's type |
-| No queries | `set_query`, answered by re-running the workflow |

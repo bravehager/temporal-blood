@@ -16,7 +16,7 @@ whose source is in [`go/`](go/), unmodified.
 | Workflow | `func Workflow(ctx workflow.Context, name string) (string, error)` | `@derive(temporal.WorkflowDefinition) fn hello_world(name: str) -> str needs { temporal.Workflow }` |
 | Calling the activity | `workflow.ExecuteActivity(ctx, Activity, name).Get(ctx, &result)`, options set on `ctx` | `Greetings.execute_greet(name, options)?` |
 | Argument and result types | checked by reflection when called | checked by the compiler |
-| Registering | `w.RegisterWorkflow(Workflow)`, `w.RegisterActivity(Activity)` | `temporal.run_worker(at, hello_world_workflow, queue, ...)` with `Greetings.Live` and `Greetings.Worker` provided |
+| Registering | `w.RegisterWorkflow(Workflow)`, `w.RegisterActivity(Activity)` | `temporal.run_worker(at, hello_world_workflow, queue, ...)` with `Greetings.Live`, `Greetings.Worker` and `temporal.Activity.Live` provided |
 | Names on the wire | `Workflow`, `Activity` (the function names) | `hello_world`, `greet` (the function and operation names); `.named(...)` and `@temporal.ActivityDefinitions(name: ...)` rename them |
 
 The tests:
