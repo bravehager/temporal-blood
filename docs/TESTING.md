@@ -300,7 +300,11 @@ Local activities that run at once also end in every order, and calls come betwee
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
 ```blood
-provide { Store.Memory, Store.Faulty, Chaos.Swarm, Dispatch.Chaos, Frontend.InProcess, Frontend.Faulty } { sim.run(..) }
+provide {
+    temporal.server.Store.Memory, temporal.testing.Store.Faulty,
+    temporal.testing.Chaos.Swarm, temporal.testing.Dispatch.Chaos,
+    temporal.server.Frontend.InProcess, temporal.testing.Frontend.Faulty,
+} { sim.run(..) }
 ```
 
 We only inject what a real Temporal deployment can do. Otherwise the simulator would report bugs that can't happen.
