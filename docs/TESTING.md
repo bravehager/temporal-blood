@@ -83,7 +83,7 @@ The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differ
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
 
-`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### The faults
 
