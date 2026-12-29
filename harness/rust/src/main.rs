@@ -135,6 +135,7 @@ async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) 
         "long_interval" => start!(LongInterval, input),
         "activity_timeouts" => start!(ActivityTimeouts, input),
         "patches" => start!(Patches, input),
+        "locals" => start!(Locals, input),
         "TallyWorkflow" => start!(Tally, input),
         _ => return Err(format!("no scenario named {scenario}").into()),
     }
@@ -175,6 +176,7 @@ macro_rules! with_workflows {
             .register_workflow::<LongInterval>()?
             .register_workflow::<ActivityTimeouts>()?
             .register_workflow::<Patches>()?
+            .register_workflow::<Locals>()?
             .register_workflow::<Tally>()?
     };
 }

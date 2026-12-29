@@ -34,7 +34,7 @@ else
   mode=run port=$1 suffix=$2 dir=$3
   shift 3
   [ $# -gt 0 ] || set -- hello timer parallel signals retry race repeat exhausted \
-    terminated task_failure bad_command long long_interval activity_timeouts TallyWorkflow
+    terminated task_failure bad_command long long_interval activity_timeouts locals TallyWorkflow
 fi
 mkdir -p "$dir"
 dir=$(CDPATH='' cd -- "$dir" && pwd -P)

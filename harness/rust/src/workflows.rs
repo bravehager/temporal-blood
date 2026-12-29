@@ -9,7 +9,7 @@ use std::{
 use temporalio_common::{RetryPolicy, data_converters::MultiArgs2};
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::{
-    ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
+    ActivityCloseTimeouts, ActivityOptions, ApplicationFailure, LocalActivityOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
     WorkflowResult,
     activities::{ActivityContext, ActivityError},
     workflows::{join, select},
@@ -291,6 +291,32 @@ impl ActivityTimeouts {
         .heartbeat_timeout(Duration::from_secs(5))
         .build();
         Ok(ctx.execute_activity(Demo::greet, input, options).await?)
+    }
+}
+
+/// Local activities: one whose marker says all it can, one that waits for
+/// each retry in a timer, and an ordinary one after them.
+#[workflow]
+#[derive(Default)]
+pub struct Locals;
+
+#[workflow_methods]
+impl Locals {
+    #[run(name = "locals")]
+    pub async fn run(ctx: &mut WorkflowContext<Self>, input: String) -> WorkflowResult<String> {
+        let noted = LocalActivityOptions::builder()
+            .start_to_close_timeout(Duration::from_secs(10))
+            .include_arguments_in_marker(true)
+            .summary("Greeting".to_owned())
+            .build();
+        let first = ctx.execute_local_activity(Demo::greet, input.clone(), noted).await?;
+        let retried = LocalActivityOptions::builder()
+            .start_to_close_timeout(Duration::from_secs(10))
+            .timer_backoff_threshold(Duration::from_millis(500))
+            .build();
+        let second = ctx.execute_local_activity(Demo::flaky, input.clone(), retried).await?;
+        let third = ctx.execute_activity(Demo::greet, input, options()).await?;
+        Ok(format!("{first}; {second}; {third}"))
     }
 }
 
