@@ -160,6 +160,8 @@ pub struct Context {
     priv answers: Map<str, QueryAnswer>
     /// The query names the workflow has said it answers.
     priv answerable: Vec<str> = []
+    /// The activity failures the workflow has been given, in order.
+    priv delivered: Vec<Failure> = []
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -209,18 +211,22 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
 
     let resolutions: Map<Handle, Resolution> = Map.new()
     let signals: Vec<Received> = []
-    let activity_ids: Map<i64, str> = Map.new()
+    let scheduled: Map<i64, Scheduled> = Map.new()
     for e in history {
         let visible = visibility(started_ids.view_of(), e.event_id.to_u64())
         match e.attributes {
-            .Some(.ActivityTaskScheduledEventAttributes(a)) => activity_ids.insert(e.event_id, a.activity_id.clone()),
+            .Some(.ActivityTaskScheduledEventAttributes(a)) => scheduled.insert(e.event_id, Scheduled { activity_id: a.activity_id.clone(), activity_type: if a.activity_type is .Some(t) { t.name.clone() } else { "" } }),
             .Some(.TimerFiredEventAttributes(a)) => resolve_in(mut resolutions, visible, Handle.from_id(.Timer, a.timer_id), .Fired),
             .Some(.ActivityTaskCompletedEventAttributes(a)) =>
-                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Completed(Payload.from_wire_result(a.result))),
+                resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Completed(Payload.from_wire_result(a.result))),
             .Some(.ActivityTaskFailedEventAttributes(a)) =>
-                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Failed(Failure.from_wire(a.failure))),
+                resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Failed(activity_failure(scheduled, "Activity task failed", a.failure, temporal.api.failure.v1.ActivityFailureInfo {
+                    scheduled_event_id: a.scheduled_event_id, started_event_id: a.started_event_id, identity: a.identity.clone(), retry_state: a.retry_state,
+                }))),
             .Some(.ActivityTaskTimedOutEventAttributes(a)) =>
-                resolve_in(mut resolutions, visible, activity_handle(activity_ids, a.scheduled_event_id), .Failed(Failure.from_wire(a.failure))),
+                resolve_in(mut resolutions, visible, activity_handle(scheduled, a.scheduled_event_id), .Failed(activity_failure(scheduled, "Activity task timed out", a.failure, temporal.api.failure.v1.ActivityFailureInfo {
+                    scheduled_event_id: a.scheduled_event_id, started_event_id: a.started_event_id, retry_state: a.retry_state,
+                }))),
             .Some(.WorkflowExecutionSignaledEventAttributes(a)) => {
                 if visible is .Some(v) { signals.push(Received { name: a.signal_name.clone(), args: from_wire_args(a.input), visible_in: v, taken: false }) }
             },
@@ -234,8 +240,26 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
     }
 }
 
-priv fn activity_handle(activity_ids: Map<i64, str>, scheduled_event_id: i64) -> Option<Handle> {
-    if activity_ids.get_view(scheduled_event_id) is .Some(id) { Handle.from_id(.Activity, id) } else { .None }
+/// An activity as its `ActivityTaskScheduled` event names it.
+priv struct Scheduled {
+    priv activity_id: str
+    priv activity_type: str
+}
+
+priv fn activity_handle(scheduled: Map<i64, Scheduled>, scheduled_event_id: i64) -> Option<Handle> {
+    if scheduled.get_view(scheduled_event_id) is .Some(s) { Handle.from_id(.Activity, s.activity_id) } else { .None }
+}
+
+/// The failure a workflow gets for an activity that failed with `cause`.
+/// `info` is what the closing event says of it. The messages are the Rust
+/// SDK's.
+priv fn activity_failure(scheduled: Map<i64, Scheduled>, message: str, cause: Option<temporal.api.failure.v1.Failure>, info: temporal.api.failure.v1.ActivityFailureInfo) -> Failure {
+    let full = info.clone()
+    if scheduled.get_view(info.scheduled_event_id) is .Some(s) {
+        full.activity_id = s.activity_id.clone()
+        full.activity_type = .Some(temporal.api.common.v1.ActivityType { name: s.activity_type.clone() })
+    }
+    Failure.from_wire(.Some(temporal.api.failure.v1.Failure { message: message.clone(), cause: if cause is .Some(c) { .Some(std.Box.new(c.clone())) } else { .None }, failure_info: .Some(.ActivityFailureInfo(full)) }))
 }
 
 /// Records `outcome` for `handle` if both are known: an outcome no task has
@@ -350,7 +374,10 @@ priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Fail
     match c.resolve(h)? {
         .Fired => Payload.empty(),
         .Completed(p) => p,
-        .Failed(f) => fail f,
+        .Failed(f) => {
+            c.delivered.push(f.clone())
+            fail f
+        },
     }
 }
 
@@ -509,12 +536,27 @@ pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.histor
     let engine = Engine.new(move start)
     let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
         Suspend { .. } => .Suspended,
-        Failure { message, kind, non_retryable, details } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone() }),
+        Failure { message, kind, non_retryable, details, activity } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
     }
     let c = engine.into_context()
     match finished(mut c, exit) {
         .Commands(cmds) => (.Commands(cmds.clone()), [c.answer_to(q) for q in queries]),
         .Failed { cause, message } => (.Failed { cause, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries]),
+    }
+}
+
+/// The failure a workflow ends with when it raises the declared failure `v`.
+/// An activity's declared failure reaches the workflow as itself, which
+/// doesn't say where it came from. So if an activity gave the workflow an
+/// equal one, this is taken to be that one passed on.
+pub fn Engine.raised<E: FailureType>(e: Engine, v: E) -> Failure {
+    let own = v.to_failure()
+    let given = e.ctx.with { c => c.delivered.clone() }
+    loop (i: u64 = given.len()) {
+        if i == 0 { break own }
+        let same = match E.from_failure(given[i - 1]) { .Some(x) => x.to_failure() == own, .None => false }
+        if same { break given[i - 1].clone() }
+        continue(i - 1)
     }
 }
 

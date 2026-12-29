@@ -170,7 +170,7 @@ When a run against a real server differs, the test also saves the RPCs of both r
 Our own SDK drives both servers in the tests above, so they can't show a mistake it makes with either one. `harness/rust` runs the same scenarios with Temporal's Rust SDK, whose core the Python, TypeScript, .NET and Ruby SDKs share. That gives two more comparisons:
 
 - **The Rust SDK on both servers.** The histories must match in every field.
-- **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `pkg/testing/rust_sdk.blood` lists them, with reasons. So are two failure bodies, which `without_known_differences` explains.
+- **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `pkg/testing/rust_sdk.blood` lists them, with reasons. So is the failure of a failed workflow task, which our test driver writes.
 
 The Rust SDK's histories are recorded in `pkg/testing/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows.
 

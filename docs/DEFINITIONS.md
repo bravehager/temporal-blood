@@ -210,13 +210,22 @@ different code, or a declared type whose details don't decode. The compiler
 requires the workflow to handle them or pass them on. An operation may also
 list `temporal.Failure` in its row, to raise one itself.
 
-A workflow can declare failure enums too. One it doesn't catch fails the
-workflow as an ApplicationFailure with that type and details, so
-`fails { ChargeError, temporal.Suspend, temporal.Failure }` lets an
-activity's failure through unchanged. The other SDKs instead wrap an
-activity's failure in an ActivityFailure that says which activity it was, with
-the original as its cause. Ours doesn't yet, so a client written in another
-SDK finds the type on the failure itself rather than on its cause.
+A workflow can declare failure enums too. One it raises and doesn't catch
+fails the workflow as an ApplicationFailure with that type and details.
+
+With `fails { ChargeError, temporal.Suspend, temporal.Failure }`, a workflow
+can also let an activity's failure through. As in the other SDKs, it then
+fails with an ActivityFailure that says which activity it was and why it
+wasn't retried, with the original failure as its cause.
+
+`temporal.Failure` puts the two together: `kind`, `message` and `details` are
+the original's, and `activity` says which activity it was. It is `.None` for a
+failure the workflow raised itself.
+
+A declared failure is a plain value, so it can't carry that. When a workflow
+ends with one, the engine takes it to be an activity's if an activity gave the
+workflow an equal one. So a workflow that catches an activity's failure and
+raises a new, identical one is recorded as passing it on.
 
 Blood doesn't allow a type parameter in a `fails` row, so only the derived
 per-activity functions are typed. The generic `temporal.execute_activity`,

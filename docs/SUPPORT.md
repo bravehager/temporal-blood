@@ -110,7 +110,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.start_spread`, `temporal.start_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
-| Failure details | yes | `Failure.details`, one payload each; nested causes and stack traces are not read or written |
+| Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
 
 ## Persistence layout
 
