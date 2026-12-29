@@ -85,7 +85,7 @@ provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
     temporal.Worker.new("approvals")
         .register_workflow(approval_workflow)
         .register_activities(Greetings.activities())
-        .run_until(stop)?
+        .run()?
 }
 
 // Client
@@ -951,14 +951,14 @@ temporal.Worker.new("approvals")
     .register_workflow(approval_workflow)
     .register_workflow(hello_world_workflow)
     .register_activity(Greetings.activity_greet())
-    .run_until(stop)?
+    .run()?
 ```
 
 `register_activities(Greetings.activities())` registers all of a service's.
 
 Registering says what to serve and under what name. The activities' layers
 are still provided around the worker, because they can need the network, a
-database or the clock. `run_until` fails before it polls if a name is registered
+database or the clock. `run` fails before it polls if a name is registered
 twice, or if nothing provides a registered activity:
 
 ```
@@ -971,6 +971,27 @@ An `External` workflow has no code here, so registering one doesn't compile.
 As in Rust and Python, a worker polls only for what is registered on it. One
 with workflows alone leaves activity tasks to other workers, and one with
 nothing registered doesn't start.
+
+`run` works until the program is stopped with Ctrl-C or SIGTERM. The worker then
+takes no more tasks, finishes those it has, and returns. A second signal ends
+the program at once. Call `run` before the program starts tasks of its own, and
+not from one: a thread that runs already would still be ended by the signal, and
+the program with it. `run` checks this, and fails with an error.
+
+A program that has other work, or several workers, decides itself when they
+stop. `run_until` takes a token to cancel:
+
+```blood
+scope {
+    let stop = std.tasks.scope_token()
+    let orders = fork { temporal.Worker.new("orders").register_workflow(order_workflow).run_until(stop)? }
+    let letters = fork { temporal.Worker.new("letters").register_activities(Letters.activities()).run_until(stop)? }
+    ..
+    stop.cancel()
+    orders.join()?
+    letters.join()?
+}
+```
 
 The layers go in any order. `temporal.Worker.Live` is there once, and each
 service adds its own two:

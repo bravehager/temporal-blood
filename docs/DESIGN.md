@@ -136,12 +136,12 @@ Each variant is a workflow type, named exactly as written, and each field is one
 
 ## The worker
 
-`Worker.run_until` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
+`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
 
 Workflow tasks and activities run at once, up to these limits:
 
 ```blood
-worker.run_until(stop, max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .SimpleMaximum(2), max_concurrent_activities: 10)?
+worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .SimpleMaximum(2), max_concurrent_activities: 10)?
 ```
 
 | Option | Default | Name from |
@@ -186,9 +186,11 @@ A connection of `Client.Live` carries one call at a time, because a call has it 
 
 A connection that is lost, as when the server restarts, is closed with those that are idle, and the next call opens another. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. The client itself sends nothing again. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `Client.start_workflow` or `signal` a second time is a new request, with a new ID.
 
-When `stop` is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
+`Worker.run` is `Worker.run_until` with a token that it cancels at the first Ctrl-C or SIGTERM. It gives the signals back at once, so the second ends the program. Linux delivers a signal to any thread that doesn't block it, and only threads started later inherit the block, so `run` reads `/proc/self/task` and fails if a thread doesn't block both.
 
-A poll that is waiting when the worker stops is cut short if `stop` belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
+When its token is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
+
+A poll that is waiting when the worker stops is cut short with `run`, and with `run_until` if its token belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A `WorkflowSet` written by hand can be registered too, if it says its `names`. The tests do that.
 
