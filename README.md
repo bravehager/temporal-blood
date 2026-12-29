@@ -86,7 +86,7 @@ It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
 
-[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works. Updates, child workflows and cancellation don't yet.
+[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works. Updates and child workflows don't yet, and only the server supports cancellation.
 
 ## Use the SDK
 

@@ -25,7 +25,7 @@ The model is ahead of the code.
 | `temporal.Worker`, `register_workflow`, `register_activity` | built |
 | `temporal.all`, `temporal.both` | prototyped |
 | Updates, validators, state from the input | designed only in outline |
-| Cancellation | designed, not built |
+| Cancellation | designed; built in the server, not the SDK |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 Prototyped means that it ran in a trial version, which isn't in this
@@ -167,8 +167,9 @@ the activity forks has no slot, and asking from there stops the program.
 Set `heartbeat_timeout` in the activity's options to have an attempt that
 goes silent retried. The worker sends the first heartbeat at once and then
 the latest one every 0.8 of the timeout, as the other SDKs do. If the
-attempt fails, its answer carries any details not sent yet. Cancellation
-isn't built, so a heartbeat never tells an activity to stop.
+attempt fails, its answer carries any details not sent yet. The SDK ignores
+a reply that says the activity was canceled, since
+[cancellation](#cancellation) isn't built in it yet.
 
 ## Workflows
 

@@ -3,9 +3,10 @@
 What Temporal's server and SDKs do when a workflow, activity or timer is
 canceled, and why cancellation works the way
 [DEFINITIONS.md](../DEFINITIONS.md#cancellation) describes. Checked against
-source at the releases below on 2026-12-28. Our version isn't built. Its
-workflow code has run against a scripted stand-in for the engine, which has
-no history or replay.
+source at the releases below on 2026-12-28. Our server does
+what [the server table](#what-the-server-does) says, checked against a real
+one. The SDK's part isn't built: its workflow code has run against a scripted
+stand-in for the engine, which has no history or replay.
 
 | Source | Release | Links below are relative to |
 |---|---|---|
@@ -106,7 +107,7 @@ heartbeat to find out.
 | `RequestCancelActivityTask`, waiting for a worker or between retries | `ActivityTaskCancelRequested`, then `ActivityTaskCanceled` at once, with details `ACTIVITY_ID_NOT_STARTED`, and a new workflow task | `#L812-L827` |
 | The same, activity running | `ActivityTaskCancelRequested`. The activity goes on until it finds out | `#L790-L875` |
 | The same, its end buffered | `ActivityTaskCancelRequested`, and nothing else | `workflow/mutable_state_impl.go#L4842-L4885` |
-| The same, twice, or no such activity | The task fails with `BadRequestCancelActivityAttributes` | `workflow_task_completed_handler.go#L809` |
+| The same, twice while it runs, or no such activity | The task fails with `BadRequestCancelActivityAttributes` | `workflow_task_completed_handler.go#L809` |
 | The activity heartbeats | The reply has `cancel_requested`. After the workflow closes, `NotFound` | `api/recordactivitytaskheartbeat/api.go#L77-L98` |
 | The activity reports it was canceled | `ActivityTaskCanceled` with its details. Refused if nobody asked | `api/respondactivitytaskcanceled/api.go#L88-L89`, `consts/const.go#L49` |
 | It completes anyway | `ActivityTaskCompleted`, as usual | |

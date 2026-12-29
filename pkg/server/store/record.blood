@@ -20,6 +20,9 @@ priv fn duration_in(d: Option<google.protobuf.Duration>, what: str) -> std.time.
     temporal.from_wire_duration(d) ?? fail corrupt("$what is missing")
 }
 
+/// Event IDs start at 1, so 0 is none.
+priv fn event_id(id: u64) -> Option<u64> { if id == 0 { .None } else { .Some(id) } }
+
 priv fn MutableState.to_record(m: MutableState) -> temporal.persistence.v1.MutableState {
     temporal.persistence.v1.MutableState {
         workflow_id: m.workflow_id.clone(),
@@ -27,7 +30,7 @@ priv fn MutableState.to_record(m: MutableState) -> temporal.persistence.v1.Mutab
         workflow_type: m.workflow_type.clone(),
         task_queue: m.task_queue.clone(),
         status: match m.status {
-            .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut,
+            .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut, .Canceled => .Canceled,
         },
         next_event_id: m.next_event_id,
         db_version: m.db_version,
@@ -39,12 +42,13 @@ priv fn MutableState.to_record(m: MutableState) -> temporal.persistence.v1.Mutab
         timers: [temporal.persistence.v1.PendingTimer { timer_id: x.timer_id.clone(), started_id: x.started_id, fire_at: .Some(temporal.to_wire_timestamp(x.fire_at)) } for x in m.timers],
         buffered: [b.to_record() for b in m.buffered],
         history_size: m.history_size,
+        cancel_requested: m.cancel_requested,
     }
 }
 
 priv fn MutableState.from_record(r: temporal.persistence.v1.MutableState) -> MutableState fails { Store.Error } {
     let status: RunStatus = match r.status {
-        .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut,
+        .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut, .Canceled => .Canceled,
         .Unspecified | .Unknown(_) => fail corrupt("run status ${r.status}"),
     }
     let activities: Vec<PendingActivity> = []
@@ -69,6 +73,7 @@ priv fn MutableState.from_record(r: temporal.persistence.v1.MutableState) -> Mut
         timers,
         buffered,
         history_size: r.history_size,
+        cancel_requested: r.cancel_requested,
     }
 }
 
@@ -154,6 +159,7 @@ priv fn PendingActivity.to_record(a: PendingActivity) -> temporal.persistence.v1
         last_heartbeat_at: if a.last_heartbeat_at is .Some(at) { .Some(temporal.to_wire_timestamp(at)) } else { .None },
         heartbeat_details: a.heartbeat_details.clone(),
         first_scheduled_at: .Some(temporal.to_wire_timestamp(a.first_scheduled_at)),
+        cancel_requested_id: a.cancel_requested_id ?? 0,
     }
 }
 
@@ -178,6 +184,7 @@ priv fn PendingActivity.from_record(r: temporal.persistence.v1.PendingActivity) 
         last_heartbeat_at: temporal.from_wire_timestamp(r.last_heartbeat_at),
         heartbeat_details: r.heartbeat_details.clone(),
         first_scheduled_at: timestamp_in(r.first_scheduled_at, "activity first_scheduled_at")?,
+        cancel_requested_id: event_id(r.cancel_requested_id),
     }
 }
 
@@ -186,13 +193,19 @@ priv fn Buffered.to_record(b: Buffered) -> temporal.persistence.v1.Buffered {
         .Signal { name, input, identity, request_id, time } => .Signal(temporal.persistence.v1.Buffered_Signal {
             name: name.clone(), input: input.clone(), identity: identity.clone(), request_id: request_id.clone(), time: .Some(temporal.to_wire_timestamp(time)),
         }),
-        .ActivityClosed { scheduled_id, attempt, identity, request_id, worker_version, last_failure, kind, exhausted, payload, time } => .ActivityClosed(temporal.persistence.v1.Buffered_ActivityClosed {
+        .ActivityClosed { scheduled_id, attempt, identity, request_id, worker_version, last_failure, kind, exhausted, cancel_requested_id, payload, time } => .ActivityClosed(temporal.persistence.v1.Buffered_ActivityClosed {
             scheduled_id, attempt, identity: identity.clone(), request_id: request_id.clone(), worker_version: worker_version.clone(), last_failure: last_failure.clone(),
-            kind: match kind { .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut },
-            exhausted, payload: payload.clone(), time: .Some(temporal.to_wire_timestamp(time)),
+            kind: match kind { .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut, .Canceled => .Canceled },
+            exhausted, cancel_requested_id: cancel_requested_id ?? 0, payload: payload.clone(), time: .Some(temporal.to_wire_timestamp(time)),
         }),
         .TimerFired { timer_id, started_id, time } => .TimerFired(temporal.persistence.v1.Buffered_TimerFired {
             timer_id: timer_id.clone(), started_id, time: .Some(temporal.to_wire_timestamp(time)),
+        }),
+        .CancelRequested { reason, identity, time } => .CancelRequested(temporal.persistence.v1.Buffered_CancelRequested {
+            reason: reason.clone(), identity: identity.clone(), time: .Some(temporal.to_wire_timestamp(time)),
+        }),
+        .ActivityCanceled { scheduled_id, cancel_requested_id, identity, time } => .ActivityCanceled(temporal.persistence.v1.Buffered_ActivityCanceled {
+            scheduled_id, cancel_requested_id, identity: identity.clone(), time: .Some(temporal.to_wire_timestamp(time)),
         }),
     }
     temporal.persistence.v1.Buffered { event: .Some(event) }
@@ -203,12 +216,14 @@ priv fn Buffered.from_record(r: temporal.persistence.v1.Buffered) -> Buffered fa
         .Some(.Signal(s)) => .Signal { name: s.name.clone(), input: s.input.clone(), identity: s.identity.clone(), request_id: s.request_id.clone(), time: timestamp_in(s.time, "signal time")? },
         .Some(.ActivityClosed(a)) => {
             let kind: CloseKind = match a.kind {
-                .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut,
+                .Completed => .Completed, .Failed => .Failed, .TimedOut => .TimedOut, .Canceled => .Canceled,
                 .Unspecified | .Unknown(_) => fail corrupt("close kind ${a.kind}"),
             }
-            .ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: a.identity.clone(), request_id: a.request_id.clone(), worker_version: a.worker_version.clone(), last_failure: a.last_failure.clone(), kind, exhausted: a.exhausted, payload: a.payload.clone(), time: timestamp_in(a.time, "activity close time")? }
+            .ActivityClosed { scheduled_id: a.scheduled_id, attempt: a.attempt, identity: a.identity.clone(), request_id: a.request_id.clone(), worker_version: a.worker_version.clone(), last_failure: a.last_failure.clone(), kind, exhausted: a.exhausted, cancel_requested_id: event_id(a.cancel_requested_id), payload: a.payload.clone(), time: timestamp_in(a.time, "activity close time")? }
         },
         .Some(.TimerFired(t)) => .TimerFired { timer_id: t.timer_id.clone(), started_id: t.started_id, time: timestamp_in(t.time, "timer fired time")? },
+        .Some(.CancelRequested(c)) => .CancelRequested { reason: c.reason.clone(), identity: c.identity.clone(), time: timestamp_in(c.time, "cancel request time")? },
+        .Some(.ActivityCanceled(a)) => .ActivityCanceled { scheduled_id: a.scheduled_id, cancel_requested_id: a.cancel_requested_id, identity: a.identity.clone(), time: timestamp_in(a.time, "activity cancel time")? },
         .None => fail corrupt("buffered event is empty"),
     }
 }

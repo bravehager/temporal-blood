@@ -34,6 +34,9 @@ namespace temporal.tests.sim
     NoNondeterminism
     /// No signal is applied twice, and none the server acknowledged goes missing.
     SignalsExactlyOnce
+    /// However many requests to cancel it a workflow gets, history has the
+    /// first one made while it ran.
+    CancelRequestedOnce
     /// Replaying the final history with the same code reproduces it.
     ReplayAgrees
     /// Asking a query changes neither the history nor the mutable state.
@@ -43,11 +46,11 @@ namespace temporal.tests.sim
     AnswersAreCurrent
 }
 
-pub fn all_invariants() -> [Invariant; 19] {
+pub fn all_invariants() -> [Invariant; 20] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ResultsMatch,
-     .NoWorkflowFails, .NoNondeterminism, .SignalsExactlyOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
+     .NoWorkflowFails, .NoNondeterminism, .SignalsExactlyOnce, .CancelRequestedOnce, .ReplayAgrees, .QueriesChangeNothing, .AnswersAreCurrent]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -55,6 +58,7 @@ pub fn all_invariants() -> [Invariant; 19] {
 /// situation proves nothing.
 @derive(Copy, Eq, Hash, Show) pub enum Coverage {
     SignalDuringWorkflowTask
+    CancelDuringWorkflowTask
     ActivityRetried
     WorkflowTaskTimedOut
     ActivityTimedOut
@@ -75,8 +79,8 @@ pub fn all_invariants() -> [Invariant; 19] {
     QueryAfterClose
 }
 
-pub fn all_coverage() -> [Coverage; 13] {
-    [.SignalDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .HeartbeatResumed, .UnhandledCommand,
+pub fn all_coverage() -> [Coverage; 14] {
+    [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
      .PollMissedTaskInAnotherPartition]
 }
@@ -107,6 +111,8 @@ priv enum Delivery {
     WorkflowTask(temporal.WorkflowReply)
     Activity(temporal.ActivityReply)
     Signal(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest)
+    /// Asks this workflow to cancel itself, for this reason.
+    Cancel { workflow_id: str, reason: str }
     /// Asks this workflow what signals it has `seen`.
     Query(str)
 }
@@ -145,6 +151,9 @@ priv struct Sim {
     priv effects: Map<ActivityKey, u64>
     /// Signals the server acknowledged.
     priv acked_signals: Set<SignalKey>
+    /// The first request to cancel each workflow that the server
+    /// acknowledged while the workflow ran.
+    priv acked_cancels: Map<str, str> = Map.new()
     /// The attempt whose completion the server accepted.
     priv accepted: Map<ActivityKey, u64>
     /// When the server accepted a retryable failure, and for which attempt.
@@ -217,7 +226,7 @@ priv fn Sim.retry_later(mut s: Sim, move what: Delivery) needs { temporal.testin
 
 /// How a caller treats an RPC failure: Unavailable is retried, NotFound
 /// means the call was stale (a retry of something that landed, or a task
-/// that timed out), and anything else is a bug.
+/// that timed out), as `UnhandledCommand` does. Anything else is a bug.
 @derive(Copy, Eq, Show) priv enum Outcome { Retry, Stale, Bug }
 
 priv fn Sim.outcome(mut s: Sim, what: str, e: temporal.Error) -> Outcome needs { std.sys.Clock } {
@@ -231,6 +240,11 @@ priv fn Sim.outcome(mut s: Sim, what: str, e: temporal.Error) -> Outcome needs {
             s.cover(.StaleCompletionRejected)
             .Stale
         },
+        // The workflow tried to close with events it hasn't seen. It gets another task.
+        .InvalidArgument if e.is_unhandled_command() => {
+            s.note("$what: UnhandledCommand")
+            .Stale
+        }
         .AlreadyExists | .InvalidArgument | .FailedPrecondition | .QueryFailed | .ResourceExhausted | .Internal => {
             s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}")
             .Bug
@@ -275,6 +289,10 @@ priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.te
         // so some arrive while its last workflow task is in flight.
         for k in 1..=2 {
             s.pending.push(Pending { due: early(150_000), what: .Signal(signal(id, "ping", "$id-ping-$k")) })
+        }
+        // And two requests to cancel it, which it ignores too.
+        for k in 1..=2 {
+            s.pending.push(Pending { due: early(150_000), what: .Cancel { workflow_id: id.clone(), reason: "$id-cancel-$k" } })
         }
         if ty == "signals" {
             let dues: Vec<std.time.Timestamp> = [early(120_000), early(120_000), early(120_000)]
@@ -333,6 +351,32 @@ priv fn Sim.send_signal(mut s: Sim, r: temporal.api.workflowservice.v1.SignalWor
                 break
             },
             .Err(e) => if s.outcome("signal ${r.request_id}", e) == .Retry { continue(tries + 1) } else { break },
+        }
+    }
+}
+
+/// A client asks a workflow to cancel, retrying until the server answers.
+priv fn Sim.request_cancel(mut s: Sim, workflow_id: str, reason: str) needs { temporal.Frontend, temporal.server.Store, std.sys.Clock } {
+    // `.None` if a fault hides it.
+    let before = (try temporal.server.describe_run(workflow_id)).ok()
+    loop (tries: u64 = 0) {
+        if tries >= 20 {
+            s.violate(.ClientCallsSucceed, "$reason: still unavailable after $tries tries")
+            break
+        }
+        let r = try temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }), reason: reason.clone(), request_id: reason.clone(),
+        })
+        match r {
+            .Ok(_) => {
+                s.note("asked to cancel: $reason")
+                if before is .Some(m) && m.status == .Running {
+                    if m.workflow_task is .Started { .. } && !m.cancel_requested { s.cover(.CancelDuringWorkflowTask) }
+                    if !m.cancel_requested { s.acked_cancels.insert(workflow_id.clone(), reason.clone()) }
+                }
+                break
+            },
+            .Err(e) => if s.outcome(reason, e) == .Retry { continue(tries + 1) } else { break },
         }
     }
 }
@@ -408,6 +452,10 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         s.send_signal(r)
         return
     }
+    if what is .Cancel { workflow_id, reason } {
+        s.request_cancel(workflow_id, reason)
+        return
+    }
     if what is .Query(id) {
         s.ask(id)
         return
@@ -460,7 +508,7 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
             },
             .Err(e) => .Some(("RespondActivityTaskFailed", e)),
         },
-        .Signal(_) | .Query(_) => .None,
+        .Signal(_) | .Query(_) | .Cancel { .. } => .None,
     }
     if err is .Some(pair) {
         if s.outcome(pair.0, pair.1) == .Retry { s.retry_later(move retry) }
@@ -773,6 +821,7 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
     let timer_due: Map<str, std.time.Timestamp> = Map.new()
     let run = ""
     let seen: Set<str> = Set.new()
+    let cancels: Vec<str> = []
     for e in events {
         let at = temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch()
         match e.attributes {
@@ -800,9 +849,12 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
                 let v = first_arg(a.input)
                 if !seen.insert(v.clone()) { s.violate(.SignalsExactlyOnce, "$id: signal $v applied twice") }
             },
+            .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => cancels.push(a.cause.clone()),
             _ => {},
         }
     }
+    if cancels.len() > 1 { s.violate(.CancelRequestedOnce, "$id: asked to cancel by $cancels") }
+    if s.acked_cancels.get_cloned(id) is .Some(reason) && !(cancels.any { c => c == reason }) { s.violate(.CancelRequestedOnce, "$id: $reason was acknowledged, but history has $cancels") }
     for acked in s.acked_signals.clone().items_view() {
         if acked.workflow_id == id && !seen.contains(acked.value) { s.violate(.SignalsExactlyOnce, "$id: signal ${acked.value} was acknowledged but is not in history") }
     }

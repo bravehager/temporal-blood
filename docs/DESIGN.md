@@ -112,9 +112,10 @@ A poll that is waiting when the worker stops is cut short if `stop` belongs to a
 
 Each RPC is one transaction: load the run's state, append events, and write both back if nothing else changed the run in between.
 
-- **Workflow tasks.** A run has at most one. Events that arrive while a worker holds it are buffered and written when it completes. If a completion would close the workflow with events still buffered, it fails with `UnhandledCommand` and the workflow runs again.
+- **Workflow tasks.** A run has at most one. Events that arrive while a worker holds it are buffered and written when it completes, with the ends of activities last. If a completion would close the workflow with events still buffered, it fails with `UnhandledCommand` and the workflow runs again.
 - **Failed workflow tasks.** The first failure is recorded. Retries aren't written to history until one completes, so a broken worker doesn't grow the history. From the fourth attempt, the task's timeout grows.
 - **Invalid commands.** They fail the workflow task with Temporal's cause and message, and nothing else from that completion is applied.
+- **Cancellation.** The first request to cancel a workflow is recorded, and the workflow decides what to do. A canceled activity that no worker has ends at once. One that is running finds out from its next heartbeat, and isn't retried if it fails.
 - **Activity retries.** They happen inside the server. History shows one started event, for the last attempt.
 - **Heartbeats.** A heartbeat puts off the activity's heartbeat timeout, and its details go to the next attempt.
 - **Queries.** They are held in memory and never written. While a workflow task is waiting or running, a query goes out with the next one, so its answer reflects every earlier event. Otherwise the next poll gets it with the whole history.

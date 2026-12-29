@@ -4,6 +4,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 
 - **yes**: modeled, and covered by the simulation or a test.
 - **partial**: modeled, within the limits noted.
+- **server only**: our server does it, tested against a real one, but the SDK has no way to use it.
 - **no**: not modeled. A command that needs it is refused with `InvalidArgument`.
 
 A start option that asks for something not modeled is refused the same way (`unsupported_start_option` in `pkg/server/handlers.blood`). Unset, empty and default values are accepted.
@@ -18,7 +19,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Run status | yes | `status: RunStatus` | `WorkflowExecutionState.status` |
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
-| Cancel requests | no | | `WorkflowExecutionInfo.cancel_requested` |
+| Cancel requests | server only | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. The SDK can't ask, and workflow code isn't told | `WorkflowExecutionInfo.cancel_requested` |
 | Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
 | Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
@@ -44,7 +45,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
-| `UnhandledCommand` when buffered events would be skipped | yes | | same |
+| `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 
@@ -57,7 +58,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | no | one at a time per worker | in the SDKs |
-| Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, because activities can't be canceled | in the SDKs |
+| Graceful shutdown | partial | waits for running tasks and sends their answers; no grace period, because the SDK can't cancel activities | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands
@@ -67,9 +68,9 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `ScheduleActivityTask` | partial | start-to-close and heartbeat timeouts only (see Activities) |
 | `StartTimer` | yes | |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
-| `CancelTimer`, `RequestCancelActivityTask` | no | |
+| `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | server only | the SDK doesn't send them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
-| `ContinueAsNewWorkflowExecution`, `CancelWorkflowExecution` | no | |
+| `ContinueAsNewWorkflowExecution` | no | |
 | `RecordMarker` (side effects, versioning) | no | |
 | `UpsertWorkflowSearchAttributes`, `ModifyWorkflowProperties` | no | |
 | `ProtocolMessage` (updates) | no | |
@@ -81,10 +82,10 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule, start, complete, fail | yes | `PendingActivity` | `ActivityInfo` |
 | Retry with backoff | yes | `RetryPolicy`: initial and maximum interval, backoff, maximum attempts, non-retryable error types (matched against an application failure's type) | `ActivityInfo` retry fields |
 | Start-to-close timeout | yes | `start_to_close` | `ActivityInfo.start_to_close_timeout` |
-| Why retries stopped (`retry_state`) | partial | attempts ran out, or not retryable | also timeouts and cancellation |
+| Why retries stopped (`retry_state`) | partial | attempts ran out, not retryable, or cancellation was requested | also timeouts |
 | Schedule-to-start, schedule-to-close timeouts | no | refused with `InvalidArgument` | `ActivityInfo` timeout fields |
-| Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply never asks for cancellation | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
-| Cancellation | no | | `ActivityInfo.cancel_requested` |
+| Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested, which the SDK ignores | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
+| Cancellation | server only | `cancel_requested_id`, `respond_activity_task_canceled` | `ActivityInfo.cancel_requested` |
 | Last failure on retries | yes | `last_failure`, in the started event | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | no | | markers (`RecordMarker`) |
@@ -94,7 +95,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Start and fire timers | yes | `PendingTimer` | `TimerInfo` |
-| Cancel timers | no | | `TimerInfo` and `TimerCanceled` |
+| Cancel timers | server only | `take_timer` | `TimerInfo` and `TimerCanceled` |
 | Signals, buffered during a task | yes | `Buffered.Signal` | `buffered_events` |
 | Signal `request_id` dedupe | yes | `signal_request_ids` | `signal_requested_ids` set |
 | Signal-with-start | no | | |
