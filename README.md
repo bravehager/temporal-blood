@@ -7,7 +7,7 @@ The server runs inside your test. That puts everything around a workflow under t
 > [!WARNING]
 > This is early, and the API will change. The server is for testing. Don't run production workflows on it.
 
-- **Simulation.** Run your workflow under crashes, lost replies, database errors and late timers, in virtual time.
+- **Simulation.** Run your workflow through crashes, lost replies, late timers and a server outage, in virtual time.
 - **A Temporal server.** It implements the workflow, activity, timer and signal parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
 - **An SDK.** Workflows and activities are plain Blood functions. Workers and clients also run against a real Temporal server.
 - **Checked against Temporal.** The server's histories are compared, event by event, with histories recorded from Temporal v1.33.0.
@@ -54,7 +54,9 @@ assert failed: 2 != 1
 rerun: blood test 'an order is charged once' --seeds 14:1
 ```
 
-Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes. The full example is in [`simulate_tests.blood`](pkg/testing/simulate_tests.blood).
+Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes.
+
+Random faults can miss a rare case. [`each_fault`](docs/TESTING.md#try-every-single-fault) tries every single fault in every place instead, which takes a few dozen runs for a workflow like this. The full example is in [`simulate_tests.blood`](pkg/testing/simulate_tests.blood).
 
 Temporal's own SDKs can mock an activity, skip time and replay a history. None of them injects faults or explores orderings for you:
 
@@ -66,6 +68,7 @@ Temporal's own SDKs can mock an activity, skip time and replay a history. None o
 | Worker answers after its task timed out | Script it by hand, where possible | Simulated |
 | RPC and database failures | No | Simulated |
 | Timers that fire late | No | Simulated |
+| Temporal is down for a while, then recovers | No | Simulated |
 | Many orderings, repeatable by seed | No | Yes |
 
 The [survey](docs/survey/testing.md) has the details and sources. [`docs/TESTING.md`](docs/TESTING.md) covers the testing library and what it can't simulate yet.

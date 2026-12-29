@@ -20,14 +20,21 @@ priv const MAX_STEPS: u64 = 20_000
 /// share, and stderr for the story of a failed run.
 pub layer Simulated = { std.sys.Clock.Test, std.sys.SystemStdio }
 
-/// The in-memory server behind every fault, with tasks in any order.
-priv layer FaultyServer = { Chaos.Swarm, temporal.server.Store.Memory, temporal.server.Store.Faulty, temporal.server.Dispatch.Chaos, temporal.Frontend.InProcess, temporal.Frontend.Faulty }
+/// The in-memory server behind the faults `Chaos` picks, with tasks in the
+/// order it picks.
+priv layer FaultyServer = { temporal.server.Store.Memory, temporal.server.Store.Faulty, temporal.server.Dispatch.Chaos, temporal.Frontend.InProcess, temporal.Frontend.Faulty }
+
+@derive(Copy) pub struct SimulateOptions {
+    /// What goes wrong while the workflow runs. Anything can, if left out.
+    pub during: Conditions = Conditions { anything: true }
+}
 
 /// Runs workflow `def` with `input` to completion on an in-memory server
 /// while things go wrong around it, and returns its result. `tape` decides
-/// what: RPCs and persistence calls fail or lose their reply, workers crash
-/// or answer after a timeout, timers fire late, and tasks arrive in any
-/// order. Faults stop after a while, so a correct workflow finishes.
+/// what: calls fail or lose their reply, workers crash or answer after a
+/// timeout, timers fire late, and tasks arrive in any order. To choose what
+/// goes wrong, pass `during: Conditions { .. }`. Faults stop after a while,
+/// so a correct workflow finishes.
 ///
 /// Write it as a property test, and check what must hold however the run
 /// went. `blood test` runs it once per seed; a failure prints what happened
@@ -42,12 +49,12 @@ priv layer FaultyServer = { Chaos.Swarm, temporal.server.Store.Memory, temporal.
 ///
 /// Time is virtual, for activities too: provide `Simulated`. Fails with `Failure` if the workflow fails or can't
 /// finish, or if its code doesn't replay to the same history.
-pub fn simulate<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, W>, input: I) -> O needs { temporal.Activities, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio } fails { temporal.Failure } {
+pub fn simulate<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, W>, input: I, options: SimulateOptions = SimulateOptions {}) -> O needs { temporal.Activities, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Stdio } fails { temporal.Failure } {
     let mine = std.mem.replace(mut tape, std.tape.fresh(0))
-    let log: Vec<str> = []
+    let log = Story {}
     let result = provide { std.sim.SimTapeStore, temporal.server.Bugs.None } {
         std.sim.TapeCtrl.load_tape(move mine)
-        let r = provide { FaultyServer } {
+        let r = provide { Chaos.During(options.during), FaultyServer } {
             try simulate_or_fail(def, input, mut log)
         }
         let (used, token) = std.sim.TapeCtrl.take_tape()
@@ -56,12 +63,12 @@ pub fn simulate<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(mut tape: std
         r
     }
     // `blood test` shows a test's stderr only when it fails.
-    std.sys.Stdio.eprintln(std.text.join(log, "\n"))
+    std.sys.Stdio.eprintln(std.text.join(log.lines, "\n"))
     result?
 }
 
 /// `simulate_run`, with a server error no fault explains as a `Failure`.
-priv fn simulate_or_fail<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Vec<str>) -> O
+priv fn simulate_or_fail<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Story) -> O
     needs { temporal.Activities, temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Failure } {
     simulate_run(def, input, mut log) catch {
         temporal.Error { kind, message } => fail temporal.Failure.from_kind("ServerError", "$kind: $message"),
@@ -69,13 +76,38 @@ priv fn simulate_or_fail<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def:
     }
 }
 
-priv fn note(mut log: Vec<str>, what: str) needs { std.sys.Clock } {
-    log.push("${temporal.testing.sim.seconds_text(std.time.between(temporal.epoch(), std.sys.Clock.wall()))} $what")
+/// What happened in a run, for a person to read, and which activities ran.
+struct Story {
+    lines: Vec<str> = []
+    /// Whether they say yet that the server is down.
+    down: bool = false
+    /// The lines that are faults.
+    faults: Vec<str> = []
+    /// Each time an activity ran: its type and its id in the workflow.
+    ran: Vec<(str, str)> = []
 }
 
-/// Sends a late or prompt answer, again while the server is unavailable. A
-/// task that has timed out is `NotFound`, and the worker drops its answer.
-priv fn send(reply: LateReply) needs { temporal.Frontend } fails { temporal.Error } {
+priv fn Story.say(mut s: Story, what: str) needs { std.sys.Clock } {
+    s.lines.push("${temporal.testing.sim.seconds_text(std.time.between(temporal.epoch(), std.sys.Clock.wall()))} $what")
+}
+
+priv fn Story.fault(mut s: Story, what: str) needs { std.sys.Clock } {
+    s.say(what)
+    s.faults.push(s.lines[s.lines.len() - 1].clone())
+}
+
+/// Says that `what` failed. While the server is down, only the first time.
+priv fn Story.unavailable(mut s: Story, what: str, e: temporal.Error) needs { Chaos, std.sys.Clock } {
+    if Chaos.down_until() is .None { s.fault("$what failed (${e.message})"); return }
+    if s.down { return }
+    s.down = true
+    s.fault("$what failed: the server went down")
+}
+
+/// Sends a late or prompt answer, again while the server is unavailable, or
+/// once it is back if it is down. A task that has timed out is `NotFound`,
+/// and the worker drops its answer.
+priv fn send(move reply: LateReply, mut late: Vec<Late>, mut log: Story) needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
     loop {
         let sent = match reply {
             .Workflow(.Completed(r)) => (try temporal.Frontend.respond_workflow_task_completed(r)).err(),
@@ -84,14 +116,19 @@ priv fn send(reply: LateReply) needs { temporal.Frontend } fails { temporal.Erro
             .Activity(.Failed(r)) => (try temporal.Frontend.respond_activity_task_failed(r)).err(),
         }
         let .Some(e) = sent else { break }
-        if e.kind == .Unavailable { continue }
+        if e.kind == .Unavailable {
+            log.unavailable(match reply { .Workflow(_) => "reporting a workflow task", .Activity(_) => "reporting an activity" }, e)
+            let .Some(back) = Chaos.down_until() else { continue }
+            late.push(Late { due: temporal.later(back, std.time.millis(Chaos.detail(2_000).to_i64())), reply: move reply })
+            return
+        }
         // InvalidArgument: signals arrived that this completion didn't see.
         if e.kind == .NotFound || e.kind == .InvalidArgument { break }
         fail e
     }
 }
 
-priv fn simulate_run<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Vec<str>) -> O
+priv fn simulate_run<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: temporal.WorkflowDef<I, O, W>, input: I, mut log: Story) -> O
     needs { temporal.Activities, temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error, temporal.Failure } {
     std.sys.Clock.Test.reset()
     let queue: Option<temporal.api.taskqueue.v1.TaskQueue> = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "simulated" })
@@ -105,7 +142,11 @@ priv fn simulate_run<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: tem
     loop {
         match try temporal.Frontend.start_workflow_execution(start) {
             .Ok(_) => break,
-            .Err(e) => if e.kind != .Unavailable { fail e },
+            .Err(e) => {
+                if e.kind != .Unavailable { fail e }
+                log.unavailable("starting the workflow", e)
+                if Chaos.down_until() is .Some(back) { wait_out(back, mut log)? }
+            },
         }
     }
     let late: Vec<Late> = []
@@ -139,67 +180,84 @@ priv fn simulate_run<I: std.Json, O: std.Json, W: temporal.WorkflowSet>(def: tem
 
 /// A worker polls for a workflow task and answers it, unless a fault
 /// strikes. False if it got none.
-priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Vec<str>) -> bool
+priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
     needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     let polled = try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: "worker" })
     let task = match polled {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return false,
-        .Err(e) => if e.kind == .Unavailable { return false } else { fail e },
+        .Err(e) => if e.kind == .Unavailable { log.unavailable("polling for a workflow task", e); return false } else { fail e },
     }
     // Losing a page is losing the task: it times out and is handed out again.
-    let .Ok(full) = try temporal.with_full_history(task) else { return true }
+    let .Ok(full) = try temporal.with_full_history(task) else { log.unavailable("reading a page of history", temporal.Error { kind: .Unavailable, message: "injected" }); return true }
     let reply = temporal.handle_workflow_task(w, full, "worker")
     if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
     if Chaos.strikes(.WorkerCrashWorkflowTask) {
-        note(mut log, "the worker crashed holding a workflow task")
+        log.fault("the worker crashed holding a workflow task")
         return true
     }
+    let _ = Chaos.down_before(std.sys.Clock.wall())
     if Chaos.strikes(.WorkerSlowWorkflowTask) {
-        note(mut log, "the worker is slow to answer a workflow task")
-        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.pick(25_000).to_i64())), reply: .Workflow(move reply) })
+        log.fault("the worker is slow to answer a workflow task")
+        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.detail(25_000).to_i64())), reply: .Workflow(move reply) })
         return true
     }
-    send(.Workflow(move reply))?
+    send(.Workflow(move reply), mut late, mut log)?
     true
 }
 
 /// `simulate_workflow_task`, for an activity.
-priv fn simulate_activity_task(queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Vec<str>) -> bool
+priv fn simulate_activity_task(queue: Option<temporal.api.taskqueue.v1.TaskQueue>, mut late: Vec<Late>, mut log: Story) -> bool
     needs { temporal.Activities, temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
     let polled = try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue.clone(), identity: "worker" })
     let task = match polled {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return false,
-        .Err(e) => if e.kind == .Unavailable { return false } else { fail e },
+        .Err(e) => if e.kind == .Unavailable { log.unavailable("polling for an activity", e); return false } else { fail e },
     }
-    let name = "${(task.activity_type ?? temporal.api.common.v1.ActivityType {}).name}, attempt ${task.attempt}"
+    let activity = if task.activity_type is .Some(t) { t.name.clone() } else { "" }
+    let name = "$activity, attempt ${task.attempt}"
     let crashes = Chaos.strikes(.WorkerCrashActivity)
-    if crashes && Chaos.pick(2) == 1 {
-        note(mut log, "the worker crashed before running $name")
+    if crashes && Chaos.detail(2) == 1 {
+        log.fault("the worker crashed before running $name")
         return true
     }
+    log.ran.push((activity, task.activity_id.clone()))
     let reply = temporal.handle_activity_task(task, "worker")
     if crashes {
-        note(mut log, "the worker ran $name, then crashed before reporting it")
+        log.fault("the worker ran $name, then crashed before reporting it")
         return true
     }
+    let _ = Chaos.down_before(std.sys.Clock.wall())
     if Chaos.strikes(.WorkerSlowActivity) {
-        note(mut log, "the worker ran $name, but is slow to report it")
-        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.pick(20_000).to_i64())), reply: .Activity(move reply) })
+        log.fault("the worker ran $name, but is slow to report it")
+        // As likely as not, later than its timeout.
+        let timeout = temporal.from_wire_duration(task.start_to_close_timeout) ?? std.time.seconds(10)
+        let late_by = std.num.max(timeout.ns.to_u64() / 500_000, 1)
+        late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.detail(late_by).to_i64())), reply: .Activity(move reply) })
         return true
     }
-    note(mut log, "the worker ran $name")
-    send(.Activity(move reply))?
+    log.say("the worker ran $name")
+    send(.Activity(move reply), mut late, mut log)?
     true
 }
 
+/// Moves time to `back`, when the server is up again and does all that came
+/// due while it was down.
+priv fn wait_out(back: std.time.Timestamp, mut log: Story)
+    needs { temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    std.sys.Clock.Test.advance(std.time.between(std.sys.Clock.wall(), back))
+    log.say("the server came back")
+    if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
+}
+
 /// Nothing is ready: moves time to the next deadline or late answer.
-priv fn simulate_time(mut late: Vec<Late>, mut log: Vec<str>)
+priv fn simulate_time(mut late: Vec<Late>, mut log: Story)
     needs { temporal.Frontend, Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    if Chaos.down_until() is .Some(back) { wait_out(back, mut log)?; return }
     let now = std.sys.Clock.wall()
     if late.find_index({ l => l.due <= now }) is .Some(i) {
-        if late.try_remove(i) is .Some(l) { send(l.reply)? }
+        if late.try_remove(i) is .Some(l) { send(move l.reply, mut late, mut log)? }
         return
     }
     // A persistence fault can hide the next deadline; the next step asks again.
@@ -210,9 +268,13 @@ priv fn simulate_time(mut late: Vec<Late>, mut log: Vec<str>)
         continue(i + 1, if at is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
     }
     let .Some(next) = next else { return }
+    if Chaos.down_before(next) is .Some(from) {
+        std.sys.Clock.Test.advance(std.time.between(now, from))
+        return
+    }
     let to = std.num.max(now, next)
-    let delay = if Chaos.strikes(.LateTimers) { std.time.millis(Chaos.pick(30_000).to_i64()) } else { std.time.seconds(0) }
+    let delay = if Chaos.strikes(.LateTimers) { std.time.millis(Chaos.detail(30_000).to_i64()) } else { std.time.seconds(0) }
     std.sys.Clock.Test.advance(std.time.between(now, temporal.later(to, delay)))
-    if delay > std.time.seconds(0) { note(mut log, "timers fired ${temporal.testing.sim.seconds_text(delay)} late") }
+    if delay > std.time.seconds(0) { log.fault("timers fired ${temporal.testing.sim.seconds_text(delay)} late") }
     if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
 }

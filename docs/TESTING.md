@@ -16,9 +16,34 @@ test "the workflow returns its activity's result" {
 
 `Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided.
 
-## Simulate faults
+Two functions run a workflow while things go wrong. Start with `each_fault`, which is quick and always runs the same way. Then add `simulate`, for what takes several faults or a particular situation.
 
-`simulate` does the same while things go wrong:
+## Try every single fault
+
+Most bugs in a workflow need only one thing to go wrong, at the wrong moment. `each_fault` runs the workflow once without a fault, then once for each fault in each place it could strike:
+
+```blood
+test "an order is charged once, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+            let _ = faults.simulate(checkout_workflow, "order-1")?
+            assert Ledger.charges("order-1") == 1
+        }
+    }
+    assert faults.report().repeated("charge") > 0
+}
+```
+
+If it passes, no single fault from the [list below](#the-faults) breaks the workflow. It leaves out database faults, which a workflow sees as failed calls, and it keeps tasks in order. If it fails, it prints the run without faults and the fault that broke it.
+
+The last line checks the test itself: `charge` really did run twice in some run. `report()` counts that for each activity type.
+
+Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities takes 83 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
+
+## Simulate faults at random
+
+`simulate` finds what takes several faults, or an unusual order of tasks:
 
 ```blood
 test "an order is charged once" (seed: u64, mut tape: std.Tape) {
@@ -29,14 +54,43 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-`blood test` runs the test for eight seeds, or as many as `--seeds 0:500` asks for. Each seed picks which faults are on and how often they strike. Faults stop after a while, so a correct workflow always finishes.
+`blood test` runs the test for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--seeds 0:500`. Faults stop after a while, so a correct workflow always finishes.
+
+By default anything can go wrong: each seed picks a few of the faults and how often they strike. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
+
+```blood
+simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Conditions {
+    workers_fail: .Often,
+    outage: std.time.seconds(600),
+})?
+```
+
+| Setting | What happens | What it finds |
+|---|---|---|
+| `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
+| `workers_fail` | Workers crash, or answer after a timeout | Activities that aren't idempotent |
+| `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
+| `outage` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
+
+The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differs from seed to seed. Some situations to start from:
+
+| Situation | `Conditions` |
+|---|---|
+| Nothing fails, for mistakes about order alone | `{}` |
+| Temporal is struggling | `{ calls_fail: .Often, timers_late: .Often }` |
+| Workers keep crashing | `{ workers_fail: .Often }` |
+| Temporal is down for ten minutes | `{ outage: std.time.seconds(600) }` |
+
+An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
 
 `Simulated` provides the virtual clock, which your activities share, and prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+
+### The faults
 
 | Fault | What your code sees |
 |---|---|
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
-| A worker reports an activity after its timeout | Two attempts overlap, and the late result is dropped |
+| A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
@@ -53,7 +107,9 @@ Not simulated yet: signals from a client, several workflows in one run, terminat
 |---|---|
 | An activity on its own | Provide its layer and call it |
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
-| What must hold whatever fails | `simulate` |
+| What must hold when any one thing fails | `each_fault` |
+| What must hold when several do, in any order | `simulate` |
+| What must hold when Temporal is slow or down | `simulate` with `during` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
 ## How we test the server and SDK
