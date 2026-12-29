@@ -1,7 +1,7 @@
 //! The gRPC transport between the SDK and the server. Every RPC the SDK
 //! makes passes through `Wire::call`, which writes it down and holds polls
 //! back so that tasks run one at a time, in the order `drive` in
-//! pkg/testing/conformance.blood runs them.
+//! tests/conformance.blood runs them.
 
 use bytes::{Buf, BufMut, Bytes};
 use futures::FutureExt;
@@ -120,7 +120,7 @@ impl Wire {
     }
 
     /// One line per request and one per answer, as
-    /// pkg/testing/transcript.blood reads them.
+    /// tests/transcript.blood reads them.
     fn write(&self, line: String) {
         let mut file = self.record.lock().unwrap();
         writeln!(file, "{line}").expect("can't write the RPC record");

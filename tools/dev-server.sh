@@ -3,7 +3,7 @@
 # docs/DESIGN.md) on 127.0.0.1:7233, in memory and without the web UI.
 # The first run downloads the CLI from its GitHub release into build/ and
 # checks it against the release's SHA-256. The live tests
-# (pkg/testing/live_tests.blood, samples/) talk to this server.
+# (tests/live_tests.blood, samples/) talk to this server.
 #
 # usage: tools/dev-server.sh [extra `temporal server start-dev` flags]
 set -eu

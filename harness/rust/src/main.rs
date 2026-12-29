@@ -43,7 +43,7 @@ use workflows::*;
 type Failed = Box<dyn Error + Send + Sync>;
 
 /// The worker identity `conformance_identity` in
-/// pkg/testing/conformance.blood gives our SDK. Set explicitly, because the
+/// tests/conformance.blood gives our SDK. Set explicitly, because the
 /// SDK's default names the machine.
 const IDENTITY: &str = "conformance-worker";
 

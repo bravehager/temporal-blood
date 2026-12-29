@@ -116,7 +116,7 @@ Not simulated yet: signals and queries from a client, heartbeats sent while an a
 
 ### Simulation
 
-`sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals and queries them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 12 workflows at once on three workers, with a client that starts, signals and queries them and an operator that terminates them. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -141,7 +141,7 @@ Every run is checked for these:
 Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one.
 
 ```sh
-blood test pkg/testing -k 'seeded runs' --seeds 0:250   # 2000 runs
+blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 ```
 
 ### Storage
@@ -152,7 +152,7 @@ blood test pkg/testing -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `pkg/testing/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.queries.txt` file has the answers to the scenario's queries. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page.
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.queries.txt` file has the answers to the scenario's queries. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 
@@ -160,7 +160,7 @@ To record again after changing the pinned server or a scenario, start the server
 
 ```sh
 tools/dev-server.sh &
-blood test pkg/testing --tag record --skip-tag docker
+blood test tests --tag record --skip-tag docker
 ```
 
 When a run against a real server differs, the test also saves the RPCs of both runs as text in `build/transcripts` and prints the paths.
@@ -170,15 +170,15 @@ When a run against a real server differs, the test also saves the RPCs of both r
 Our own SDK drives both servers in the tests above, so they can't show a mistake it makes with either one. `harness/rust` runs the same scenarios with Temporal's Rust SDK, whose core the Python, TypeScript, .NET and Ruby SDKs share. That gives two more comparisons:
 
 - **The Rust SDK on both servers.** The histories must match in every field.
-- **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `pkg/testing/rust_sdk.blood` lists them, with reasons. So is the failure of a failed workflow task, which our test driver writes.
+- **Our SDK and the Rust SDK, both on a real server.** Fields that only say which SDK wrote an event are left out: `sdk_fields` in `tests/rust_sdk.blood` lists them, with reasons. So is the failure of a failed workflow task, which our test driver writes.
 
-The Rust SDK's histories are recorded in `pkg/testing/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows.
+The Rust SDK's histories are recorded in `tests/fixtures/rust_sdk`. The everyday test run compares them with our SDK's recordings, and replays them with our workflows.
 
 The harness builds and runs in Docker, so you don't need Rust. It uses the `docker` on your `PATH`, or the program that `DOCKER` names. The first build downloads the image and crates, and later runs reuse them.
 
 ```sh
 tools/dev-server.sh &
-blood test pkg/testing --tag docker --skip-tag record   # compare the servers
+blood test tests --tag docker --skip-tag record   # compare the servers
 tools/rust-harness.sh 7233 "$(date +%s)" build/rust     # just run it, against any server on this machine
 ```
 
@@ -187,8 +187,8 @@ To make a run repeatable, the harness turns off sticky queues, eager activities 
 To record both sets of histories again, do ours first: the Rust SDK's follow the order ours ran activities in.
 
 ```sh
-blood test pkg/testing --tag record --skip-tag docker
-blood test pkg/testing --tag docker -k 'record the Rust SDK'
+blood test tests --tag record --skip-tag docker
+blood test tests --tag docker -k 'record the Rust SDK'
 ```
 
 ### Tags

@@ -43,7 +43,7 @@ mode=${1:-generate}
 "$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg/api/gen}" $files
 
 # The descriptor set: every message's field names and types, so tests can
-# print any message with its field names (pkg/testing/schema.blood).
+# print any message with its field names (tests/schema.blood).
 desc="$root/pkg/api/gen/temporal.desc"
 # shellcheck disable=SC2086
 "$bproto" export --out "$stage/export" --proto-path "$stage" --descriptor-out "$stage/temporal.desc" $files

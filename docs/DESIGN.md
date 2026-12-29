@@ -25,7 +25,7 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 `Frontend` and `Store` are Blood services. Callers name the service, and `provide` picks the implementation. That is how a test puts a fault-injecting layer around either one without the server or the SDK knowing.
 
-Dependencies run one way: `pkg/testing` uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server.
+Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and a `Store`. Whoever calls them decides when time passes.
 

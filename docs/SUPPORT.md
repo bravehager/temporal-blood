@@ -121,4 +121,4 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables (activities, timers, ...) | no | we keep one record per run; Temporal splits them out |
 | Shards, range IDs, transfer and timer queues | no | the server scans open runs instead |
-| Crash consistency | yes | `pkg/testing/crash_tests.blood`, on `std.sim`'s simulated disk |
+| Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

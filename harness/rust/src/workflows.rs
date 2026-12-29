@@ -1,4 +1,4 @@
-//! The scenarios of pkg/testing/demo.blood, written for the Rust SDK: the
+//! The scenarios of tests/demo.blood, written for the Rust SDK: the
 //! same names, inputs, options and results.
 
 use std::{
