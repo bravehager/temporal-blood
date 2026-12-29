@@ -1160,8 +1160,8 @@ for the configuration file of the other SDKs, with `TEMPORAL_CONFIG_FILE` or
 `TEMPORAL_PROFILE`. It names the variable, rather than ignore it and connect
 somewhere else or in the clear. The file isn't read from its usual place either.
 
-`identity` is what the server records as the sender. From `load` it is
-`pid@host`, as in the other SDKs.
+`identity` is what the server records as the sender. With `load` it is the
+process's ID and the computer's name, `pid@computer`, as in the other SDKs.
 
 One client is enough for a program, and for its worker too: calls made at once
 each have a connection of their own.

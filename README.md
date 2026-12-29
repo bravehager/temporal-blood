@@ -123,7 +123,9 @@ blood run temporal.samples.hello_world.worker.main
 blood run temporal.samples.hello_world.starter.main   # in another terminal
 ```
 
-The starter prints `Hello Temporal!`. The worker logs that it started, and later whatever fails, with the run it happened in. [Logs](docs/DEFINITIONS.md#logs) shows how to log from your own code.
+The starter prints `Hello Temporal!`. The worker logs that it started, and later whatever fails, with the run it happened in. [Logs](docs/DEFINITIONS.md#logs) shows how to log from your own code. Ctrl-C stops the worker once the tasks it has are done, and a second Ctrl-C at once.
+
+Both connect to the server that `TEMPORAL_ADDRESS` and `TEMPORAL_NAMESPACE` name, as the other SDKs' samples do. [Clients](docs/DEFINITIONS.md#clients) has the details.
 
 ### Use it in your own project
 

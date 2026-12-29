@@ -2,7 +2,8 @@
 # Checks that a project outside this workspace can use these packages: copies
 # template/ to a new directory, where it fetches them with Git from a clone of
 # HEAD, and checks, tests and builds it. If a Temporal server is on port 7233,
-# it also runs the worker and the starter.
+# it also runs the worker and the starter, which find it by name, and stops
+# the worker with SIGTERM.
 #
 # usage: tools/check-template.sh
 set -eu
@@ -30,8 +31,14 @@ if ! nc -z 127.0.0.1 7233; then
   echo "check-template: no Temporal server on 127.0.0.1:7233, so the worker and the starter were not run" >&2
   exit 0
 fi
+export TEMPORAL_ADDRESS=localhost:7233
 ./worker &
 worker=$!
 said=$(timeout 60 ./starter 2>&1)
 echo "$said"
 [ "$said" = "Hello Temporal!" ]
+kill "$worker"
+status=0; wait "$worker" || status=$?
+worker=
+echo "the worker ended with status $status"
+[ "$status" = 0 ]
