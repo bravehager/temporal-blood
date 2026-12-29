@@ -95,6 +95,7 @@ An outage starts at a different moment for each seed, and in some runs the workf
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
 | The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
+| History can't reach matching, or the other way around, or the answer is lost | A task comes late, or times out although no worker had it |
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions, or get there late | Work starts in any order |
 
@@ -297,7 +298,9 @@ Local activities that run at once also end in every order, and calls come betwee
 
 `tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
-The faults are layers that wrap the real ones, so the server knows nothing about them:
+A restart is of the whole server, or of its history or matching service alone.
+
+The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
 
 ```blood
 provide {
@@ -317,7 +320,8 @@ Every run is checked for these:
 - History event IDs have no gaps, and there is exactly one close event.
 - Timers never fire early, and activity retries wait out their backoff.
 - A workflow task or an activity's attempt isn't timed out before its time is up, whatever is left in the timer queue from an earlier one.
-- An activity's attempt goes to one worker, and its result is recorded once, for the attempt that produced it.
+- A workflow task, or an activity's attempt, goes to one worker.
+- An activity's result is recorded once, for the attempt that produced it.
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.

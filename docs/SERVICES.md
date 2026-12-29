@@ -93,7 +93,7 @@ Finished tasks are deleted in ranges here too, about every 15 seconds. Temporal 
 | Matching took the task, but history didn't hear so, or crashed before it saved how far its queue was done | The task is given again, so matching has it twice. History starts the first and refuses the second, which matching drops |
 | Matching restarts after 3 | A stored task is still there. Its place among tasks at the root, and polls, are lost |
 | History can't be reached in 4 | Matching offers the task again |
-| History recorded the start, but matching didn't hear so | Matching offers it again, and history refuses it: it has started. The worker never sees it, and it times out after the workflow task timeout |
+| History recorded the start, but matching didn't hear so | Matching asks again with the same request ID, and history answers the same. If that is lost too, matching offers the task to another poll, with a new ID, and history refuses it: it has started. The worker never sees it, and it times out after the workflow task timeout |
 | The run closed, or the task timed out, before 4 | History says that it doesn't exist, and matching drops it |
 
 An activity takes the same path. Its retries wait in history's timer queue, which gives the next attempt to matching when it is due.
@@ -193,10 +193,9 @@ Many failures between services look to a worker like a lost reply to its poll, w
 
 | Here | In the code | What it hides |
 |---|---|---|
-| Calls between history and matching can fail | They are function calls, and only the store under them fails | Matching that doesn't hear that a start was recorded |
-| Each attempt to start a task has its own request ID | It is made from the run, the event and the attempt | A repeated request from matching, which can't be told from a second one |
 | Events are appended before the state | Both in one write | Events nobody refers to, which no reader sees |
 | Each store has one owner | One `Store` for everything | |
 | Frontend checks requests | History's functions do | |
-| Queries belong to history and matching | One `Queries` value has both kinds, and whoever serves requests holds it | Restarting one without the other |
+| Each service is a package, and its interface a service in Blood | One `Queries` value has history's and matching's memory, and whoever serves requests holds it. They call each other's functions, which `Dispatch` can make fail | |
+| Queries belong to history and matching | One list has both kinds, and restarting one service drops what it would lose | A query that matching has and history doesn't hear of |
 | Visibility and worker services | None | |

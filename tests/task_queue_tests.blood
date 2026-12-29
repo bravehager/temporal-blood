@@ -139,16 +139,19 @@ test "history gives matching a task it couldn't take the next time" {
     }
 }
 
+priv fn an_update() -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Accepted }),
+        request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "add" }) }),
+    }
+}
+
 /// Nobody can give such a task again, as it isn't stored.
 test "an update gets a new workflow task if matching doesn't take the first" {
     provide { Queued } {
         start_live("w", "anything", "q", [])?
         answer_with([])?
-        let update = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
-            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Accepted }),
-            request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "add" }) }),
-        }
-        provide { temporal.server.Store.Full, temporal.server.Frontend.Served } { assert temporal.Frontend.update_workflow_execution(update)? is .Waiting { .. } }
+        provide { temporal.server.Store.Full, temporal.server.Frontend.Served } { assert temporal.Frontend.update_workflow_execution(an_update())? is .Waiting { .. } }
         assert !polled_workflow()?
         wait(5)?
         assert held_task("q")?.messages.len() == 1
@@ -191,5 +194,97 @@ test "a task that history puts off is what comes next" {
         // It no longer mattered.
         assert !temporal.server.has_queued_task(.Workflow)
         std.test.assert_eq("then", temporal.server.next_wakeup()?, .None)
+    }
+}
+
+priv fn none_lost() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+
+/// One partition, and the answers to the first `lost` calls between history
+/// and matching don't arrive.
+priv layer temporal.server.Dispatch.Deaf(lost: u64): temporal.server.Dispatch {
+    let calls: std.sync.Atomic<u64> = none_lost()
+    fn partitions() -> u64 { 1 }
+    fn write_partition(partitions: u64) -> u64 { 0 }
+    fn read_partition(partitions: u64) -> u64 { 0 }
+    fn choose(candidates: u64) -> u64 { 0 }
+    fn after_call() fails { temporal.Error } { if calls.fetch_add(1, .AcqRel) < lost { fail temporal.Error { kind: .Unavailable, message: "no answer" } } }
+}
+
+/// How many events of this type the workflow has.
+priv fn count_events(kind: temporal.api.enums.v1.EventType) -> u64 needs { temporal.Frontend } fails { temporal.Error } { final_history("w")?.filter({ e => e.event_type == kind }).len() }
+
+test "a start whose answer is lost is asked for again, and is the same" {
+    provide { Queued } {
+        start_live("w", "anything", "q", [])?
+        temporal.server.tick(std.sys.Clock.wall())?
+        let task = provide { temporal.server.Dispatch.Deaf(1), temporal.server.Frontend.Served } { held_task("q")? }
+        let events = (task.history ?? temporal.api.history.v1.History {}).events
+        std.test.assert_eq("its history", events.len(), 3)
+        std.test.assert_eq("started", count_events(.WorkflowTaskStarted)?, 1)
+        assert !polled_workflow()?
+        let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: [schedule_copy("q", "a", "greet", [], 0)] })?
+        temporal.server.tick(std.sys.Clock.wall())?
+        let activity = provide { temporal.server.Dispatch.Deaf(1), temporal.server.Frontend.Served } { polled_activity()? } ?? fail temporal.Error { kind: .Internal, message: "no activity" }
+        assert activity.attempt == 1 && activity.started_time == .Some(temporal.to_wire_timestamp(std.sys.Clock.wall()))
+        assert polled_activity()?.is_none()
+        temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: activity.task_token.clone() })?
+    }
+}
+
+test "a start that matching never hears of times out" {
+    provide { Queued } {
+        start_live("w", "anything", "q", [])?
+        temporal.server.tick(std.sys.Clock.wall())?
+        provide { temporal.server.Dispatch.Deaf(2), temporal.server.Frontend.Served } { assert (try polled_workflow()) is .Err(temporal.Error { kind: .Unavailable, .. }) }
+        // Matching still has it, but it has started for another request.
+        assert temporal.server.has_queued_task(.Workflow)
+        assert !polled_workflow()?
+        assert !temporal.server.has_queued_task(.Workflow)
+        wait(10)?
+        std.test.assert_eq("timed out", count_events(.WorkflowTaskTimedOut)?, 1)
+        assert polled_workflow()?
+    }
+}
+
+test "a speculative task's answer is the same again, with its updates" {
+    provide { Queued } {
+        start_live("w", "anything", "q", [])?
+        answer_with([])?
+        assert temporal.Frontend.update_workflow_execution(an_update())? is .Waiting { .. }
+        let task = provide { temporal.server.Dispatch.Deaf(1), temporal.server.Frontend.Served } { held_task("q")? }
+        std.test.assert_eq("updates", task.messages.len(), 1)
+        std.test.assert_eq("history", (task.history ?? temporal.api.history.v1.History {}).events.len(), 6)
+    }
+}
+
+test "history and matching restart alone" {
+    provide { Queued } {
+        start_live("w", "anything", "q", [])?
+        temporal.server.tick(std.sys.Clock.wall())?
+        temporal.server.restart_history()
+        assert temporal.server.has_queued_task(.Workflow)
+        answer_with([])?
+        assert temporal.Frontend.update_workflow_execution(an_update())? is .Waiting { .. }
+        // The update is history's, and the task for it matching's.
+        temporal.server.restart_matching()
+        assert temporal.server.has_unstored()
+        temporal.server.restart_history()
+        assert !temporal.server.has_unstored()
+        assert !polled_workflow()?
+    }
+}
+
+test "matching loses a query when it restarts" {
+    provide { Queued } {
+        start_live("w", "anything", "q", [])?
+        answer_with([])?
+        let request = temporal.api.workflowservice.v1.QueryWorkflowRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "state" }),
+        }
+        let asked = temporal.Frontend.query_workflow(request)?
+        temporal.server.restart_matching()
+        assert !polled_workflow()?
+        let .Waiting { query_id } = asked else { fail temporal.Error { kind: .Internal, message: "not waiting" } }
+        assert (try temporal.Frontend.query_outcome(query_id)) is .Err(temporal.Error { kind: .Unavailable, .. })
     }
 }

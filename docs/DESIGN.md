@@ -240,7 +240,7 @@ Matching stores the tasks that no worker has taken, and decides which one a poll
 
 So a poll can find nothing while a task waits in another partition.
 
-A task only names a run, an event and an attempt. When a poll gets one, matching asks history to record the start. If history says that the task no longer waits, matching drops it and offers the poll the next one. If history fails, the poll does too, and the task stays. Finished tasks are deleted about every 15 seconds, so matching offers some of them again after a restart. What is at the root is only in memory.
+A task only names a run, an event and an attempt. When a poll gets one, matching asks history to record the start. If history says that the task no longer waits, matching drops it and offers the poll the next one. Each start has its own request ID. If the call fails, matching repeats it once with the same ID, and history gives the same answer again if it had recorded the start. If that fails too, the poll fails and the task stays. Finished tasks are deleted about every 15 seconds, so matching offers some of them again after a restart. What is at the root is only in memory.
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 

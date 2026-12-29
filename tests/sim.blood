@@ -101,7 +101,7 @@ namespace temporal.tests.sim
     /// `failing` gets a workflow task only if something has happened since
     /// the last one.
     TasksHaveNews
-    /// An activity's attempt goes to one worker.
+    /// A workflow task, or an activity's attempt, goes to one worker.
     AttemptsStartOnce
 }
 
@@ -216,13 +216,16 @@ pub fn all_invariants() -> [Invariant; 44] {
     LocalWaitedForSlot
     /// The server restarted, and did timer tasks again that it had finished.
     TimerTasksRepeated
-    /// Or gave matching tasks again.
+    /// Only one of its services did.
+    HistoryRestarted
+    MatchingRestarted
+    /// History gave matching tasks again after a restart.
     TransferTasksRepeated
     /// Or matching offered tasks again.
     QueuedTasksRepeated
 }
 
-pub fn all_coverage() -> [Coverage; 60] {
+pub fn all_coverage() -> [Coverage; 62] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
      .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .OldRunKept, .NewRunRefused,
@@ -232,7 +235,7 @@ pub fn all_coverage() -> [Coverage; 60] {
      .ContinuedAsNew, .UnhandledContinueAsNew, .UpdateMovedOn, .ResetEarlierRun,
      .SignalStartedRun, .SignalFoundRun, .SignalEndedBackoff,
      .LocalTriedAgain, .LocalTriedAfterTimer, .LocalTimedOut, .LocalCanceled, .LocalOutlastedTask, .LocalMadeAgain, .LocalWaitedForSlot,
-     .TimerTasksRepeated, .TransferTasksRepeated, .QueuedTasksRepeated, .HeartbeatPutOffTimeout]
+     .TimerTasksRepeated, .HistoryRestarted, .MatchingRestarted, .TransferTasksRepeated, .QueuedTasksRepeated, .HeartbeatPutOffTimeout]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -371,6 +374,8 @@ priv struct Sim {
     priv accepted: Map<ActivityKey, u64>
     /// When the server accepted a retryable failure, and for which attempt.
     priv failed_at: Map<ActivityKey, (std.time.Timestamp, u64)>
+    /// By run, the token of the last workflow task a worker got.
+    priv last_tasks: Map<str, Vec<u8>> = Map.new()
     /// The last attempt a worker got, and since when it can have had it.
     priv attempts: Map<ActivityKey, (u64, std.time.Timestamp)> = Map.new()
     /// Attempts whose failure the server may have accepted.
@@ -1044,22 +1049,25 @@ priv fn Sim.read_changes(mut s: Sim) needs { temporal.Frontend, temporal.testing
     }
 }
 
-/// The server may restart. Its clients and workers find out by themselves.
-priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, temporal.server.Store, std.sys.Clock, std.sys.Clock.TestControl } {
+/// The server may restart, or one of its services. Its clients and workers find out by themselves.
+priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, temporal.server.Store, std.sys.Clock } {
     let done = temporal.server.finished_tasks()
     if !(temporal.server.has_unstored() || done.timers || done.transfers || done.queued) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
-    if done.timers { s.cover(.TimerTasksRepeated) }
-    if done.transfers { s.cover(.TransferTasksRepeated) }
-    if done.queued { s.cover(.QueuedTasksRepeated) }
-    for c in s.changing.clone() {
-        if !c.accepted && (try temporal.server.describe_run(c.workflow_id)) is .Ok(m) && m.status == .Running && !(m.updates.any { u => u.id == c.id }) { s.cover(.UpdateLost) }
+    let what = temporal.testing.Chaos.detail(3)
+    if what != 1 && done.queued { s.cover(.QueuedTasksRepeated) }
+    if what != 2 {
+        if done.timers { s.cover(.TimerTasksRepeated) }
+        if done.transfers { s.cover(.TransferTasksRepeated) }
+        for c in s.changing.clone() {
+            if !c.accepted && (try temporal.server.describe_run(c.workflow_id)) is .Ok(m) && m.status == .Running && !(m.updates.any { u => u.id == c.id }) { s.cover(.UpdateLost) }
+        }
     }
-    temporal.server.restart()
-    // It takes time. Otherwise a workflow task from before could have the
-    // same event IDs and start time as one from after, and its answer be
-    // taken for the other's.
-    std.sys.Clock.Test.advance(std.time.millis(1))
-    s.note("the server restarted")
+    match what {
+        1 => { s.cover(.HistoryRestarted); temporal.server.restart_history() },
+        2 => { s.cover(.MatchingRestarted); temporal.server.restart_matching() },
+        _ => temporal.server.restart(),
+    }
+    s.note(match what { 1 => "history restarted", 2 => "matching restarted", _ => "the server restarted" })
 }
 
 /// The next event ID of the run `r` answers for, if `r` only rejects updates
@@ -1200,6 +1208,8 @@ priv fn Sim.poll_workflow_task(mut s: Sim, worker: u64) -> bool needs { temporal
     }
     let run = if task.workflow_execution is .Some(ex) { ex.run_id.clone() } else { "" }
     s.note("worker-$worker took a workflow task for $run (started ${task.started_event_id})")
+    if s.last_tasks.get_view(run) is .Some(last) && last == task.task_token { s.violate(.AttemptsStartOnce, "$run: workflow task ${task.started_event_id} started twice") }
+    if task.query.is_none() { s.last_tasks.insert(run.clone(), task.task_token.clone()) }
     let full = match try temporal.with_full_history(task) {
         .Ok(t) => t,
         .Err(e) => {
@@ -1582,6 +1592,10 @@ pub fn run(chaos_steps: u64, max_steps: u64, change: temporal.tests.demo.Change 
             s.note("faults healed")
         }
         s.step += 1
+        // A step takes time. Otherwise a workflow task that the server lost could
+        // have the same event IDs and start time as a later one, and its
+        // answer be taken for the other's.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
         if temporal.testing.Chaos.strikes(.Terminate) && temporal.testing.Chaos.pick(10) == 0 { s.terminate_one() }
         s.may_restart()
         s.read_answers()
