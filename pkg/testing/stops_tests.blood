@@ -1,0 +1,244 @@
+/// Workflows stopped at every moment, and workflows whose client signals
+/// them while things go wrong.
+namespace temporal.testing.stops_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Shop {
+    fn charge(order: str) -> str;
+    fn ship(order: str) -> str;
+    fn refund(order: str) -> str;
+}
+
+/// What happened to each order, whichever run did it.
+pub service Book {
+    fn note(what: str, order: str);
+    fn times(what: str, order: str) -> u64;
+}
+priv fn blank() -> std.sync.Mutex<Vec<(str, str)>> { std.sync.Mutex.new([]) }
+layer Book.Memory: Book {
+    let lines: std.sync.Mutex<Vec<(str, str)>> = blank()
+    fn note(what: str, order: str) { lines.with { mut l => l.push((what.clone(), order.clone())) } }
+    fn times(what: str, order: str) -> u64 { lines.with { l => l.count { x => x.0 == what && x.1 == order } } }
+}
+/// Does each thing once per order.
+layer Shop.Careful: Shop needs { Book } {
+    fn charge(order: str) -> str { if Book.times("charge", order) == 0 { Book.note("charge", order) }; "charged" }
+    fn ship(order: str) -> str { if Book.times("ship", order) == 0 { Book.note("ship", order) }; "shipped" }
+    fn refund(order: str) -> str { if Book.times("refund", order) == 0 { Book.note("refund", order) }; "refunded" }
+}
+/// Charges whenever it is asked to.
+layer Shop.Careless: Shop needs { Book } {
+    fn charge(order: str) -> str { Book.note("charge", order); "charged" }
+    fn ship(order: str) -> str { Book.note("ship", order); "shipped" }
+    fn refund(order: str) -> str { Book.note("refund", order); "refunded" }
+}
+layer CarefulShop = { temporal.testing.Simulated, Book.Memory, Shop.Careful, Shop.Worker }
+layer CarelessShop = { temporal.testing.Simulated, Book.Memory, Shop.Careless, Shop.Worker }
+
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+@derive(temporal.WorkflowFunction)
+pub fn pay_first(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Shop.execute_charge(order, quick())?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    Shop.execute_ship(order, quick())?
+}
+/// Only looks right if it always gets to the end.
+@derive(temporal.WorkflowFunction)
+pub fn ship_first(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let shipped = Shop.execute_ship(order, quick())?
+    let _ = Shop.execute_charge(order, quick())?
+    shipped
+}
+
+test "a termination leaves nothing shipped unpaid, if it is paid first" {
+    let terminations = temporal.testing.each_termination()
+    let unshipped: u64 = 0
+    while terminations.next()? {
+        provide { CarefulShop } {
+            terminations.simulate(pay_first_workflow, "tea")?
+            assert Book.times("ship", "tea") <= Book.times("charge", "tea")
+            if Book.times("ship", "tea") == 0 { unshipped += 1 }
+        }
+    }
+    assert terminations.count() > 10
+    assert unshipped > 0 && unshipped < terminations.count()
+}
+
+test "some termination catches one that ships first" {
+    let terminations = temporal.testing.each_termination()
+    let unpaid: u64 = 0
+    while terminations.next()? {
+        provide { CarefulShop } {
+            terminations.simulate(ship_first_workflow, "tea")?
+            if Book.times("ship", "tea") > Book.times("charge", "tea") { unpaid += 1 }
+        }
+    }
+    assert unpaid > 0
+}
+
+test "the same order can be placed again after any termination" {
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { CarefulShop } {
+            terminations.simulate(pay_first_workflow, "tea")?
+            assert temporal.testing.execute_locally(pay_first_workflow, "tea")? == "shipped"
+            assert Book.times("charge", "tea") == 1 && Book.times("ship", "tea") == 1
+        }
+    }
+}
+
+test "placing it again finds a shop that charges twice" {
+    let terminations = temporal.testing.each_termination()
+    let (once, twice) = (0u64, 0u64)
+    while terminations.next()? {
+        provide { CarelessShop } {
+            terminations.simulate(pay_first_workflow, "tea")?
+            let _ = temporal.testing.execute_locally(pay_first_workflow, "tea")?
+            if Book.times("charge", "tea") == 1 { once += 1 } else { twice += 1 }
+        }
+    }
+    // Terminated before the charge, and after it.
+    assert once > 0 && twice > 0
+}
+
+/// Gives the money back if it is canceled once charged.
+@derive(temporal.WorkflowFunction)
+pub fn refunding(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    try {
+        let _ = Shop.execute_charge(order, temporal.ActivityOptions { cancellation: .WaitCompleted, ..quick() })?
+        temporal.Workflow.sleep(std.time.seconds(60))?
+        Shop.execute_ship(order, temporal.ActivityOptions { cancellation: .WaitCompleted, ..quick() })?
+    } catch {
+        temporal.Canceled { reason, details } => {
+            provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick())? }
+            fail temporal.Canceled { reason: reason.clone(), details: details.clone() }
+        },
+        _ => ?,
+    }
+}
+/// Forgets that the cancel can come while it waits.
+@derive(temporal.WorkflowFunction)
+pub fn forgetful(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { pay_first(order)? }
+
+/// Whether the order went through, or was canceled and any charge returned.
+priv fn settled(shipped: bool) -> bool needs { Book } {
+    let (charged, refunded) = (Book.times("charge", "tea"), Book.times("refund", "tea"))
+    if shipped { charged == 1 && refunded == 0 } else { charged <= refunded }
+}
+
+test "a canceled order is refunded, wherever the cancel comes" {
+    let cancellations = temporal.testing.each_cancellation()
+    let (done, canceled) = (0u64, 0u64)
+    while cancellations.next()? {
+        provide { CarefulShop } {
+            let shipped = try { let _ = cancellations.simulate(refunding_workflow, "tea")?; true } catch { temporal.Canceled { .. } => false, _ => ? }
+            if shipped { done += 1 } else { canceled += 1 }
+            assert settled(shipped)
+        }
+    }
+    assert done > 0 && canceled > 0
+    assert done + canceled == cancellations.count()
+}
+
+test "some cancel catches a workflow that keeps the money" {
+    let cancellations = temporal.testing.each_cancellation()
+    let kept: u64 = 0
+    while cancellations.next()? {
+        provide { CarefulShop } {
+            let shipped = try { let _ = cancellations.simulate(forgetful_workflow, "tea")?; true } catch { temporal.Canceled { .. } => false, _ => ? }
+            if !settled(shipped) { kept += 1 }
+        }
+    }
+    assert kept > 0
+}
+
+// ---------------------------------------------------------------------------
+// With a client
+
+@derive(temporal.WorkflowDefinition)
+pub service PartyWorkflow {
+    /// With `careful`, waits for the handlers before it ends.
+    @temporal.run    fn run(state: temporal.State<Party>, careful: bool) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn invite(state: temporal.State<Party>, who: str) fails { temporal.Suspend };
+    @temporal.signal fn close(mut s: Party);
+}
+pub struct Party { pub guests: Vec<str> = [], pub pending: u64 = 0, pub closed: bool = false }
+pub layer PartyWorkflow.Live: PartyWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Party>, careful: bool) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.closed && (!careful || s.pending == 0) }?
+        state.read { s => std.text.join(s.guests, " ") }
+    }
+    fn invite(state: temporal.State<Party>, who: str) fails { temporal.Suspend } {
+        state.update { mut s => s.pending += 1 }
+        defer { state.update { mut s => s.pending -= 1 } }
+        let _ = Shop.execute_ship(who, quick()) catch { temporal.Failure { .. } => return, temporal.Canceled { .. } => return, _ => ? }
+        state.update { mut s => s.guests.push(who.clone()) }
+    }
+    fn close(mut s: Party) { s.closed = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn party(state: temporal.State<Party>) -> temporal.Served<PartyWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { PartyWorkflow.Live } { PartyWorkflow.serve(state)? } }
+
+test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { CarefulShop } {
+        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.invite("Di")?; h.close()? })?
+        let got = h.result()?
+        assert got == "Cy Di" || got == "Di Cy"
+    }
+}
+
+test "some run loses a guest that the workflow doesn't wait for" {
+    let lost: u64 = 0
+    for seed in 0..40 {
+        provide { CarefulShop } {
+            let tape = std.tape.fresh(seed)
+            let h = temporal.testing.simulate_with_client(mut tape, party_workflow, PartyWorkflow.definition(), false, { h => h.invite("Cy")?; h.close()? })?
+            if h.result()? == "" { lost += 1 }
+        }
+    }
+    assert lost > 0 && lost < 40
+}
+
+test "no guest is lost, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { CarefulShop } {
+            let h = faults.simulate_with_client(party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.close()? })?
+            assert h.result()? == "Cy"
+        }
+    }
+    assert faults.report().repeated("ship") > 0
+}
+
+test "a party can be terminated or canceled at any moment" {
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { CarefulShop } {
+            let _ = terminations.simulate_with_client(party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.close()? })?
+            assert Book.times("ship", "Cy") <= 1
+            let again = temporal.testing.execute_locally_with_client(party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.close()? })?
+            assert again.result()? == "Cy"
+            assert Book.times("ship", "Cy") == 1
+        }
+    }
+    let cancellations = temporal.testing.each_cancellation()
+    let canceled: u64 = 0
+    while cancellations.next()? {
+        provide { CarefulShop } {
+            let h = cancellations.simulate_with_client(party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.close()? })?
+            let got = h.result() catch { temporal.Canceled { .. } => "canceled", _ => ? }
+            if got == "canceled" { canceled += 1 } else { assert got == "Cy" }
+        }
+    }
+    assert canceled > 0 && canceled < cancellations.count()
+}
+
+test "a client can cancel, and can't ask for the result early" {
+    provide { CarefulShop } {
+        let h = temporal.testing.execute_locally_with_client(party_workflow, PartyWorkflow.definition(), true, { h => h.invite("Cy")?; h.cancel("rain")? })?
+        assert (h.result() catch { temporal.Canceled { .. } => "canceled", _ => ? }) == "canceled"
+        let why = try { let _ = temporal.testing.execute_locally_with_client(party_workflow, PartyWorkflow.definition(), true, { h => let _ = h.result()? })?; "" } catch { temporal.Error { message, .. } => message.clone(), _ => ? }
+        assert why.contains("can't wait for the result")
+    }
+}
