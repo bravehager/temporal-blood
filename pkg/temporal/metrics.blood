@@ -1,0 +1,218 @@
+/// Metrics: what the worker counts and measures, under the names that the
+/// Rust and Go SDKs use. They go to the layer of `Metrics` provided. The
+/// default takes nothing.
+namespace temporal
+
+/// Activities can use it for metrics of their own. Workflow code can't, since
+/// it runs again and again.
+pub service Metrics default Metrics.None {
+    /// Nanoseconds on a clock that only goes forward, for measuring. `.None`
+    /// says that nothing takes metrics, and then the worker makes none.
+    fn now() -> Option<u64>;
+    /// Adds `by` to a counter. A label is a name and a value.
+    fn count(name: str, labels: [(str, str)], by: u64);
+    /// Moves a gauge up or down by `by`.
+    fn gauge(name: str, labels: [(str, str)], by: i64);
+    /// Adds one duration to a histogram.
+    fn record(name: str, labels: [(str, str)], took: std.time.Duration);
+    /// All of it as Prometheus reads it, with durations in milliseconds.
+    /// Empty from a layer that keeps nothing.
+    fn prometheus() -> str { "" }
+}
+
+pub layer Metrics.None: Metrics {
+    fn now() -> Option<u64> { .None }
+    fn count(name: str, labels: [(str, str)], by: u64) {}
+    fn gauge(name: str, labels: [(str, str)], by: i64) {}
+    fn record(name: str, labels: [(str, str)], took: std.time.Duration) {}
+}
+
+/// Adds `all` to the labels of every metric.
+layer Metrics.Labeled(all: Vec<(str, str)>): Metrics needs { Metrics } {
+    fn count(name: str, labels: [(str, str)], by: u64) { Metrics.count(name, joined_labels(all, labels), by) }
+    fn gauge(name: str, labels: [(str, str)], by: i64) { Metrics.gauge(name, joined_labels(all, labels), by) }
+    fn record(name: str, labels: [(str, str)], took: std.time.Duration) { Metrics.record(name, joined_labels(all, labels), took) }
+    ..
+}
+priv fn joined_labels(all: [(str, str)], more: [(str, str)]) -> Vec<(str, str)> {
+    let out = all.to_vec()
+    for l in more { out.push(l.clone()) }
+    out
+}
+
+/// One metric with one set of labels.
+priv struct Series {
+    name: str
+    /// `a="1",b="2"`
+    labels: str
+    /// `counter`, `gauge` or `histogram`.
+    kind: str
+    /// The value, or all the milliseconds of a histogram.
+    sum: i64 = 0
+    /// For a histogram: how many durations there were, and how many took at
+    /// most each of the milliseconds `up_to`.
+    count: u64 = 0
+    up_to: Vec<u64> = []
+    within: Vec<u64> = []
+}
+
+priv fn labels_text(labels: [(str, str)]) -> str {
+    std.text.join(["${k}=\"${std.text.replace(std.text.replace(std.text.replace(v, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n")}\"" for (k, v) in labels], ",")
+}
+
+/// The Rust SDK's buckets for the histogram `name`, in milliseconds.
+priv fn buckets_for(name: str) -> Vec<u64> {
+    match name {
+        "temporal_workflow_endtoend_latency" => [100, 500, 1_000, 1_500, 2_000, 5_000, 10_000, 30_000, 60_000, 120_000, 300_000, 600_000, 1_800_000, 3_600_000, 30_600_000, 86_400_000],
+        "temporal_workflow_task_execution_latency" => [1, 10, 20, 50, 100, 200, 500, 1_000],
+        "temporal_activity_execution_latency" => [50, 100, 500, 1_000, 5_000, 10_000, 60_000],
+        "temporal_workflow_task_schedule_to_start_latency" | "temporal_activity_schedule_to_start_latency" => [100, 500, 1_000, 5_000, 10_000, 100_000, 1_000_000],
+        _ => [50, 100, 500, 1_000, 2_500, 10_000],
+    }
+}
+
+priv fn Series.add(mut s: Series, by: i64) {
+    s.sum += by
+    if s.kind != "histogram" { return }
+    s.count += 1
+    for i in 0..s.up_to.len() { if by <= s.up_to[i].to_i64() { s.within[i] += 1 } }
+}
+
+priv fn Series.text(s: Series) -> str {
+    let sorts = if s.labels.is_empty() { "" } else { "{${s.labels}}" }
+    if s.kind != "histogram" { return "${s.name}$sorts ${s.sum}\n" }
+    let before = if s.labels.is_empty() { "" } else { "${s.labels}," }
+    let lines = ["${s.name}_bucket{${before}le=\"${s.up_to[i]}\"} ${s.within[i]}\n" for i in 0..s.up_to.len()]
+    lines.push("${s.name}_bucket{${before}le=\"+Inf\"} ${s.count}\n${s.name}_sum$sorts ${s.sum}\n${s.name}_count$sorts ${s.count}\n")
+    std.text.join(lines, "")
+}
+
+priv fn add_to(all: std.sync.Mutex<Vec<Series>>, kind: str, name: str, labels: [(str, str)], by: i64) {
+    let text = labels_text(labels)
+    all.with { mut all =>
+        let .Some(i) = all.find_index { s => s.name == name && s.labels == text } else {
+            let up_to = if kind == "histogram" { buckets_for(name) } else { [] }
+            let s = Series { name: name.clone(), labels: text.clone(), kind: kind.clone(), within: [0 for _ in up_to], up_to }
+            s.add(by)
+            all.push(s)
+            return
+        }
+        all[i].add(by)
+    }
+}
+
+priv fn no_series() -> std.sync.Mutex<Vec<Series>> { std.sync.Mutex.new([]) }
+
+/// Keeps every metric in memory, for `prometheus`, and passes it on to the
+/// `Metrics` it is provided after, such as that of `Worker.Live`.
+pub layer Metrics.Memory: Metrics needs { Metrics, std.sys.Clock } {
+    let all: std.sync.Mutex<Vec<Series>> = no_series()
+
+    fn now() -> Option<u64> { .Some(std.sys.Clock.now()) }
+    fn count(name: str, labels: [(str, str)], by: u64) { add_to(all, "counter", name, labels, by.to_i64()); Metrics.count(name, labels, by) }
+    fn gauge(name: str, labels: [(str, str)], by: i64) { add_to(all, "gauge", name, labels, by); Metrics.gauge(name, labels, by) }
+    fn record(name: str, labels: [(str, str)], took: std.time.Duration) { add_to(all, "histogram", name, labels, std.num.max(took.ns / 1_000_000, 0)); Metrics.record(name, labels, took) }
+    fn prometheus() -> str {
+        all.with { all =>
+            // Each metric's lines go together, under its type.
+            let names: Vec<str> = []
+            for s in all { if !names.contains(s.name) { names.push(s.name.clone()) } }
+            names.sort()
+            let parts: Vec<str> = []
+            for name in names {
+                let first = true
+                for s in all {
+                    if s.name != name { continue }
+                    if first { parts.push("# TYPE $name ${s.kind}\n"); first = false }
+                    parts.push(s.text())
+                }
+            }
+            std.text.join(parts, "")
+        }
+    }
+}
+
+// What the worker measures.
+
+priv const WORKFLOW_WORKER: str = "WorkflowWorker"
+priv const ACTIVITY_WORKER: str = "ActivityWorker"
+
+/// Counts one, if anything takes metrics.
+fn count_one(name: str, labels: [(str, str)] = []) needs { Metrics } { if Metrics.now().is_some() { Metrics.count(name, labels, 1) } }
+
+/// Another poll waits, or with -1 it is over.
+fn note_poll(poller_type: str, by: i64) needs { Metrics } { if Metrics.now().is_some() { Metrics.gauge("temporal_num_pollers", [("poller_type", poller_type.clone())], by) } }
+
+/// A worker has `slots` for tasks, or with `up` false no longer.
+fn note_slots(workflows: bool, slots: u64, up: bool) needs { Metrics } {
+    if Metrics.now().is_none() { return }
+    let labels = [("worker_type", if workflows { WORKFLOW_WORKER.clone() } else { ACTIVITY_WORKER.clone() })]
+    let n = slots.to_i64()
+    Metrics.gauge("temporal_worker_task_slots_available", labels, if up { n } else { 0 - n })
+    Metrics.gauge("temporal_worker_task_slots_used", labels, 0)
+}
+
+/// A task takes a slot, or with `taken` false gives it back.
+fn note_slot(workflows: bool, taken: bool) needs { Metrics } {
+    if Metrics.now().is_none() { return }
+    let labels = [("worker_type", if workflows { WORKFLOW_WORKER.clone() } else { ACTIVITY_WORKER.clone() })]
+    Metrics.gauge("temporal_worker_task_slots_available", labels, if taken { -1 } else { 1 })
+    Metrics.gauge("temporal_worker_task_slots_used", labels, if taken { 1 } else { -1 })
+}
+
+/// How long it is from `a` to `b`, or nothing if the clocks disagree.
+priv fn time_between(a: Option<google.protobuf.Timestamp>, b: Option<google.protobuf.Timestamp>) -> Option<std.time.Duration> {
+    let (.Some(from), .Some(to)) = (from_wire_timestamp(a), from_wire_timestamp(b)) else { return .None }
+    .Some(std.time.nanos(if to.ns > from.ns { (to.ns - from.ns).to_u64() } else { 0 }))
+}
+priv fn time_since(started: Option<u64>) -> std.time.Duration needs { Metrics } {
+    let (.Some(from), .Some(to)) = (started, Metrics.now()) else { return std.time.nanos(0) }
+    std.time.nanos(to - from)
+}
+
+/// A workflow task has run, since `started`. A query task isn't one.
+fn measure_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, reply: WorkflowReply, started: Option<u64>) needs { Metrics } {
+    if started.is_none() || reply is .Query(_) { return }
+    let labels: Vec<(str, str)> = [("workflow_type", type_of(task))]
+    if time_between(task.scheduled_time, task.started_time) is .Some(d) { Metrics.record("temporal_workflow_task_schedule_to_start_latency", labels, d) }
+    Metrics.record("temporal_workflow_task_execution_latency", labels, time_since(started))
+    let .Failed(r) = reply else { return }
+    labels.push(("failure_reason", if r.cause == .NonDeterministicError { "NonDeterminismError" } else { "WorkflowError" }))
+    Metrics.count("temporal_workflow_task_execution_failed", labels, 1)
+}
+
+/// The server has taken `reply` to `task`, which has the whole history. Counts how the run closed, if it did.
+fn measure_closed_run(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, reply: WorkflowReply) needs { Metrics } {
+    if Metrics.now().is_none() { return }
+    let .Completed(r) = reply else { return }
+    let began: Option<google.protobuf.Timestamp> = if task.history is .Some(h) && !h.events.is_empty() { h.events[0].event_time.clone() } else { .None }
+    for c in r.commands {
+        let name = match c.attributes {
+            .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "temporal_workflow_completed",
+            .Some(.FailWorkflowExecutionCommandAttributes(_)) => "temporal_workflow_failed",
+            .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "temporal_workflow_canceled",
+            .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(_)) => "temporal_workflow_continue_as_new",
+            _ => continue,
+        }
+        let labels = [("workflow_type", type_of(task))]
+        Metrics.count(name, labels, 1)
+        if time_between(began, task.started_time) is .Some(d) { Metrics.record("temporal_workflow_endtoend_latency", labels, d) }
+    }
+}
+
+/// An attempt of an activity has run, since `started`.
+fn measure_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, reply: ActivityReply, started: Option<u64>) needs { Metrics } {
+    if started.is_none() { return }
+    let labels: Vec<(str, str)> = [("activity_type", type_name(task.activity_type)), ("workflow_type", if task.workflow_type is .Some(t) { t.name.clone() } else { "" })]
+    if time_between(task.current_attempt_scheduled_time, task.started_time) is .Some(d) { Metrics.record("temporal_activity_schedule_to_start_latency", labels, d) }
+    let took = time_since(started)
+    Metrics.record("temporal_activity_execution_latency", labels, took)
+    match reply {
+        .Completed(_) => if time_between(task.scheduled_time, task.started_time) is .Some(d) { Metrics.record("temporal_activity_succeed_endtoend_latency", labels, std.time.nanos((d.ns + took.ns).to_u64())) },
+        .Failed(_) => {
+            labels.push(("failure_reason", "ActivityError"))
+            Metrics.count("temporal_activity_execution_failed", labels, 1)
+        },
+        .Canceled(_) => {},
+    }
+}

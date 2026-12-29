@@ -52,7 +52,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
-| metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
+| metrics | SDK | Metrics from workflow code, and of the calls to the server | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 7 |

@@ -971,6 +971,46 @@ The worker's own lines have the target `temporal.worker`: when it starts and
 stops, when the server can't be reached, and why a workflow task or an activity
 failed. A program that provides no logger logs nothing.
 
+### Metrics
+
+The worker counts and measures what it does for the layer of
+`temporal.Metrics` that is provided. `temporal.Worker.Live` brings one that
+takes nothing, and `temporal.Metrics.Memory`, after it, keeps everything in
+memory:
+
+```blood
+provide { .., temporal.Worker.Live, temporal.Metrics.Memory, Shop.Live, Shop.Worker } {
+```
+
+`temporal.Metrics.prometheus()` gives it as the text that Prometheus reads. A
+program serves that itself:
+
+```
+# TYPE temporal_workflow_completed counter
+temporal_workflow_completed{namespace="default",task_queue="orders",workflow_type="order"} 2
+```
+
+To send them elsewhere, write a layer of `temporal.Metrics`. The names, labels
+and buckets are the Rust SDK's, with durations in milliseconds. The labels
+`namespace` and `task_queue` are on all of them:
+
+| Metric, after `temporal_` | Kind | Labels |
+|---|---|---|
+| `workflow_completed`, `workflow_failed`, `workflow_canceled`, `workflow_continue_as_new` | counter | `workflow_type` |
+| `workflow_endtoend_latency` | histogram | `workflow_type` |
+| `workflow_task_schedule_to_start_latency`, `workflow_task_execution_latency` | histogram | `workflow_type` |
+| `workflow_task_execution_failed` | counter | `workflow_type`, `failure_reason` |
+| `workflow_task_queue_poll_succeed`, `workflow_task_queue_poll_empty` | counter | |
+| `activity_schedule_to_start_latency`, `activity_execution_latency`, `activity_succeed_endtoend_latency` | histogram | `activity_type`, `workflow_type` |
+| `activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
+| `activity_task_received`, `activity_poll_no_task` | counter | |
+| `worker_start` | counter | |
+| `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
+| `num_pollers` | gauge | `poller_type` |
+
+The layer of an activity can use `temporal.Metrics` for metrics of its own.
+Workflow code can't, and there are none for the calls to the server.
+
 ### Names
 
 A name on the wire defaults to the Blood name: a function's or operation's
