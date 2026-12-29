@@ -171,8 +171,9 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | History in batches, on branches | yes | `history_node` and `history_tree`. A reset's new run shares the events before that point. Temporal numbers writes per shard, ours count along a branch |
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables | yes | activities, timers, signal request IDs and buffered events |
-| Where a task waits in matching | differs | Stored with the run, in `task_placements`, which Temporal doesn't have. See [SERVICES.md](SERVICES.md#differences-in-the-code) |
+| Matching's tasks | yes | `tasks`, one queue for each partition. The database numbers them. How far a partition has been read isn't stored in `task_queues`: finished tasks are deleted, and a restart begins with the first one left |
+| An activity's attempt in its tasks | differs | A task for an earlier attempt never starts a later one. In Temporal it can, before the retry is due, unless `system.enableActivityRetryStampIncrement` is on, which it isn't by default. We put the attempt in the `stamp` field, as if it were |
 | CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
-| Timer queue | yes | `timer_tasks`. The database numbers the tasks, as there are no shards. How far the queue has got isn't stored: finished tasks are deleted, and a restart begins with the first one left |
-| Shards, range IDs, transfer queue | no | polls scan the open runs instead |
+| Timer and transfer queues | yes | `timer_tasks` and `transfer_tasks`. The transfer queue only has workflow and activity tasks. The database numbers the tasks, as there are no shards. How far the queue has got isn't stored: finished tasks are deleted, and a restart begins with the first one left |
+| Shards, range IDs | no | there is one history service |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

@@ -96,7 +96,7 @@ An outage starts at a different moment for each seed, and in some runs the workf
 | The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
 | Timers fire late | More time has passed than the workflow asked for |
-| Tasks wait in different partitions | Work starts in any order |
+| Tasks wait in different partitions, or get there late | Work starts in any order |
 
 Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first three faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
 
@@ -317,7 +317,7 @@ Every run is checked for these:
 - History event IDs have no gaps, and there is exactly one close event.
 - Timers never fire early, and activity retries wait out their backoff.
 - A workflow task or an activity's attempt isn't timed out before its time is up, whatever is left in the timer queue from an earlier one.
-- An activity's result is recorded once, for the attempt that produced it.
+- An activity's attempt goes to one worker, and its result is recorded once, for the attempt that produced it.
 - A signal the server acknowledged is applied exactly once.
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
@@ -330,7 +330,7 @@ Every run is checked for these:
 - A worker can go on with every history, unless its code is older than the history.
 - A workflow whose code changed ran either the old steps or the new ones, never some of each.
 
-Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task, or a restart that makes the server do finished timer tasks again. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task, or a restart that makes the server do finished tasks again. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
 
 ```sh
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs

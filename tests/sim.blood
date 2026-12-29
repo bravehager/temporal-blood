@@ -101,9 +101,11 @@ namespace temporal.tests.sim
     /// `failing` gets a workflow task only if something has happened since
     /// the last one.
     TasksHaveNews
+    /// An activity's attempt goes to one worker.
+    AttemptsStartOnce
 }
 
-pub fn all_invariants() -> [Invariant; 43] {
+pub fn all_invariants() -> [Invariant; 44] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
@@ -112,7 +114,7 @@ pub fn all_invariants() -> [Invariant; 43] {
      .RunTimeoutsFire, .WorkflowRetriesWait, .WorkflowAttemptsLimited, .RunsLinked, .ExecutionTimeoutSpansRuns, .OneOpenRun, .IdPoliciesKept,
      .UpdatesRunOnce, .UpdatesComplete, .RejectionsLeaveNoTrace, .ContinuedRunsWait, .StartedWithSignal,
      .LocalResultsRan, .LocalTimeoutsFire, .LocalRetriesWait, .LocalAttemptsOnce,
-     .TimeoutsNeverEarly, .TasksHaveNews]
+     .TimeoutsNeverEarly, .TasksHaveNews, .AttemptsStartOnce]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -214,9 +216,13 @@ pub fn all_invariants() -> [Invariant; 43] {
     LocalWaitedForSlot
     /// The server restarted, and did timer tasks again that it had finished.
     TimerTasksRepeated
+    /// Or gave matching tasks again.
+    TransferTasksRepeated
+    /// Or matching offered tasks again.
+    QueuedTasksRepeated
 }
 
-pub fn all_coverage() -> [Coverage; 58] {
+pub fn all_coverage() -> [Coverage; 60] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
      .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .OldRunKept, .NewRunRefused,
@@ -226,7 +232,7 @@ pub fn all_coverage() -> [Coverage; 58] {
      .ContinuedAsNew, .UnhandledContinueAsNew, .UpdateMovedOn, .ResetEarlierRun,
      .SignalStartedRun, .SignalFoundRun, .SignalEndedBackoff,
      .LocalTriedAgain, .LocalTriedAfterTimer, .LocalTimedOut, .LocalCanceled, .LocalOutlastedTask, .LocalMadeAgain, .LocalWaitedForSlot,
-     .TimerTasksRepeated, .HeartbeatPutOffTimeout]
+     .TimerTasksRepeated, .TransferTasksRepeated, .QueuedTasksRepeated, .HeartbeatPutOffTimeout]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -1040,8 +1046,11 @@ priv fn Sim.read_changes(mut s: Sim) needs { temporal.Frontend, temporal.testing
 
 /// The server may restart. Its clients and workers find out by themselves.
 priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, temporal.server.Store, std.sys.Clock, std.sys.Clock.TestControl } {
-    if !(temporal.server.has_unstored() || temporal.server.has_finished_tasks()) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
-    if temporal.server.has_finished_tasks() { s.cover(.TimerTasksRepeated) }
+    let done = temporal.server.finished_tasks()
+    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.queued) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
+    if done.timers { s.cover(.TimerTasksRepeated) }
+    if done.transfers { s.cover(.TransferTasksRepeated) }
+    if done.queued { s.cover(.QueuedTasksRepeated) }
     for c in s.changing.clone() {
         if !c.accepted && (try temporal.server.describe_run(c.workflow_id)) is .Ok(m) && m.status == .Running && !(m.updates.any { u => u.id == c.id }) { s.cover(.UpdateLost) }
     }
@@ -1175,29 +1184,13 @@ priv fn Sim.check_close_due(mut s: Sim, key: ActivityKey, what: str) needs { std
     }
 }
 
-@derive(Copy, Eq, Show) priv enum TaskType { Workflow, Activity }
-
-/// Whether some workflow has a task of type `ty` waiting in matching.
-priv fn Sim.task_in_matching(s: Sim, ty: TaskType) -> bool needs { temporal.server.Store, std.sys.Clock } {
-    for w in s.started {
-        let .Ok(state) = try temporal.server.describe_run(w.workflow_id) else { continue }
-        if state.status != .Running { continue }
-        let waiting = match ty {
-            .Workflow => state.workflow_task is .Scheduled { .. },
-            .Activity => state.activities.any { a => a.phase is .Scheduled { ready_at, .. } && ready_at <= now() },
-        }
-        if waiting { return true }
-    }
-    false
-}
-
 /// A worker polls for a workflow task. True if it got one.
-priv fn Sim.poll_workflow_task(mut s: Sim, worker: u64) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+priv fn Sim.poll_workflow_task(mut s: Sim, worker: u64) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Memory, std.sys.Clock } {
     let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue(), identity: "worker-$worker" }
     let task = match try temporal.Frontend.poll_workflow_task_queue(req) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => {
-            if s.task_in_matching(.Workflow) { s.cover(.PollMissedTaskInAnotherPartition) }
+            if temporal.server.has_queued_task(.Workflow) { s.cover(.PollMissedTaskInAnotherPartition) }
             return false
         },
         .Err(e) => {
@@ -1374,12 +1367,12 @@ priv fn Sim.send_heartbeat(mut s: Sim, key: ActivityKey, task_token: [u8]) needs
     }
 }
 
-priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, std.sys.Clock } {
+priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Memory, std.sys.Clock } {
     let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "worker-$worker" }
     let task = match try temporal.Frontend.poll_activity_task_queue(req) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => {
-            if s.task_in_matching(.Activity) { s.cover(.PollMissedTaskInAnotherPartition) }
+            if temporal.server.has_queued_task(.Activity) { s.cover(.PollMissedTaskInAnotherPartition) }
             return false
         },
         .Err(e) => {
@@ -1394,6 +1387,7 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
     let key = key_of(t)
     s.note("worker-$worker took activity $key attempt ${task.attempt}")
     if t.attempt > 1 { s.cover(.ActivityRetried) }
+    if s.attempts.get_cloned(key) is .Some(last) && last.0 >= t.attempt { s.violate(.AttemptsStartOnce, "$key: attempt ${t.attempt} started after ${last.0}") }
     // Retries wait out the backoff (all demo activities use the default policy).
     // A retry with no accepted failure of the attempt before it means that
     // attempt timed out (timeouts retry inside the server, with no event).
@@ -1489,8 +1483,14 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
     let .Some(target) = target else { return false }
     let late = if temporal.testing.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.Chaos.pick(30_000).to_i64()) } else { std.time.seconds(0) }
     let to = temporal.later(std.num.max(now(), target), late)
-    std.sys.Clock.Test.advance(std.time.between(now(), to))
     if late > std.time.seconds(0) { s.note("time jumps late by ${temporal.testing.seconds_text(late)}") }
+    s.pass(to)
+    true
+}
+
+/// Time passes until `to`, and the server does what is due.
+priv fn Sim.pass(mut s: Sim, to: std.time.Timestamp) needs { temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    std.sys.Clock.Test.advance(std.time.between(now(), to))
     // The server's timer queue: a persistence fault here is retried on the next round.
     if (try temporal.server.tick(now())) is .Err(e) {
         if e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
@@ -1499,7 +1499,13 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
         s.ticks.push(now())
         s.check_run_timeouts()
     }
-    true
+}
+
+/// No worker polls or answers for up to 15 seconds, so tasks wait.
+priv fn Sim.leave_alone(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Store, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    let gap = std.time.millis(temporal.testing.Chaos.pick(15_000).to_i64())
+    s.note("nobody polls for ${temporal.testing.seconds_text(gap)}")
+    s.pass(temporal.later(now(), gap))
 }
 
 /// The server just fired everything due, so no run with a timeout that has
@@ -1580,6 +1586,7 @@ pub fn run(chaos_steps: u64, max_steps: u64, change: temporal.tests.demo.Change 
         s.may_restart()
         s.read_answers()
         s.read_changes()
+        if temporal.testing.Chaos.strikes(.LateTimers) && temporal.testing.Chaos.pick(20) == 19 { s.leave_alone() }
         // Try the actors in a random order; advance time when none can act.
         let first = temporal.testing.Chaos.pick(4)
         let acted = loop (k: u64 = 0) {
@@ -2015,7 +2022,7 @@ priv fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
 }
 
 /// Every run's encoded mutable state and history, in start order, and the
-/// timer tasks: what two `Store` backends must agree on byte for byte.
+/// tasks: what two `Store` backends must agree on byte for byte.
 pub fn stored_bytes() -> Vec<u8> needs { temporal.server.Store } {
     let out = std.bytes.Bytes.new()
     for run_id in temporal.server.Store.runs() ?? [] {
@@ -2028,5 +2035,9 @@ pub fn stored_bytes() -> Vec<u8> needs { temporal.server.Store } {
         }
     }
     for t in temporal.server.Store.timer_tasks(temporal.server.TimerKey {}, std.time.Timestamp { ns: std.i64.MAX }, 100_000) ?? [] { out.push_str("$t") }
+    for t in temporal.server.Store.transfer_tasks(0, 100_000) ?? [] { out.push_str("$t") }
+    for kind in [temporal.server.TaskKind.Workflow, temporal.server.TaskKind.Activity] {
+        for t in temporal.server.Store.queued_tasks(temporal.server.PartitionKey { kind, queue: "q", partition: 0 }, 0, 100_000) ?? [] { out.push_str("$t") }
+    }
     std.bytes.Bytes.into_vec(move out)
 }

@@ -1,8 +1,7 @@
 #!/bin/sh
 # Regenerates the Blood code for the vendored protos in proto/ (see
-# proto/VERSION), plus our own schema/ (what Store.Sqlite writes that Temporal
-# has no record for). Each package may only declare its own namespace, so it
-# goes to three: google.protobuf to pkg/protobuf, temporal.api to pkg/api, and
+# proto/VERSION). Each package may only declare its own namespace, so it goes
+# to three: google.protobuf to pkg/protobuf, temporal.api to pkg/api, and
 # temporal.server to pkg/server, each in gen/.
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
@@ -33,11 +32,6 @@ mkdir -p "$stage"
 while IFS= read -r f; do
   mkdir -p "$stage/$(dirname "$f")"
   python3 -I "$root/tools/strip_proto_options.py" < "$root/proto/$f" > "$stage/$f"
-done
-
-(cd "$root/schema" && find . -name '*.proto') | while IFS= read -r f; do
-  mkdir -p "$stage/$(dirname "$f")"
-  cp "$root/schema/$f" "$stage/$f"
 done
 
 mode=${1:-generate}

@@ -1,6 +1,7 @@
-/// Matching: which waiting task a poll gets, modeled on Temporal v1.33.0's
-/// matching service (docs/DESIGN.md). `Dispatch` makes the choices;
-/// this file holds the rules they are made under.
+/// Matching: it keeps the tasks no worker has taken, and decides which one a
+/// poll gets, modeled on Temporal v1.33.0's matching service
+/// (docs/DESIGN.md). `Dispatch` makes the choices; this file holds the rules
+/// they are made under.
 ///
 /// - A task queue has partitions; 0 is the root, the rest are its children.
 ///   A task is written to one partition when it reaches matching, and a
@@ -17,134 +18,213 @@
 ///   is one, in no fixed order, else the root's oldest task.
 ///
 /// Polls never wait here: no task means the poll would wait.
+///
+/// A task only names a workflow task or an activity's attempt. Whether it
+/// still has to be done only history knows. Matching asks it to record the
+/// start, and drops a task that can't start.
+///
+/// The tasks are stored, and what a poll or a forward leads to is only in
+/// memory. As history does with its queues, matching deletes finished tasks
+/// in ranges, and may offer some again after a restart.
 namespace temporal.server
 
 /// `matching.backlogNegligibleAge`: a backlog younger than this does not
 /// stop forwarding.
-priv fn negligible_age() -> std.time.Duration { std.time.seconds(5) }
+priv const NEGLIGIBLE_AGE: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
 
 /// `matching.maxWaitForPollerBeforeFwd`: a child that has not seen a poll
 /// for this long forwards even with an old backlog.
-priv fn max_wait_for_poller() -> std.time.Duration { std.time.millis(200) }
+priv const MAX_WAIT_FOR_POLLER: std.time.Duration = std.time.Duration { ns: 200_000_000 }
 
 /// `matching.backlogTaskForwardTimeout`: how long the root holds a
 /// forwarded task no poll takes.
-priv fn forward_timeout() -> std.time.Duration { std.time.seconds(60) }
+priv const FORWARD_TIMEOUT: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
 
-/// A task waiting in matching, and where.
-@derive(Eq, Show) pub struct Waiting {
-    pub key: TaskKey
-    pub placement: Placement
-    pub task: ReadyTask
+/// How long a finished task is kept at most before it is deleted
+/// (`taskGCInterval`). Temporal also deletes them once there are 100.
+priv const TASK_DELETE_INTERVAL: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
+
+/// A child partition's task waiting at the root, since `since`.
+@derive(Copy, Eq, Show) priv struct Forward {
+    id: u64
+    since: std.time.Timestamp
 }
 
-/// Where a task reaching matching now goes.
-pub fn placement_for(task: ReadyTask) -> Placement needs { Dispatch } {
-    let n = std.num.max(Dispatch.partitions(), 1)
-    let p = Dispatch.place(task, n)
-    Placement { partition: std.num.min(p.partition, n - 1), arrival: p.arrival }
+@derive(Eq, Show) priv struct Partition {
+    /// The tasks that aren't finished, oldest first.
+    waiting: Vec<QueuedTask> = []
+    /// The last task read from the store, or written to it.
+    read_to: u64 = 0
+    /// The store may have tasks after that.
+    unread: bool = true
+    /// When a poll last came.
+    last_poll: Option<std.time.Timestamp> = .None
+    /// The task a child has at the root.
+    forwarded: Option<Forward> = .None
+    /// When to delete the tasks finished since the last time, if there are any.
+    delete_at: Option<std.time.Timestamp> = .None
 }
 
-/// The memory key of a queue of one task type, since Temporal partitions
-/// workflow and activity queues of the same name separately.
-pub fn queue_key(task_type: str, queue: str) -> str { "$task_type/$queue" }
+/// A task queue's tasks of one kind. Temporal partitions workflow and
+/// activity queues of the same name separately.
+@derive(Eq, Show) priv struct TaskQueue {
+    kind: TaskKind
+    name: str
+    partitions: Vec<Partition>
+}
 
-/// A poll on `queue` at `now`: the task it gets from `waiting` (every task
-/// on the queue in matching), or none if it would wait.
-pub fn match_poll(queue: str, waiting: [Waiting], now: std.time.Timestamp) -> Option<Waiting> needs { Dispatch, Bugs } {
-    let n = std.num.max(Dispatch.partitions(), 1)
-    let parts = by_partition(waiting, n)
-    let mem = sized(Dispatch.recall(queue), n)
-    forward(mut mem, parts.view_of(), now)
-    let r = std.num.min(Dispatch.read_partition(n), n - 1)
-    let candidates = reachable(mem, parts.view_of(), r)
-    let picked: Option<Waiting> = if candidates.is_empty() { .None } else {
-        let tasks: Vec<ReadyTask> = [c.task.clone() for c in candidates]
-        .Some(candidates[std.num.min(Dispatch.choose(tasks), candidates.len() - 1)].clone())
+/// What matching has in memory.
+@derive(Eq, Show) struct Matching { priv queues: Vec<TaskQueue> = [] }
+
+/// The queue and the partition a poll went to.
+@derive(Copy) struct Poll { queue: u64, partition: u64 }
+
+/// A task a poll has got, if it can start: the place of its queue and
+/// partition, and the task.
+struct Picked { queue: u64, partition: u64, task: QueuedTask }
+
+priv fn Matching.queue_index(mut m: Matching, kind: TaskKind, name: str) -> u64 needs { Dispatch } {
+    if m.queues.find_index({ q => q.kind == kind && q.name == name }) is .Some(i) { return i }
+    m.queues.push(TaskQueue { kind, name: name.clone(), partitions: [Partition {} for _ in 0..std.num.max(Dispatch.partitions(), 1)] })
+    m.queues.len() - 1
+}
+
+priv fn TaskQueue.key(q: TaskQueue, partition: u64) -> PartitionKey { PartitionKey { kind: q.kind, queue: q.name.clone(), partition } }
+
+/// Reads what the partitions have in the store and not in memory. What can't
+/// be read now is left for the next time.
+priv fn TaskQueue.read_all(mut q: TaskQueue) needs { Store, Bugs } {
+    for p in 0..q.partitions.len() {
+        if Bugs.planted(.StoredTasksForgotten) { q.partitions[p].unread = false }
+        while q.partitions[p].unread {
+            let .Ok(tasks) = try Store.queued_tasks(q.key(p), q.partitions[p].read_to, TASK_PAGE) else { break }
+            if tasks.len() < TASK_PAGE { q.partitions[p].unread = false }
+            for t in move tasks { q.partitions[p].read_to = t.id; q.partitions[p].waiting.push(move t) }
+        }
     }
-    mem.last_poll[r] = .Some(now)
-    // The task the poll took leaves its partition, and the forwarders act at once.
-    if picked is .Some(p) {
-        let at = std.num.min(p.placement.partition, n - 1)
-        parts[at] = parts[at].filter { w => w.key != p.key }
-    }
-    forward(mut mem, parts.view_of(), now)
-    Dispatch.remember(queue, move mem)
-    picked
 }
 
-/// Each partition's tasks, in arrival order.
-priv fn by_partition(waiting: [Waiting], n: u64) -> Vec<Vec<Waiting>> {
-    let parts: Vec<Vec<Waiting>> = [[] for _ in 0..n]
-    for w in waiting { parts[std.num.min(w.placement.partition, n - 1)].push(w.clone()) }
-    for i in 0..n {
-        parts[i].sort_by { (a: Waiting, b: Waiting) -> Ordering => a.task.ready_at.cmp(b.task.ready_at).then(a.placement.arrival.cmp(b.placement.arrival)) }
-    }
-    parts
-}
-
-/// `m` with one slot per partition.
-priv fn sized(move m: QueueMemory, n: u64) -> QueueMemory {
-    let QueueMemory { last_poll, forwarded } = m
-    QueueMemory {
-        last_poll: [if i < last_poll.len() { last_poll[i] } else { .None } for i in 0..n],
-        forwarded: [if i < forwarded.len() { forwarded[i].clone() } else { .None } for i in 0..n],
+/// Takes a task from history: Temporal's `AddWorkflowTask` and
+/// `AddActivityTask`. If this fails, matching may have it even so, and gets it
+/// twice when history gives it again.
+fn Matching.add(mut m: Matching, kind: TaskKind, queue: str, task: TaskRef, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+    let i = m.queue_index(kind, queue)
+    let n = m.queues[i].partitions.len()
+    let p = std.num.min(Dispatch.write_partition(n), n - 1)
+    m.queues[i].read_all()
+    if m.queues[i].partitions[p].unread { fail error(.Unavailable, "matching can't read its tasks") }
+    let queued = QueuedTask { task: task.clone(), created_at: now }
+    match try Store.create_queued_task(m.queues[i].key(p), queued) {
+        .Ok(id) => {
+            queued.id = id
+            m.queues[i].partitions[p].read_to = id
+            m.queues[i].partitions[p].waiting.push(move queued)
+        },
+        .Err(e) => {
+            m.queues[i].partitions[p].unread = true
+            fail error_from_store(e)
+        },
     }
 }
 
-/// The task child `c` has at the root, if it is still waiting.
-priv fn forwarded_task(m: QueueMemory, parts: [Vec<Waiting>], c: u64) -> Option<Waiting> {
-    let .Some(.Some(f)) = m.forwarded.get_view(c) else { return .None }
-    let i = parts[c].find_index { w => w.key == f.key } ?? return .None
-    .Some(parts[c][i].clone())
+/// Sends a poll for tasks on `queue` to one of its partitions.
+fn Matching.poll(mut m: Matching, kind: TaskKind, queue: str) -> Poll needs { Dispatch } {
+    let i = m.queue_index(kind, queue)
+    let n = m.queues[i].partitions.len()
+    Poll { queue: i, partition: std.num.min(Dispatch.read_partition(n), n - 1) }
 }
 
-/// Partition `p`'s tasks that are in the partition itself, oldest first:
-/// for a child, all but the one it has at the root.
-priv fn local(m: QueueMemory, parts: [Vec<Waiting>], p: u64) -> Vec<Waiting> {
-    if p == 0 { return parts[0].clone() }
-    let .Some(.Some(f)) = m.forwarded.get_view(p) else { return parts[p].clone() }
-    parts[p].filter { w => w.key != f.key }
+/// The task the poll gets if that can start, or none if it would wait. The
+/// task stays in matching until `finish`.
+fn Matching.pick(mut m: Matching, poll: Poll, now: std.time.Timestamp) -> Option<Picked> needs { Store, Dispatch, Bugs } {
+    let Poll { queue: i, partition: r } = poll
+    m.queues[i].read_all()
+    m.queues[i].forward(now)
+    let candidates = m.queues[i].reachable(r)
+    m.queues[i].partitions[r].last_poll = .Some(now)
+    if candidates.is_empty() { return .None }
+    let (p, at) = candidates[if candidates.len() == 1 { 0 } else { std.num.min(Dispatch.choose(candidates.len()), candidates.len() - 1) }]
+    .Some(Picked { queue: i, partition: p, task: m.queues[i].partitions[p].waiting[at].clone() })
 }
 
-/// A backlog whose oldest task arrived less than 5s ago.
-priv fn negligible(backlog: [Waiting], now: std.time.Timestamp) -> bool {
-    backlog.is_empty() || now < temporal.later(backlog[0].task.ready_at, negligible_age())
+/// Forgets a task that has started, or can't. The forwarders act at once.
+fn Matching.finish(mut m: Matching, picked: Picked, now: std.time.Timestamp) needs { Bugs } {
+    let Picked { queue, partition, task } = picked
+    m.queues[queue].partitions[partition].waiting.retain { w => w.id != task.id }
+    if m.queues[queue].partitions[partition].delete_at.is_none() { m.queues[queue].partitions[partition].delete_at = .Some(temporal.later(now, TASK_DELETE_INTERVAL)) }
+    m.queues[queue].forward(now)
+}
+
+/// Where partition `p`'s oldest task is in `waiting`, leaving out the one that
+/// a child has at the root.
+priv fn TaskQueue.oldest(q: TaskQueue, p: u64) -> Option<u64> {
+    let .Some(f) = q.partitions[p].forwarded else { return if q.partitions[p].waiting.is_empty() { .None } else { .Some(0) } }
+    q.partitions[p].waiting.find_index { w => w.id != f.id }
+}
+
+/// Whether partition `p` has no backlog, or its oldest task arrived less than
+/// 5s ago.
+priv fn TaskQueue.negligible(q: TaskQueue, p: u64, now: std.time.Timestamp) -> bool {
+    let .Some(i) = q.oldest(p) else { return true }
+    now < temporal.later(q.partitions[p].waiting[i].created_at, NEGLIGIBLE_AGE)
 }
 
 /// What the forwarders have done by `now`: a forward ends when its task
 /// leaves matching or the root hands it back, and a child with nothing at
 /// the root forwards its oldest task if it may and the root takes it.
-priv fn forward(mut m: QueueMemory, parts: [Vec<Waiting>], now: std.time.Timestamp) needs { Bugs } {
-    let root_takes = negligible(parts[0].view_of(), now)
-    for c in 1..parts.len() {
-        let ended = match m.forwarded.get_view(c) {
-            .Some(.Some(f)) => !parts[c].any { w => w.key == f.key }
-                || (temporal.later(f.since, forward_timeout()) <= now && !Bugs.planted(.ForwardedTaskLost)),
-            _ => false,
+priv fn TaskQueue.forward(mut q: TaskQueue, now: std.time.Timestamp) needs { Bugs } {
+    if q.partitions.len() == 1 { return }
+    let root_takes = q.negligible(0, now)
+    for c in 1..q.partitions.len() {
+        if q.partitions[c].forwarded is .Some(f) {
+            let ended = !(q.partitions[c].waiting.any { w => w.id == f.id })
+                || (temporal.later(f.since, FORWARD_TIMEOUT) <= now && !Bugs.planted(.ForwardedTaskLost))
+            if !ended { continue }
+            q.partitions[c].forwarded = .None
         }
-        if ended { m.forwarded[c] = .None }
-        if m.forwarded[c] is .Some(_) { continue }
-        let mine = local(m, parts, c)
-        let idle = if m.last_poll[c] is .Some(at) { temporal.later(at, max_wait_for_poller()) <= now } else { true }
-        if mine.get_view(0) is .Some(head) && root_takes && (negligible(mine.view_of(), now) || idle) {
-            m.forwarded[c] = .Some(Forward { key: head.key.clone(), since: now })
+        let .Some(head) = q.oldest(c) else { continue }
+        let idle = if q.partitions[c].last_poll is .Some(at) { temporal.later(at, MAX_WAIT_FOR_POLLER) <= now } else { true }
+        if root_takes && (idle || q.negligible(c, now)) { q.partitions[c].forwarded = .Some(Forward { id: q.partitions[c].waiting[head].id, since: now }) }
+    }
+}
+
+/// The tasks a poll sent to partition `r` can get: each with its partition,
+/// and its place there.
+priv fn TaskQueue.reachable(q: TaskQueue, r: u64) -> Vec<(u64, u64)> needs { Bugs } {
+    if r > 0 && q.oldest(r) is .Some(i) { return [(r, i)] }
+    // At the root, forwarded tasks sort ahead of the root's own backlog,
+    // and nothing orders them among themselves.
+    let forwarded: Vec<(u64, u64)> = []
+    for c in 1..q.partitions.len() {
+        if q.partitions[c].forwarded is .Some(f) && q.partitions[c].waiting.find_index({ w => w.id == f.id }) is .Some(i) && !Bugs.planted(.ForwardedTaskLost) { forwarded.push((c, i)) }
+    }
+    if !forwarded.is_empty() { return forwarded }
+    if q.partitions[0].waiting.is_empty() { [] } else { [(0, 0)] }
+}
+
+/// Reads what an earlier try couldn't.
+fn Matching.catch_up(mut m: Matching) needs { Store, Bugs } { for i in 0..m.queues.len() { m.queues[i].read_all() } }
+
+/// Deletes the finished tasks whose time has come: in each partition, those
+/// before the first that isn't finished. If that fails, the next time tries
+/// again.
+fn Matching.delete_finished(mut m: Matching, now: std.time.Timestamp) needs { Store, Bugs } {
+    let careless = Bugs.planted(.WaitingTaskDeleted)
+    for i in 0..m.queues.len() {
+        for p in 0..m.queues[i].partitions.len() {
+            let part = m.queues[i].partitions[p]
+            if !(careless && !part.waiting.is_empty()) && !(part.delete_at is .Some(at) && at <= now) { continue }
+            let last = if part.waiting.is_empty() || careless { part.read_to } else { part.waiting[0].id - 1 }
+            if (try Store.complete_queued_tasks(m.queues[i].key(p), last)).is_ok() { m.queues[i].partitions[p].delete_at = .None }
         }
     }
 }
 
-/// The tasks a poll sent to partition `r` can get.
-priv fn reachable(m: QueueMemory, parts: [Vec<Waiting>], r: u64) -> Vec<Waiting> needs { Bugs } {
-    if r > 0 {
-        let mine = local(m, parts, r)
-        if !mine.is_empty() { return [mine[0].clone()] }
-    }
-    // At the root, forwarded tasks sort ahead of the root's own backlog,
-    // and nothing orders them among themselves.
-    let forwarded: Vec<Waiting> = []
-    if !Bugs.planted(.ForwardedTaskLost) {
-        for c in 1..parts.len() { if forwarded_task(m, parts, c) is .Some(w) { forwarded.push(move w) } }
-    }
-    if !forwarded.is_empty() { return forwarded }
-    if parts[0].is_empty() { [] } else { [parts[0][0].clone()] }
-}
+/// Whether a task of this kind waits for a poll.
+fn Matching.has_task(m: Matching, kind: TaskKind) -> bool { m.queues.any { q => q.kind == kind && q.partitions.any { p => !p.waiting.is_empty() } } }
+
+/// Whether there are tasks it couldn't read.
+fn Matching.is_behind(m: Matching) -> bool { m.queues.any { q => q.partitions.any { p => p.unread } } }
+
+/// Whether a restart would offer any task again.
+fn Matching.has_finished(m: Matching) -> bool { m.queues.any { q => q.partitions.any { p => p.delete_at.is_some() } } }

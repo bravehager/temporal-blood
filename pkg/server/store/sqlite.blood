@@ -1,7 +1,7 @@
 /// `Store` on SQLite (pure-Blood `bsqlite`). The tables are those that
 /// Temporal's SQL persistence has for a run (schema/sqlite/v3), with its
-/// records in them (see record.blood). IDs are text, not 16 bytes,
-/// `task_placements` is ours, and the database numbers the tasks. It runs over `std.sys.Fs`, so under
+/// records in them (see record.blood). IDs are text, not 16 bytes, and the
+/// database numbers the tasks. It runs over `std.sys.Fs`, so under
 /// `provide { std.sys.MemFs }` it is as deterministic as `Store.Memory`.
 namespace temporal.server
 
@@ -34,7 +34,6 @@ priv fn schema() -> str {
     CREATE TABLE IF NOT EXISTS timer_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, timer_id TEXT NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, timer_id));
     CREATE TABLE IF NOT EXISTS signals_requested_sets (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, signal_id TEXT NOT NULL, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, signal_id));
     CREATE TABLE IF NOT EXISTS buffered_events (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT NOT NULL, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, id));
-    CREATE TABLE IF NOT EXISTS task_placements (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, schedule_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, schedule_id));
     CREATE TABLE IF NOT EXISTS history_node (
         shard_id INTEGER NOT NULL, tree_id TEXT NOT NULL, branch_id TEXT NOT NULL, node_id INTEGER NOT NULL, txn_id INTEGER NOT NULL,
         prev_txn_id INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL, data_encoding TEXT NOT NULL,
@@ -48,6 +47,9 @@ priv fn schema() -> str {
         shard_id INTEGER NOT NULL, visibility_timestamp INTEGER NOT NULL, task_id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL, data_encoding TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS timer_tasks_by_time ON timer_tasks (shard_id, visibility_timestamp, task_id);
+    CREATE TABLE IF NOT EXISTS transfer_tasks (shard_id INTEGER NOT NULL, task_id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL, data_encoding TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS tasks (range_hash INTEGER NOT NULL, task_queue_id TEXT NOT NULL, task_id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL, data_encoding TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS tasks_by_queue ON tasks (range_hash, task_queue_id, task_id);
     """
 }
 
@@ -196,7 +198,7 @@ pub fn sqlite_create(mut db: bsqlite.Database, move run: RunWrite) needs { std.s
 
 /// Adds a run and makes it the current one.
 priv fn insert_run(mut db: bsqlite.Database, move run: RunWrite) needs { std.sys.Fs } fails { Store.Error } {
-    let RunWrite { state, events, tasks } = run
+    let RunWrite { state, events, tasks, transfers } = run
     if begins_history(events) { insert_branch(mut db, state.history_branch(), state.run_id)? }
     let r = state.to_record()
     let p = of_run(state.workflow_id, state.run_id, [int(r.next_event_id), int(0), blob(r.info.encode()), txt(ENCODING), blob(r.state.encode()), txt(ENCODING), int(r.db_record_version)])
@@ -204,6 +206,7 @@ priv fn insert_run(mut db: bsqlite.Database, move run: RunWrite) needs { std.sys
     let none = MutableState { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), workflow_type: "", task_queue: "" }.to_record()
     write_parts(mut db, state, none, r)?
     insert_tasks(mut db, tasks)?
+    insert_transfers(mut db, transfers)?
     set_current(mut db, state, r)?
     append_events(mut db, state, move events)?
 }
@@ -231,6 +234,24 @@ pub fn sqlite_complete_timer_tasks(mut db: bsqlite.Database, last: TimerKey) nee
     let _ = exec(mut db, "DELETE FROM timer_tasks WHERE shard_id = ? AND visibility_timestamp <= ? AND (visibility_timestamp < ? OR task_id <= ?)", move p)?
 }
 
+priv fn insert_transfers(mut db: bsqlite.Database, tasks: Vec<TransferTask>) needs { std.sys.Fs } fails { Store.Error } {
+    for t in tasks { let _ = exec(mut db, "INSERT INTO transfer_tasks (shard_id, data, data_encoding) VALUES (?, ?, ?)", [int(SHARD_ID), blob(t.to_record().encode()), txt(ENCODING)])? }
+}
+
+pub fn sqlite_transfer_tasks(mut db: bsqlite.Database, after: u64, limit: u64) -> Vec<TransferTask> needs { std.sys.Fs } fails { Store.Error } {
+    let rows = query(mut db, "SELECT task_id, data FROM transfer_tasks WHERE shard_id = ? AND task_id > ? ORDER BY task_id LIMIT ?", [int(SHARD_ID), int(after.to_i64()), int(limit.to_i64())])?
+    let out: Vec<TransferTask> = []
+    for i in 0..rows.len() {
+        let r = temporal.server.api.persistence.v1.TransferTaskInfo.decode(cell_blob(rows, i, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable transfer task") }
+        out.push(TransferTask { id: cell_int(rows, i, 0).to_u64(), ..TransferTask.from_record(r)? })
+    }
+    out
+}
+
+pub fn sqlite_complete_transfer_tasks(mut db: bsqlite.Database, last: u64) needs { std.sys.Fs } fails { Store.Error } {
+    let _ = exec(mut db, "DELETE FROM transfer_tasks WHERE shard_id = ? AND task_id <= ?", [int(SHARD_ID), int(last.to_i64())])?
+}
+
 /// Makes `state`'s run its workflow ID's current one, or notes its new state.
 priv fn set_current(mut db: bsqlite.Database, state: MutableState, r: RunRecord) needs { std.sys.Fs } fails { Store.Error } {
     let p = of_run(state.workflow_id, state.run_id, [
@@ -254,7 +275,6 @@ priv fn write_numbered(mut db: bsqlite.Database, state: MutableState, table: str
 /// Writes the rows for parts of a run that differ between `old` and `new`.
 priv fn write_parts(mut db: bsqlite.Database, state: MutableState, old: RunRecord, new: RunRecord) needs { std.sys.Fs } fails { Store.Error } {
     write_numbered(mut db, state, "activity_info_maps", [(a.scheduled_event_id, a.encode()) for a in old.activities], [(a.scheduled_event_id, a.encode()) for a in new.activities])?
-    write_numbered(mut db, state, "task_placements", [(id, x.encode()) for (id, x) in old.placements], [(id, x.encode()) for (id, x) in new.placements])?
     for t in old.timers {
         if !new.timers.any({ x => x.timer_id == t.timer_id }) { let _ = exec(mut db, "DELETE FROM timer_info_maps WHERE $RUN AND timer_id = ?", of_run(state.workflow_id, state.run_id, [txt(t.timer_id)]))? }
     }
@@ -305,7 +325,7 @@ pub fn sqlite_update(mut db: bsqlite.Database, move run: RunWrite) needs { std.s
 
 /// `sqlite_update`, inside a transaction.
 priv fn update_run(mut db: bsqlite.Database, move run: RunWrite) needs { std.sys.Fs } fails { Store.Error } {
-    let RunWrite { state, events, tasks } = run
+    let RunWrite { state, events, tasks, transfers } = run
     let stored = sqlite_load(mut db, state.run_id)?
     check_update(stored, state, events)?
     let r = state.to_record()
@@ -317,6 +337,7 @@ priv fn update_run(mut db: bsqlite.Database, move run: RunWrite) needs { std.sys
     if changed != 1 { fail .ConditionFailed { message: "db_record_version moved under us" } }
     write_parts(mut db, state, stored.to_record(), r)?
     insert_tasks(mut db, tasks)?
+    insert_transfers(mut db, transfers)?
     if sqlite_current(mut db, state.workflow_id)? == .Some(state.run_id.clone()) { set_current(mut db, state, r)? }
     append_events(mut db, state, move events)?
 }
@@ -359,10 +380,6 @@ pub fn sqlite_load(mut db: bsqlite.Database, run_id: str) -> MutableState needs 
         let batch = temporal.api.history.v1.History.decode(cell_blob(buffered, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable buffered events") }
         for e in batch.events { r.buffered_events.push(e.clone()) }
     }
-    let placements = query(mut db, "SELECT schedule_id, data FROM task_placements WHERE $RUN", of_run(workflow_id, run_id, []))?
-    for i in 0..placements.len() {
-        r.placements.push((cell_int(placements, i, 0), temporal.server.store.v1.Placement.decode(cell_blob(placements, i, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable placement") }))
-    }
     MutableState.from_record(r)?
 }
 
@@ -375,6 +392,37 @@ pub fn sqlite_current(mut db: bsqlite.Database, workflow_id: str) -> Option<str>
 pub fn sqlite_runs(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { Store.Error } {
     let rows = query(mut db, "SELECT run_id FROM executions ORDER BY rowid", [])?
     [cell_text(rows, i, 0) for i in 0..rows.len()]
+}
+
+// ---------------------------------------------------------------------------
+// Matching's tasks
+
+/// Temporal hashes a queue's ID to spread queues over several databases.
+priv const RANGE_HASH: i64 = 0
+
+/// The name of a partition: the root is called what the queue is.
+priv fn PartitionKey.id(k: PartitionKey) -> str {
+    let name = if k.partition == 0 { k.queue.clone() } else { "/_sys/${k.queue}/${k.partition}" }
+    "$NAMESPACE_ID/${k.kind}/$name"
+}
+
+pub fn sqlite_create_queued_task(mut db: bsqlite.Database, to: PartitionKey, task: QueuedTask) -> u64 needs { std.sys.Fs } fails { Store.Error } {
+    let _ = exec(mut db, "INSERT INTO tasks (range_hash, task_queue_id, data, data_encoding) VALUES (?, ?, ?, ?)", [int(RANGE_HASH), txt(to.id()), blob(task.to_record().encode()), txt(ENCODING)])?
+    cell_int(query(mut db, "SELECT last_insert_rowid()", [])?, 0, 0).to_u64()
+}
+
+pub fn sqlite_queued_tasks(mut db: bsqlite.Database, of: PartitionKey, after: u64, limit: u64) -> Vec<QueuedTask> needs { std.sys.Fs } fails { Store.Error } {
+    let rows = query(mut db, "SELECT task_id, data FROM tasks WHERE range_hash = ? AND task_queue_id = ? AND task_id > ? ORDER BY task_id LIMIT ?", [int(RANGE_HASH), txt(of.id()), int(after.to_i64()), int(limit.to_i64())])?
+    let out: Vec<QueuedTask> = []
+    for i in 0..rows.len() {
+        let r = temporal.server.api.persistence.v1.TaskInfo.decode(cell_blob(rows, i, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable task") }
+        out.push(QueuedTask { id: cell_int(rows, i, 0).to_u64(), ..QueuedTask.from_record(r)? })
+    }
+    out
+}
+
+pub fn sqlite_complete_queued_tasks(mut db: bsqlite.Database, of: PartitionKey, last: u64) needs { std.sys.Fs } fails { Store.Error } {
+    let _ = exec(mut db, "DELETE FROM tasks WHERE range_hash = ? AND task_queue_id = ? AND task_id <= ?", [int(RANGE_HASH), txt(of.id()), int(last.to_i64())])?
 }
 
 /// `Store` on a SQLite file at `path` (created if missing).
@@ -393,4 +441,9 @@ pub layer Store.Sqlite(path: str): Store needs { std.sys.Fs } fails { Store.Erro
     fn runs() -> Vec<str> fails { Store.Error } { db.with { mut d => sqlite_runs(mut d)? } }
     fn timer_tasks(after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Store.Error } { db.with { mut d => sqlite_timer_tasks(mut d, after, upto, limit)? } }
     fn complete_timer_tasks(last: TimerKey) fails { Store.Error } { db.with { mut d => sqlite_complete_timer_tasks(mut d, last)? } }
+    fn transfer_tasks(after: u64, limit: u64) -> Vec<TransferTask> fails { Store.Error } { db.with { mut d => sqlite_transfer_tasks(mut d, after, limit)? } }
+    fn complete_transfer_tasks(last: u64) fails { Store.Error } { db.with { mut d => sqlite_complete_transfer_tasks(mut d, last)? } }
+    fn create_queued_task(to: PartitionKey, task: QueuedTask) -> u64 fails { Store.Error } { db.with { mut d => sqlite_create_queued_task(mut d, to, task)? } }
+    fn queued_tasks(of: PartitionKey, after: u64, limit: u64) -> Vec<QueuedTask> fails { Store.Error } { db.with { mut d => sqlite_queued_tasks(mut d, of, after, limit)? } }
+    fn complete_queued_tasks(of: PartitionKey, last: u64) fails { Store.Error } { db.with { mut d => sqlite_complete_queued_tasks(mut d, of, last)? } }
 }

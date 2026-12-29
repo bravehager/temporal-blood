@@ -214,10 +214,11 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Updates.** An update goes to a worker as a message with the next workflow task. If none is waiting, the server makes a speculative one, whose events aren't in history. They are written if the worker accepts the update or issues a command, or if another event comes first. If all the worker did was reject updates, they are dropped. A speculative task that no worker takes within 5 seconds times out, and an ordinary one follows. A client's call waits up to 20 seconds for the stage it asked for, and then gets the stage reached.
 - **What is lost in a restart.** An update no worker has accepted yet, and a speculative task, are only in the server's memory (`RunMemory` in `pkg/server/run_memory.blood`). A restart loses them, and so does a request that fails while it changes the run, or an hour without the run being read again. The waiting client gets `Unavailable`, and the SDK sends the update again with the same ID. An accepted update is stored.
 - **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is. Both read the timer queue.
+- **Transfer queue.** The write that schedules a workflow task or an activity also stores a task to give it to matching. Every poll and `tick` first gives matching what waits there. A task that fails is done again the next time, and finished ones are deleted as in the timer queue. So a crash can give matching a task twice, and history starts it once. A speculative workflow task goes to matching without being stored. See `pkg/server/transfer_queue.blood`.
 - **Timer queue.** A timer, a timeout, a retry's backoff and a run's delayed start are tasks in the store, written together with the run's state. As in Temporal, only the next of a run's timers has a task, and only the next of its activities' timeouts. A task says where to look, and the run's state decides what is due. Finished tasks are deleted about every 30 seconds, so a restart does some of them again, which changes nothing. A speculative workflow task's timeout is only in memory, like the task. See `pkg/server/timer_queue.blood`.
 - **Task tokens.** They hold the run, the event and the attempt. An answer for an attempt that is over gets `NotFound`.
 
-A poll scans the open runs to find a task. Temporal has queues for this too, and shards. Ours is meant for tests, where there are few runs.
+There is one queue of each kind. Temporal divides them among shards, so that several hosts can share the work.
 
 ### Storage
 
@@ -229,17 +230,19 @@ History is stored in batches, each a node of a branch. A reset forks a branch: t
 
 ### Matching
 
-Matching decides which waiting task a poll gets. Temporal makes that choice in ways a client can't predict, so ours follows its rules and leaves the choices to a service, `Dispatch`. The rules are in `pkg/server/matching.blood`, taken from Temporal v1.33.0's source (`service/matching/matcher_data.go`, `service/matching/pri_matcher.go` and `client/matching/loadbalancer.go`).
+Matching stores the tasks that no worker has taken, and decides which one a poll gets. Temporal makes that choice in ways a client can't predict, so ours follows its rules and leaves the choices to a service, `Dispatch`. The rules are in `pkg/server/matching.blood`, taken from Temporal v1.33.0's source (`service/matching/matcher_data.go`, `service/matching/pri_matcher.go` and `client/matching/loadbalancer.go`).
 
 - A task queue has four partitions by default. Partition 0 is the root. Each task is written to a random one, and each poll reads a random one.
-- Tasks in a partition wait in the order they arrived. Tasks that become ready at the same moment arrive in any order.
+- Tasks in a partition wait in the order they arrived. History gives matching the tasks it has at that moment in any order.
 - Each other partition forwards its oldest task to the root, one at a time. If no poll takes it within 60 seconds, it goes back.
 - A poll on a partition with nothing to offer goes to the root. At the root, forwarded tasks come before the root's own, in no fixed order.
 - A partition stops forwarding while its oldest task is over 5 seconds old, unless it hasn't seen a poll for 200 ms. The root refuses forwarded tasks while its own oldest is that old.
 
 So a poll can find nothing while a task waits in another partition.
 
-`Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and the conformance tests follow the order in a recording.
+A task only names a run, an event and an attempt. When a poll gets one, matching asks history to record the start. If history says that the task no longer waits, matching drops it and offers the poll the next one. If history fails, the poll does too, and the task stays. Finished tasks are deleted about every 15 seconds, so matching offers some of them again after a restart. What is at the root is only in memory.
+
+`Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
 Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits, sticky queues and versioning aren't modeled either.
 

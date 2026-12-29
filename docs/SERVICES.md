@@ -20,7 +20,7 @@ Everything said here about Temporal is from the source of [v1.33.0](https://gith
 |---|---|---|---|
 | Frontend | nothing | nothing | history, matching, visibility |
 | History | runs: their state, events, and the tasks still to do for them | queries waiting for a workflow task, updates not accepted yet, speculative workflow tasks, clients waiting for new events | matching, visibility, and history for other workflows |
-| Matching | tasks no worker has taken yet, and how far each queue has been read | partitions, forwarding, polls, query tasks | history |
+| Matching | tasks no worker has taken yet | how far each partition has been read, partitions, forwarding, polls, query tasks | history |
 | Visibility | one record per run, for listing and searching | nothing | nothing |
 | Worker | nothing | nothing | frontend, as any worker does, and history for close policies |
 
@@ -72,7 +72,8 @@ A task that no longer matters usually stays until its turn comes. Temporal delet
 | `create_tasks` | Adds tasks to a queue partition | `CreateTasks` |
 | `tasks` | Reads tasks after a given one | `GetTasks` |
 | `complete_tasks` | Deletes the tasks up to a given one | `CompleteTasksLessThan` |
-| `queue`, `update_queue` | How far a partition has been read | `GetTaskQueue`, `UpdateTaskQueue` |
+
+Finished tasks are deleted in ranges here too, about every 15 seconds. Temporal also notes how far each partition has been read. We don't, for the same reason as in history.
 
 ### Records, for visibility
 
@@ -192,11 +193,8 @@ Many failures between services look to a worker like a lost reply to its poll, w
 
 | Here | In the code | What it hides |
 |---|---|---|
-| History gives tasks to matching | A poll looks through all open runs for tasks | A task that is late, repeated or out of date in matching |
-| Matching asks history to record a start | A poll picks a task and writes the start in one function | A failure between the two |
+| Calls between history and matching can fail | They are function calls, and only the store under them fails | Matching that doesn't hear that a start was recorded |
 | Each attempt to start a task has its own request ID | It is made from the run, the event and the attempt | A repeated request from matching, which can't be told from a second one |
-| Matching owns a task's partition | It is saved with the run (`task_placements`) | Matching losing or repeating it |
-| History has queues of tasks | Only for timers (`pkg/server/timer_queue.blood`). A workflow or activity task has none | One of those that is lost or repeated |
 | Events are appended before the state | Both in one write | Events nobody refers to, which no reader sees |
 | Each store has one owner | One `Store` for everything | |
 | Frontend checks requests | History's functions do | |
