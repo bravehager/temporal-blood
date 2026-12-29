@@ -30,6 +30,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
 | Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
 | One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
+| Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
+| Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
 | ID reuse and conflict policies | partial | a new start is refused while the current run is open, allowed after it closes; a start that asks for another policy is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
 
 ## Workflow tasks

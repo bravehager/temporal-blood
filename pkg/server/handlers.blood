@@ -96,6 +96,11 @@ priv fn begin(run_id: str, now: std.time.Timestamp) -> Transaction needs { Store
     Transaction { state, events: [], now }
 }
 
+/// `begin` for the run a client names.
+priv fn begin_named(ex: Option<temporal.api.common.v1.WorkflowExecution>, now: std.time.Timestamp) -> Transaction needs { Store } fails { temporal.Error } {
+    Transaction { state: load_named(ex)?, events: [], now }
+}
+
 /// One persisted batch's size, as Temporal counts history size.
 priv fn batch_size(events: [temporal.api.history.v1.HistoryEvent]) -> u64 {
     if events.is_empty() { 0 } else { temporal.api.history.v1.History.encoded_len(temporal.api.history.v1.History { events: events.to_vec() }) }
@@ -296,11 +301,43 @@ priv fn Transaction.started_workflow_task(t: Transaction, token: TaskToken) -> S
 // ---------------------------------------------------------------------------
 // Client-facing RPCs
 
-/// The run an execution names: its run ID, or (when the proto leaves it
-/// empty) the workflow ID's current run.
-priv fn resolve_run(ex: temporal.api.common.v1.WorkflowExecution) -> str needs { Store } fails { temporal.Error } {
-    if !ex.run_id.is_empty() { return ex.run_id.clone() }
-    current_run(ex.workflow_id)?
+/// The longest ID a request may have.
+priv const MAX_ID_LENGTH: u64 = 1000
+
+priv fn check_request_id(id: str) fails { temporal.Error } {
+    if id.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "RequestId length exceeds limit.") }
+}
+
+/// A new ID for a run or a request.
+priv fn new_id() -> str needs { std.sys.Random } fails { temporal.Error } {
+    let id = std.Uuid.v4() catch { e => fail error(.Internal, "no randomness for an ID: $e") }
+    id.text()
+}
+
+/// The execution a client names, if it is named well.
+priv fn check_named(named: Option<temporal.api.common.v1.WorkflowExecution>) -> temporal.api.common.v1.WorkflowExecution fails { temporal.Error } {
+    let ex = named ?? fail error(.InvalidArgument, "Execution is not set on request.")
+    if ex.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
+    if !ex.run_id.is_empty() { let _ = std.Uuid.parse(ex.run_id) catch { _ => fail error(.InvalidArgument, "Invalid RunId.") } }
+    ex.clone()
+}
+
+/// The run a client names, by its workflow ID and run ID. Without a run ID
+/// it is the workflow ID's current run.
+priv fn load_named(named: Option<temporal.api.common.v1.WorkflowExecution>) -> MutableState needs { Store } fails { temporal.Error } {
+    let ex = check_named(named)?
+    if ex.run_id.is_empty() { return describe_run(ex.workflow_id)? }
+    let state = Store.load(ex.run_id) catch { e => fail error_from_store(e) }
+    if state.workflow_id != ex.workflow_id { fail error_from_store(.NotFound { run_id: ex.run_id.clone() }) }
+    state
+}
+
+/// `begin_named` to cancel or terminate. A client that gives the ID of the
+/// workflow's first run means whichever run is current now.
+priv fn begin_chain(named: Option<temporal.api.common.v1.WorkflowExecution>, first_run_id: str, now: std.time.Timestamp) -> Transaction needs { Store } fails { temporal.Error } {
+    let ex = check_named(named)?
+    if !first_run_id.is_empty() { ex.run_id = "" }
+    begin_named(.Some(ex), now)?
 }
 
 priv fn current_run(workflow_id: str) -> str needs { Store } fails { temporal.Error } {
@@ -343,8 +380,9 @@ priv fn unsupported_start_option(req: temporal.api.workflowservice.v1.StartWorkf
     .None
 }
 
-pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { Store, Bugs, Dispatch } fails { temporal.Error } {
+pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { Store, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
     if req.workflow_id.is_empty() { fail error(.InvalidArgument, "workflow_id is required") }
+    check_request_id(req.request_id)?
     if unsupported_start_option(req) is .Some(option) {
         fail error(.InvalidArgument, "unsupported start option: $option asks for something the temporal-blood server does not do")
     }
@@ -360,8 +398,8 @@ pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkfl
             fail error(.AlreadyExists, "workflow execution already started: ${req.workflow_id}/$run_id")
         }
     }
-    let seq = Store.next_seq() catch { e => fail error_from_store(e) }
-    let run_id = "run-$seq"
+    let run_id = new_id()?
+    let request_id = if req.request_id.is_empty() { new_id()? } else { req.request_id.clone() }
     let workflow_type = if req.workflow_type is .Some(w) { w.name.clone() } else { "" }
     let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
     let requested_timeout = temporal.from_wire_duration(req.workflow_task_timeout) ?? std.time.seconds(0)
@@ -369,7 +407,7 @@ pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkfl
         state: MutableState {
             workflow_id: req.workflow_id.clone(), run_id: run_id.clone(), workflow_type: workflow_type.clone(), task_queue: queue.clone(),
             workflow_task_timeout: if requested_timeout > std.time.seconds(0) { requested_timeout } else { std.time.seconds(10) },
-            start_request_id: req.request_id.clone(),
+            start_request_id: request_id,
         },
         events: [],
         now,
@@ -397,8 +435,8 @@ pub fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkfl
 }
 
 pub fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
-    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
-    let t = begin(run_id, now)?
+    check_request_id(req.request_id)?
+    let t = begin_named(req.workflow_execution, now)?
     if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
     if !req.request_id.is_empty() {
         if t.state.signal_request_ids.contains(req.request_id) && !Bugs.planted(.NoSignalDedupe) { return }
@@ -411,11 +449,10 @@ pub fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWork
 /// Asks a workflow to cancel itself. Only the first request is kept, and one
 /// for a closed workflow succeeds and does nothing.
 pub fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest, now: std.time.Timestamp) needs { Store, Bugs, Dispatch } fails { temporal.Error } {
-    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
-    let t = begin(run_id, now)?
+    let t = begin_chain(req.workflow_execution, req.first_execution_run_id, now)?
     if t.state.status != .Running { return }
     // A run is never a continuation of another here, so it is its own first.
-    if !req.first_execution_run_id.is_empty() && req.first_execution_run_id != run_id { fail error(.NotFound, "workflow execution not found") }
+    if !req.first_execution_run_id.is_empty() && req.first_execution_run_id != t.state.run_id { fail error(.NotFound, "workflow execution not found") }
     if t.state.cancel_requested && !Bugs.planted(.CancelRequestedTwice) { return }
     t.state.cancel_requested = true
     t.external(.CancelRequested { reason: req.reason.clone(), identity: req.identity.clone(), time: now })
@@ -423,9 +460,9 @@ pub fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.Re
 }
 
 pub fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest, now: std.time.Timestamp) needs { Store, Bugs } fails { temporal.Error } {
-    let run_id = resolve_run(req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {})?
-    let t = begin(run_id, now)?
+    let t = begin_chain(req.workflow_execution, req.first_execution_run_id, now)?
     if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    if !req.first_execution_run_id.is_empty() && req.first_execution_run_id != t.state.run_id { fail error(.NotFound, "workflow execution not found") }
     if Bugs.planted(.TerminateDropsBuffered) { t.state.buffered = [] }
     // A worker holding the workflow task loses it.
     if t.state.workflow_task is .Started { scheduled_id, started_id, attempt, .. } {
@@ -499,7 +536,7 @@ priv fn history_page(at: PageToken, limit: u64) -> temporal.api.workflowservice.
 pub fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { Store } fails { temporal.Error } {
     let limit = if req.maximum_page_size > 0 { std.num.min(req.maximum_page_size.to_u64(), MAX_PAGE) } else { MAX_PAGE }
     if !req.next_page_token.is_empty() { return history_page(PageToken.decode(req.next_page_token.view_of())?, limit)? }
-    let run_id = resolve_run(req.execution ?? temporal.api.common.v1.WorkflowExecution {})?
+    let run_id = load_named(req.execution)?.run_id
     let all = Store.history(run_id) catch { e => fail error_from_store(e) }
     // With the close-event filter, only the close event, or nothing while
     // the run is open (what a real server's long poll returns on timeout).
