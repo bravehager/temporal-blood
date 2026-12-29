@@ -243,6 +243,10 @@ blood test tests --tag record --skip-tag docker
 blood test tests --tag docker -k 'record the Rust SDK'
 ```
 
+### CI
+
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, checks the generated code and the counts in COMPATIBILITY.md, and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+
 ### Tags
 
 | Tag | Needs |
