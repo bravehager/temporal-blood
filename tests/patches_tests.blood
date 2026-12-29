@@ -1,0 +1,450 @@
+/// `Workflow.patched` and `Workflow.deprecate_patch`: what they answer, what
+/// they write, and which histories they go on with. Many of these are cases
+/// of `patches.rs` in the Rust SDK.
+namespace temporal.patches_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Paths {
+    fn old_path(x: u64) -> u64;
+    fn new_path(x: u64) -> u64;
+}
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) } }
+priv fn wait() needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.sleep(std.time.seconds(1))? }
+
+// ---------------------------------------------------------------------------
+// Histories
+
+/// A history that grows as a server's would.
+priv struct Run { pub events: Vec<temporal.api.history.v1.HistoryEvent> }
+
+priv fn Run.add(mut r: Run, a: temporal.api.history.v1.HistoryEvent_Attributes) -> i64 {
+    let id = r.events.len().to_i64() + 1
+    r.events.push(temporal.api.history.v1.HistoryEvent { event_id: id, event_time: .Some(temporal.to_wire_timestamp(temporal.epoch())), attributes: .Some(a.clone()) })
+    id
+}
+/// A new run of workflow type `name`, whose first task a worker has.
+priv fn begun(name: str) -> Run {
+    let r = Run { events: [] }
+    let _ = r.add(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: name.clone() }), task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }),
+        input: temporal.to_wire_args([temporal.Payload.encode(0u64)]),
+    }))
+    r.start_task()
+    r
+}
+priv fn Run.start_task(mut r: Run) {
+    let id = r.add(.WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {}))
+    let _ = r.add(.WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { scheduled_event_id: id }))
+}
+/// The worker completes the task with `commands`. Then every timer and
+/// activity they started ends, and the next task starts.
+priv fn Run.complete_task(mut r: Run, commands: Vec<temporal.api.command.v1.Command>) {
+    let at = r.events.len().to_i64()
+    let _ = r.add(.WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes { scheduled_event_id: at - 1, started_event_id: at }))
+    let ends: Vec<temporal.api.history.v1.HistoryEvent_Attributes> = []
+    for c in commands { match c.attributes {
+        .Some(.RecordMarkerCommandAttributes(a)) => { let _ = r.add(.MarkerRecordedEventAttributes(temporal.api.history.v1.MarkerRecordedEventAttributes {
+            marker_name: a.marker_name.clone(), details: [temporal.api.history.v1.MarkerRecordedEventAttributes_DetailsEntry { key: d.key.clone(), value: d.value.clone() } for d in a.details],
+        })) },
+        .Some(.UpsertWorkflowSearchAttributesCommandAttributes(a)) => { let _ = r.add(.UpsertWorkflowSearchAttributesEventAttributes(temporal.api.history.v1.UpsertWorkflowSearchAttributesEventAttributes { search_attributes: a.search_attributes.clone() })) },
+        .Some(.StartTimerCommandAttributes(a)) => {
+            let id = r.add(.TimerStartedEventAttributes(temporal.api.history.v1.TimerStartedEventAttributes { timer_id: a.timer_id.clone() }))
+            ends.push(.TimerFiredEventAttributes(temporal.api.history.v1.TimerFiredEventAttributes { timer_id: a.timer_id.clone(), started_event_id: id }))
+        },
+        .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+            let id = r.add(.ActivityTaskScheduledEventAttributes(temporal.api.history.v1.ActivityTaskScheduledEventAttributes { activity_id: a.activity_id.clone(), activity_type: a.activity_type.clone() }))
+            ends.push(.ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes { scheduled_event_id: id, result: temporal.Payload.encode(1u64).to_wire_result() }))
+        },
+        .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => { let _ = r.add(.WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes { result: a.result.clone() })); return },
+        _ => {},
+    } }
+    for e in ends { let _ = r.add(e) }
+    r.start_task()
+}
+/// Has `w` do the task, and says what it did.
+priv fn Run.step<W: temporal.WorkflowSet>(mut r: Run, w: W) -> str {
+    match temporal.activate(w, r.events.view_of()) {
+        .Commands(cs) => { r.complete_task(cs); std.text.join([temporal.describe_command(c) for c in cs], ", ") },
+        .Failed { message, .. } => "failed: $message",
+    }
+}
+priv fn Run.is_over(r: Run) -> bool { r.events[r.events.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) }
+
+/// Steps with `w` to the end, which has to replay, and gives each task's commands.
+priv fn Run.finish<W: temporal.WorkflowSet>(mut r: Run, w: W) -> Vec<str> {
+    let said: Vec<str> = []
+    while !r.is_over() {
+        let did = r.step(w)
+        said.push(did.clone())
+        if did.starts_with("failed") { return said }
+    }
+    if temporal.replay(w, r.events.view_of()) is .Some(why) { said.push("replay: $why") }
+    said
+}
+priv fn Run.result(r: Run) -> str {
+    if r.events[r.events.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(a)) { temporal.Payload.from_wire_result(a.result).json.clone() } else { "none" }
+}
+
+/// The markers in `r` as `id` or `id (deprecated)`, and after each the
+/// patches its search attribute lists.
+priv fn Run.patches(r: Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.events { match e.attributes {
+        .Some(.MarkerRecordedEventAttributes(a)) => out.push("${a.marker_name} ${temporal.Payload.from_wire_result(a.details[0].value).json}"),
+        .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) => {
+            let f = (a.search_attributes ?? temporal.api.common.v1.SearchAttributes {}).indexed_fields[0].clone()
+            out.push("${f.key} ${temporal.Payload.from_wire(f.value ?? temporal.api.common.v1.Payload {}).json}")
+        },
+        _ => {},
+    } }
+    out
+}
+
+priv fn marker(id: str, deprecated: bool) -> temporal.api.command.v1.Command {
+    let data = temporal.Payload { json: "{\"id\":\"$id\",\"deprecated\":$deprecated}" }
+    temporal.api.command.v1.Command { command_type: .RecordMarker, attributes: .Some(.RecordMarkerCommandAttributes(temporal.api.command.v1.RecordMarkerCommandAttributes {
+        marker_name: "core_patch", details: [temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry { key: "patch-data", value: data.to_wire_result() }],
+    })) }
+}
+/// The search attribute after a marker. Its value isn't compared.
+priv fn upsert() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .UpsertWorkflowSearchAttributes, attributes: .Some(.UpsertWorkflowSearchAttributesCommandAttributes(temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes {
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "TemporalChangeVersion", value: .Some(temporal.text("x").to_wire()) }] }),
+    })) }
+}
+priv fn activity(ty: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .ScheduleActivityTask, attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { activity_id: "1", activity_type: .Some(temporal.api.common.v1.ActivityType { name: ty.clone() }) })) }
+}
+priv fn done() -> temporal.api.command.v1.Command { temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) } }
+
+// ---------------------------------------------------------------------------
+// From patches.rs
+
+@derive(temporal.WorkflowFunction)
+pub fn changes(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if temporal.Workflow.patched("a") { wait()? } else { let _ = Paths.execute_old_path(x, quick())? }
+    wait()?
+    if temporal.Workflow.patched("a") { wait()? } else { let _ = Paths.execute_old_path(x, quick())? }
+    "done"
+}
+test "writes_change_markers" {
+    let r = begun("changes")
+    assert r.finish(changes_workflow) == ["RecordMarker(patch a), UpsertWorkflowSearchAttributes, StartTimer(1)", "StartTimer(2)", "StartTimer(3)", "CompleteWorkflowExecution"]
+    assert r.patches() == ["core_patch {\"id\":\"a\",\"deprecated\":false}", "TemporalChangeVersion [\"a\"]"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn three_waits(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; wait()?; wait()?; "done" }
+@derive(temporal.WorkflowFunction)
+pub fn three_waits_patched(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let first = temporal.Workflow.patched("a")
+    wait()?; wait()?
+    let second = temporal.Workflow.patched("a")
+    wait()?
+    "$first $second"
+}
+test "can_add_change_markers" {
+    let r = begun("w")
+    for _ in 0..3 { let _ = r.step(three_waits_workflow.named("w")) }
+    assert r.finish(three_waits_patched_workflow.named("w")) == ["CompleteWorkflowExecution"]
+    assert r.result() == "\"false false\""
+}
+/// The first `false` holds, even where the new code goes first.
+test "a patch answers the same for the whole run" {
+    let r = begun("w")
+    let _ = r.step(three_waits_workflow.named("w"))
+    assert r.finish(three_waits_patched_workflow.named("w")) == ["StartTimer(2)", "StartTimer(3)", "CompleteWorkflowExecution"]
+    assert r.result() == "\"false false\""
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn patched_first(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let yes = temporal.Workflow.patched("a"); wait()?; "$yes" }
+test "replaying_with_patch_marker" {
+    let r = begun("patched_first")
+    let _ = r.step(patched_first_workflow)
+    assert r.finish(patched_first_workflow) == ["CompleteWorkflowExecution"]
+    assert r.result() == "\"true\""
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn patched_second(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; let yes = temporal.Workflow.patched("a"); wait()?; "$yes" }
+test "patched_on_second_workflow_task_is_deterministic" {
+    let r = begun("patched_second")
+    assert r.finish(patched_second_workflow) == ["StartTimer(1)", "RecordMarker(patch a), UpsertWorkflowSearchAttributes, StartTimer(2)", "CompleteWorkflowExecution"]
+    assert r.result() == "\"true\""
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn two_patches(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    wait()?
+    let a = temporal.Workflow.deprecate_patch("going")
+    let b = temporal.Workflow.patched("staying")
+    wait()?
+    "$a $b"
+}
+@derive(temporal.WorkflowFunction)
+pub fn one_patch_left(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; let b = temporal.Workflow.patched("staying"); wait()?; "$b" }
+test "can_remove_deprecated_patch_near_other_patch" {
+    let r = begun("w")
+    let _ = r.step(two_patches_workflow.named("w"))
+    assert r.step(two_patches_workflow.named("w")) == "RecordMarker(patch going), UpsertWorkflowSearchAttributes, RecordMarker(patch staying), UpsertWorkflowSearchAttributes, StartTimer(2)"
+    assert r.finish(one_patch_left_workflow.named("w")) == ["CompleteWorkflowExecution"]
+    assert r.result() == "\"true\""
+    assert r.patches() == ["core_patch {\"id\":\"going\",\"deprecated\":true}", "TemporalChangeVersion [\"going\"]", "core_patch {\"id\":\"staying\",\"deprecated\":false}", "TemporalChangeVersion [\"going\",\"staying\"]"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn deprecated_then_waits(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.deprecate_patch("going"); wait()?; wait()?; "done" }
+@derive(temporal.WorkflowFunction)
+pub fn two_waits(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; wait()?; "done" }
+test "deprecated_patch_removal" {
+    let r = begun("w")
+    let _ = r.step(deprecated_then_waits_workflow.named("w"))
+    assert r.finish(two_waits_workflow.named("w")) == ["StartTimer(2)", "CompleteWorkflowExecution"]
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn v1(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { let _ = Paths.execute_old_path(x, quick())?; "old" }
+@derive(temporal.WorkflowFunction)
+pub fn v2(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if temporal.Workflow.patched("a") { let _ = Paths.execute_new_path(x, quick())?; "new" } else { let _ = Paths.execute_old_path(x, quick())?; "old" }
+}
+@derive(temporal.WorkflowFunction)
+pub fn v3(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { temporal.Workflow.deprecate_patch("a"); let _ = Paths.execute_new_path(x, quick())?; "new" }
+@derive(temporal.WorkflowFunction)
+pub fn v4(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { let _ = Paths.execute_new_path(x, quick())?; "new" }
+
+/// What `w` makes of a history with this marker, if any, before activity
+/// `ty`: of a run that is under way, and of a finished one.
+priv fn takes<W: temporal.WorkflowSet>(w: W, deprecated: Option<bool>, ty: str) -> (str, str) {
+    let r = begun("w")
+    let commands: Vec<temporal.api.command.v1.Command> = if deprecated is .Some(d) { [marker("a", d), upsert()] } else { [] }
+    commands.push(activity(ty))
+    r.complete_task(commands)
+    let running = match temporal.activate(w, r.events.view_of()) { .Commands(cs) => std.text.join([temporal.describe_command(c) for c in cs], ", "), .Failed { message, .. } => message.clone() }
+    r.complete_task([done()])
+    (running, temporal.replay(w, r.events.view_of()) ?? "replays")
+}
+priv const GOES_ON: (str, str) = ("CompleteWorkflowExecution", "replays")
+
+priv fn refused(ty: str) -> (str, str) {
+    let why = "workflow issued ScheduleActivityTask(2, $ty) in workflow task 1, but history has MarkerRecorded(patch a)"
+    (why.clone(), why)
+}
+test "v1_and_v4_changes" {
+    assert takes(v1_workflow.named("w"), .Some(false), "old_path") == refused("old_path")
+    assert takes(v1_workflow.named("w"), .Some(true), "old_path") == GOES_ON
+    assert takes(v4_workflow.named("w"), .Some(false), "new_path") == refused("new_path")
+    assert takes(v4_workflow.named("w"), .Some(true), "new_path") == GOES_ON
+}
+test "v2_and_v3_changes" {
+    // A new run always has the change, and so does one with either marker.
+    let (new2, new3) = (begun("w"), begun("w"))
+    assert new2.step(v2_workflow.named("w")) == "RecordMarker(patch a), UpsertWorkflowSearchAttributes, ScheduleActivityTask(1, new_path)"
+    assert new3.step(v3_workflow.named("w")) == "RecordMarker(patch a), UpsertWorkflowSearchAttributes, ScheduleActivityTask(1, new_path)"
+    for deprecated in [false, true] {
+        assert takes(v2_workflow.named("w"), .Some(deprecated), "new_path") == GOES_ON
+        assert takes(v3_workflow.named("w"), .Some(deprecated), "new_path") == GOES_ON
+    }
+    assert takes(v2_workflow.named("w"), .None, "old_path") == GOES_ON
+    assert takes(v3_workflow.named("w"), .None, "new_path") == GOES_ON
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn same_change_twice(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if temporal.Workflow.patched("a") { let _ = Paths.execute_new_path(x, quick())? } else { wait()? }
+    wait()?
+    if temporal.Workflow.patched("a") { let _ = Paths.execute_new_path(x, quick())? } else { wait()? }
+    "done"
+}
+test "same_change_multiple_spots" {
+    let new = begun("w")
+    assert new.finish(same_change_twice_workflow.named("w")) == ["RecordMarker(patch a), UpsertWorkflowSearchAttributes, ScheduleActivityTask(1, new_path)", "StartTimer(1)", "ScheduleActivityTask(2, new_path)", "CompleteWorkflowExecution"]
+    let old = begun("w")
+    assert old.finish(three_waits_workflow.named("w")).len() == 4
+    assert temporal.replay(same_change_twice_workflow.named("w"), old.events.view_of()) == .None
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn many_patches(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    for i in 1..=180 { let _ = temporal.Workflow.patched("patch-$i"); wait()? }
+    "done"
+}
+/// The list of 180 of these IDs is too long for a search attribute.
+test "many_patches_combine_in_search_attrib_update" {
+    let r = begun("many_patches")
+    for i in 1..=180 {
+        let did = r.step(many_patches_workflow)
+        let also = if i < 180 { "UpsertWorkflowSearchAttributes, " } else { "" }
+        assert did == "RecordMarker(patch patch-$i), ${also}StartTimer($i)"
+    }
+    assert r.finish(many_patches_workflow) == ["CompleteWorkflowExecution"]
+    let listed = r.patches().filter { x => x.starts_with("TemporalChangeVersion") }
+    assert listed.len() == 179 && listed[2] == "TemporalChangeVersion [\"patch-1\",\"patch-2\",\"patch-3\"]"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn patches_in_one_task(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { for i in 1..=200 { let _ = temporal.Workflow.patched("patch-$i") }; wait()?; "done" }
+test "patch_marker_size_overflow_replay_is_deterministic" {
+    let r = begun("patches_in_one_task")
+    assert r.finish(patches_in_one_task_workflow).len() == 2
+    assert r.patches().count({ x => x.starts_with("TemporalChangeVersion") }) == 179
+}
+
+// ---------------------------------------------------------------------------
+// Other changes to patches
+
+@derive(temporal.WorkflowFunction)
+pub fn other_patch(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let yes = temporal.Workflow.patched("b"); wait()?; "$yes" }
+@derive(temporal.WorkflowFunction)
+pub fn one_wait(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; "done" }
+test "a patch whose call is gone is named" {
+    let r = begun("w")
+    let _ = r.step(patched_first_workflow.named("w"))
+    assert r.step(one_wait_workflow.named("w")) == "failed: workflow issued StartTimer(2) in workflow task 1, but history has MarkerRecorded(patch a)"
+    assert r.step(other_patch_workflow.named("w")) == "failed: workflow issued StartTimer(2) in workflow task 1, but history has MarkerRecorded(patch a)"
+}
+@derive(temporal.WorkflowFunction)
+pub fn swapped(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let b = temporal.Workflow.patched("b"); let a = temporal.Workflow.patched("a"); wait()?; "$a $b" }
+@derive(temporal.WorkflowFunction)
+pub fn in_order(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let a = temporal.Workflow.patched("a"); let b = temporal.Workflow.patched("b"); wait()?; "$a $b" }
+test "patches in another order don't match" {
+    let r = begun("w")
+    let _ = r.step(in_order_workflow.named("w"))
+    assert r.step(swapped_workflow.named("w")) == "failed: workflow asked for patch b in workflow task 1, but history has patch a"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn deprecated_later(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { wait()?; let yes = temporal.Workflow.deprecate_patch("going"); wait()?; "$yes" }
+/// As in Core, which marks a patch where the code first asks for it.
+test "the call of a deprecated patch moves" {
+    let r = begun("w")
+    let _ = r.step(deprecated_then_waits_workflow.named("w"))
+    assert r.finish(deprecated_later_workflow.named("w")) == ["RecordMarker(patch going), UpsertWorkflowSearchAttributes, StartTimer(2)", "CompleteWorkflowExecution"]
+    assert r.result() == "\"true\""
+}
+
+priv fn bytes(key: str, data: Vec<u8>) -> temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry {
+    temporal.api.command.v1.RecordMarkerCommandAttributes_DetailsEntry { key: key.clone(), value: .Some(temporal.api.common.v1.Payloads { payloads: [temporal.api.common.v1.Payload { data: data.clone() }] }) }
+}
+test "a marker as Core once wrote it" {
+    let r = begun("w")
+    r.complete_task([
+        temporal.api.command.v1.Command { command_type: .RecordMarker, attributes: .Some(.RecordMarkerCommandAttributes(temporal.api.command.v1.RecordMarkerCommandAttributes {
+            marker_name: "core_patch", details: [bytes("patch_id", std.bytes.of_str("a")), bytes("deprecated", [0])],
+        })) },
+        activity("new_path"),
+    ])
+    assert r.finish(v2_workflow.named("w")) == ["CompleteWorkflowExecution"]
+    assert r.result() == "\"new\""
+}
+
+// ---------------------------------------------------------------------------
+// Branches
+
+priv fn waits_then_asks(n: u64) -> bool needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { for _ in 0..n { wait()? }; let yes = temporal.Workflow.patched("a"); if yes { wait()? }; wait()?; yes }
+priv fn only_waits(n: u64) -> bool needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { for _ in 0..(n + 1) { wait()? }; false }
+
+/// The engine runs the first branch ahead of the second, which asks two
+/// workflow tasks earlier.
+@derive(temporal.WorkflowFunction)
+pub fn late_and_early(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let (a, b) = temporal.both({ => waits_then_asks(3)? }, { => waits_then_asks(1)? })?; "$a $b" }
+@derive(temporal.WorkflowFunction)
+pub fn late_and_early_before(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { let (a, b) = temporal.both({ => only_waits(3)? }, { => only_waits(1)? })?; "$a $b" }
+@derive(temporal.WorkflowFunction)
+pub fn all_ask(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { "${temporal.all([3u64, 1, 2]) { n => waits_then_asks(n)? }?}" }
+@derive(temporal.WorkflowFunction)
+pub fn all_ask_before(x: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { "${temporal.all([3u64, 1, 2]) { n => only_waits(n)? }?}" }
+
+/// One marker, in the task in which a branch first asks.
+priv fn marks<W: temporal.WorkflowSet>(w: W) -> (str, Vec<str>) {
+    let r = begun("w")
+    let did = r.finish(w)
+    (r.result(), [if x.contains("RecordMarker") { "patch" } else { "" } for x in did])
+}
+test "the branch that asks first marks the patch" {
+    assert marks(late_and_early_workflow.named("w")) == ("\"true true\"", ["", "patch", "", "", "", ""])
+    assert marks(all_ask_workflow.named("w")) == ("\"[true, true, true]\"", ["", "patch", "", "", "", ""])
+}
+/// Runs the old code for `n` tasks, then the new.
+priv fn change_after<V: temporal.WorkflowSet, W: temporal.WorkflowSet>(old: V, new: W, n: u64) -> (str, Vec<str>) {
+    let r = begun("w")
+    for _ in 0..n { let _ = r.step(old) }
+    let problems = r.finish(new).filter { x => x.contains("replay") || x.starts_with("failed") }
+    (r.result(), problems)
+}
+/// A branch that already got past the patch decides it for the others.
+test "branches agree on a patch" {
+    let before = late_and_early_before_workflow.named("w")
+    let after = late_and_early_workflow.named("w")
+    let none: Vec<str> = []
+    assert change_after(before, after, 1) == ("\"true true\"", none.clone())
+    for n in 2..=3 { assert change_after(before, after, n) == ("\"false false\"", none.clone()) }
+    let all_before = all_ask_before_workflow.named("w")
+    let all_after = all_ask_workflow.named("w")
+    assert change_after(all_before, all_after, 1) == ("\"[true, true, true]\"", none.clone())
+    for n in 2..=3 { assert change_after(all_before, all_after, n) == ("\"[false, false, false]\"", none.clone()) }
+}
+
+// ---------------------------------------------------------------------------
+// What a worker sends
+
+priv fn flags<W: temporal.WorkflowSet>(w: W, r: Run) -> Vec<u32> {
+    match temporal.handle_workflow_task(w, temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: .Some(temporal.api.history.v1.History { events: r.events.clone() }) }, "w") {
+        .Completed(c) => (c.sdk_metadata ?? temporal.api.sdk.v1.WorkflowTaskCompletedMetadata {}).core_used_flags.clone(),
+        _ => [99],
+    }
+}
+test "the SDK flag goes with a run's first patch" {
+    let r = begun("many_patches")
+    assert flags(many_patches_workflow, r) == [2]
+    let _ = r.step(many_patches_workflow)
+    let done_at = r.events.find_index({ e => e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(_)) }) ?? 0
+    assert flags(many_patches_workflow, r) == [2]
+    r.events[done_at].attributes = .Some(.WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes { sdk_metadata: .Some(temporal.api.sdk.v1.WorkflowTaskCompletedMetadata { core_used_flags: [2] }) }))
+    assert flags(many_patches_workflow, r).is_empty()
+    assert flags(one_wait_workflow.named("many_patches"), begun("many_patches")).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+@derive(Copy) pub struct Tally { pub added: u64 = 0, pub closed: bool = false }
+@derive(temporal.WorkflowDefinition)
+pub service Counter {
+    @temporal.run    fn run(state: temporal.State<Tally>, x: u64) -> u64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.query  fn patched_query(s: Tally) -> u64;
+    @temporal.query  fn added(s: Tally) -> u64;
+    @temporal.signal fn add(mut s: Tally);
+}
+pub layer Counter.Live: Counter needs { temporal.Workflow } {
+    fn run(state: temporal.State<Tally>, x: u64) -> u64 fails { temporal.Suspend, temporal.Canceled } {
+        state.update { mut s => s.added = if temporal.Workflow.patched("two") { 2 } else { 1 } }
+        state.wait_until { s => s.closed }?
+        state.read { s => s.added }
+    }
+    fn patched_query(s: Tally) -> u64 { if temporal.Workflow.patched("two") { 2 } else { 1 } }
+    fn added(s: Tally) -> u64 { s.added }
+    fn add(mut s: Tally) { if temporal.Workflow.patched("add") { s.added += 10 }; s.closed = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn counter(state: temporal.State<Tally>) -> temporal.Served<Counter.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Counter.Live } { Counter.serve(state)? } }
+
+priv fn ask(r: Run, name: str) -> temporal.QueryAnswer {
+    temporal.activate_with_queries(counter_workflow, r.events.view_of(), [temporal.AskedQuery { id: "1", name: name.clone(), args: [] }]).1[0].clone()
+}
+test "a query handler can't ask for a patch" {
+    let r = begun("Counter")
+    assert ask(r, "added") == .Answered(temporal.Payload.encode(2u64))
+    assert ask(r, "patched_query") == .Failed { message: "a query handler asked for patch two: ask in the workflow's code, and keep the answer in the state" }
+}
+test "a signal handler asks for a patch" {
+    let r = begun("Counter")
+    r.complete_task([marker("two", false), upsert()])
+    let _ = r.events.pop()?
+    let _ = r.events.pop()?
+    let _ = r.add(.WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { signal_name: "add" }))
+    r.start_task()
+    assert r.finish(counter_workflow) == ["RecordMarker(patch add), UpsertWorkflowSearchAttributes, CompleteWorkflowExecution"]
+    assert r.result() == "12"
+}

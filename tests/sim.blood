@@ -38,6 +38,8 @@ namespace temporal.tests.sim
     /// A workflow closes as Canceled only if a client asked, and `undo` then
     /// has cleaned up.
     CanceledWhenAsked
+    /// Workers can go on with every history, their own code's and older
+    /// code's. Only older code may refuse one, if it has a newer patch.
     NoNondeterminism
     /// No signal is applied twice, and none the server acknowledged goes missing.
     SignalsExactlyOnce
@@ -93,12 +95,16 @@ pub fn all_invariants() -> [Invariant; 23] {
     QueryWaitedForTask
     /// A query asked after the workflow closed was answered.
     QueryAfterClose
+    /// A worker with new code went on with a run that keeps to the old.
+    OldRunKept
+    /// A worker with old code refused a run with the new code's patch.
+    NewRunRefused
 }
 
-pub fn all_coverage() -> [Coverage; 20] {
+pub fn all_coverage() -> [Coverage; 22] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
-     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled]
+     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .OldRunKept, .NewRunRefused]
 }
 
 @derive(Eq, Show) pub struct Violation {
@@ -182,6 +188,9 @@ priv struct Sim {
     priv answered: Vec<Question> = []
     /// When the server last finished firing everything due.
     priv ticked_at: std.time.Timestamp
+    /// When the first worker gets the new code of `reworked`, which is `change`.
+    priv upgrade_at: std.time.Timestamp = temporal.epoch()
+    priv change: temporal.tests.demo.Change = .Patched
     priv violations: Vec<Violation>
     priv covered: Set<Coverage>
     priv log: Vec<str>
@@ -295,7 +304,7 @@ priv fn Sim.start(mut s: Sim, req: temporal.api.workflowservice.v1.StartWorkflow
 }
 
 priv fn Sim.start_all(mut s: Sim, n: u64) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
-    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow"]
+    let types = ["hello", "timer", "parallel", "signals", "retry", "race", "repeat", "heartbeat", "deadline", "undo", "GuestsWorkflow", "reworked"]
     for i in 0..n {
         let ty = types[i % types.len()]
         let id = "wf-$i-$ty"
@@ -497,7 +506,6 @@ priv fn Sim.deliver(mut s: Sim, move what: Delivery) needs { temporal.Frontend, 
         },
         .WorkflowTask(.Failed(r)) => {
             s.note("workflow task failed: ${r.cause}")
-            if r.cause == .NonDeterministicError { s.violate(.NoNondeterminism, "workflow task failed with nondeterminism (unchanged code)") }
             match try temporal.Frontend.respond_workflow_task_failed(r) {
                 .Ok(_) => .None,
                 .Err(e) => .Some(("RespondWorkflowTaskFailed", e)),
@@ -588,7 +596,9 @@ priv fn Sim.poll_workflow_task(mut s: Sim, worker: u64) -> bool needs { temporal
             return true
         },
     }
-    let reply = temporal.handle_workflow_task(temporal.tests.demo.Workflows {}, full, "worker-$worker")
+    let change = s.code_of(worker)
+    let reply = temporal.handle_workflow_task(temporal.tests.demo.Changing { change }, full, "worker-$worker")
+    s.check_change(change, full, reply)
     if temporal.testing.Chaos.strikes(.WorkerCrashWorkflowTask) {
         s.note("worker-$worker crashed holding the workflow task")
         return true
@@ -601,6 +611,30 @@ priv fn Sim.poll_workflow_task(mut s: Sim, worker: u64) -> bool needs { temporal
     }
     s.deliver(.WorkflowTask(reply))
     true
+}
+
+/// The code of `reworked` on `worker`. The workers get the new code one
+/// after another, so for a while both are at work.
+priv fn Sim.code_of(s: Sim, worker: u64) -> temporal.tests.demo.Change needs { std.sys.Clock } {
+    if now() < temporal.later(s.upgrade_at, std.time.seconds((worker * 20).to_i64())) { .Before } else { s.change }
+}
+
+/// Looks at how a worker with `change` answers `task`.
+priv fn Sim.check_change(mut s: Sim, change: temporal.tests.demo.Change, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, reply: temporal.WorkflowReply) needs { std.sys.Clock } {
+    let reworked = task.workflow_type is .Some(t) && t.name == "reworked"
+    if reply is .Failed(r) && r.cause == .NonDeterministicError {
+        if reworked && change == .Before && is_marked(task) { s.cover(.NewRunRefused) } else {
+            s.violate(.NoNondeterminism, "code $change: ${(r.failure ?? temporal.api.failure.v1.Failure {}).message}")
+        }
+    }
+    if reworked && change != .Before && reply is .Completed(r) && !is_marked(task) && !(r.commands.any { c => c.command_type == .RecordMarker }) && has_begun(task) { s.cover(.OldRunKept) }
+}
+priv fn is_marked(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool {
+    task.history is .Some(h) && h.events.any({ e => e.attributes is .Some(.MarkerRecordedEventAttributes(_)) })
+}
+/// Whether the workflow got to its first changed place.
+priv fn has_begun(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> bool {
+    task.history is .Some(h) && h.events.any({ e => e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_)) })
 }
 
 /// A heartbeating activity's attempt starts, given `details` ("" for none).
@@ -778,8 +812,11 @@ pub fn check_histories(o: Observed) -> Vec<Violation> needs { temporal.server.St
 
 /// Runs one simulation: `n` workflows, faults on for `chaos_steps` steps and
 /// then healed, and a liveness failure if work remains after `max_steps`.
-pub fn run(n: u64, chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
+/// The new code of `reworked` is `change`.
+pub fn run(n: u64, chaos_steps: u64, max_steps: u64, change: temporal.tests.demo.Change = .Patched) -> Report needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.Chaos, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } {
     let s = new_sim()
+    s.change = change
+    s.upgrade_at = early(100_000)
     let faults = temporal.testing.Chaos.describe()
     s.start_all(n)
     loop (idle: u64 = 0) {
@@ -936,7 +973,7 @@ priv fn Sim.check_history(mut s: Sim, w: Started, events: [temporal.api.history.
         }
         if !fits { s.violate(.AnswersAreCurrent, "$id: ${q.query_id} answered $got, with ${q.at_least} of $added acknowledged before it") }
     }
-    if temporal.replay(temporal.tests.demo.Workflows {}, events) is .Some(msg) { s.violate(.ReplayAgrees, "$id: $msg") }
+    if temporal.replay(temporal.tests.demo.Changing { change: s.change }, events) is .Some(msg) { s.violate(.ReplayAgrees, "$id: $msg") }
 }
 
 priv fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {

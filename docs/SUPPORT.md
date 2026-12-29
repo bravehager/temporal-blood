@@ -26,7 +26,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Workflow retry policy, cron | no | a start that sets `cron_schedule`, or a `retry_policy` whose `maximum_attempts` isn't 1, is refused | `WorkflowExecutionInfo` retry and cron fields |
 | Execution and run timeouts | no | a start that sets either is refused | `WorkflowExecutionInfo.workflow_execution_timeout`, `workflow_run_timeout` |
 | Reset | no | | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo, search attributes | no | a start that sets either is refused | `WorkflowExecutionInfo.memo`, `search_attributes` |
+| Memo, search attributes at start | no | a start that sets either is refused | `WorkflowExecutionInfo.memo`, `search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Eager start, links, user metadata | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
@@ -50,6 +50,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Speculative tasks | no | | `WorkflowExecutionInfo.workflow_task_type` |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
+| Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 
@@ -57,7 +58,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
-| Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks | same |
+| Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks. Our SDK sends the Rust SDK's flag 2 with a run's first patch | same |
 | Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
@@ -75,8 +76,9 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
 | `ContinueAsNewWorkflowExecution` | no | |
-| `RecordMarker` (side effects, versioning) | no | |
-| `UpsertWorkflowSearchAttributes`, `ModifyWorkflowProperties` | no | |
+| `RecordMarker` | yes | the SDK sends it for patches only |
+| `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
+| `ModifyWorkflowProperties` | no | |
 | `ProtocolMessage` (updates) | no | |
 
 ## Activities
@@ -95,7 +97,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
 | Last failure on retries | yes | `last_failure`, in the started event and as the cause of a timeout | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
-| Local activities | no | | markers (`RecordMarker`) |
+| Local activities | no | the server takes their markers | markers (`RecordMarker`) |
 
 ## Timers and signals
 

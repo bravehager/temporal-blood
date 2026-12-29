@@ -24,9 +24,9 @@ When something is built, go through the rows that name it, then run `tools/count
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
 | Features | 141 | 23 | 0 | 111 | 7 |
-| Python hello samples | 22 | 12 | 0 | 9 | 1 |
-| Rust tests, in groups | 116 | 23 | 4 | 89 | 0 |
-| Rust tests, one by one | 285 | 58 | 7 | 220 | 0 |
+| Python hello samples | 22 | 13 | 0 | 8 | 1 |
+| Rust tests, in groups | 117 | 27 | 4 | 86 | 0 |
+| Rust tests, one by one | 285 | 71 | 7 | 207 | 0 |
 
 ## Blockers
 
@@ -47,19 +47,19 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker` | 4 | 2 | 16 | 8 |
 | external workflows | both | Signaling or canceling another workflow from a workflow | 4 | 1 | 15 | 8 |
 | start options | both | Workflow retry policy, execution and run timeouts, ID reuse and conflict policies, start delay, priority | 4 | 0 | 1 | 0 |
-| search attributes | both | Setting at start, upserting and reading | 3 | 0 | 6 | 2 |
+| search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 2 |
 | memo and user metadata | both | Memo, static summary and details, current details, event group markers | 2 | 0 | 28 | 10 |
 | headers and interceptors | SDK | Reading and writing headers, and intercepting calls | 2 | 0 | 23 | 14 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
 | async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
 | signal-with-start | both | The RPC and the client call | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters | 2 | 0 | 0 | 0 |
-| patching | both | Patch markers in history | 1 | 1 | 17 | 14 |
 | activity options | both | Task queue, activity ID, priority and summary. The server honors the task queue, but the SDK can't set it | 1 | 0 | 3 | 1 |
 | reset | both | Resetting a run to an earlier event, and deleting it | 1 | 0 | 2 | 1 |
 | metrics | SDK | Metrics and their export | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
+| patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata` and `__stack_trace` | 0 | 0 | 2 | 0 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
@@ -231,7 +231,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_local_activity | blocked | local activities |
 | hello_mtls | blocked | TLS |
 | hello_parallel_activity | works | demo `parallel` |
-| hello_patch | blocked | patching |
+| hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
 | hello_search_attributes | blocked | search attributes, describe and list, workflow context |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
@@ -291,7 +291,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | continue_as_new.rs: Clearing search attributes | blocked | continue-as-new, search attributes | `clear_search_attributes_on_continue_as_new` |
 | continue_as_new.rs: Continue as new and close | blocked | continue-as-new | `continue_as_new_happy_path`, `continue_as_new_multiple_concurrent`, `wf_completing_with_continue_as_new` |
 | determinism.rs: Changed code fails the task, and recovers when fixed | works | "replaying with changed code reports nondeterminism"; "every kind of code change is caught on replay" | `test_determinism_error_then_recovers`, `test_wf_task_rejected_properly_due_to_nondeterminism` |
-| determinism.rs: Changed code around a patch marker | blocked | patching | `repro_channel_missing_because_nondeterminism` |
+| determinism.rs: Changed code around a patch marker | works | "a patch whose call is gone is named" | `repro_channel_missing_because_nondeterminism` |
 | determinism.rs: Fail the workflow, not the task, on nondeterminism | blocked | worker execution and options | `changed_code_before_a_replayed_timer_fails_the_workflow_with_langs_error`, `changed_code_that_core_finds_fails_the_workflow_with_cores_error` |
 | determinism.rs: The same, at a local activity | blocked | worker execution and options, local activities | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
 | determinism.rs: A changed activity ID or type | blocked | activity options. A changed type is caught; an activity ID can't be set | `activity_id_or_type_change_is_nondeterministic` |
@@ -305,7 +305,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers on local activities | blocked | memo and user metadata, local activities | `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
 | event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | memo and user metadata, local activities, child workflows | `event_groups_attach_to_timer_activity_la_and_child` |
 | event_groups.rs: Event group markers from signal and update handlers | blocked | memo and user metadata, updates | `event_groups_implicit_signal_and_update_handlers` |
-| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | memo and user metadata, external workflows, search attributes, patching | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | memo and user metadata, external workflows, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
 | event_groups.rs: Event group markers on Nexus cancellation | blocked | memo and user metadata, Nexus | `event_groups_nexus_operation_cancel` |
 | event_groups.rs: Event group markers across continue-as-new | blocked | memo and user metadata, continue-as-new | `event_groups_continue_as_new` |
 | event_groups.rs: Event group labels through a codec | blocked | memo and user metadata, payload conversion | `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
@@ -330,8 +330,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus, describe and list | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
 | nexus_typed.rs: Typed Nexus operations | blocked | Nexus | `nexus_typed`, `nexus_typed_async` |
 | nexus_workers.rs: Nexus worker | blocked | Nexus | `nexus_worker` |
-| patches.rs: Patch markers together with search attributes | blocked | patching, search attributes | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |
-| patches.rs: Patching: markers, replay, deprecation and rollout | blocked | patching | `writes_change_markers`, `can_add_change_markers`, `replaying_with_patch_marker`, `patch_activation_callback_is_memoized_across_replay`, `declined_patch_can_roll_out_to_old_worker`, `activated_patch_replays_without_consulting_declining_callback`, `patched_on_second_workflow_task_is_deterministic`, `can_remove_deprecated_patch_near_other_patch`, `deprecated_patch_removal`, `v1_and_v4_changes`, `v2_and_v3_changes`, `same_change_multiple_spots` |
+| patches.rs: Patch markers together with search attributes | works | `tests/patches_tests.blood`, in tests of the same names | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |
+| patches.rs: Patching: markers, replay and deprecation | works | `tests/patches_tests.blood`, in tests of the same names | `writes_change_markers`, `can_add_change_markers`, `replaying_with_patch_marker`, `patched_on_second_workflow_task_is_deterministic`, `can_remove_deprecated_patch_near_other_patch`, `deprecated_patch_removal`, `v1_and_v4_changes`, `v2_and_v3_changes`, `same_change_multiple_spots` |
+| patches.rs: Holding a new patch back during a rollout | blocked | patch activation | `patch_activation_callback_is_memoized_across_replay`, `declined_patch_can_roll_out_to_old_worker`, `activated_patch_replays_without_consulting_declining_callback` |
 | priority.rs: Priority on workflows, children and activities | blocked | start options, activity options, child workflows, workflow context. The server copies a start's priority to history; the SDK can't set it | `priority_values_sent_to_server` |
 | queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
 | queries.rs: Workflow info inside a query | blocked | workflow context | `query_returns_workflow_context_view_info` |
@@ -342,7 +343,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | replay.rs: Histories that end part way, terminated, timed out or with an empty task | untested | Terminated, timed out and empty task work: "replay_endings: histories that end terminated, timed out or with an empty task". A history cut after a completed task, before the commands it wrote, is reported as nondeterminism | `replay_ending_wft_complete_with_commands_but_no_scheduled_started`, `replay_ok_ending_with_terminated`, `replay_ok_ending_with_timed_out`, `replay_ends_with_empty_wft` |
 | replay.rs: Replay many histories | works | "multiple_histories_replay: one set of workflows replays several histories, repeats too" | `multiple_histories_replay`, `multiple_histories_can_handle_dupe_run_ids` |
 | replay.rs: A replay worker's shutdown hook | blocked | headers and interceptors | `replay_shutdown_worker` |
-| replay.rs: An older patch marker format | blocked | patching | `replay_old_patch_format` |
+| replay.rs: An older patch marker format | works | "a marker as Core once wrote it" | `replay_old_patch_format` |
 | resets.rs: Reset a workflow | blocked | reset | `reset_workflow` |
 | resets.rs: Random seeds after a reset | blocked | reset, workflow context | `reset_randomseed` |
 | signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |

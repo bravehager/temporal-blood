@@ -4,6 +4,10 @@
 //! tools/rust-harness.sh runs this; see docs/TESTING.md.
 //!
 //! usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...
+//!        temporal-blood-harness replay <dir> <name>...
+//!
+//! The second form replays each history `<dir>/<name>.pb` with the workflow
+//! it names, and prints `<name>: replays` or what went wrong.
 
 mod wire;
 mod workflows;
@@ -35,6 +39,7 @@ use temporalio_common::{
 use temporalio_sdk::{
     Runtime, Worker, WorkerOptions,
     runtime::{PollerBehavior, RuntimeOptions, worker_tuner::{FixedSizeSlotSupplier, TunerHolder}},
+    workflow_replayer::{WorkflowReplayError, WorkflowReplayer, WorkflowReplayerOptions},
 };
 use tonic::transport::Endpoint;
 use wire::{Observer, Progress, Wire};
@@ -128,6 +133,7 @@ async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) 
         "long" => start!(Long, input),
         "long_interval" => start!(LongInterval, input),
         "activity_timeouts" => start!(ActivityTimeouts, input),
+        "patches" => start!(Patches, input),
         _ => return Err(format!("no scenario named {scenario}").into()),
     }
     match scenario {
@@ -148,10 +154,32 @@ async fn start(client: &Client, scenario: &str, workflow_id: &str, queue: &str) 
     Ok(())
 }
 
+/// `$options` with every workflow registered.
+macro_rules! with_workflows {
+    ($options:expr) => {
+        $options
+            .register_workflow::<Hello>()?
+            .register_workflow::<Timer>()?
+            .register_workflow::<Parallel>()?
+            .register_workflow::<Signals>()?
+            .register_workflow::<Retry>()?
+            .register_workflow::<Race>()?
+            .register_workflow::<Repeat>()?
+            .register_workflow::<Exhausted>()?
+            .register_workflow::<Terminated>()?
+            .register_workflow::<TaskFailure>()?
+            .register_workflow::<BadCommand>()?
+            .register_workflow::<Long>()?
+            .register_workflow::<LongInterval>()?
+            .register_workflow::<ActivityTimeouts>()?
+            .register_workflow::<Patches>()?
+    };
+}
+
 /// One task of each kind at a time, no sticky queue, no eager activities.
 fn worker_options(queue: &str) -> Result<WorkerOptions, Failed> {
     let one = || FixedSizeSlotSupplier::new(1);
-    Ok(WorkerOptions::new(queue)
+    let options = WorkerOptions::new(queue)
         .client_identity_override(IDENTITY)
         .deployment_options(WorkerDeploymentOptions::from_build_id("conformance".to_owned()))
         .max_cached_workflows(0usize)
@@ -166,22 +194,8 @@ fn worker_options(queue: &str) -> Result<WorkerOptions, Failed> {
                 .nexus_task_slot_supplier(one())
                 .build(),
         )
-        .register_activities(Demo)
-        .register_workflow::<Hello>()?
-        .register_workflow::<Timer>()?
-        .register_workflow::<Parallel>()?
-        .register_workflow::<Signals>()?
-        .register_workflow::<Retry>()?
-        .register_workflow::<Race>()?
-        .register_workflow::<Repeat>()?
-        .register_workflow::<Exhausted>()?
-        .register_workflow::<Terminated>()?
-        .register_workflow::<TaskFailure>()?
-        .register_workflow::<BadCommand>()?
-        .register_workflow::<Long>()?
-        .register_workflow::<LongInterval>()?
-        .register_workflow::<ActivityTimeouts>()?
-        .build())
+        .register_activities(Demo);
+    Ok(with_workflows!(options).build())
 }
 
 /// Runs `scenario` to its close and returns its history.
@@ -242,9 +256,27 @@ async fn run(
     Ok(history)
 }
 
+/// Replays the history in `dir` of each of `names`.
+async fn replay(dir: &Path, names: &[String]) -> Result<(), Failed> {
+    let options = with_workflows!(WorkflowReplayerOptions::new()).build();
+    let replayer = WorkflowReplayer::new(options)?;
+    for name in names {
+        let history = History::decode(&*fs::read(dir.join(format!("{name}.pb")))?)?;
+        match replayer.replay_workflow(history.into()).await {
+            Ok(()) => println!("{name}: replays"),
+            Err(WorkflowReplayError::Replay(why)) => println!("{name}: {}", why.to_string().replace('\n', " ")),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Failed> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, dir, names @ ..] = &args[..] && mode == "replay" {
+        return replay(Path::new(dir), names).await;
+    }
     let [server, suffix, out, scenarios @ ..] = &args[..] else {
         return Err("usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...".into());
     };

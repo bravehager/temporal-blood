@@ -1,0 +1,244 @@
+/// What the history service does with markers and search attributes: checks
+/// the commands that write them, in the order Temporal's server does, and
+/// keeps a run's search attributes. Nothing searches them yet.
+namespace temporal.server
+
+/// The most bytes of payloads one command may carry.
+priv const MAX_BLOB_SIZE: u64 = 2 * 1024 * 1024
+/// Limits on a run's search attributes: how many one command may set, the
+/// bytes of one value, and the encoded size of all of them.
+priv const MAX_SEARCH_ATTRIBUTES: u64 = 100
+priv const MAX_SEARCH_ATTRIBUTE_VALUE: u64 = 2 * 1024
+priv const MAX_SEARCH_ATTRIBUTES_SIZE: u64 = 40 * 1024
+
+/// One of a run's search attributes. `value` is an encoded
+/// `temporal.api.common.v1.Payload`.
+@derive(Eq, Show) pub struct SearchAttribute {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Markers
+
+/// What is wrong with a marker, if anything.
+fn check_marker(a: temporal.api.command.v1.RecordMarkerCommandAttributes) -> Option<str> {
+    let n = a.marker_name.len()
+    if n == 0 { return .Some("MarkerName is not set on RecordMarkerCommand.") }
+    if n > MAX_ID_LENGTH { return .Some("MarkerName on RecordMarkerCommand exceeds length limit. MarkerName=${a.marker_name} Length=$n Limit=$MAX_ID_LENGTH") }
+    .None
+}
+
+/// What about a valid marker ends the workflow, if anything.
+fn marker_too_large(a: temporal.api.command.v1.RecordMarkerCommandAttributes) -> Option<str> {
+    let size: u64 = 0
+    for d in a.details { size += d.key.len() + (if d.value is .Some(p) { p.encoded_len() } else { 0 }) }
+    if size > MAX_BLOB_SIZE { .Some("RecordMarkerCommandAttributes.Details exceeds size limit.") } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Search attributes
+
+@derive(Copy, Eq, Show) priv enum ValueType { Keyword, KeywordList, Datetime, Bool }
+
+priv enum Known {
+    /// A workflow may set it.
+    Settable(ValueType)
+    /// Only the server sets it.
+    ServerOnly
+    /// The namespace would have to define it, and ours defines none.
+    Undefined
+}
+
+priv fn known(name: str) -> Known {
+    match name {
+        "TemporalChangeVersion" | "BinaryChecksums" | "BuildIds" | "TemporalPauseInfo" | "TemporalReportedProblems" => .Settable(.KeywordList),
+        "BatcherNamespace" | "BatcherUser" | "TemporalScheduledById" | "TemporalNamespaceDivision" => .Settable(.Keyword),
+        "TemporalScheduledStartTime" => .Settable(.Datetime),
+        "TemporalSchedulePaused" => .Settable(.Bool),
+        "WorkflowId" | "RunId" | "WorkflowType" | "StartTime" | "ExecutionTime" | "CloseTime" | "ExecutionStatus" | "TaskQueue" | "HistoryLength" | "ExecutionDuration"
+        | "StateTransitionCount" | "HistorySizeBytes" | "ParentWorkflowId" | "ParentRunId" | "RootWorkflowId" | "RootRunId"
+        | "TemporalWorkerDeploymentVersion" | "TemporalWorkflowVersioningBehavior" | "TemporalWorkerDeployment" | "TemporalUsedWorkerDeploymentVersions"
+        | "TemporalExternalPayloadCount" | "TemporalExternalPayloadSizeBytes" => .ServerOnly,
+        _ => .Undefined,
+    }
+}
+
+/// What is wrong with the search attributes of an upsert, if anything.
+/// `None` stands for the command's attributes when it has none.
+fn check_upsert(command: Option<temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes>) -> Option<str> {
+    let .Some(a) = command else { return .Some("UpsertWorkflowSearchAttributesCommandAttributes is not set on UpsertWorkflowSearchAttributesCommand.") }
+    let .Some(sent) = a.search_attributes else { return .Some("SearchAttributes is not set on UpsertWorkflowSearchAttributesCommand.") }
+    // Names are looked up first, before anything else is checked.
+    for f in sent.indexed_fields {
+        if known(f.key) is .Undefined { return .Some("Namespace default has no mapping defined for search attribute ${f.key}") }
+    }
+    let n = sent.indexed_fields.len()
+    if n == 0 { return .Some("IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.") }
+    if n > MAX_SEARCH_ATTRIBUTES { return .Some("number of search attributes $n exceeds limit $MAX_SEARCH_ATTRIBUTES") }
+    for f in sent.indexed_fields {
+        let .Settable(ty) = known(f.key) else { return .Some("${f.key} attribute can't be set in SearchAttributes") }
+        if !is_value(f.value, ty) { return .Some("invalid value for search attribute ${f.key} of type ${type_name(ty)}: ${shown(f.value)}") }
+    }
+    .None
+}
+
+priv fn type_name(ty: ValueType) -> str { match ty { .Keyword => "Keyword", .KeywordList => "KeywordList", .Datetime => "Datetime", .Bool => "Bool" } }
+
+/// The JSON in `p`, or `.None` if it holds something else.
+priv fn json_of(p: temporal.api.common.v1.Payload) -> Option<std.json.Value> {
+    for m in p.metadata {
+        if m.key != "encoding" { continue }
+        if m.value == std.bytes.of_str("binary/null") { return .Some(.Null) }
+        if m.value == std.bytes.of_str("json/plain") { return (try std.json.Value.parse_bytes(p.data.view_of())).ok() }
+    }
+    .None
+}
+
+/// Whether `value` can be a search attribute of type `ty`. One that isn't a
+/// list may come as a list of one, and an empty list stands for no value.
+priv fn is_value(value: Option<temporal.api.common.v1.Payload>, ty: ValueType) -> bool {
+    let .Some(p) = value else { return true }
+    let .Some(v) = json_of(p) else { return false }
+    if is_one(v, ty) { return true }
+    if !v.is_array() || v.len() > 1 { return false }
+    if v.at_view(0) is .Some(first) { is_one(first, ty) } else { true }
+}
+
+priv fn is_one(v: std.json.Value, ty: ValueType) -> bool {
+    if v.is_null() { return true }
+    match ty {
+        .Keyword => v.is_str(),
+        .Bool => v.is_bool(),
+        .Datetime => if v.as_str() is .Some(s) { (try std.time.parse_rfc3339(s)).is_ok() } else { false },
+        .KeywordList => {
+            if !v.is_array() { return false }
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) && !x.is_str() && !x.is_null() { return false } }
+            true
+        },
+    }
+}
+
+/// A value as Temporal's messages show it, which is how Go prints it.
+priv fn shown(value: Option<temporal.api.common.v1.Payload>) -> str {
+    let .Some(p) = value else { return "<nil>" }
+    if json_of(p) is .Some(v) { as_go(v) } else { "value from <${std.text.from_utf8_slice(p.data.view_of()) ?? "bytes"}>" }
+}
+
+priv fn as_go(v: std.json.Value) -> str {
+    match v {
+        .Null => "<nil>",
+        .Bool { value } => "$value",
+        .Str { value } => value.clone(),
+        .Number { .. } => if v.as_i64() is .Some(n) { "$n" } else { "${v.as_f64() ?? 0.0}" },
+        .List { items } => "[${std.text.join([as_go(items[i]) for i in 0..items.len()], " ")}]",
+        .Object { keys, values } => {
+            let fields = ["${keys[i]}:${as_go(values[i])}" for i in 0..keys.len()]
+            fields.sort()
+            "map[${std.text.join(fields, " ")}]"
+        },
+    }
+}
+
+/// `value` takes its attribute away instead of setting it.
+priv fn is_removal(value: Option<temporal.api.common.v1.Payload>) -> bool {
+    let .Some(p) = value else { return true }
+    p.data.is_empty() || p.data == std.bytes.of_str("null") || p.data == std.bytes.of_str("[]")
+}
+
+/// `old` with what `sent` sets and takes away.
+fn merge_search_attributes(old: [SearchAttribute], sent: temporal.api.common.v1.SearchAttributes) -> Vec<SearchAttribute> {
+    let out = old.to_vec()
+    for f in sent.indexed_fields {
+        out.retain { x => x.name != f.key }
+        if f.value is .Some(p) && !is_removal(f.value) { out.push(SearchAttribute { name: f.key.clone(), value: p.encode() }) }
+    }
+    out
+}
+
+/// What about valid search attributes ends the workflow, if anything.
+/// `merged` is what the run would have with them.
+fn search_attributes_too_large(sent: temporal.api.common.v1.SearchAttributes, merged: [SearchAttribute]) -> Option<str> {
+    let size: u64 = 0
+    for f in sent.indexed_fields { size += f.key.len() + (if f.value is .Some(p) { p.data.len() } else { 0 }) }
+    if size > MAX_BLOB_SIZE { return .Some("UpsertWorkflowSearchAttributesCommandAttributes exceeds size limit.") }
+    let all = to_wire_search_attributes(merged)
+    for f in all.indexed_fields {
+        let n = if f.value is .Some(p) { p.data.len() } else { 0 }
+        if n > MAX_SEARCH_ATTRIBUTE_VALUE { return .Some("search attribute ${f.key} value size $n exceeds size limit $MAX_SEARCH_ATTRIBUTE_VALUE") }
+    }
+    let total = all.encoded_len()
+    if total > MAX_SEARCH_ATTRIBUTES_SIZE { return .Some("total size of search attributes $total exceeds size limit $MAX_SEARCH_ATTRIBUTES_SIZE") }
+    .None
+}
+
+fn to_wire_search_attributes(all: [SearchAttribute]) -> temporal.api.common.v1.SearchAttributes {
+    temporal.api.common.v1.SearchAttributes {
+        indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+            key: a.name.clone(), value: (try temporal.api.common.v1.Payload.decode(a.value.view_of(), proto.Options {})).ok(),
+        } for a in all],
+    }
+}
+
+/// `e` as clients and workers get it: its search attributes say what type
+/// they are. The stored event keeps them as they were sent.
+fn with_value_types(e: temporal.api.history.v1.HistoryEvent) -> temporal.api.history.v1.HistoryEvent {
+    let out = e.clone()
+    if out.attributes is .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) && a.search_attributes is .Some(sent) {
+        let typed: Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+        for f in sent.indexed_fields {
+            let value: Option<temporal.api.common.v1.Payload> = if known(f.key) is .Settable(ty) && f.value is .Some(p) && !p.metadata.any({ m => m.key == "type" }) { .Some(typed_payload(p, ty)) } else { f.value.clone() }
+            typed.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: f.key.clone(), value })
+        }
+        let all: Option<temporal.api.common.v1.SearchAttributes> = .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: typed })
+        out.attributes = .Some(.UpsertWorkflowSearchAttributesEventAttributes(temporal.api.history.v1.UpsertWorkflowSearchAttributesEventAttributes { search_attributes: all, ..a.clone() }))
+    }
+    out
+}
+
+priv fn typed_payload(p: temporal.api.common.v1.Payload, ty: ValueType) -> temporal.api.common.v1.Payload {
+    let out = p.clone()
+    out.metadata.push(temporal.api.common.v1.Payload_MetadataEntry { key: "type", value: std.bytes.of_str(type_name(ty)) })
+    out
+}
+
+/// `old` once a worker with the version `stamp` has completed a workflow
+/// task. `BuildIds` lists the versions that have, after a word for a run
+/// that no worker versioning applies to.
+fn with_build_id(old: [SearchAttribute], stamp: Option<temporal.api.common.v1.WorkerVersionStamp>) -> Vec<SearchAttribute> {
+    let had = strings_in(old, "BuildIds")
+    let ids: Vec<str> = []
+    if !(stamp is .Some(s) && s.use_versioning) { ids.push("unversioned") }
+    for id in had { if id != "unversioned" && !id.starts_with("assigned:") && !id.starts_with("pinned:") { ids.push(id.clone()) } }
+    if stamp is .Some(s) {
+        let id = if s.build_id.is_empty() { "unversioned" } else if s.use_versioning { "versioned:${s.build_id}" } else { "unversioned:${s.build_id}" }
+        if !had.contains(id) { ids.push(id) }
+    }
+    if ids == had { return old.to_vec() }
+    // The oldest go if the list gets too long, but the word stays.
+    while !ids.is_empty() && std.json.encode(ids).len() > MAX_SEARCH_ATTRIBUTE_VALUE {
+        let _ = try ids.remove(if ids[0] == "unversioned" && ids.len() > 1 { 1 } else { 0 })
+    }
+    let value = temporal.api.common.v1.Payload {
+        metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("json/plain") }], data: std.bytes.of_str(std.json.encode(ids)),
+    }
+    merge_search_attributes(old, temporal.api.common.v1.SearchAttributes {
+        indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "BuildIds", value: .Some(typed_payload(value, .KeywordList)) }],
+    })
+}
+
+/// The strings in the list called `name`, if `all` has it.
+priv fn strings_in(all: [SearchAttribute], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all {
+        if a.name != name { continue }
+        let p = (try temporal.api.common.v1.Payload.decode(a.value.view_of(), proto.Options {})).ok() ?? temporal.api.common.v1.Payload {}
+        let v = json_of(p) ?? .Null
+        // A workflow may have set it to a list in a list.
+        if v.at_view(0) is .Some(first) && first.is_array() { push_strings(mut out, first) } else { push_strings(mut out, v) }
+    }
+    out
+}
+priv fn push_strings(mut out: Vec<str>, list: std.json.Value) {
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+}
