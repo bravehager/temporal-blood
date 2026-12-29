@@ -100,6 +100,8 @@ An outage starts at a different moment for each seed, and in some runs the workf
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
+A workflow that continues as new goes on in the simulation, in all the tests on this page. You get its last run's result. A signal or update that a client has to send again may have reached the run before, so expect it twice: Temporal knows a repeated one only within a run.
+
 Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
 ## Stop it at every moment
@@ -163,6 +165,8 @@ test "an order is charged once, wherever it is reset to" {
 
 To check that a workflow can be terminated and then reset, write the same test with `each_termination_and_reset`. It terminates the workflow at each moment, as `each_termination` does, and resets it to its last workflow task. An activity that was running then runs again.
 
+If the workflow continues as new, the points are those of all its runs. The runs after the one it is reset to are done again.
+
 Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/testing/resets_tests.blood) has a shop that passes and one that charges twice.
 
 ## Change the code at every moment
@@ -181,7 +185,7 @@ test "an order is charged once, whenever the new code is deployed" {
 }
 ```
 
-Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. `simulate` fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward.
+Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. `simulate` fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward. Runs that continued as new before the upgrade don't count.
 
 The assert matters as much. This change moves the charge to the end, with a patch for each half:
 
@@ -287,7 +291,7 @@ With two invitations there are 56 orders. The number grows fast with each call a
 
 ### Simulation
 
-`tests/sim.blood` runs 14 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 15 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. A third continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 The faults are layers that wrap the real ones, so the server knows nothing about them:
 
@@ -309,6 +313,7 @@ Every run is checked for these:
 - An attempt gets the last heartbeat details the server took, and can't report after missing a heartbeat.
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
 - An update runs once for its ID, however often it is sent. An accepted one completes once, or the run closes. A rejected one leaves nothing in history.
+- Runs that follow one another say so, and name the first of them. A run that continues as new waits as long as it was asked to, and no signal or update is lost between two runs.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
 - Replaying the history gives the same history.
 - A worker can go on with every history, unless its code is older than the history.
@@ -357,6 +362,8 @@ The simulation doesn't cover a worker that dies in the middle of a task, which t
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
 Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`).
+
+The scenarios for continue-as-new (`unrecorded_start_types` in `tests/start_scenarios.blood`) have no recording yet. The everyday tests only check that they come out the same from both stores.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 

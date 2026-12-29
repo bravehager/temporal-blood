@@ -22,11 +22,11 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
-| Continue-as-new | no | | new run plus `WorkflowExecutionInfo` links |
+| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `cron_schedule` is refused | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
 | Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
-| Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all retries together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
+| Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all runs of a workflow together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
 | Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
-| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of a retry | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
+| Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded, also those of runs that this one continued as. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of the run that follows | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
@@ -80,7 +80,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution`, `SignalExternalWorkflowExecution` | no | |
-| `ContinueAsNewWorkflowExecution` | no | |
+| `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
 | `RecordMarker` | yes | the SDK sends it for patches only |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
 | `ModifyWorkflowProperties` | yes | changes the memo, the only property it has. The SDK sends it for `Workflow.upsert_memo` |

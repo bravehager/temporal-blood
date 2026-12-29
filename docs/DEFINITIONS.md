@@ -32,7 +32,8 @@ The model is ahead of the code.
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
 | Summaries of workflows, timers and activities | built |
-| Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
+| Continue-as-new | built |
+| Child workflows, dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
 and more workflows with handlers.
@@ -630,6 +631,67 @@ WorkflowType = "checkout" AND ExecutionStatus = "Running" AND TemporalChangeVers
 These are the Rust SDK's patches, in name, behavior and history. That SDK's
 experimental callback, which holds a new patch back during a rolling deployment,
 isn't built. [versioning.md](survey/versioning.md) compares the SDKs.
+
+## Continuing as new
+
+A run's history can't grow forever, and a long one is slow to replay. So a
+workflow that goes on for months ends its run now and then, and starts the
+next with what it still needs to know. This is `workflow.ContinueAsNew` in Go
+and `ctx.continue_as_new` in Rust:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn collect(collected: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let total = collected
+    while !temporal.Workflow.continue_as_new_suggested() {
+        total += Bank.execute_collect(quick())?
+        if total >= GOAL { return total }
+        temporal.Workflow.sleep(std.time.seconds(86400))?
+    }
+    fail temporal.Workflow.continue_as_new(collect_workflow, total)
+}
+```
+
+`Workflow.continue_as_new` takes a workflow and its input, both checked
+against each other. The workflow can be another one. With handlers it is
+`CartWorkflow.definition()`. `Workflow.continue_as_new_spread` takes several
+inputs, as a tuple.
+
+It returns what ends the run, so it needs `fail`, as it needs `return` in Go.
+If the function returns its result instead, the workflow task fails with a
+message that says so. Only the main function can end the run: a handler or a
+branch of `temporal.all` that tries fails its workflow task.
+
+`continue_as_new_suggested()` turns true when the server thinks the history is
+getting long: at 4096 events, 4 MiB or 1800 updates.
+
+`ContinueAsNewOptions` can change the task queue, timeouts and memo, and
+delay the next run:
+
+| | If it isn't set |
+|---|---|
+| `task_queue`, `run_timeout`, `task_timeout`, `retry_policy` | as for this run |
+| `memo` | what this run started with, without its own changes |
+| `backoff_start_interval` | the next run starts at once, or a second after this one did |
+
+What happens to everything else is Temporal's doing:
+
+- The workflow ID stays, and the run ID changes. A client that waits for the
+  result gets that of the last run.
+- A signal that arrives while the workflow continues as new isn't lost. The
+  server refuses, and the workflow gets a new task with the signal. What the
+  run has received by then is gone unless the input has it, also a signal
+  that nothing has taken with `recv`.
+- An update that the workflow hasn't accepted goes to the next run. One it has
+  accepted and not finished fails, so wait for the handlers first:
+  `state.wait_until { s => s.pending == 0 }?`.
+- A request to cancel is for one run. The next wait raises it, so a workflow
+  that continues as new without another wait loses it.
+- Timers and activities end with the run too. A running activity finds out at
+  its next heartbeat.
+- The execution timeout counts all runs together, and the run timeout each of
+  them.
+- `defer` and `errdefer` both run.
 
 ## Failures
 
