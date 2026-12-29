@@ -81,7 +81,7 @@ pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<Approva
 }
 
 // Worker
-provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
+provide { temporal.Host, temporal.Client.Live(options), Greetings.Live, Greetings.Worker } {
     temporal.Worker.new("approvals")
         .register_workflow(approval_workflow)
         .register_activities(Greetings.activities())
@@ -993,11 +993,13 @@ scope {
 }
 ```
 
-The layers go in any order. `temporal.Worker.Live` is there once, and each
-service adds its own two:
+In a program, `temporal.Host` provides what the worker and the client need from
+the computer: the network, the clock, threads and a logger. It has
+`temporal.Worker.Live`, which a test provides by itself. Each service adds its
+own two layers, in any order:
 
 ```blood
-provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker, Letters.Live, Letters.Worker } {
+provide { temporal.Host, Greetings.Live, Greetings.Worker, Letters.Live, Letters.Worker } {
 ```
 
 Tests that run activities without a worker, such as
@@ -1017,11 +1019,14 @@ pub fn order(id: str) -> str needs { temporal.Workflow, std.Log } fails { tempor
 }
 ```
 
-The layer provided around the worker decides where that goes. Blood's `log`
-package has some, and any other layer of `std.Log` will do:
+`temporal.Host` writes that to stderr, from the level `Info` up. For another
+level, format or place, provide a logger of your own inside it. Blood's `log`
+package has some, and any other layer of `std.Log` will do. `temporal.Activity.Logs`
+comes after it:
 
 ```blood
-provide { std.Log.Null, log.Stderr(log.Stderr.Config {}), temporal.Worker.Live, temporal.Activity.Logs, Shop.Live, Shop.Worker } {
+provide { temporal.Host } {
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { min_level: .Debug }), temporal.Activity.Logs, Shop.Live, Shop.Worker } {
 ```
 
 ```
@@ -1057,12 +1062,12 @@ failed. A program that provides no logger logs nothing.
 ### Metrics
 
 The worker counts and measures what it does for the layer of
-`temporal.Metrics` that is provided. `temporal.Worker.Live` brings one that
-takes nothing, and `temporal.Metrics.Memory`, after it, keeps everything in
-memory:
+`temporal.Metrics` that is provided. `temporal.Host` brings one that takes
+nothing, and `temporal.Metrics.Memory`, inside it, keeps everything in memory:
 
 ```blood
-provide { .., temporal.Worker.Live, temporal.Metrics.Memory, Shop.Live, Shop.Worker } {
+provide { temporal.Host } {
+    provide { temporal.Metrics.Memory, Shop.Live, Shop.Worker } {
 ```
 
 `temporal.Metrics.prometheus()` gives it as the text that Prometheus reads. A
@@ -1140,7 +1145,7 @@ signals or asks workflows needs it, and a layer connects it:
 ```blood
 fn greet_all(names: [str]) needs { temporal.Client } fails { temporal.Error } { .. }
 
-provide { temporal.Client.Live(target: "temporal:7233", temporal_namespace: "orders"), .. } {
+provide { temporal.Host, temporal.Client.Live(target: "temporal:7233", temporal_namespace: "orders"), .. } {
 ```
 
 The other SDKs have a client object to pass around. Here it is a service, so

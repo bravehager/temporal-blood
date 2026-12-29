@@ -108,6 +108,21 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 }
 ```
 
+The worker says what it runs, and a client starts it:
+
+```blood
+provide { temporal.Host, temporal.Client.Live(temporal.ClientOptions.load()?), Greetings.Live, Greetings.Worker } {
+    temporal.Worker.new("hello-world")
+        .register_workflow(hello_world_workflow)
+        .register_activities(Greetings.activities())
+        .run()?
+}
+
+provide { temporal.Host, temporal.Client.Live(temporal.ClientOptions.load()?) } {
+    let said = temporal.Client.execute_workflow(hello_world_workflow, "Temporal", id: "hello-1", task_queue: "hello-world")?
+}
+```
+
 A workflow can't read the clock or the network by accident: a Blood function lists the services it needs, and `hello_world` needs only `temporal.Workflow`.
 
 Activities can declare typed failures and send heartbeats, and a workflow can have typed signal and query handlers that share its state. [`docs/DEFINITIONS.md`](docs/DEFINITIONS.md) shows each one.
