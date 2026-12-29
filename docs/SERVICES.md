@@ -1,0 +1,202 @@
+# Services
+
+Temporal's server is several services: frontend, history, matching, an internal worker, and the databases behind them. Ours runs in one process, but its parts are divided where Temporal's are. So it can be run whole or as separate services, and each part can be tested alone.
+
+This document defines the parts: what each owns, what it stores, how it calls the others, and what can fail in between. [Differences in the code](#differences-in-the-code) lists where the code doesn't follow it. [DESIGN.md](DESIGN.md) describes how the server works inside those parts.
+
+Everything said here about Temporal is from the source of [v1.33.0](https://github.com/temporalio/temporal/tree/v1.33.0).
+
+## Rules
+
+1. **Each piece of state has one owner.** Other services ask the owner. They never read or write its state.
+2. **A step is atomic only if it is in Temporal.** One write covers runs of one workflow ID: a single run, or also the one that follows it. Two services never change together.
+3. **What Temporal keeps in memory, we keep in memory.** A restart loses it.
+4. **Every call between services can fail,** before it takes effect or after. The caller handles that as Temporal's does.
+5. **A difference is a decision, not a shortcut.** If a client, a worker or an operator could notice it, it is listed in [SUPPORT.md](SUPPORT.md) with a reason.
+
+## Who owns what
+
+| Service | Stores | Keeps only in memory | Calls |
+|---|---|---|---|
+| Frontend | nothing | nothing | history, matching, visibility |
+| History | runs: their state, events, and the tasks still to do for them | queries waiting for a workflow task, updates not accepted yet, speculative workflow tasks, clients waiting for new events | matching, visibility, and history for other workflows |
+| Matching | tasks no worker has taken yet, and how far each queue has been read | partitions, forwarding, polls, query tasks | history |
+| Visibility | one record per run, for listing and searching | nothing | nothing |
+| Worker | nothing | nothing | frontend, as any worker does |
+
+**Frontend** checks requests, fills in defaults and passes them on. A poll goes to matching, and everything about a run goes to history.
+
+**History** decides what happens to a run. It alone writes events.
+
+**Matching** decides which worker gets a task. It knows a task's run and event ID, but not what the task is for.
+
+**Visibility** answers list, count and search. Its records are copies, and can be behind.
+
+**Worker** runs Temporal's own workflows, such as the one behind a schedule. It needs nothing the public API doesn't offer.
+
+## Persistence
+
+Persistence is a separate interface for each owner, as in [Temporal's](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/data_interfaces.go#L1147). Only the owner's package may use it.
+
+### Executions, for history
+
+| Operation | What it does | In Temporal |
+|---|---|---|
+| `create` | Writes a new run and its tasks, and makes it its workflow ID's current run | `CreateWorkflowExecution` |
+| `update` | Writes a run's changes and new tasks. Can also create the run that follows it, as a retry, continue-as-new or reset does | `UpdateWorkflowExecution` |
+| `load`, `current_run` | Reads a run's state, or the current run of a workflow ID | `GetWorkflowExecution`, `GetCurrentExecution` |
+| `append_events`, `read_events` | Writes and reads events | `AppendHistoryNodes`, `ReadHistoryBranch` |
+| `fork_events` | Starts a new history from part of an old one, for a reset | `ForkHistoryBranch` |
+| `tasks`, `complete_task` | Reads the tasks due in one queue, and deletes one that is done | `GetHistoryTasks`, `CompleteHistoryTask` |
+
+A run's state and its tasks are written together. That is what makes the rest safe: once a workflow task is scheduled, the task that brings it to matching exists too, whatever crashes next.
+
+Events are not part of that write. Temporal [appends them first](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/sql/execution.go#L334), then writes the state that refers to them. A crash in between leaves events nobody refers to, and readers never see them.
+
+A write names the version of the run it expects, and fails if the stored one differs.
+
+The tasks are in queues by kind:
+
+- **Transfer:** to be done at once. Give a workflow or activity task to matching, start a child, signal or cancel another workflow, and tell the parent that this run closed.
+- **Timer:** to be done at a set time. Fire a timer, time out a workflow task, an activity or a run, and start an activity's next attempt.
+- **Visibility:** copy the run's start, changes or close to visibility.
+
+A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice is safe, and tasks are never taken back.
+
+### Tasks, for matching
+
+| Operation | What it does | In Temporal |
+|---|---|---|
+| `create_tasks` | Adds tasks to a queue partition | `CreateTasks` |
+| `tasks` | Reads tasks after a given one | `GetTasks` |
+| `complete_tasks` | Deletes the tasks up to a given one | `CompleteTasksLessThan` |
+| `queue`, `update_queue` | How far a partition has been read | `GetTaskQueue`, `UpdateTaskQueue` |
+
+### Records, for visibility
+
+`record_started`, `record_closed`, `upsert`, `delete`, `list` and `count`, as in [Temporal's](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/visibility/manager/visibility_manager.go). History writes them only through its visibility queue.
+
+## How a workflow task reaches a worker
+
+1. **History schedules it.** One write has the scheduled event, the run's state and a transfer task.
+2. **History's transfer queue gives it to matching** ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L289)). The transfer task is deleted once matching has accepted it.
+3. **Matching keeps it** until a poll takes it. If a poll is waiting already, the task goes straight to it and isn't stored.
+4. **A poll takes it, and matching asks history to record the start** ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/matching_engine.go#L1037)). History checks that the task still exists and no other poll started it, writes the started event and returns the history.
+5. **Matching gives the worker the task,** and forgets it.
+
+| What goes wrong | What happens |
+|---|---|
+| Crash between 1 and 2 | The transfer task is still there, and is done after the restart |
+| Matching took the task, but history didn't hear so | The task is given again, so matching has it twice. History starts the first and refuses the second, which matching drops |
+| Matching restarts after 3 | A stored task is still there. Its place among tasks at the root, and polls, are lost |
+| History can't be reached in 4 | Matching offers the task again |
+| History recorded the start, but matching didn't hear so | Matching offers it again, and history refuses it: it has started. The worker never sees it, and it times out after the workflow task timeout |
+| The run closed, or the task timed out, before 4 | History says that it doesn't exist, and matching drops it |
+
+An activity takes the same path. Its retries wait in history's timer queue, which gives the next attempt to matching when it is due.
+
+A **speculative** workflow task, for an update, skips the first two steps. History keeps it in memory and [gives it to matching itself](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/updateworkflow/api.go#L505). If that fails, or no worker takes it, an in-memory timer replaces it with an ordinary one after 5 seconds.
+
+## Other paths
+
+**Queries.** History decides. If a workflow task is on its way, the query waits in memory and goes out with it. Otherwise history [asks matching](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/queryworkflow/api.go#L180) to give it to the next poll. Nothing is stored either way.
+
+**Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. When the child closes, its own transfer task tells the parent. Signals and cancels to other workflows work the same way.
+
+**Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it.
+
+**Retries and continue-as-new.** Closing a run and creating the next is one `update`, so a workflow ID is never without a current run.
+
+## Packages
+
+Each service is a package, and Blood refuses code that uses a package its `package.blood` doesn't list.
+
+| Package | Holds | May use |
+|---|---|---|
+| `temporal.server.api` | The interfaces between services | nothing below |
+| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory and in SQLite | nothing |
+| `temporal.server.history` | Runs, history's queues, queries, updates | `api`, `persistence.executions` |
+| `temporal.server.matching` | Partitions, forwarding, polls, `Dispatch` | `api`, `persistence.tasks` |
+| `temporal.server.visibility` | Records, the search language | `api`, `persistence.visibility` |
+| `temporal.server.frontend` | Request checks and defaults, gRPC | `api` |
+| `temporal.server` | All of it in one process | all |
+
+A dependency covers a whole package. With one persistence package per owner, history can't open matching's tables.
+
+### Two halves of matching
+
+History calls matching, and matching calls history. Blood refuses two layers that need each other, so matching has one interface for each caller:
+
+```blood
+/// What history asks of matching.
+pub service MatchingTasks {
+    fn add_workflow_task(req: AddWorkflowTaskRequest) fails { temporal.Error };
+    fn add_activity_task(req: AddActivityTaskRequest) fails { temporal.Error };
+    fn query_workflow(req: QueryWorkflowRequest) -> temporal.QueryProgress fails { temporal.Error };
+}
+
+/// What the frontend asks of matching.
+pub service MatchingPolls {
+    fn poll_workflow_task_queue(req: PollWorkflowTaskQueueRequest) -> Option<PollWorkflowTaskQueueResponse> fails { temporal.Error };
+    fn poll_activity_task_queue(req: PollActivityTaskQueueRequest) -> Option<PollActivityTaskQueueResponse> fails { temporal.Error };
+    fn respond_query_task_completed(req: RespondQueryTaskCompletedRequest) fails { temporal.Error };
+}
+```
+
+`MatchingTasks` only puts tasks in queues, so it doesn't need history. `MatchingPolls` does, to record starts. Both use the same queues, so they are one service to run and to restart.
+
+This is possible because our polls never wait inside the server. In Temporal, adding a task can hand it to a waiting poll and call history from there. A poll that comes back a moment later sees the same thing, except that such a task is never stored.
+
+### History
+
+```blood
+/// What the frontend and other workflows ask of history: start, signal,
+/// cancel, terminate, reset, query, update, read events, and the answers
+/// to tasks. What matching asks: to record a start, and to look at a run.
+pub service History {
+    fn start_workflow_execution(req: StartWorkflowExecutionRequest) -> StartWorkflowExecutionResponse fails { temporal.Error };
+    fn record_workflow_task_started(req: RecordWorkflowTaskStartedRequest) -> RecordWorkflowTaskStartedResponse fails { temporal.Error };
+    fn record_activity_task_started(req: RecordActivityTaskStartedRequest) -> RecordActivityTaskStartedResponse fails { temporal.Error };
+    fn get_mutable_state(req: GetMutableStateRequest) -> GetMutableStateResponse fails { temporal.Error };
+    fn record_child_execution_completed(req: RecordChildExecutionCompletedRequest) fails { temporal.Error };
+    // ...
+}
+
+/// Does one task that is due at `now`, if there is one.
+pub fn run_queue(queue: Queue, now: std.time.Timestamp) -> bool needs { Executions, History, MatchingTasks, Visibility } fails { temporal.Error }
+```
+
+The queues are functions outside the service, and reach other workflows through `History` like anyone else. Names and requests are those of Temporal's [history](https://github.com/temporalio/temporal/blob/v1.33.0/proto/internal/temporal/server/api/historyservice/v1/service.proto) and [matching](https://github.com/temporalio/temporal/blob/v1.33.0/proto/internal/temporal/server/api/matchingservice/v1/service.proto) services, with the fields we use.
+
+## Running it
+
+**In one process.** The services are layers, and a call between them is a function call. After each request the server runs the queues until nothing is due, so a task is ready for the next poll at once. Whoever drives the server still decides when time passes.
+
+**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. History also needs sharding once there is more than one of it: Temporal gives each workflow ID to a shard and each shard to one host, and a write fails if the host has lost its shard. We have one history service and no shards.
+
+## Testing
+
+**One service alone.** Matching runs against a fake `History` that answers or refuses starts. History runs against a `MatchingTasks` that records what it is given. The stores run the same tests as each other.
+
+**Faults between services.** A fault is a layer around an interface, as it is around `Frontend`. It must be provided after the layer it wraps, and then history's own calls go through it too. The simulator chooses when each queue runs and which calls fail, so it can delay, repeat or reorder a task between two services.
+
+**A service that restarts** loses its memory and nothing else. Restarting matching alone and history alone are different faults.
+
+**Comparison with Temporal** stays as it is. The recorded histories don't depend on how the server is divided, so they show whether a change to these parts changed what it does.
+
+Many failures between services look to a worker like a lost reply to its poll, which the simulator already has. What this adds is what a worker can't cause: a task that is given out twice or late, a list that is behind, a restart that loses a query but no poll, and a child that has started before its parent knows.
+
+## Differences in the code
+
+| Here | In the code | What it hides |
+|---|---|---|
+| History gives tasks to matching | A poll looks through all open runs for tasks | A task that is late, repeated or out of date in matching |
+| Matching asks history to record a start | A poll picks a task and writes the start in one function | A failure between the two |
+| Matching owns a task's partition | It is saved in the run's state (`Placement`) | Matching losing or repeating it |
+| History has queues of tasks | `tick` and `next_wakeup` look through all runs | A timer that fires late or twice. It also costs more with every run |
+| Tasks, state and successor in one write | `Store.create` and `Store.update` write a run's state and events only | Nothing yet: nothing needs a successor |
+| Events are appended before the state | Both in one write | Events nobody refers to, which no reader sees |
+| Each store has one owner | One `Store` for everything | |
+| Frontend checks requests | History's functions do | |
+| Queries belong to history and matching | One `Queries` value has both kinds, and whoever serves requests holds it | Restarting one without the other |
+| Visibility and worker services | None | |

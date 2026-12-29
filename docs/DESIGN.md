@@ -132,6 +132,8 @@ A poll that is waiting when the worker stops is cut short if `stop` belongs to a
 
 ## The server
 
+[SERVICES.md](SERVICES.md) defines the server's parts and what each owns. This section describes how they work today.
+
 Each RPC is one transaction: load the run's state, append events, and write both back if nothing else changed the run in between.
 
 - **Workflow tasks.** A run has at most one. Events that arrive while a worker holds it are buffered and written when it completes, with the ends of activities last. If a completion would close the workflow with events still buffered, it fails with `UnhandledCommand` and the workflow runs again.

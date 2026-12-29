@@ -142,6 +142,7 @@ blood test --tag live --skip-tag record
 | [`tests`](tests) | Our own tests of the server and SDK together: the simulator, and comparisons with Temporal's server and Rust SDK |
 
 - [Design](docs/DESIGN.md): how the server and the replay engine work
+- [Services](docs/SERVICES.md): how the server is divided, as Temporal's is
 - [Testing](docs/TESTING.md): simulating your workflows, and how we test ourselves
 - [The programming model](docs/DEFINITIONS.md): how workflows and activities are written, registered and called
 - [Support](docs/SUPPORT.md): what the server models, feature by feature
