@@ -19,20 +19,18 @@ The model is ahead of the code.
 | Part | Status |
 |---|---|
 | Activities, typed failures, heartbeats | built |
-| Workflows as plain functions | built, as `@derive(temporal.WorkflowDefinition)`; the model calls it `WorkflowFunction` |
+| Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
-| Workflows with handlers, `temporal.State` | prototyped |
-| `temporal.Worker`, `register_workflow`, `register_activity` | built, for workflows as plain functions |
+| Workflows with signal and query handlers, `temporal.State` | built |
+| `temporal.Worker`, `register_workflow`, `register_activity` | built |
 | `temporal.all`, `temporal.both` | prototyped |
 | Updates, validators, state from the input | designed only in outline |
 | Cancellation | designed, not built |
 | Child workflows, continue-as-new, dynamic handlers | not part of the model yet |
 
 Prototyped means that it ran in a trial version, which isn't in this
-repository. Until handlers are built, a workflow answers queries with
-`Workflow.answer`, which `@temporal.query` will replace
-([signals_tests.blood](../tests/signals_tests.blood) and
-[queries_tests.blood](../tests/queries_tests.blood) show today's code).
+repository. [handlers_tests.blood](../tests/handlers_tests.blood) has the
+example below and more workflows with handlers.
 
 ## Example
 
@@ -208,14 +206,15 @@ A service lists the main function and the handlers, each marked with what it
 is. A layer implements them. Clients need only the service, so the workflow
 can be in another program or written in another language.
 
-- `@temporal.run` marks the main function. There is exactly one.
+- `@temporal.run` marks the main function. There is exactly one. It can
+  return nothing, and the workflow then completes without a payload.
 - `@temporal.signal` marks a handler that returns nothing and can't fail. It
   catches its activities' failures itself, as in Rust, since no one is there
   to receive them. The compiler refuses one that lists a failure other than
   `temporal.Suspend`.
 - `@temporal.query` marks one that reads the state and returns an answer. It
-  can't wait or fail, which the compiler checks. If it changes the state, the
-  workflow task fails.
+  can't wait or fail, which the compiler checks. If it changes the state or
+  starts an activity or a timer, the workflow task fails.
 - `@temporal.update` marks one that may change the state and returns an
   answer. A validator runs first, and can reject the update before anything
   is written to history.
@@ -228,6 +227,11 @@ When a signal arrives while the main function waits, its handler runs before
 the main function goes on. Handlers run in the order their signals came. If
 the main function returns while a handler is still waiting, the handler is
 dropped, as in the other SDKs.
+
+A signal whose input can't be read fails the workflow task, as in Rust: the
+workflow waits for a worker that can read it. A query whose input can't be
+read fails by itself. A signal without a handler is kept, and the main
+function or a handler can receive it with [`recv`](#receiving-signals-in-order).
 
 ### State
 
@@ -248,6 +252,13 @@ Most SDKs let a method use fields directly. Ours can't: a handler that waited
 runs again from its start, so the engine has to see each access and give it
 the state it saw the first time. Rust's async handlers reach state through
 closures too, `ctx.state(|s| ..)`.
+
+`wait_until` can serve as a lock between handlers: wait until nobody has it,
+then take it in an `update`. Nothing else runs in between.
+
+Don't change the state in a `defer`. It also runs each time a wait stops the
+function, and the engine then fails the workflow task. Undo such a change
+after the wait, and in a `catch`.
 
 ### The function that picks the layer
 
@@ -282,8 +293,15 @@ let receipt = temporal.Workflow.recv(bill.paid)?
 `recv` returns the next one in delivery order, or suspends until one arrives.
 A signal whose value isn't a `Receipt` is skipped, as Go and Python do.
 `bill.Workflow` is the marker type the derive writes for `bill`, so sending
-`bill.paid` to a shipping workflow is a compile error.
+`bill.paid` to a shipping workflow is a compile error. For a workflow with
+handlers it is `ApprovalWorkflow.Workflow`.
 `Workflow.recv_signal("paid")` is the untyped form, returning payloads.
+
+### Queries without a handler
+
+A workflow that is a plain function answers a query with
+`temporal.Workflow.answer(bill.status) { _ => .. }`, for a `temporal.Query`
+constant. It calls it again when the answer changes.
 
 ## Several things at once
 
@@ -538,9 +556,15 @@ The handle's `result()` waits for the result. The handle of a workflow with
 handlers also has a function for each of them, as in Java: `h.approve("Bob")`
 sends the signal and `h.approver()` asks the query. So a handler can't be
 named `result` or `cancel`. A wrong input, or a signal the workflow doesn't
-have, is a compile error.
+have, is a compile error. The main function's own name, `h.run()`, does the
+same as `h.result()`, because a derive can't leave one operation out.
 
-The handle of a plain workflow has `h.signal(def, value)` and
+`temporal.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
+gives the handle of a workflow that is already started. A workflow whose main
+function takes nothing is started with `temporal.NoValue {}`.
+
+The handle of a plain workflow, which is also the `handle` field of the other
+kind, has `h.signal(def, value)` and
 `h.query(def, args)`, for `temporal.Signal` and `temporal.Query` constants
 declared under the workflow's name. A signal or query without a value uses
 `temporal.NoValue`, which sends no payload.
@@ -559,11 +583,12 @@ and that no workflow task showed it, aren't in its answers.
 
 For a workflow written in another SDK, declare its service and leave out the
 layer. Or give it a definition with a marker of your own, so that it too has
-its own signals:
+its own signals. The definition's type says what the workflow takes, the
+handle clients get, and who runs it:
 
 ```blood
 pub struct Shipping {}
-pub const ship: temporal.WorkflowDef<Order, str, temporal.External<Shipping>> =
+pub const ship: temporal.WorkflowDef<Order, temporal.WorkflowHandle<str, temporal.External<Shipping>>, temporal.External<Shipping>> =
     temporal.WorkflowDef { name: "Ship", worker: temporal.External {} }
 pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.Signal { name: "packed" }
 ```

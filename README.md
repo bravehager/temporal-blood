@@ -22,7 +22,7 @@ pub service Payments {
     fn charge(order: str, cents: u64) -> str;
 }
 
-@derive(temporal.WorkflowDefinition)
+@derive(temporal.WorkflowFunction)
 pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
     temporal.Workflow.sleep(std.time.seconds(3600))?
     Payments.execute_charge(order, 500, temporal.ActivityOptions {})?
@@ -102,7 +102,7 @@ pub layer Greetings.Live: Greetings {
     fn greet(name: str) -> str { "Hello $name!" }
 }
 
-@derive(temporal.WorkflowDefinition)
+@derive(temporal.WorkflowFunction)
 pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
     Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
 }
@@ -110,7 +110,7 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 
 A workflow can't read the clock or the network by accident: a Blood function lists the services it needs, and `hello_world` needs only `temporal.Workflow`.
 
-Activities can declare typed failures and send heartbeats, and signals and queries are typed by their workflow. [`docs/DEFINITIONS.md`](docs/DEFINITIONS.md) shows each one.
+Activities can declare typed failures and send heartbeats, and a workflow can have typed signal and query handlers that share its state. [`docs/DEFINITIONS.md`](docs/DEFINITIONS.md) shows each one.
 
 The [samples](samples/README.md) are Temporal's own, ported with their tests and kept beside the originals. They include a worker and a client running against a real server.
 

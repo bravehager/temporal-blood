@@ -62,6 +62,44 @@ pub service Workflow {
     fn asked(name: str) -> Vec<AskedQuery>;
     /// Sets the answer to query `id`, in place of any earlier one.
     fn reply(id: str, answer: QueryAnswer);
+
+    // The rest is for `State` and the code the derives write. Workflow code
+    // doesn't call it.
+
+    /// Lets the handlers of what came before the workflow started run.
+    fn begin() fails { Suspend };
+    /// Waits for anything at all to happen.
+    fn step() fails { Suspend };
+    /// How to read the state, or change it, now.
+    fn state_access(changes: bool) -> StateAccess;
+    /// Whether this handler already got past the wait it has come to, on an
+    /// earlier run.
+    fn was_past() -> bool;
+    /// This handler gets past the wait it has come to.
+    fn now_past();
+    /// What the worker wants of the workflow.
+    fn call() -> Call;
+    /// The result of the call.
+    fn call_done(result: Payload);
+    /// The call can't be made: its input isn't what the workflow declares.
+    fn call_refused(message: str);
+    /// The activity failures the workflow has been given, in order.
+    fn delivered() -> Vec<Failure>;
+}
+
+/// What the worker wants of a workflow with handlers: to run its main
+/// function (`run`) or a handler (`signal:approve`, `query:approver`).
+@derive(Eq, Show) pub struct Call {
+    pub key: str
+    pub args: Vec<Payload>
+}
+
+/// How to use the state. A handler that runs again must find it as it was
+/// the first time, so each use a handler makes has a copy: number `copy`,
+/// to be made now if `first`. `.None` uses the state as it is.
+@derive(Copy) pub struct StateAccess {
+    pub copy: Option<u64>
+    pub first: bool
 }
 
 /// A query a run is answering.
@@ -91,6 +129,15 @@ pub layer Workflow.On(engine: Engine): Workflow {
     fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } { engine.ctx.with { c => c.recv_signal(name)? } }
     fn asked(name: str) -> Vec<AskedQuery> { engine.ctx.with { c => c.asked(name) } }
     fn reply(id: str, answer: QueryAnswer) { engine.ctx.with { c => c.answers.insert(id.clone(), answer.clone()) } }
+    fn begin() fails { Suspend } {}
+    fn step() fails { Suspend } { engine.ctx.with { c => c.step()? } }
+    fn state_access(changes: bool) -> StateAccess { engine.ctx.with { c => c.state_access(changes) } }
+    fn was_past() -> bool { engine.ctx.with { c => c.recall() is .Some(.Past) } }
+    fn now_past() { engine.ctx.with { c => c.record(.Past) } }
+    fn call() -> Call { engine.ctx.with { c => c.call.clone() } }
+    fn call_done(result: Payload) { engine.ctx.with { c => c.call_done(result) } }
+    fn call_refused(message: str) { engine.ctx.with { c => c.call_refused(message) } }
+    fn delivered() -> Vec<Failure> { engine.ctx.with { c => c.delivered.clone() } }
 }
 
 @derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
@@ -154,6 +201,8 @@ pub struct Context {
     priv activities: u64
     priv new_commands: Vec<temporal.api.command.v1.Command>
     priv error: Option<str>
+    /// What kind of failure `error` is.
+    priv cause: temporal.api.enums.v1.WorkflowTaskFailedCause = .NonDeterministicError
     priv suspended: bool
     /// The queries to answer, and each one's latest answer by ID.
     priv queries: Vec<AskedQuery> = []
@@ -162,6 +211,19 @@ pub struct Context {
     priv answerable: Vec<str> = []
     /// The activity failures the workflow has been given, in order.
     priv delivered: Vec<Failure> = []
+    /// The signals given to handlers, in the order they came.
+    priv handlers: Vec<Handler> = []
+    /// The handler running now. `.None` is the main function.
+    priv running: Option<u64> = .None
+    /// Whether a handler issued a command or changed the state since the
+    /// engine last looked.
+    priv moved: bool = false
+    /// How many copies of the state handlers have made.
+    priv copies: u64 = 0
+    priv call: Call
+    priv result: Payload
+    /// The query being answered. The state must not change then.
+    priv answering: Option<str> = .None
 }
 
 /// Builds the replay state for `history` (docs/DESIGN.md: resolution table,
@@ -237,6 +299,7 @@ pub fn Context.from_history(history: [temporal.api.history.v1.HistoryEvent]) -> 
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
         resolutions, signals, timers: 0, activities: 0, new_commands: [], error: .None, suspended: false, answers: Map.new(),
+        call: Call { key: "", args: [] }, result: Payload.empty(),
     }
 }
 
@@ -323,11 +386,15 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
 // Workflow-facing API
 
 /// Workflow time: when the current workflow task started.
-priv fn Context.now(c: Context) -> std.time.Timestamp {
-    if c.tasks.is_empty() { epoch() } else { c.tasks[c.horizon - 1].started_time }
+priv fn Context.now(mut c: Context) -> std.time.Timestamp {
+    if c.recall() is .Some(.Now(t)) { return t }
+    let t = if c.tasks.is_empty() { epoch() } else { c.tasks[c.horizon - 1].started_time }
+    c.record(.Now(t))
+    t
 }
 
 priv fn Context.start_timer(mut c: Context, d: std.time.Duration) -> Handle fails { Suspend } {
+    if c.recall() is .Some(.Started(h)) { return h }
     c.timers += 1
     let seq = c.timers
     c.emit(temporal.api.command.v1.Command {
@@ -337,10 +404,12 @@ priv fn Context.start_timer(mut c: Context, d: std.time.Duration) -> Handle fail
             start_to_fire_timeout: .Some(to_wire_duration(d)),
         })),
     })?
+    c.record(.Started(Handle { kind: .Timer, seq }))
     Handle { kind: .Timer, seq }
 }
 
 priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payload], options: ActivityOptions) -> Handle fails { Suspend } {
+    if c.recall() is .Some(.Started(h)) { return h }
     c.activities += 1
     let seq = c.activities
     c.emit(temporal.api.command.v1.Command {
@@ -355,6 +424,7 @@ priv fn Context.start_activity(mut c: Context, activity_type: str, args: [Payloa
             retry_policy: .Some(options.retry.to_wire()),
         })),
     })?
+    c.record(.Started(Handle { kind: .Activity, seq }))
     Handle { kind: .Activity, seq }
 }
 
@@ -375,7 +445,7 @@ priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Fail
         .Fired => Payload.empty(),
         .Completed(p) => p,
         .Failed(f) => {
-            c.delivered.push(f.clone())
+            if c.running.is_none() { c.delivered.push(f.clone()) }
             fail f
         },
     }
@@ -388,17 +458,12 @@ priv fn Context.visible_in(c: Context, h: Handle) -> Option<u64> {
 /// Waits until one of `hs` resolves and returns its index. Among handles that
 /// resolved by then, the first in argument order wins, as in a live run.
 priv fn Context.wait_any(mut c: Context, hs: [Handle]) -> u64 fails { Suspend } {
-    let earliest: Option<u64> = loop (i: u64 = 0, m: Option<u64> = .None) {
-        if i >= hs.len() { break m }
-        let v = c.visible_in(hs[i])
-        let sooner = match (v, m) {
-            (.Some(a), .Some(b)) => a < b,
-            (.Some(_), .None) => true,
-            _ => false,
-        }
-        continue(i + 1, if sooner { v } else { m })
+    if c.running.is_some() {
+        if c.recall() is .Some(.Picked(i)) { return i }
+        for i in 0..hs.len() { if c.has_resolved(hs[i]) { c.record(.Picked(i)); return i } }
+        c.stop_handler(.None)?
     }
-    let .Some(to) = earliest else {
+    let .Some(to) = c.first_visible(hs) else {
         c.block()?
         return 0
     }
@@ -414,6 +479,16 @@ priv fn Context.wait_any(mut c: Context, hs: [Handle]) -> u64 fails { Suspend } 
 
 /// Receives the next signal named `name`, in arrival order, and returns its arguments.
 priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { Suspend } {
+    if c.running.is_some() {
+        if c.recall() is .Some(.Received(i)) { return c.signals[i].args.clone() }
+        for i in 0..c.signals.len() {
+            if c.signals[i].taken || c.signals[i].name != name || c.signals[i].visible_in > c.horizon { continue }
+            c.signals[i].taken = true
+            c.record(.Received(i))
+            return c.signals[i].args.clone()
+        }
+        c.stop_handler(.None)?
+    }
     let .Some(found) = c.signals.find_index { s => !s.taken && s.name == name } else {
         c.block()?
         return []
@@ -425,6 +500,7 @@ priv fn Context.recv_signal(mut c: Context, name: str) -> Vec<Payload> fails { S
 }
 
 priv fn Context.asked(mut c: Context, name: str) -> Vec<AskedQuery> {
+    if c.running.is_some() { c.broken("a handler called Workflow.answer: answer $name with a @temporal.query handler") }
     if !c.answerable.contains(name) { c.answerable.push(name.clone()) }
     c.queries.filter { q => q.name == name }
 }
@@ -440,6 +516,7 @@ priv fn Context.answer_to(c: Context, q: AskedQuery) -> QueryAnswer {
 // Engine internals
 
 priv fn Context.resolve(mut c: Context, h: Handle) -> Outcome fails { Suspend } {
+    if c.running.is_some() && !c.has_resolved(h) { c.stop_handler(.Some(h))? }
     let .Some(r) = c.resolutions.get_cloned(h) else {
         c.block()?
         return .Fired
@@ -479,7 +556,8 @@ priv fn Context.check_consumed(mut c: Context, from: u64, to: u64) fails { Suspe
 priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command) fails { Suspend } {
     // A `defer` also runs when a wait stops the workflow, which is no time
     // for cleanup: the workflow isn't leaving that code.
-    if c.suspended {
+    if c.answering is .Some(_) { c.broken("a query handler issued ${describe_command(cmd)}: it can only read the state"); fail Suspend { reason: "query" } }
+    if c.has_stopped() {
         c.nondeterminism("workflow issued ${describe_command(cmd)} after it had stopped to wait: don't start timers or activities in a `defer`, and pass temporal.Suspend on when you catch it")?
     }
     let h = c.horizon
@@ -496,6 +574,15 @@ priv fn Context.emit(mut c: Context, move cmd: temporal.api.command.v1.Command) 
         c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $h, but history has $want")?
     }
     c.tasks[h - 1].consumed = idx + 1
+}
+
+/// The workflow's code did something it must not, other than differ from
+/// its history: the task fails, with the first such message.
+priv fn Context.broken(mut c: Context, msg: str) {
+    if c.error.is_none() {
+        c.error = .Some(msg.clone())
+        c.cause = .WorkflowWorkerUnhandledFailure
+    }
 }
 
 priv fn Context.nondeterminism(mut c: Context, msg: str) fails { Suspend } {
@@ -544,6 +631,8 @@ pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.histor
         Failure { message, kind, non_retryable, details, activity } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
     }
     let c = engine.into_context()
+    // Queries are answered before the workflow's own end is noted.
+    c.answering = .None
     match finished(mut c, exit) {
         .Commands(cmds) => (.Commands(cmds.clone()), [c.answer_to(q) for q in queries]),
         .Failed { cause, message } => (.Failed { cause, message: message.clone() }, [QueryAnswer.Failed { message: message.clone() } for _ in queries]),
@@ -554,9 +643,9 @@ pub fn activate_with_queries<W: WorkflowSet>(w: W, history: [temporal.api.histor
 /// An activity's declared failure reaches the workflow as itself, which
 /// doesn't say where it came from. So if an activity gave the workflow an
 /// equal one, this is taken to be that one passed on.
-pub fn Engine.raised<E: FailureType>(e: Engine, v: E) -> Failure {
+pub fn raised<E: FailureType>(v: E) -> Failure needs { Workflow } {
     let own = v.to_failure()
-    let given = e.ctx.with { c => c.delivered.clone() }
+    let given = Workflow.delivered()
     loop (i: u64 = given.len()) {
         if i == 0 { break own }
         let same = match E.from_failure(given[i - 1]) { .Some(x) => x.to_failure() == own, .None => false }
@@ -590,7 +679,7 @@ priv fn finished(mut c: Context, exit: Exit) -> Completion {
     }
     if closed is .Err(_) && c.error.is_none() { c.error = .Some("closing the workflow suspended it") }
     if c.error is .Some(msg) {
-        return .Failed { cause: .NonDeterministicError, message: msg.clone() }
+        return .Failed { cause: c.cause, message: msg.clone() }
     }
     .Commands(c.new_commands.clone())
 }
@@ -605,4 +694,240 @@ pub fn replay<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEve
         .Failed { message, .. } => .Some(message.clone()),
         .Commands(cmds) => if cmds.is_empty() || !closed_by_workflow { .None } else { .Some("replay produced new commands: ${describe_command(cmds[0])}") },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Signal handlers
+//
+// A handler runs while the main function waits. One that has to wait itself
+// stops, and runs again from its start once it can go on. `Handler.did` makes
+// that come out the same: it has what the handler got the first time.
+
+/// Something a handler did that has to give the same result when it runs
+/// again.
+@derive(Copy) priv enum Did {
+    Started(Handle)
+    Now(std.time.Timestamp)
+    /// Used copy N of the state.
+    Used(u64)
+    /// `wait_any` gave this index.
+    Picked(u64)
+    /// Received this one of `Context.signals`.
+    Received(u64)
+    /// Got past a `State.wait_until`.
+    Past
+}
+
+/// One signal's handler.
+priv struct Handler {
+    priv name: str
+    priv args: Vec<Payload>
+    priv did: Vec<Did> = []
+    /// How much of `did` this run has repeated.
+    priv at: u64 = 0
+    /// It has stopped to wait, in this run.
+    priv stopped: bool = false
+    /// What it waits for, if that is one timer or activity.
+    priv waits_for: Option<Handle> = .None
+    priv done: bool = false
+}
+
+/// The next thing the running handler did, if it did it before.
+priv fn Context.recall(mut c: Context) -> Option<Did> {
+    let .Some(i) = c.running else { return .None }
+    let at = c.handlers[i].at
+    if c.handlers[i].stopped || at >= c.handlers[i].did.len() { return .None }
+    c.handlers[i].at = at + 1
+    .Some(c.handlers[i].did[at])
+}
+
+/// Notes what the running handler did, the first time.
+priv fn Context.record(mut c: Context, d: Did) {
+    let .Some(i) = c.running else { return }
+    if c.handlers[i].stopped { return }
+    if d is .Started(_) { c.moved = true }
+    c.handlers[i].did.push(d)
+    c.handlers[i].at += 1
+}
+
+/// Whether the code running now has stopped to wait.
+priv fn Context.has_stopped(c: Context) -> bool {
+    match c.running { .Some(i) => c.handlers[i].stopped, .None => c.suspended }
+}
+
+priv fn Context.has_resolved(c: Context, h: Handle) -> bool {
+    if c.visible_in(h) is .Some(v) { v <= c.horizon } else { false }
+}
+
+priv fn Context.stop_handler(mut c: Context, waits_for: Option<Handle>) fails { Suspend } {
+    if c.running is .Some(i) {
+        c.handlers[i].stopped = true
+        c.handlers[i].waits_for = waits_for
+    }
+    fail Suspend { reason: "handler" }
+}
+
+priv fn Context.state_access(mut c: Context, changes: bool) -> StateAccess {
+    let as_it_is = StateAccess { copy: .None, first: true }
+    if c.answering.is_some() {
+        if changes { c.broken("a query handler changed the workflow's state: it can only read it") }
+        return as_it_is
+    }
+    if c.has_stopped() {
+        if changes { c.broken("workflow changed its state after it had stopped to wait: don't change it in a `defer`, and pass temporal.Suspend on when you catch it") }
+        return as_it_is
+    }
+    if c.recall() is .Some(.Used(n)) { return StateAccess { copy: .Some(n), first: false } }
+    if changes { c.moved = true }
+    if c.running.is_none() { return as_it_is }
+    let n = c.copies
+    c.copies = n + 1
+    c.record(.Used(n))
+    StateAccess { copy: .Some(n), first: true }
+}
+
+priv fn Context.step(mut c: Context) fails { Suspend } {
+    if c.running.is_some() { c.stop_handler(.None)? }
+    if c.horizon >= c.tasks.len() { c.block()? }
+    c.advance(c.horizon + 1)?
+}
+
+priv fn Context.call_done(mut c: Context, result: Payload) {
+    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Answered(result.clone())) } else { c.result = result.clone() }
+}
+
+priv fn Context.call_refused(mut c: Context, message: str) {
+    if c.answering is .Some(id) { c.answers.insert(id.clone(), .Failed { message: message.clone() }) } else { c.broken(message) }
+}
+
+/// A workflow's signal handlers. `@derive(temporal.WorkflowWorker)` writes
+/// the layer.
+pub service Handlers {
+    fn handles(name: str) -> bool;
+    fn handle(engine: Engine, name: str, args: Vec<Payload>) fails { Suspend, Failure };
+}
+
+/// Gives each signal that has come by now to its handler, if it has one.
+priv fn Context.take_signals(mut c: Context, handled: (str) -> bool) {
+    for i in 0..c.signals.len() {
+        if c.signals[i].taken || c.signals[i].visible_in > c.horizon || !handled(c.signals[i].name) { continue }
+        c.signals[i].taken = true
+        c.handlers.push(Handler { name: c.signals[i].name.clone(), args: c.signals[i].args.clone() })
+    }
+}
+
+/// Makes handler `i` the one that runs. `.None` if it can't get further.
+priv fn Context.resume(mut c: Context, i: u64) -> Option<Call> {
+    if c.handlers[i].done || c.error.is_some() { return .None }
+    if c.handlers[i].waits_for is .Some(h) && !c.has_resolved(h) { return .None }
+    c.handlers[i].at = 0
+    c.handlers[i].stopped = false
+    c.handlers[i].waits_for = .None
+    c.running = .Some(i)
+    .Some(Call { key: c.handlers[i].name.clone(), args: c.handlers[i].args.clone() })
+}
+
+/// Handler `i` left, by returning or not.
+priv fn Context.left(mut c: Context, i: u64, returned: bool) {
+    c.running = .None
+    if !returned { return }
+    c.handlers[i].done = true
+    if c.handlers[i].stopped { c.broken("the handler of ${c.handlers[i].name} caught a temporal.Suspend and kept going") }
+}
+
+/// Runs every handler that can go on, once, in the order their signals came.
+/// Whether any issued a command or changed the state. The Rust SDK does the
+/// same before each time it polls the main function.
+priv fn run_handlers(engine: Engine) -> bool needs { Handlers } fails { Suspend } {
+    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => Handlers.handles(n) }) } }
+    let n = engine.ctx.with { c => c.handlers.len() }
+    for i in 0..n {
+        let .Some(call) = engine.ctx.with({ c => c.resume(i) }) else { continue }
+        let returned = try { Handlers.handle(engine, call.key, call.args)?; true } catch {
+            Suspend { .. } => false,
+            Failure { message, .. } => { engine.ctx.with { c => c.broken("the handler of ${call.key} failed: $message") }; false },
+        }
+        engine.ctx.with { c => c.left(i, returned) }
+    }
+    if engine.ctx.with({ c => c.error.is_some() }) { fail Suspend { reason: "handler" } }
+    engine.ctx.with { c => c.moved }
+}
+
+/// Runs handlers while the main function waits: until workflow task `to`, or
+/// with `.None` until nothing more can happen.
+priv fn wait_through(engine: Engine, to: Option<u64>) needs { Handlers } fails { Suspend } {
+    loop {
+        let (now, last) = engine.ctx.with { c => (c.horizon, c.tasks.len()) }
+        if to is .Some(t) && t <= now { break }
+        if run_handlers(engine)? { continue }
+        if now >= last { break }
+        engine.ctx.with { c => c.advance(now + 1)? }
+        let _ = run_handlers(engine)?
+    }
+}
+
+/// `Workflow` for the main function of a workflow with handlers. It adds to
+/// `Workflow.On`, which has to be provided too, that handlers run during
+/// each wait.
+pub layer Workflow.With(engine: Engine): Workflow needs { Workflow, Handlers } {
+    fn begin() fails { Suspend } { let _ = run_handlers(engine)? }
+    fn step() fails { Suspend } {
+        if run_handlers(engine)? { return }
+        engine.ctx.with { c => c.step()? }
+        let _ = run_handlers(engine)?
+    }
+    fn sleep(d: std.time.Duration) fails { Suspend } {
+        let h = engine.ctx.with { c => c.start_timer(d)? }
+        wait_through(engine, engine.ctx.with { c => c.visible_in(h) })?
+        let _ = engine.ctx.with { c => c.resolve(h)? }
+    }
+    fn wait(h: Handle) -> Payload fails { Suspend, Failure } {
+        wait_through(engine, engine.ctx.with { c => c.visible_in(h) })?
+        engine.ctx.with { c => c.wait(h)? }
+    }
+    fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend } {
+        wait_through(engine, engine.ctx.with { c => c.first_visible(hs) })?
+        engine.ctx.with { c => c.wait_any(hs.view_of())? }
+    }
+    fn recv_signal(name: str) -> Vec<Payload> fails { Suspend } {
+        wait_through(engine, engine.ctx.with { c => c.next_signal(name) })?
+        engine.ctx.with { c => c.recv_signal(name)? }
+    }
+    ..
+}
+
+priv fn Context.first_visible(c: Context, hs: [Handle]) -> Option<u64> {
+    loop (i: u64 = 0, first: Option<u64> = .None) {
+        if i >= hs.len() { break first }
+        continue(i + 1, if c.visible_in(hs[i]) is .Some(v) { .Some(std.num.min(first ?? v, v)) } else { first })
+    }
+}
+
+priv fn Context.next_signal(c: Context, name: str) -> Option<u64> {
+    for s in c.signals { if !s.taken && s.name == name { return .Some(s.visible_in) } }
+    .None
+}
+
+// What the code `@derive(temporal.WorkflowWorker)` writes does with an engine.
+
+pub fn Engine.set_call(e: Engine, key: str, args: [Payload]) { e.ctx.with { c => { c.call = Call { key: key.clone(), args: args.to_vec() } } } }
+
+/// The main function's result.
+pub fn Engine.result(e: Engine) -> Payload { e.ctx.with { c => c.result.clone() } }
+
+/// The queries to answer that are among `known`, the names of the workflow's
+/// query handlers.
+pub fn Engine.queries(e: Engine, known: [str]) -> Vec<AskedQuery> {
+    e.ctx.with { c => {
+        for name in known { if !c.answerable.contains(name) { c.answerable.push(name.clone()) } }
+        c.queries.filter { q => known.any({ n => n == q.name }) }
+    } }
+}
+
+/// Makes signal `name` the call.
+pub fn Engine.set_signal(e: Engine, name: str, args: [Payload]) { e.set_call("signal:$name", args) }
+
+/// Makes `q` the call.
+pub fn Engine.set_query(e: Engine, q: AskedQuery) {
+    e.ctx.with { c => { c.answering = .Some(q.id.clone()); c.call = Call { key: "query:${q.name}", args: q.args.clone() } } }
 }

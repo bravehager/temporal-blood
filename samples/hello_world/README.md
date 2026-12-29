@@ -13,7 +13,7 @@ whose source is in [`go/`](go/), unmodified.
 | | Go | Blood |
 |---|---|---|
 | Activity | `func Activity(ctx context.Context, name string) (string, error)` | `@derive(temporal.ActivityDefinitions) service Greetings { fn greet(name: str) -> str; }`, implemented by the `Greetings.Live` layer |
-| Workflow | `func Workflow(ctx workflow.Context, name string) (string, error)` | `@derive(temporal.WorkflowDefinition) fn hello_world(name: str) -> str needs { temporal.Workflow }` |
+| Workflow | `func Workflow(ctx workflow.Context, name string) (string, error)` | `@derive(temporal.WorkflowFunction) fn hello_world(name: str) -> str needs { temporal.Workflow }` |
 | Calling the activity | `workflow.ExecuteActivity(ctx, Activity, name).Get(ctx, &result)`, options set on `ctx` | `Greetings.execute_greet(name, options)?` |
 | Argument and result types | checked by reflection when called | checked by the compiler |
 | Registering | `w.RegisterWorkflow(Workflow)`, `w.RegisterActivity(Activity)` | `temporal.Worker.new(queue).register_workflow(hello_world_workflow).register_activity(Greetings.activity_greet())`, with `temporal.Worker.Live`, `Greetings.Live` and `Greetings.Worker` provided |

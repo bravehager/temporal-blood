@@ -61,6 +61,16 @@ Every command the workflow issues before the end of history must match the recor
 
 This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
 
+### Handlers
+
+A workflow with handlers ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) has more than one function in progress. The main function runs once per task, as above. Each time it waits, and before it starts, the engine runs the handlers of the signals that have come by the current workflow task, in the order they came, until none can go on. Then the main function continues. The Rust SDK polls in the same order.
+
+A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and a copy of the state before each `read` or `update`. The next run gets those back, and its updates change only the copy. A `wait_until` it got past isn't checked again.
+
+So a handler with many waits runs once for each, and the state is copied once for each use a handler makes of it. The main function uses the state directly, because it never runs again within a task.
+
+Queries run last, on the state as the main function and handlers left it.
+
 ### Arguments
 
 Each argument is its own payload, encoded as `json/plain`, as other SDKs do by default. A `binary/null` payload reads as JSON `null`. Other encodings aren't supported.

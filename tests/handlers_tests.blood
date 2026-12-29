@@ -1,0 +1,581 @@
+/// Workflows with handlers: docs/DEFINITIONS.md's example, Temporal's
+/// message-passing sample, and what handlers must not do.
+namespace temporal.handlers_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Greetings { fn greet(name: str) -> str; }
+pub layer Greetings.Live: Greetings { fn greet(name: str) -> str { "Hello $name!" } }
+
+// ---------------------------------------------------------------------------
+// The example in docs/DEFINITIONS.md
+
+@derive(temporal.WorkflowDefinition)
+pub service ApprovalWorkflow {
+    @temporal.run    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure };
+    @temporal.signal fn approve(by: str);
+    @temporal.query  fn approver() -> Option<str>;
+}
+
+pub struct ApprovalState { pub approver: Option<str> = .None }
+
+pub layer ApprovalWorkflow.Live(state: temporal.State<ApprovalState>): ApprovalWorkflow needs { temporal.Workflow } {
+    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure } {
+        state.wait_until { s => s.approver.is_some() }?
+        Greetings.execute_greet(name, temporal.ActivityOptions { start_to_close_timeout: std.time.seconds(10) })?
+    }
+    fn approve(by: str) { state.update { mut s => s.approver = .Some(by.clone()) } }
+    fn approver() -> Option<str> { state.read { s => s.approver.clone() } }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { ApprovalWorkflow.Live(state) } { ApprovalWorkflow.serve()? }
+}
+
+/// Another layer for it, which shouts who approved.
+pub layer ApprovalWorkflow.Loud(state: temporal.State<ApprovalState>): ApprovalWorkflow needs { temporal.Workflow } {
+    fn run(name: str) -> str fails { temporal.Suspend, temporal.Failure } {
+        state.wait_until { s => s.approver.is_some() }?
+        "${state.read { s => s.approver ?? "" }}!"
+    }
+    fn approve(by: str) { state.update { mut s => s.approver = .Some(by.clone()) } }
+    fn approver() -> Option<str> { state.read { s => s.approver.clone() } }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn loud_approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { ApprovalWorkflow.Loud(state) } { ApprovalWorkflow.serve()? }
+}
+
+/// Asked in two steps here, since one test does the worker's part too.
+priv const approver_query: temporal.Query<ApprovalWorkflow.Workflow, temporal.NoValue, Option<str>> = temporal.Query { name: "approver" }
+
+test "a signal handler lets the main function go on" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(approval_workflow).register_activities(Greetings.activities())
+        let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "a", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        let before = h.handle.start_query(approver_query, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert before.answer()? == .Some(.None)
+        // A handle made from the ID does as well.
+        temporal.get_workflow_handle(ApprovalWorkflow.definition(), "a").approve("Bob")?
+        temporal.registry_tests.work(w)?
+        assert h.result()? == "Hello Ann!"
+        // The workflow has closed, and still answers.
+        let after = h.handle.start_query(approver_query, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert after.answer()? == .Some(.Some("Bob"))
+    }
+}
+
+test "a signal that comes before the workflow runs" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
+        let h = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "a", task_queue: "q")?
+        h.approve("Bob")?
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(approval_workflow).register_activities(Greetings.activities()))?
+        assert h.result()? == "Hello Ann!"
+    }
+}
+
+test "two layers of one workflow on one worker" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(approval_workflow).register_workflow(loud_approval_workflow.named("LoudApproval")).register_activities(Greetings.activities())
+        let a = temporal.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "a", task_queue: "q")?
+        let b = temporal.start_workflow(ApprovalWorkflow.definition().named("LoudApproval"), "Ann", id: "b", task_queue: "q")?
+        a.approve("Bob")?
+        b.approve("Bob")?
+        temporal.registry_tests.work(w)?
+        assert a.result()? == "Hello Ann!"
+        assert b.result()? == "Bob!"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temporal's message-passing sample: a handler that waits for an activity
+
+@derive(Eq, Show, std.Json, Copy) pub enum Language { Chinese, English, French }
+
+@derive(temporal.ActivityDefinitions)
+pub service Translations { fn greeting_in(language: Language) -> Option<str>; }
+priv layer Translations.Live: Translations { fn greeting_in(language: Language) -> Option<str> { if language == .French { .Some("Bonjour, monde") } else { .None } } }
+
+@derive(temporal.WorkflowDefinition)
+pub service GreetingWorkflow {
+    @temporal.run    fn run(greeting: str) -> str fails { temporal.Suspend };
+    @temporal.signal fn use_language(language: Language) fails { temporal.Suspend };
+    @temporal.signal fn approve();
+    @temporal.query  fn get_language() -> Language;
+}
+
+pub struct Greeting {
+    pub approved: bool = false
+    pub language: Language = .English
+    pub text: str = ""
+}
+
+pub layer GreetingWorkflow.Live(state: temporal.State<Greeting>): GreetingWorkflow needs { temporal.Workflow } {
+    fn run(greeting: str) -> str fails { temporal.Suspend } {
+        state.update { mut s => s.text = greeting.clone() }
+        state.wait_until { s => s.approved }?
+        state.read { s => s.text.clone() }
+    }
+    fn use_language(language: Language) fails { temporal.Suspend } {
+        let found = Translations.execute_greeting_in(language, temporal.ActivityOptions {}) catch { temporal.Failure { .. } => return, _ => ? }
+        if found is .Some(text) { state.update { mut s => { s.text = text.clone(); s.language = language } } }
+    }
+    fn approve() { state.update { mut s => s.approved = true } }
+    fn get_language() -> Language { state.read { s => s.language } }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn greeting(state: temporal.State<Greeting>) -> temporal.Served<GreetingWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { GreetingWorkflow.Live(state) } { GreetingWorkflow.serve()? }
+}
+
+test "a handler that waits for an activity" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Translations.Live, Translations.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(greeting_workflow).register_activities(Translations.activities())
+        let h = temporal.start_workflow(GreetingWorkflow.definition(), "Hello, world", id: "g", task_queue: "q")?
+        h.use_language(.French)?
+        h.use_language(.Chinese)?
+        temporal.registry_tests.work(w)?
+        let asked = h.handle.start_query(language_query, temporal.NoValue {})?
+        temporal.registry_tests.work(w)?
+        assert asked.answer()? == .Some(.French)
+        h.approve()?
+        temporal.registry_tests.work(w)?
+        assert h.result()? == "Bonjour, monde"
+    }
+}
+priv const language_query: temporal.Query<GreetingWorkflow.Workflow, temporal.NoValue, Language> = temporal.Query { name: "get_language" }
+
+test "handlers still waiting when the main function returns are dropped" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Translations.Live, Translations.Worker } {
+        let h = temporal.start_workflow(GreetingWorkflow.definition(), "Hello, world", id: "g", task_queue: "q")?
+        h.use_language(.French)?
+        h.approve()?
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(greeting_workflow).register_activities(Translations.activities()))?
+        assert h.result()? == "Hello, world"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declared failures, and the ways to wait in a handler
+
+@derive(Eq, Show, temporal.FailureType) pub enum OrderError { OutOfStock { item: str } }
+
+@derive(temporal.WorkflowDefinition)
+pub service OrderWorkflow {
+    /// Waits for `want` lines, then gives them.
+    @temporal.run    fn run(want: u64) -> str fails { OrderError, temporal.Suspend };
+    @temporal.signal fn missing(item: str);
+    /// Naps, and notes when it started and stopped.
+    @temporal.signal fn nap(seconds: u64) fails { temporal.Suspend };
+    /// Receives two `note` signals, which have no handler.
+    @temporal.signal fn two_notes() fails { temporal.Suspend };
+    /// Two timers: says which came first, after both have.
+    @temporal.signal fn race() fails { temporal.Suspend };
+    /// Waits for others' lines.
+    @temporal.signal fn after(lines: u64) fails { temporal.Suspend };
+}
+
+pub struct Order {
+    pub missing: Option<str> = .None
+    pub lines: Vec<str> = []
+}
+
+priv const note: temporal.Signal<OrderWorkflow.Workflow, str> = temporal.Signal { name: "note" }
+
+pub layer OrderWorkflow.Live(state: temporal.State<Order>): OrderWorkflow needs { temporal.Workflow } {
+    fn run(want: u64) -> str fails { OrderError, temporal.Suspend } {
+        state.wait_until { s => s.missing.is_some() || s.lines.len() >= want }?
+        if state.read({ s => s.missing.clone() }) is .Some(item) { fail OrderError.OutOfStock { item: item.clone() } }
+        state.read { s => std.text.join(s.lines, "; ") }
+    }
+    fn missing(item: str) { state.update { mut s => s.missing = .Some(item.clone()) } }
+    fn nap(seconds: u64) fails { temporal.Suspend } {
+        let began = temporal.Workflow.now()
+        temporal.Workflow.sleep(std.time.seconds(seconds.to_i64()))?
+        let took = std.time.between(began, temporal.Workflow.now()).ns / 1_000_000_000
+        state.update { mut s => s.lines.push("napped $took") }
+    }
+    fn two_notes() fails { temporal.Suspend } {
+        let a = temporal.Workflow.recv(note)?
+        let b = temporal.Workflow.recv(note)?
+        state.update { mut s => s.lines.push("noted $a $b") }
+    }
+    fn race() fails { temporal.Suspend } {
+        let slow = temporal.Workflow.start_timer(std.time.seconds(5))?
+        let fast = temporal.Workflow.start_timer(std.time.seconds(2))?
+        let first = temporal.Workflow.wait_any([slow, fast])?
+        temporal.Workflow.sleep(std.time.seconds(10))?
+        state.update { mut s => s.lines.push("timer $first won") }
+    }
+    fn after(lines: u64) fails { temporal.Suspend } {
+        state.wait_until { s => s.lines.len() >= lines }?
+        let seen = state.read { s => s.lines.len() }
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        state.update { mut s => s.lines.push("after $seen") }
+    }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn order(state: temporal.State<Order>) -> temporal.Served<OrderWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { OrderWorkflow.Live(state) } { OrderWorkflow.serve()? }
+}
+
+/// Works until nothing is left to do, moving time to each timer.
+priv fn work_through_time<W: temporal.WorkflowSet + temporal.Registrable>(w: temporal.Worker<W>)
+    needs { temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    loop {
+        temporal.registry_tests.work(w)?
+        let .Some(at) = temporal.server.next_wakeup()? else { break }
+        let now = std.sys.Clock.wall()
+        if at > now { std.sys.Clock.TestControl.advance(std.time.between(now, at)) }
+        temporal.server.tick(std.sys.Clock.wall())?
+    }
+}
+
+test "every way to wait in a handler" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_workflow(order_workflow)
+        let h = temporal.start_workflow(OrderWorkflow.definition(), 4, id: "o", task_queue: "q")?
+        h.after(2)?
+        h.two_notes()?
+        h.nap(3)?
+        h.race()?
+        temporal.registry_tests.work(w)?
+        h.handle.signal(note, "x")?
+        temporal.registry_tests.work(w)?
+        h.handle.signal(note, "y")?
+        work_through_time(w)?
+        std.test.assert_eq("lines", h.result()?, "noted x y; napped 3; after 2; timer 1 won")
+    }
+}
+
+test "the main function's declared failure" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.start_workflow(OrderWorkflow.definition(), 4, id: "o", task_queue: "q")?
+        h.missing("tea")?
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(order_workflow))?
+        let got = h.result() catch { temporal.Failure { kind, .. } => kind.clone(), temporal.Error { message, .. } => "error: $message" }
+        std.test.assert_eq("kind", got, "OutOfStock")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The order things run in
+
+@derive(temporal.WorkflowDefinition)
+pub service DeskWorkflow {
+    /// Sleeps for a second, then until nobody is at the desk.
+    @temporal.run    fn run() -> str fails { temporal.Suspend };
+    @temporal.signal fn stamp(name: str);
+    /// Has the desk for two seconds, alone.
+    @temporal.signal fn sit(name: str) fails { temporal.Suspend };
+}
+pub struct Desk {
+    pub taken: bool = false
+    pub lines: Vec<str> = []
+}
+pub layer DeskWorkflow.Live(state: temporal.State<Desk>): DeskWorkflow needs { temporal.Workflow } {
+    fn run() -> str fails { temporal.Suspend } {
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        state.update { mut s => s.lines.push("main") }
+        temporal.Workflow.sleep(std.time.seconds(10))?
+        state.wait_until { s => !s.taken }?
+        state.read { s => std.text.join(s.lines, " ") }
+    }
+    fn stamp(name: str) { state.update { mut s => s.lines.push(name.clone()) } }
+    fn sit(name: str) fails { temporal.Suspend } {
+        state.wait_until { s => !s.taken }?
+        state.update { mut s => { s.taken = true; s.lines.push("$name+") } }
+        temporal.Workflow.sleep(std.time.seconds(2))?
+        state.update { mut s => { s.taken = false; s.lines.push("$name-") } }
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn desk(state: temporal.State<Desk>) -> temporal.Served<DeskWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend } {
+    provide { DeskWorkflow.Live(state) } { DeskWorkflow.serve()? }
+}
+
+test "handlers run before the main function goes on" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_workflow(desk_workflow)
+        let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "d", task_queue: "q")?
+        temporal.registry_tests.work(w)?
+        // The timer fires and the signals come in one workflow task.
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        h.stamp("a")?
+        h.stamp("b")?
+        work_through_time(w)?
+        std.test.assert_eq("lines", h.result()?, "a b main")
+    }
+}
+
+test "wait_until as a lock between handlers" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_workflow(desk_workflow)
+        let h = temporal.start_workflow(DeskWorkflow.definition(), temporal.NoValue {}, id: "d", task_queue: "q")?
+        h.sit("a")?
+        h.sit("b")?
+        h.sit("c")?
+        work_through_time(w)?
+        std.test.assert_eq("lines", h.result()?, "a+ main a- b+ b- c+ c-")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What handlers must not do
+
+@derive(temporal.WorkflowDefinition)
+pub service CarelessWorkflow {
+    @temporal.run    fn run() fails { temporal.Suspend };
+    @temporal.signal fn update_in_defer() fails { temporal.Suspend };
+    @temporal.signal fn activity_in_defer() fails { temporal.Suspend };
+    @temporal.signal fn swallow() fails { temporal.Suspend };
+    @temporal.signal fn count(n: u64);
+    @temporal.query  fn peek(n: u64) -> u64;
+    @temporal.query  fn change() -> u64;
+    @temporal.query  fn schedule() -> u64;
+}
+@derive(Copy) pub struct Careless { pub busy: u64 = 0 }
+
+pub layer CarelessWorkflow.Live(state: temporal.State<Careless>): CarelessWorkflow needs { temporal.Workflow } {
+    fn run() fails { temporal.Suspend } { temporal.Workflow.sleep(std.time.seconds(60))? }
+    fn update_in_defer() fails { temporal.Suspend } {
+        state.update { mut s => s.busy += 1 }
+        defer { state.update { mut s => s.busy -= 1 } }
+        temporal.Workflow.sleep(std.time.seconds(1))?
+    }
+    fn activity_in_defer() fails { temporal.Suspend } {
+        defer { let _: Option<temporal.Handle> = try temporal.Workflow.start_activity("clean", [], temporal.ActivityOptions {}) }
+        temporal.Workflow.sleep(std.time.seconds(1))?
+    }
+    fn swallow() fails { temporal.Suspend } { temporal.Workflow.sleep(std.time.seconds(1)) ?? () }
+    fn count(n: u64) { state.update { mut s => s.busy += n } }
+    fn peek(n: u64) -> u64 { state.read { s => s.busy + n } }
+    fn change() -> u64 { state.update { mut s => s.busy += 1 }; 0 }
+    fn schedule() -> u64 { let _: Option<temporal.Handle> = try temporal.Workflow.start_activity("clean", [], temporal.ActivityOptions {}); 0 }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn careless(state: temporal.State<Careless>) -> temporal.Served<CarelessWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend } {
+    provide { CarelessWorkflow.Live(state) } { CarelessWorkflow.serve()? }
+}
+
+/// The first workflow task of a run sent signal `name` with `value`, asked
+/// `query` with `asked`: its commands or why it failed, and the answer.
+priv fn first_task(name: str, value: temporal.Payload, query: str, asked: temporal.Payload) -> (str, str) {
+    let history = [
+        event(1, .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "CarelessWorkflow" }) })),
+        event(2, .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {})),
+        event(3, .WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { signal_name: name.clone(), input: temporal.to_wire_args([value.clone()]) })),
+        event(4, .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { scheduled_event_id: 2 })),
+    ]
+    let queries: Vec<temporal.AskedQuery> = if query == "" { [] } else { [temporal.AskedQuery { id: "1", name: query.clone(), args: [asked.clone()] }] }
+    let (came, answers) = temporal.activate_with_queries(careless_workflow, history, queries.view_of())
+    let commands = match came {
+        .Commands(cmds) => std.text.join([temporal.describe_command(c) for c in cmds], ", "),
+        .Failed { cause, message } => "$cause: $message",
+    }
+    let answer = if answers.is_empty() { "" } else { match answers[0] { .Answered(p) => p.json.clone(), .Failed { message } => "failed: $message" } }
+    (commands, answer)
+}
+priv fn event(id: i64, attributes: temporal.api.history.v1.HistoryEvent_Attributes) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent { event_id: id, attributes: .Some(attributes.clone()) }
+}
+
+test "what a handler does after it has stopped to wait fails the task" {
+    let none = temporal.Payload.empty()
+    let (a, _) = first_task("update_in_defer", none, "", none)
+    std.test.assert_eq("update", a, "WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure: workflow changed its state after it had stopped to wait: don't change it in a `defer`, and pass temporal.Suspend on when you catch it")
+    let (b, _) = first_task("activity_in_defer", none, "", none)
+    assert b.contains("workflow issued ScheduleActivityTask(1, clean) after it had stopped to wait")
+    let (c, _) = first_task("swallow", none, "", none)
+    std.test.assert_eq("swallow", c, "WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure: the handler of swallow caught a temporal.Suspend and kept going")
+}
+
+test "a signal whose input can't be read fails the task" {
+    let none = temporal.Payload.empty()
+    let (a, _) = first_task("count", temporal.text("three"), "", none)
+    assert a.starts_with("WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure: can't read the input of signal:count: ")
+    // One without a handler is kept, and does no harm.
+    let (b, _) = first_task("unheard", temporal.text("three"), "", none)
+    std.test.assert_eq("unheard", b, "StartTimer(1)")
+}
+
+test "queries only read" {
+    let none = temporal.Payload.empty()
+    let three = temporal.Payload.encode(3u64)
+    let (a, answer) = first_task("count", three, "peek", temporal.Payload.encode(4u64))
+    std.test.assert_eq("commands", a, "StartTimer(1)")
+    std.test.assert_eq("answer", answer, "7")
+    // An input it can't read fails the query alone.
+    let (b, unread) = first_task("count", three, "peek", temporal.text("four"))
+    std.test.assert_eq("commands", b, "StartTimer(1)")
+    assert unread.starts_with("failed: can't read the input of query:peek: ")
+    let (c, _) = first_task("count", three, "change", none)
+    std.test.assert_eq("change", c, "WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure: a query handler changed the workflow's state: it can only read it")
+    let (d, _) = first_task("count", three, "schedule", none)
+    std.test.assert_eq("schedule", d, "WorkflowTaskFailedCause.WorkflowWorkerUnhandledFailure: a query handler issued ScheduleActivityTask(1, clean): it can only read the state")
+    let (e, unknown) = first_task("count", three, "nothing", none)
+    std.test.assert_eq("commands", e, "StartTimer(1)")
+    std.test.assert_eq("unknown", unknown, "failed: unknown queryType nothing. KnownQueryTypes=[peek change schedule]")
+}
+
+// ---------------------------------------------------------------------------
+// Any order of signals, tasks, timers and activities
+
+@derive(temporal.WorkflowDefinition)
+pub service TabWorkflow {
+    /// Closes once `want` items are priced.
+    @temporal.run    fn run(want: u64) -> str fails { temporal.Suspend, temporal.Failure };
+    /// Waits twice, and uses the state before, between and after.
+    @temporal.signal fn item(name: str) fails { temporal.Suspend };
+    @temporal.signal fn remark(text: str);
+    /// Waits for the state another handler changes.
+    @temporal.signal fn turn(n: u64) fails { temporal.Suspend };
+    @temporal.query  fn log() -> str;
+}
+
+pub struct Tab {
+    /// Everything that happened, in order.
+    pub log: Vec<str> = []
+    pub priced: u64 = 0
+}
+
+pub layer TabWorkflow.Live(tab: temporal.State<Tab>): TabWorkflow needs { temporal.Workflow } {
+    fn run(want: u64) -> str fails { temporal.Suspend, temporal.Failure } {
+        note_in(tab, "open")
+        note_in(tab, "main:${Greetings.execute_greet("open", temporal.ActivityOptions {})?}")
+        tab.wait_until { t => t.priced >= want }?
+        note_in(tab, "enough")
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        tab.read { t => std.text.join(t.log, "|") }
+    }
+    fn item(name: str) fails { temporal.Suspend } {
+        note_in(tab, "$name:in")
+        let seen = tab.read { t => t.log.len() }
+        let said = Greetings.execute_greet("$name@$seen", temporal.ActivityOptions {}) catch { temporal.Failure { .. } => return, _ => ? }
+        note_in(tab, if said == "Hello $name@$seen!" { "$name:priced" } else { "WRONG $name: $said, not $seen" })
+        if name.len() % 2 == 0 {
+            temporal.Workflow.sleep(std.time.seconds(2))?
+            note_in(tab, "$name:slept")
+        }
+        tab.update { mut t => t.priced += 1 }
+    }
+    fn remark(text: str) { note_in(tab, "remark:$text") }
+    fn turn(n: u64) fails { temporal.Suspend } {
+        tab.wait_until { t => t.priced >= n }?
+        note_in(tab, "turn:$n")
+    }
+    fn log() -> str { tab.read { t => std.text.join(t.log, "|") } }
+}
+
+priv fn note_in(tab: temporal.State<Tab>, line: str) needs { temporal.Workflow } { tab.update { mut t => t.log.push(line.clone()) } }
+
+@derive(temporal.WorkflowWorker)
+pub fn tab(state: temporal.State<Tab>) -> temporal.Served<TabWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    provide { TabWorkflow.Live(state) } { TabWorkflow.serve()? }
+}
+
+/// What the workflow says has happened so far.
+priv fn log_of(events: [temporal.api.history.v1.HistoryEvent]) -> str fails { temporal.Failure } {
+    let (_, answers) = temporal.activate_with_queries(tab_workflow, events, [temporal.AskedQuery { id: "q", name: "log", args: [] }])
+    match answers[0] {
+        .Answered(p) => p.decode<str>()?,
+        .Failed { message } => fail temporal.Failure.application(message),
+    }
+}
+
+priv fn events_of(id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.Store } fails { temporal.Error } {
+    let out: Vec<temporal.api.history.v1.HistoryEvent> = []
+    let token = std.bytes.of_str("")
+    loop {
+        let h = temporal.server.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }), next_page_token: token.clone(),
+        })?
+        for e in (h.history ?? temporal.api.history.v1.History {}).events { out.push(e.clone()) }
+        token = h.next_page_token.clone()
+        if token.is_empty() { return out }
+    }
+}
+
+/// Sends signal number `n` of a random run.
+priv fn send_signal(n: u64, now: std.time.Timestamp) needs { temporal.server.Store, temporal.server.Bugs, temporal.server.Dispatch } fails { temporal.Error } {
+    let (name, value) = match n % 4 {
+        0 => ("remark", temporal.text("r$n")),
+        1 => ("item", temporal.text("a$n")),
+        2 => ("turn", temporal.Payload.encode(n / 4)),
+        _ => ("item", temporal.text("bc$n")),
+    }
+    temporal.server.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "t" }), signal_name: name.clone(),
+        input: temporal.to_wire_args([value.clone()]), request_id: "s$n",
+    }, now)?
+}
+
+/// Runs a tab to its end, with signals landing between, before and during
+/// workflow tasks, and activities and timers finishing in any order. After
+/// each workflow task the history has to replay, and what the workflow said
+/// before must still be so. Gives what it said in the end.
+priv fn random_run(seed: u64) -> str needs { temporal.Activities, temporal.Activity } fails { temporal.Error, temporal.Failure } {
+    provide { temporal.server.Store.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo } {
+        let queue = temporal.task_queue("q")
+        let _ = temporal.server.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            workflow_id: "t", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "TabWorkflow" }), task_queue: queue.clone(),
+            input: temporal.to_wire_args([temporal.Payload.encode(4u64)]), request_id: "r",
+        }, temporal.epoch())?
+        let now = temporal.epoch()
+        let sent = 0u64
+        let said = ""
+        let dice = seed * 2654435761 % 4294967296 + 1
+        for _ in 0..2000 {
+            dice = dice * 48271 % 2147483647
+            let roll = dice / 7 % 8
+            if roll < 2 && sent < 12 {
+                sent += 1
+                send_signal(sent, now)?
+            } else if roll < 5 {
+                let .Some(task) = temporal.server.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: "w" }, now)? else { continue }
+                let full = temporal.with_full_history_from(task) { req => temporal.server.get_workflow_execution_history(req)? }?
+                // Another can come while the worker has the task.
+                if dice % 3 == 0 && sent < 12 { sent += 1; send_signal(sent, now)? }
+                match temporal.handle_workflow_task(tab_workflow, full, "w") {
+                    .Completed(r) => { let _ = temporal.server.respond_workflow_task_completed(r, now)? },
+                    .Failed(r) => fail temporal.Failure.application("the task failed: ${(r.failure ?? temporal.api.failure.v1.Failure {}).message}"),
+                    .Query(_) => {},
+                }
+                let events = events_of("t")?
+                let next = log_of(events.view_of())?
+                if !next.starts_with(said) { fail temporal.Failure.application("the past changed: '$said' became '$next'") }
+                said = next
+                if temporal.replay(tab_workflow, events.view_of()) is .Some(why) { fail temporal.Failure.application(why) }
+                if events[events.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_)) { return said }
+            } else if roll < 7 {
+                let .Some(task) = temporal.server.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue.clone(), identity: "w" }, now)? else { continue }
+                match temporal.handle_activity_task(task, "q", "w") {
+                    .Completed(r) => temporal.server.respond_activity_task_completed(r, now)?,
+                    .Failed(r) => temporal.server.respond_activity_task_failed(r, now)?,
+                }
+            } else if temporal.server.next_wakeup()? is .Some(at) {
+                now = std.num.max(at, now)
+                temporal.server.tick(now)?
+            }
+        }
+        fail temporal.Failure.application("it never finished: $said")
+    }
+}
+
+test "handlers come out the same in every replay" {
+    provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker } {
+        for seed in 0..150 {
+            let said = random_run(seed) catch { temporal.Failure { message, .. } => "failed: $message", temporal.Error { message, .. } => "error: $message" }
+            let wrong = said.contains("WRONG") || said.starts_with("failed") || said.starts_with("error")
+            std.test.assert_eq("seed $seed", if wrong { said } else { "" }, "")
+        }
+    }
+}
