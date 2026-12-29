@@ -8,13 +8,13 @@
 
 ```blood
 test "the workflow returns its activity's result" {
-    provide { Greetings.Fake, Greetings.Worker, temporal.Activity.Live } {
+    provide { temporal.Worker.Live, Greetings.Fake, Greetings.Worker } {
         assert temporal.testing.execute_locally(hello_world_workflow, "Temporal")? == "Hello Temporal!"
     }
 }
 ```
 
-`Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided. `temporal.Activity.Live` is what an activity asks for its attempt number and sends heartbeats through.
+`Greetings.Worker` comes from `@derive(temporal.ActivityDefinitions)`. It hands activity tasks to whichever `Greetings` layer is provided. `temporal.Worker.Live` is what activities need beside them: it tells them their attempt number and takes their heartbeats. If a workflow calls an activity that nothing provides, the test fails at once.
 
 Two functions run a workflow while things go wrong. Start with `each_fault`, which is quick and always runs the same way. Then add `simulate`, for what takes several faults or a particular situation.
 
@@ -83,7 +83,7 @@ The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differ
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
 
-`Simulated` provides the virtual clock, which your activities share, and `temporal.Activity.Live`. It also prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### The faults
 

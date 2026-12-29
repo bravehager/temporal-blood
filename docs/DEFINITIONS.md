@@ -22,7 +22,7 @@ The model is ahead of the code.
 | Workflows as plain functions | built, as `@derive(temporal.WorkflowDefinition)`; the model calls it `WorkflowFunction` |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with handlers, `temporal.State` | prototyped |
-| `temporal.Worker`, `register_workflow`, `register_activity` | prototyped; the code has `temporal.run_worker(at, workflow, queue, identity, stop)`, with one workflow |
+| `temporal.Worker`, `register_workflow`, `register_activity` | built, for workflows as plain functions |
 | `temporal.all`, `temporal.both` | prototyped |
 | Updates, validators, state from the input | designed only in outline |
 | Cancellation | designed, not built |
@@ -161,8 +161,8 @@ payloads, for details in another shape.
 
 The other SDKs pass a context argument or keep one in thread-local storage.
 A Blood layer's needs are resolved where it is provided, so the worker can't
-hand each call its own. `temporal.Activity.Live` is one layer, provided
-beside the activities, that keeps a slot for each task being run and finds it
+hand each call its own. `temporal.Activity.Live`, part of
+`temporal.Worker.Live`, is one layer that keeps a slot for each task being run and finds it
 by the Blood task that asks. So call it from the activity's own task: a task
 the activity forks has no slot, and asking from there stops the program.
 
@@ -476,8 +476,26 @@ twice, or if nothing provides a registered activity:
 
 ```
 workflow hello_world is registered twice
-activity greet is registered, but nothing provides Greetings.greet
+activity greet is registered, but nothing provided runs samples.Greetings.greet: provide its service's Worker layer
 ```
+
+An `External` workflow has no code here, so registering one doesn't compile.
+
+As in Rust and Python, a worker polls only for what is registered on it. One
+with workflows alone leaves activity tasks to other workers, and one with
+nothing registered doesn't start.
+
+The layers go in any order. `temporal.Worker.Live` is there once, and each
+service adds its own two:
+
+```blood
+provide { temporal.Worker.Live, Greetings.Live, Greetings.Worker, Letters.Live, Letters.Worker } {
+```
+
+Tests that run activities without a worker, such as
+`temporal.testing.execute_locally`, provide the same layers and register
+nothing. They fail at once if a workflow calls an activity nobody provides,
+as Go's test environment does, where a worker would retry it.
 
 ### Names
 
