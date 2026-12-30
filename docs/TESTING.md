@@ -70,7 +70,7 @@ simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Condit
 | Setting | What happens | What it finds |
 |---|---|---|
 | `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
-| `workers_fail` | Workers crash, hang, or answer after a timeout | Activities that aren't idempotent, and ones that do harm when they run late |
+| `workers_fail` | Workers crash, hang, shut down, or answer after a timeout | Activities that aren't idempotent, and ones that do harm when they run late |
 | `activities_fail` | Activities fail, before they do anything or after their work ([below](#activities-that-fail)). Not by default | Missing or careless compensation, and activities that aren't idempotent |
 | `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
 | `server_down` | Temporal's server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
@@ -105,7 +105,7 @@ if end is .Ok(how) { assert Shop.shipped("order-1") == (how == "shipped") }
 
 What the workers held is lost, as in a crash, with every attempt that [hangs](#attempts-that-hang) there. An activity that had run but wasn't reported runs again, or hits its schedule-to-start timeout although it did its work. [workers_down_tests.blood](../pkg/testing/workers_down_tests.blood) has a workflow for each of these mistakes, and one that gets it right.
 
-Two things aren't covered. Workers are all gone or all there, so you can't test what happens when only some are, such as those for activities. And they always go down as in a crash, while workers that are shut down cleanly first report the work they have finished.
+Two things aren't covered. Workers are all gone or all there, so you can't test what happens when only some are, such as those for activities. And they always go down as in a crash, while workers that are shut down cleanly first report the work they have finished. A single worker can shut down cleanly: see [the faults](#the-faults).
 
 ### The faults
 
@@ -114,6 +114,7 @@ Two things aren't covered. Workers are all gone or all there, so you can't test 
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
 | A worker begins an activity and [hangs](#attempts-that-hang) | The activity runs again, and later the first attempt does its work too, perhaps after the workflow has closed |
+| A worker shuts down while an activity runs | `Activity.is_worker_shutdown()` and `is_canceled()` become true, at one of the first four times that it asks. If it stops, it runs again, with the heartbeat details that it left. An activity that never asks notices nothing |
 | An activity fails before it does anything, or after its work. `simulate` does this only if asked | The activity runs again after a backoff, or fails for good if it has no attempt left |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
