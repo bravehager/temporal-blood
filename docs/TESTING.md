@@ -80,7 +80,7 @@ The first four are `.Never`, `.Sometimes` or `.Often`. How often exactly differs
 | Nothing fails, for mistakes about order alone | `{}` |
 | Temporal is struggling | `{ calls_fail: .Often, timers_late: .Often }` |
 | Workers keep crashing | `{ workers_fail: .Often }` |
-| What the activities call is down, or slow to answer | `{ activities_fail: .Often }` |
+| What the activities call is down, or loses its replies | `{ activities_fail: .Often }` |
 | Temporal is down for ten minutes | `{ outage: std.time.seconds(600) }` |
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
