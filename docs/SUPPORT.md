@@ -132,14 +132,16 @@ A start option that asks for something not modeled is refused the same way (`uns
 
 ## Schedules
 
-Our server doesn't answer the schedule RPCs. The parts that decide what a schedule does are there, in `pkg/server/scheduler`, and the client works with a Temporal server.
+Our server can keep a schedule and run it, but doesn't answer the schedule RPCs yet, so only its own tests make one. The client works with a Temporal server.
+
+A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` and its ID. On ours a client can only terminate it. On Temporal's, a signal, a query, a reset or a request to cancel also reaches the server's code for schedules, which isn't made for that ([more](TEMPORAL_BUGS.md#a-request-to-cancel-breaks-a-schedule)). Ours also refuses to start a workflow whose ID begins with `temporal-sys-`.
 
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.Client.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
-| Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
-| Time zones | only for cron on a start | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
-| Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
+| Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | server only, without RPCs | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
+| Time zones | server only | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
+| Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | server only, without RPCs | `Scheduler`, which decides, and `pkg/server/schedules.blood`, which has history do it (`MutableState.machine`, `owner`) | `workflow.go`, `buffer.go` |
 | Memo, headers, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `header`, `user_metadata` |
 | The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |
 

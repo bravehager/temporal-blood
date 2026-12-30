@@ -1,6 +1,6 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
 
 ## An update that a reset carried over never ends
 
@@ -44,3 +44,15 @@ run  initiator     last result  ends
 **Cause.** `handleRetry` (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go`) gives the new run no last result, and `handleCron` later copies that from the run's start event. The same step for a run that timed out, in `timer_queue_active_task_executor.go`, passes the result on.
 
 **How we found it.** The test "a cron schedule's runs are what they should be on a real server" (`tests/cron_tests.blood`) shows both.
+
+## A request to cancel breaks a schedule
+
+Seen on v1.33.0. Not reported yet.
+
+A schedule is a workflow, `temporal-sys-scheduler:` and the schedule's ID, in the client's own namespace. If a client asks to cancel that workflow, its next workflow task fails, and so does each attempt after it. The schedule starts nothing more, and describing it waits until the client's deadline.
+
+To see it, create schedule `s`, call `RequestCancelWorkflowExecution` for the workflow `temporal-sys-scheduler:s`, and describe `s`.
+
+A client can also start an ordinary workflow with such an ID while there is no schedule by that name. Describing the schedule then waits in the same way, as no worker answers.
+
+**What ours does.** This is an exception: it refuses the request, and a start with such an ID. A client can only terminate the workflow.

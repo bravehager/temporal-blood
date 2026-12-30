@@ -1,0 +1,150 @@
+/// Workflows that the server runs itself: what a client can't do to one, what is
+/// stored of it, and that it goes on after a restart. machine_sim.blood has the
+/// rest.
+namespace temporal.tests
+
+priv layer Machines = { std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
+
+priv fn each_second(overlap_policy: temporal.api.enums.v1.ScheduleOverlapPolicy) -> temporal.api.schedule.v1.Schedule {
+    let w = temporal.api.workflow.v1.NewWorkflowExecutionInfo { workflow_id: "w", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "job" }), task_queue: temporal.task_queue("jobs") }
+    temporal.api.schedule.v1.Schedule {
+        spec: .Some(temporal.api.schedule.v1.ScheduleSpec { interval: [temporal.api.schedule.v1.IntervalSpec { interval: .Some(google.protobuf.Duration { seconds: 1 }) }] }),
+        action: .Some(temporal.api.schedule.v1.ScheduleAction { action: .Some(.StartWorkflow(w)) }), policies: .Some(temporal.api.schedule.v1.SchedulePolicies { overlap_policy }),
+    }
+}
+
+priv const SCHEDULE_ID: str = "temporal-sys-scheduler:s"
+
+priv fn schedule_named() -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: SCHEDULE_ID }) }
+
+priv fn refused_machine<T>(what: str, went: Result<T, temporal.Error>) needs { std.test.Asserts } { std.test.assert_eq(what, if went is .Err(e) { "${e.kind}: ${e.message}" } else { "it went well" }, "Kind.InvalidArgument: workflow $SCHEDULE_ID is the temporal-blood server's own, and can only be terminated") }
+
+test "a client can only terminate a workflow that is the server's own" {
+    provide { Machines } {
+        let _ = temporal.server.start_schedule("s", each_second(.Skip), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "create" })?
+        refused_machine("signal", try temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: schedule_named(), signal_name: "patch" }))
+        refused_machine("cancel", try temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: schedule_named() }))
+        refused_machine("query", try temporal.Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest { execution: schedule_named(), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "describe" }) }))
+        refused_machine("reset", try temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: schedule_named(), workflow_task_finish_event_id: 2, request_id: "r" }))
+        refused_machine("update", try temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+            workflow_execution: schedule_named(), request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "up" }) }),
+        }))
+
+        let taken = "Kind.InvalidArgument: workflow IDs that begin with temporal-sys- are for the temporal-blood server's own workflows"
+        for id in [SCHEDULE_ID, "temporal-sys-scheduler:free"] {
+            let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "job" }), task_queue: temporal.task_queue("jobs") }
+            std.test.assert_eq("start $id", if (try temporal.Frontend.start_workflow_execution(start)) is .Err(e) { "${e.kind}: ${e.message}" } else { "" }, taken)
+            let both = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: start.workflow_type.clone(), task_queue: start.task_queue.clone(), signal_name: "patch" }
+            std.test.assert_eq("signal with start $id", if (try temporal.Frontend.signal_with_start_workflow_execution(both)) is .Err(e) { "${e.kind}: ${e.message}" } else { "" }, taken)
+        }
+
+        // None of that did anything.
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        std.test.assert_eq("it goes on", temporal.server.schedule_of("s")?.info.action_count, 1)
+        terminate(SCHEDULE_ID)?
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        temporal.server.tick(std.sys.Clock.wall())?
+        let started = temporal.server.persistence.executions.Executions.runs()?.len()
+        std.test.assert_eq("it has ended", started, 2)
+        assert (try temporal.server.schedule_of("s")).is_err()
+    }
+}
+
+test "a workflow can't signal, cancel or start one that is the server's own" {
+    provide { Machines } {
+        let _ = temporal.server.start_schedule("s", each_second(.Skip), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "create" })?
+        let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: "a", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "a" }), task_queue: temporal.task_queue("q") })?
+        answer_in("q", [
+            signal_command(temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes { execution: schedule_named(), signal_name: "patch" }),
+            cancel_other_command(temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes { workflow_id: SCHEDULE_ID }),
+        ])?
+        temporal.server.tick(std.sys.Clock.wall())?
+        let answers = [e.event_type for e in temporal.server.persistence.executions.Executions.history(temporal.server.persistence.executions.Executions.current_run("a")? ?? "")?]
+        assert answers.any({ t => t is .SignalExternalWorkflowExecutionFailed })
+        assert answers.any({ t => t is .RequestCancelExternalWorkflowExecutionFailed })
+        assert (try answer_in("q", [child_command(child_of_type(SCHEDULE_ID))])).is_err()
+    }
+}
+
+/// Lets `seconds` go by, with a client that asks for something in each.
+priv fn go_on(seconds: u64, asks: bool) needs { std.sys.Clock, std.sys.Clock.TestControl, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    for i in 0..seconds {
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        if asks { temporal.server.change_schedule("s", "ask-$i", temporal.server.scheduler.Requests { patch: .Some(temporal.api.schedule.v1.SchedulePatch { unpause: "go on" }) })? }
+    }
+}
+
+/// How large the schedule's own record is, and what is in it.
+priv fn stored_size() -> (u64, temporal.server.scheduler.Scheduler) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones, std.test.Asserts } fails { temporal.Error } {
+    let state = temporal.server.describe_run(SCHEDULE_ID)?
+    std.test.assert_eq("events", state.next_event_id, 2)
+    assert state.signal_request_ids.len() <= 100
+    let size = if state.machine is .Some(m) { m.state.len() } else { 0 }
+    (size, temporal.server.schedule_of("s")?)
+}
+
+test "what is stored of a schedule stops growing" {
+    provide { Machines } {
+        let _ = temporal.server.start_schedule("s", each_second(.AllowAll), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "create" })?
+        go_on(200, true)?
+        let (early, _) = stored_size()?
+        go_on(200, true)?
+        let (late, s) = stored_size()?
+        std.test.assert_eq("started", s.info.action_count, 400)
+        std.test.assert_eq("recent actions", s.info.recent_actions.len(), 10)
+        // Counters and notes may take a few bytes more.
+        std.test.assert_eq("$early bytes, then $late", late <= early + 16, true)
+    }
+}
+
+/// As many as Temporal keeps. The rest are counted.
+test "a schedule keeps a thousand starts waiting at most" {
+    provide { Machines } {
+        let _ = temporal.server.start_schedule("s", each_second(.BufferAll), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "create" })?
+        // Nobody does the first, so the others wait. The server is away for most of the time.
+        go_on(1, false)?
+        std.sys.Clock.Test.advance(std.time.seconds(1_100))
+        go_on(1, false)?
+        let (size, s) = stored_size()?
+        std.test.assert_eq("waiting", s.buffered.len(), 1_000)
+        std.test.assert_eq("dropped", s.info.buffer_dropped, 101)
+        go_on(20, false)?
+        let (later, s) = stored_size()?
+        std.test.assert_eq("still waiting", s.buffered.len(), 1_000)
+        std.test.assert_eq("$size bytes, then $later", later <= size + 16, true)
+    }
+}
+
+/// One schedule's life, with a restart before each second.
+priv fn restarted_schedule() -> Vec<str> needs { temporal.Frontend, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let _ = temporal.server.start_schedule("s", each_second(.BufferOne), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "create" })?
+    let out: Vec<str> = []
+    for i in 0..8u64 {
+        temporal.server.restart()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        if i == 2 || i == 5 { answer_in("jobs", [result_command("$i")])?; temporal.server.tick(std.sys.Clock.wall())? }
+        if i == 6 { temporal.server.change_schedule("s", "patch", temporal.server.scheduler.Requests { patch: .Some(temporal.api.schedule.v1.SchedulePatch { pause: "enough" }) })? }
+        let s = temporal.server.schedule_of("s")?
+        let running = [w.workflow_id.replace("w-1970-01-01T00:00:", "") for w in s.info.running_workflows]
+let last = if temporal.from_wire_args(s.last_completion_result).get_view(0) is .Some(p) { p.json.clone() } else { "none" }
+        out.push("${std.text.join(running, " ")} started ${s.info.action_count} waiting ${s.buffered.len()} skipped ${s.info.overlap_skipped} last $last")
+    }
+    out
+}
+
+test "a schedule goes on after a restart, in both stores" {
+    let memory = provide { Machines } { restarted_schedule()? }
+    std.test.assert_eq("memory", memory, [
+        "01Z started 1 waiting 0 skipped 0 last none", "01Z started 1 waiting 1 skipped 0 last none",
+        "02Z started 2 waiting 0 skipped 1 last 2", "02Z started 2 waiting 1 skipped 1 last 2", "02Z started 2 waiting 1 skipped 2 last 2",
+        "04Z started 3 waiting 0 skipped 3 last 5", "04Z started 3 waiting 1 skipped 3 last 5", "04Z started 3 waiting 1 skipped 3 last 5",
+    ])
+    let sqlite = provide {
+        std.sys.MemFs, std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.persistence.sqlite.Connection.File("/schedule.db"), temporal.server.persistence.executions.Executions.Sqlite, temporal.server.persistence.tasks.Tasks.Sqlite,
+        temporal.server.persistence.visibility.Visibility.Sqlite, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess,
+    } { restarted_schedule()? }
+    std.test.assert_eq("sqlite", sqlite, memory)
+}

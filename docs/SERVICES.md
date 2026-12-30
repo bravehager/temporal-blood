@@ -32,7 +32,7 @@ Everything said here about Temporal is from the source of [v1.33.0](https://gith
 
 **Visibility** answers list, count and search. Its records are copies, and can be behind.
 
-**Worker** runs Temporal's own workflows, such as the one behind a schedule. Most use only the public API. The one that applies close policies [calls history directly](https://github.com/temporalio/temporal/blob/v1.33.0/service/worker/parentclosepolicy/workflow.go#L87), because the public API can't say that a request is only for a child of a certain parent. History starts that workflow when a parent closes with 10 or more children to act on, and otherwise acts on them itself.
+**Worker** runs Temporal's own workflows, such as the one behind a schedule, which we [keep in history](#other-paths). Most use only the public API. The one that applies close policies [calls history directly](https://github.com/temporalio/temporal/blob/v1.33.0/service/worker/parentclosepolicy/workflow.go#L87), because the public API can't say that a request is only for a child of a certain parent. History starts that workflow when a parent closes with 10 or more children to act on, and otherwise acts on them itself.
 
 ## Persistence
 
@@ -156,6 +156,16 @@ What a parent and its child do to each other goes through `Queries.between_runs`
 | A close policy didn't reach a child | The parent's task is done again for all its children. One that is closed, or was asked to cancel before, stays as it is |
 
 A request ID is only known by the current run of a workflow ID. If the child has already continued as new, or another workflow has taken its ID, a repeated start is one of a new workflow, on Temporal's server too. In the same way, a repeated signal can come to the next run as well.
+
+**The server's own workflows.** Temporal runs a schedule as a workflow on its own workers. Ours is a state machine in history (`pkg/server/machines.blood`). It is a run like any other, with a shard, a record in visibility and an event for its start and its end, but it has a machine in place of workflow tasks. One write has the machine's new state, the actions it decided on, each with a transfer task, and a timer task for when it goes on. Its actions reach other runs through `Queries.between_runs`, and a run that it started names it as its owner.
+
+| What fails | What happens |
+|---|---|
+| An action didn't arrive, or its answer was lost | The task is done again, until the action's time is up. A start first looks for a run with this owner and this action, and so finds the one from before |
+| An action's time is up | The machine is told that it failed, unless the workflow has started all the same |
+| The machine was told how an action went, and the task is done again | The action is off its list, so nothing happens |
+| The machine didn't hear how a workflow ended | The workflow's task is done again. If the machine doesn't know yet that it started, it is told both at once |
+| The machine is gone | Nobody has to know |
 
 **Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. The server in one process first does the visibility tasks that wait, so there it does, unless the store failed. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
 

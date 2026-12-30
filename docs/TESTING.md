@@ -362,6 +362,21 @@ The tasks for visibility are done late and in any order here, and its store fail
 
 It has the same two tests of the checks, with the planted bugs in `child_bugs`, `visibility_bugs` and `cron_bugs`.
 
+### Schedules
+
+`tests/machine_sim.blood` runs one schedule, which is a workflow of the server's own. It starts a workflow every few seconds, sometimes with jitter, an end or a limited number of actions, under each overlap policy. What it starts completes, fails, continues as new or waits to be stopped. A client triggers, backfills, pauses, resumes and changes the schedule, and cancels, terminates and resets what it started. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+
+- A scheduled time starts one workflow at most.
+- Each time is accounted for: it started a workflow, or the schedule counts it as skipped, missed or dropped. This holds exactly unless the schedule was paused, has a limit, may give up a start after 10 seconds, or stops the workflow before.
+- It counts as many starts as there were.
+- Unless the policy allows it, no workflow starts while another is open, and only the policies for that stop one.
+- Nothing starts for a time at which the schedule was paused, or beyond its limit.
+- What it says of a workflow's end is how that closed, and the next workflow gets the last result.
+- Once the faults stop, it keeps up with the clock, hears of every end, and closes when it has nothing left to do.
+- What is stored of it stays small.
+
+It has the same two tests of the checks, with the planted bugs in `machine_bugs`.
+
 ### The worker's loops
 
 The simulations above call the server for their workers, one step at a time. So they never enter the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.

@@ -1,0 +1,333 @@
+/// Workflows that are part of the server, as Temporal's schedules are.
+///
+/// Temporal runs them on workers of its own. Ours is a state machine: a run
+/// that has a `StoredMachine` in place of workflow tasks. It lives in history
+/// like any run, so it has a shard, a record in visibility and a current run,
+/// and can be terminated. Its history only says how it began and ended.
+///
+/// `Transaction.step` tells the machine what has happened and stores what it
+/// decides in the same write: its new state, what it has to do (`Action`), and
+/// when it goes on. The rest is up to history's queues:
+///
+/// 1. A transfer task does an action in another run, or tries until the
+///    action's time is up. The action's result is the machine's next input.
+/// 2. A timer task wakes the machine.
+/// 3. A run that an action started names the machine as its `Owner`. When its
+///    last run closes, its `Close` task tells the machine.
+///
+/// Any of these can be done twice after a failure. An action is taken off the
+/// machine's list with its result, so that has an effect once. A start is known
+/// by its owner, so that it is found again if the answer was lost.
+///
+/// A new kind of machine needs a `Machine` case and its functions below, and
+/// what is its own in a file such as schedules.blood.
+namespace temporal.server
+
+/// The workflow IDs that begin with this are the server's own.
+priv const SYSTEM_PREFIX: str = "temporal-sys-"
+
+/// How long an action is tried, unless its kind of machine says otherwise.
+const ACTION_TIME: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+
+/// How many of the last requests a machine knows, so as not to do one again.
+/// Temporal forgets them when the workflow continues as new.
+priv const KNOWN_REQUESTS: u64 = 100
+
+/// A result that is longer isn't given to a machine
+/// (`limit.blobSize.error`, less what else Temporal sends with it).
+priv const MAX_RESULT: u64 = 2 * 1024 * 1024 - 1024
+
+enum Machine {
+    Schedule(temporal.server.scheduler.Scheduler)
+}
+
+/// What a client or another machine asks of a machine.
+enum MachineRequest {
+    Schedule(temporal.server.scheduler.Requests)
+}
+
+/// What has happened to a machine.
+enum MachineInput {
+    /// It is new.
+    Began
+    Asked(MachineRequest)
+    /// The time it wanted to go on at has come.
+    Woken
+    /// The action has been done. A start gives the run. It failed if there is
+    /// an error, after all tries.
+    Did { action: temporal.server.persistence.executions.MachineAction, went: Result<str, temporal.Error> }
+    /// The last run of a workflow that it started has closed.
+    Closed(MachineRunEnd)
+}
+
+/// How a workflow that a machine started ended. `run_id` is its first run.
+struct MachineRunEnd {
+    workflow_id: str
+    run_id: str
+    status: temporal.api.enums.v1.WorkflowExecutionStatus
+    result: Option<temporal.api.common.v1.Payloads> = .None
+    failure: Option<temporal.api.failure.v1.Failure> = .None
+}
+
+/// Something for a machine to do. `what` and `data` are for `Machine.call`.
+struct Action { what: u32, data: Vec<u8>, time: std.time.Duration = ACTION_TIME }
+
+/// What a machine does about an input.
+struct Step {
+    actions: Vec<Action> = []
+    wake: Option<std.time.Timestamp> = .None
+    /// It has nothing left to do, and its run completes.
+    done: bool = false
+}
+
+/// What an action does.
+enum MachineCall {
+    Start(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest)
+    Cancel(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest)
+    Terminate(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest)
+}
+
+// ---------------------------------------------------------------------------
+// The kinds
+
+priv const SCHEDULE: u32 = 1
+
+priv fn Machine.kind(m: Machine) -> u32 { match m { .Schedule(_) => SCHEDULE } }
+
+fn Machine.encode(m: Machine) -> Vec<u8> { match m { .Schedule(s) => s.encode() } }
+
+fn Machine.decode(stored: temporal.server.persistence.executions.StoredMachine) -> Machine needs { temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let m: Option<Machine> = match stored.kind {
+        SCHEDULE => temporal.server.scheduler.Scheduler.decode(stored.state).map { move s => Machine.Schedule(s) },
+        _ => .None,
+    }
+    m ?? fail error(.Internal, "corrupt record: a machine of kind ${stored.kind}")
+}
+
+/// Tells `m` what has happened, and gives what it is after that. While it is `busy`, some of its actions aren't
+/// done. Its next input is then to come from one of those.
+priv fn Machine.step(move m: Machine, input: MachineInput, busy: bool, now: std.time.Timestamp) -> (Machine, Step) needs { temporal.server.scheduler.TimeZones } {
+    match move m {
+        .Schedule(s) => {
+            let step = step_schedule(mut s, input, busy, now)
+            (.Schedule(s), step)
+        },
+    }
+}
+
+/// What `a` does now. `.None` if that has become impossible.
+priv fn Machine.call(m: Machine, a: temporal.server.persistence.executions.MachineAction, request_id: str) -> Option<MachineCall> { match m { .Schedule(s) => schedule_call(s, a, request_id) } }
+
+/// Whether `m` waits for the end of the workflow whose first run is `run_id`.
+priv fn Machine.awaits(m: Machine, run_id: str) -> bool { match m { .Schedule(s) => s.info.running_workflows.any { w => w.run_id == run_id } } }
+
+// ---------------------------------------------------------------------------
+// Steps
+
+/// Tells the machine what has happened, and has the write store what it makes
+/// of that.
+fn Transaction.step(mut t: Transaction, move m: Machine, input: MachineInput) needs { temporal.server.scheduler.TimeZones, Bugs } {
+    let stored = t.state.machine.clone() ?? temporal.server.persistence.executions.StoredMachine { kind: m.kind() }
+    let busy = !stored.actions.is_empty()
+    let (after, step) = m.step(input, busy && !Bugs.planted(.MachineNeverBusy), t.now)
+    for a in step.actions {
+        stored.action_count += 1
+        stored.actions.push(temporal.server.persistence.executions.MachineAction { number: stored.action_count, what: a.what, data: a.data.clone(), until: temporal.later(t.now, a.time) })
+        t.transfer(.Machine, "", stored.action_count, 0)
+    }
+    // With an action to do, it goes on when that is done.
+    stored.wake = if step.wake is .Some(at) && (at > t.now || stored.actions.is_empty()) { .Some(at) } else { .None }
+    stored.state = after.encode()
+    let over = step.done && stored.actions.is_empty()
+    t.state.machine = .Some(stored)
+    if !over { return }
+    let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {}))
+    t.close(.Completed)
+}
+
+/// Starts machine `m` as a workflow. Fails `AlreadyExists` if there is an open
+/// one with that ID, unless `request_id` started it.
+fn Queries.start_machine(mut qs: Queries, move m: Machine, start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let cur = temporal.server.persistence.executions.Executions.current_run(start.workflow_id) catch { e => fail error_from_executions(e) }
+    if cur is .Some(current) {
+        let state = temporal.server.persistence.executions.Executions.load(current) catch { e => fail error_from_executions(e) }
+        if !start.request_id.is_empty() && state.start_request_id == start.request_id { return current }
+        if state.status == .Running { fail already_started(state, "Workflow execution is already running. WorkflowId: ${state.workflow_id}, RunId: ${state.run_id}.") }
+    }
+    let run_id = new_id()?
+    let a = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: start.workflow_type.clone(), task_queue: start.task_queue.clone(), identity: start.identity.clone(), original_execution_run_id: run_id.clone(), first_execution_run_id: run_id.clone(),
+        attempt: 1, workflow_id: start.workflow_id.clone(), memo: starting_memo(start.memo), search_attributes: starting_search_attributes(start.search_attributes),
+    }
+    let t = Transaction { state: starting_state(start.workflow_id, run_id, start.request_id, a, now), events: [], now, record: .Some(.Start) }
+    let _ = t.add(.WorkflowExecutionStarted, .WorkflowExecutionStartedEventAttributes(a))
+    t.step(m, .Began)
+    let (write, _) = t.finished()
+    let s = qs.shard_with(start.workflow_id)?
+    qs.prepare(s, mut write, now)?
+    let at = qs.to_write(s)?
+    qs.wrote(s, try temporal.server.persistence.executions.Executions.create(at, move write))?
+    run_id
+}
+
+/// A machine that is running, by its workflow ID.
+fn machine_of(workflow_id: str) -> (Machine, temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let run_id = current_run(workflow_id)?
+    let state = temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }
+    let .Some(stored) = state.machine else { fail error(.NotFound, "workflow not found for ID: $workflow_id") }
+    if state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+    (Machine.decode(stored)?, state)
+}
+
+/// Asks something of the machine with this workflow ID. It does what has the
+/// same `request_id` once, as a workflow gets a signal once.
+fn Queries.ask_machine(mut qs: Queries, workflow_id: str, request_id: str, request: MachineRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let (m, state) = machine_of(workflow_id)?
+    if state.signal_request_ids.contains(request_id) && !Bugs.planted(.NoSignalDedupe) { return }
+    let t = qs.take(move state, now)?
+    if !request_id.is_empty() {
+        t.state.signal_request_ids.push(request_id.clone())
+        if t.state.signal_request_ids.len() > KNOWN_REQUESTS { let _ = t.state.signal_request_ids.try_remove(0) }
+    }
+    t.step(m, .Asked(request.clone()))
+    qs.commit(move t)?
+}
+
+/// Wakes the machine of `t` if it is time. False if it isn't.
+fn Transaction.wake_machine(mut t: Transaction, at: std.time.Timestamp) -> bool needs { temporal.server.scheduler.TimeZones, Bugs } fails { temporal.Error } {
+    let .Some(stored) = t.state.machine else { return false }
+    let .Some(due) = stored.wake else { return false }
+    if due > at { return false }
+    let m = Machine.decode(stored)?
+    // This task is used up, so the next needs one even for the same time.
+    t.stored_wake = .None
+    t.step(m, .Woken)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+/// When the machine of `state` goes on.
+fn wake_of(state: temporal.server.persistence.executions.MutableState) -> Option<std.time.Timestamp> { if state.machine is .Some(m) { m.wake } else { .None } }
+
+priv fn action_index(state: temporal.server.persistence.executions.MutableState, number: u64) -> Option<u64> { if state.machine is .Some(m) { m.actions.find_index { a => a.number == number } } else { .None } }
+
+fn has_action(state: temporal.server.persistence.executions.MutableState, number: u64) -> bool { action_index(state, number).is_some() }
+
+/// Whether another try can go better.
+priv fn is_final(e: temporal.Error) -> bool { !(e.kind is .Unavailable | .ResourceExhausted | .Internal) }
+
+/// Does action `number` of `state`'s machine, and tells the machine how it
+/// went. Fails if it is to be tried again.
+fn Queries.do_action(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, number: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if state.status != .Running { return }
+    let (.Some(stored), .Some(i)) = (state.machine.clone(), action_index(state, number)) else { return }
+    let a = stored.actions[i]
+    let in_time = now <= a.until
+    let owner = temporal.server.persistence.executions.Owner { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), action: number }
+    let went: Result<str, temporal.Error> = match Machine.decode(stored)?.call(a, "${state.run_id}:$number") {
+        .Some(.Start(req)) => try qs.between_runs { mut qs => try qs.start_owned(req, owner, in_time, now) },
+        .Some(.Cancel(req)) if in_time => try { qs.between_runs({ mut qs => try qs.request_cancel(req, .None, now) })?; "" },
+        .Some(.Terminate(req)) if in_time => try { qs.between_runs({ mut qs => try qs.terminate_run(req, .None, now) })?; "" },
+        .Some(_) => .Err(too_late()),
+        .None => .Err(error(.FailedPrecondition, "there is nothing to do any more")),
+    }
+    if went is .Err(e) && !is_final(e) && !Bugs.planted(.ActionTriedOnce) { fail e.clone() }
+    qs.record_action(state.run_id, number, went, now)?
+}
+
+priv fn too_late() -> temporal.Error { error(.FailedPrecondition, "the time for this is over") }
+
+/// Starts a workflow for a machine. An earlier try may have started it, though
+/// nobody heard of that, so this looks for it first. Unless `in_time`, it does
+/// no more than that.
+priv fn Queries.start_owned(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, owner: temporal.server.persistence.executions.Owner, in_time: bool, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
+    if cur is .Some(run_id) && !Bugs.planted(.StartUnnoticed) {
+        let there = temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }
+        if there.owner == .Some(owner.clone()) { return there.first_execution_run_id }
+    }
+    if !in_time { fail too_late() }
+    if system_id(req.workflow_id) is .Some(why) { fail error(.InvalidArgument, why) }
+    let timeouts = start_timeouts(req)?
+    qs.start_checked(req, id_policies(req, .Fail), timeouts, StartedBy { owner: .Some(owner.clone()) }, now)?.run_id
+}
+
+/// Tells the machine of run `run_id` how its action `number` went, unless it
+/// knows.
+priv fn Queries.record_action(mut qs: Queries, run_id: str, number: u64, went: Result<str, temporal.Error>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let t = qs.load(run_id, now)?
+    if t.state.status != .Running { qs.keep(move t); return }
+    if t.finish_action(number, went)? { qs.commit(move t)? } else { qs.keep(move t) }
+}
+
+/// Takes action `number` off the machine's list, and tells it how that went.
+/// False if it isn't there.
+priv fn Transaction.finish_action(mut t: Transaction, number: u64, went: Result<str, temporal.Error>) -> bool needs { temporal.server.scheduler.TimeZones, Bugs } fails { temporal.Error } {
+    let .Some(i) = action_index(t.state, number) else { return false }
+    let .Some(stored) = t.state.machine.clone() else { return false }
+    let action = stored.actions[i].clone()
+    if !Bugs.planted(.ActionStaysListed) { stored.actions.retain { a => a.number != number } }
+    let m = Machine.decode(stored)?
+    t.state.machine = .Some(stored)
+    t.step(m, .Did { action, went: went.clone() })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// The end of what it started
+
+/// Tells the machine that started the workflow how that ended, once its last
+/// run, which is `state`'s, has closed. A reset goes on with the workflow.
+fn Queries.report_to_owner(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let .Some(owner) = state.owner else { return }
+    if state.status == .Running || !state.new_execution_run_id.is_empty() { return }
+    let close = close_event(state)?
+    if was_reset(close) { return }
+    let ended = MachineRunEnd { workflow_id: state.workflow_id.clone(), run_id: state.first_execution_run_id.clone(), status: state.status.to_wire() }
+    match close.attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => if a.result is .Some(r) && r.encoded_len() <= MAX_RESULT { ended.result = .Some(r.clone()) },
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => if a.failure is .Some(f) && f.encoded_len() <= MAX_RESULT { ended.failure = .Some(f.clone()) },
+        _ => {},
+    }
+    let went = try qs.between_runs { mut qs => try qs.record_owned_closed(owner, ended, now) }
+    // A machine that is gone doesn't have to know.
+    if went is .Err(e) && !(e.kind is .NotFound) && !Bugs.planted(.MachineToldOnce) { fail e }
+}
+
+/// If the machine doesn't know yet that it started the workflow, that comes first.
+priv fn Queries.record_owned_closed(mut qs: Queries, owner: temporal.server.persistence.executions.Owner, ended: MachineRunEnd, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let t = qs.load(owner.run_id, now)?
+    if t.state.status != .Running { qs.keep(move t); return }
+    let news = !Bugs.planted(.EndBeforeStartLost) && t.finish_action(owner.action, .Ok(ended.run_id.clone()))?
+    let .Some(stored) = t.state.machine.clone() else { qs.keep(move t); return }
+    let m = Machine.decode(stored)?
+    let awaited = m.awaits(ended.run_id)
+    if awaited { t.step(m, .Closed(ended.clone())) }
+    if news || awaited { qs.commit(move t)? } else { qs.keep(move t) }
+}
+
+// ---------------------------------------------------------------------------
+// Clients
+
+/// Why a client can't start a workflow called `workflow_id`, if it can't.
+/// Temporal lets it, and its schedule of that name then never answers.
+fn system_id(workflow_id: str) -> Option<str> {
+    if workflow_id.starts_with(SYSTEM_PREFIX) { .Some("workflow IDs that begin with $SYSTEM_PREFIX are for the temporal-blood server's own workflows") } else { .None }
+}
+
+/// The error for a client that treats a machine as a workflow of its own.
+/// Temporal's server has its own worker answer a signal, an update, a query or
+/// a reset, which isn't for clients, and a request to cancel breaks the
+/// schedule. Ours refuses them all. Either can be terminated.
+fn not_for_clients(state: temporal.server.persistence.executions.MutableState) -> temporal.Error {
+    error(.InvalidArgument, "workflow ${state.workflow_id} is the temporal-blood server's own, and can only be terminated")
+}
+
+/// `not_for_clients` if this run is a machine. For another workflow there is
+/// no such workflow.
+fn Transaction.refuses_machine(t: Transaction, by: Option<Caller>) -> Option<temporal.Error> {
+    if t.state.machine.is_none() { return .None }
+    .Some(if by.is_some() { error(.NotFound, "workflow not found for ID: ${t.state.workflow_id}") } else { not_for_clients(t.state) })
+}
