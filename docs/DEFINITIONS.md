@@ -33,6 +33,7 @@ The model is ahead of the code.
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
 | Headers | built |
+| Interceptors | built, as layers |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
@@ -1335,6 +1336,95 @@ plain workflow is named as in Go.
 This also separates two services that have an operation of the same name, and
 two implementations of one workflow. It doesn't change what a workflow
 calls.
+
+## Interceptors
+
+Code that has to be around every call, such as tracing or checking who asks,
+is a layer around a service. There is no other kind of interceptor. A layer
+has the operations it changes, passes on the rest with `..`, and calls the
+service under it to go on:
+
+```blood
+/// Hands on the trace ID that this code got to every activity it starts.
+pub layer temporal.Workflow.Traced: temporal.Workflow needs { temporal.Workflow } {
+    fn start_activity(activity_type: str, args: Vec<temporal.Payload>, options: temporal.ActivityOptions) -> temporal.Handle fails { temporal.Suspend, temporal.Canceled } {
+        let headers = options.headers.clone()
+        if temporal.Workflow.headers().payload("trace-id") is .Some(id) { headers.insert_payload("trace-id", id) }
+        temporal.Workflow.start_activity(activity_type, args, temporal.ActivityOptions { headers, ..options.clone() })?
+    }
+    ..
+}
+```
+
+| To be around | The service | Provided |
+|---|---|---|
+| a client's calls | `temporal.Frontend` | after `temporal.Client.Live` |
+| what a workflow asks for: activities, children, timers, the next run | `temporal.Workflow` | in the workflow |
+| what a workflow with handlers is given and gives | `temporal.Workflow`: `call` has the input, and `call_done` takes the result | in the workflow |
+| activities, local ones included | `temporal.Activities` | after the activities' `Worker` layers |
+
+In a `provide`, a layer is around those before it. With
+`{ temporal.Client.Live(options), A, B }` a call goes to `B`, then `A`, then the
+server, and its answer comes back the other way.
+
+[samples/trace_id](../samples/trace_id/) carries a trace ID from a client
+through a workflow into its activities and children, with a layer of each kind.
+A layer for a client names the requests of Temporal's API, so its package
+lists `temporal.api` in `deps`.
+
+### A workflow names its own
+
+In other SDKs a worker has a list of interceptors for all of its workflows.
+Here each workflow says which ones it has, in
+[the function that picks the layer](#the-function-that-picks-the-layer), or in
+its own code if it has no handlers:
+
+```blood
+@derive(temporal.WorkflowWorker)
+pub fn order(state: temporal.State<Order>) -> temporal.Served<OrderWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Traced, OrderWorkflow.Live } { OrderWorkflow.serve(state)? }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn ship(item: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Traced } { Shop.execute_pack(item, soon())? }
+}
+```
+
+An interceptor in a workflow is workflow code. It has to do the same on a
+replay, and one that starts a timer or an activity changes what is in history.
+Named here, the compiler holds it to the same rule: one that reads the clock
+is refused. It also means that a workflow does the same in a test, in a replay
+and on each worker, and that changing its interceptors is a change of the
+workflow, which open runs may need [a patch](#changing-a-workflow) for.
+
+To share a set, give it a name. Then each workflow lists that one name, and
+adding to the set changes them all:
+
+```blood
+pub layer Ours = { temporal.Workflow.Traced, temporal.Workflow.Audited }
+
+provide { Ours, OrderWorkflow.Live } { OrderWorkflow.serve(state)? }
+```
+
+### Around a whole call
+
+Code before and after `serve` is around the call. `temporal.Workflow.call().key`
+says which one: `run`, `init`, `signal:gift`, `update:pay`, `validator:pay` or
+`query:status`, with the names on the wire. It can wait, as the handler could,
+and it sees how a call failed:
+
+```blood
+let key = temporal.Workflow.call().key
+OrderWorkflow.serve(state) catch { temporal.Failure { message, .. } => fail temporal.Failure.application("$key: $message"), _ => ? }
+```
+
+A handler that waits runs again from its start, and so does what is around it.
+A layer's own fields start anew with each run of the code, so it can count
+what its workflow does and get the same count on a replay.
+
+In a workflow without handlers the layer is around what the function does, and
+not around its own input and result, which the function has at hand.
 
 ## Clients
 

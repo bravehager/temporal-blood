@@ -151,6 +151,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Payload codecs (encryption, compression) | no | [how other SDKs do it](survey/payload-conversion.md) |
 | Encoded failure attributes, serialization context | no | [how other SDKs do it](survey/payload-conversion.md) |
 | Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
+| Interceptors | yes | layers around `temporal.Frontend`, `temporal.Workflow` and `temporal.Activities` ([DEFINITIONS.md](DEFINITIONS.md#interceptors)). A workflow names its own; a worker has no list of them |
 | Workflow type names | yes | the name as written; no case changes |
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |

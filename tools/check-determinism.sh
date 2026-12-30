@@ -32,6 +32,13 @@ pub fn asks_for_clock(_: temporal.NoValue) -> str needs { temporal.Workflow, std
 /// Nor does providing it.
 @derive(temporal.WorkflowFunction)
 pub fn provides_clock(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend } { provide { std.sys.Clock.Live } { "${std.sys.Clock.wall().ns}" } }
+/// An interceptor is no way around it either.
+pub layer temporal.Workflow.Late: temporal.Workflow needs { temporal.Workflow, std.sys.Clock } {
+    fn now() -> std.time.Timestamp { std.sys.Clock.wall() }
+    ..
+}
+@derive(temporal.WorkflowFunction)
+pub fn has_late_layer(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend } { provide { temporal.Workflow.Late } { "${temporal.Workflow.now().ns}" } }
 BLOOD
 
 if said=$(blood check --all-errors 2>&1); then
@@ -47,5 +54,6 @@ expect draws_bytes std.sys.Random
 expect makes_uuid std.sys.Random
 expect asks_for_clock std.sys.Clock
 expect provides_clock std.sys.Clock.Live
+expect has_late_layer temporal.Workflow.Late
 if echo "$said" | grep -qF temporal.refused.allowed; then echo "check-determinism: allowed was refused" >&2; failed=1; fi
 [ -z "$failed" ] || { echo "$said"; exit 1; }
