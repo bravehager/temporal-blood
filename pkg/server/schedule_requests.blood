@@ -1,0 +1,211 @@
+/// The requests about schedules, as Temporal's frontend service checks and
+/// answers them. schedules.blood does what they ask.
+namespace temporal.server
+
+/// The most bytes the note of a pause or a resumption may have.
+priv const MAX_NOTE: u64 = 1_000
+/// What Temporal adds to a workflow's ID to see whether it is too long.
+priv const SOME_TIME: str = "-2009-11-10T23:00:00Z"
+
+// ---------------------------------------------------------------------------
+// Checks
+
+priv fn check_overlap_policy(p: temporal.api.enums.v1.ScheduleOverlapPolicy, what: str) fails { temporal.Error } {
+    if p is .Unknown(n) { fail error(.InvalidArgument, "Invalid schedule: $what has unsupported overlap policy $n") }
+}
+
+/// Protocol buffers allow the years 1 to 9999.
+priv fn bad_timestamp(t: Option<google.protobuf.Timestamp>) -> Option<str> {
+    let .Some(v) = t else { return .None }
+    let shown = "proto: timestamp (seconds:${v.seconds} nanos:${v.nanos})"
+    if v.seconds < -62_135_596_800 { return .Some("$shown before 0001-01-01") }
+    if v.seconds > 253_402_300_799 { return .Some("$shown after 9999-12-31") }
+    if v.nanos < 0 || v.nanos >= 1_000_000_000 { .Some("$shown has out-of-range nanos") } else { .None }
+}
+
+priv fn check_timestamp(t: Option<google.protobuf.Timestamp>, what: str) fails { temporal.Error } {
+    if bad_timestamp(t) is .Some(why) { fail error(.InvalidArgument, "Invalid schedule: $what is not a valid timestamp: $why") }
+}
+
+/// Protocol buffers allow about 10,000 years either way.
+priv fn check_spec_duration(d: Option<google.protobuf.Duration>, what: str) fails { temporal.Error } {
+    let .Some(v) = d else { return }
+    let shown = "proto: duration (seconds:${v.seconds} nanos:${v.nanos})"
+    let why = if v.seconds < -315_576_000_000 { "exceeds -10000 years" } else if v.seconds > 315_576_000_000 { "exceeds +10000 years" } else if v.nanos <= -1_000_000_000 || v.nanos >= 1_000_000_000 { "has out-of-range nanos" }
+        else if (v.seconds > 0 && v.nanos < 0) || (v.seconds < 0 && v.nanos > 0) { "has seconds and nanos with different signs" } else { return }
+    fail error(.InvalidArgument, "Invalid schedule spec: $what is not a valid duration: $shown $why")
+}
+
+priv fn check_patch(p: temporal.api.schedule.v1.SchedulePatch) fails { temporal.Error } {
+    if p.trigger_immediately is .Some(t) { check_overlap_policy(t.overlap_policy, "trigger immediately request")? }
+    for i in 0..p.backfill_request.len() { check_overlap_policy(p.backfill_request[i].overlap_policy, "backfill request $i")? }
+    if p.trigger_immediately is .Some(t) { check_timestamp(t.scheduled_time, "trigger immediately request scheduled time")? }
+    for i in 0..p.backfill_request.len() {
+        check_timestamp(p.backfill_request[i].start_time, "backfill request $i start time")?
+        check_timestamp(p.backfill_request[i].end_time, "backfill request $i end time")?
+    }
+}
+
+priv fn check_no_time_skipping(p: temporal.api.schedule.v1.SchedulePatch) fails { temporal.Error } {
+    if p.time_skipping_config.is_some() { fail error(.PermissionDenied, "schedule time skipping is not enabled for the namespace") }
+}
+
+/// `s` with its spec in canonical form, if nothing is wrong with it.
+priv fn canonical_schedule(s: temporal.api.schedule.v1.Schedule) -> temporal.api.schedule.v1.Schedule needs { temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if s.state is .Some(state) && state.remaining_actions < 0 { fail error(.InvalidArgument, "Invalid schedule: remaining actions cannot be negative") }
+    let spec = s.spec.clone() ?? temporal.api.schedule.v1.ScheduleSpec {}
+    for i in spec.interval {
+        check_spec_duration(i.interval, "interval")?
+        check_spec_duration(i.phase, "phase")?
+    }
+    check_timestamp(spec.start_time, "start time")?
+    check_timestamp(spec.end_time, "end time")?
+    // This looks up the time zone as well.
+    let _ = temporal.server.scheduler.compile_spec(spec) catch { e => fail error(.InvalidArgument, "Invalid schedule spec: ${e.message}") }
+    let canonical = temporal.server.scheduler.canonical_spec(spec) catch { e => fail error(.InvalidArgument, "Invalid schedule spec: ${e.message}") }
+    temporal.api.schedule.v1.Schedule { spec: .Some(canonical), ..s.clone() }
+}
+
+priv fn workflow_of(s: temporal.api.schedule.v1.Schedule) -> Option<temporal.api.workflow.v1.NewWorkflowExecutionInfo> {
+    if s.action is .Some(a) && a.action is .Some(.StartWorkflow(w)) { .Some(w.clone()) } else { .None }
+}
+
+/// The workflow that a schedule is to start. What our server wouldn't start
+/// for a client is refused here too, as nobody sees a schedule's starts fail.
+priv fn check_scheduled_workflow(schedule: temporal.api.schedule.v1.Schedule) fails { temporal.Error } {
+    let .Some(w) = workflow_of(schedule) else { return }
+    check_length("WorkflowId", "${w.workflow_id}$SOME_TIME")?
+    if system_id(w.workflow_id) is .Some(why) { fail error(.InvalidArgument, why) }
+    let ty = if w.workflow_type is .Some(t) { t.name.clone() } else { "" }
+    if ty.is_empty() { fail error(.InvalidArgument, "WorkflowType is not set on request.") }
+    if ty.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "WorkflowType length exceeds limit.") }
+    let queue = w.task_queue ?? fail error(.InvalidArgument, "taskQueue is not set")
+    if queue.name.is_empty() { fail error(.InvalidArgument, "missing task queue name") }
+    if wrong_queue_name(queue.name) is .Some(why) { fail error(.InvalidArgument, why) }
+    let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_execution_timeout: w.workflow_execution_timeout.clone(), workflow_run_timeout: w.workflow_run_timeout.clone(), workflow_task_timeout: w.workflow_task_timeout.clone(), versioning_override: w.versioning_override.clone(),
+    }
+    let _ = start_timeouts(start)?
+    if !w.cron_schedule.is_empty() { fail error(.InvalidArgument, "Scheduled workflow must not contain CronSchedule") }
+    if !(w.workflow_id_reuse_policy is .Unspecified | .AllowDuplicate) { fail error(.InvalidArgument, "Scheduled workflow must not contain WorkflowIDReusePolicy") }
+    if unsupported_start_option(start) is .Some(option) { fail unsupported_start(option) }
+    check_search_attributes(w.search_attributes)?
+}
+
+priv fn check_blob(size: u64) fails { temporal.Error } { if size > MAX_BLOB_SIZE { fail error(.InvalidArgument, "Blob data size exceeds limit.") } }
+
+/// A conflict token as clients have it: 8 bytes, the largest first.
+priv fn token_bytes(token: i64) -> Vec<u8> { [((token.to_u64() >> (8 * (7 - i))) & 0xff).to_u8() for i in 0..8u64] }
+
+/// 0, which goes with any schedule, if it is too short.
+priv fn token_of(bytes: [u8]) -> i64 {
+    if bytes.len() < 8 { return 0 }
+    let out: u64 = 0
+    for i in 0..8u64 { out = (out << 8) | bytes[i].to_u64() }
+    // As a negative number in Go, which no schedule has.
+    if out > std.i64.MAX.to_u64() { -1 } else { out.to_i64() }
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+
+pub fn Queries.create_schedule(mut qs: Queries, req: temporal.api.workflowservice.v1.CreateScheduleRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.CreateScheduleResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_length("WorkflowId", schedule_workflow_id(req.schedule_id))?
+    if req.request_id.is_empty() { fail error(.InvalidArgument, "RequestId is not set on request.") }
+    check_request_id(req.request_id)?
+    let sent = req.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}
+    if sent.policies is .Some(p) { check_overlap_policy(p.overlap_policy, "schedule policies")? }
+    if req.initial_patch is .Some(p) { check_patch(p)? }
+    let schedule = canonical_schedule(sent)?
+    if req.initial_patch is .Some(p) { check_no_time_skipping(p)? }
+    check_scheduled_workflow(schedule)?
+    check_search_attributes(req.search_attributes)?
+    check_blob(schedule.encoded_len())?
+    if check_starting_memo(req.memo) is .Some(why) { fail error(.InvalidArgument, why) }
+    let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { identity: req.identity.clone(), request_id: req.request_id.clone(), memo: req.memo.clone(), search_attributes: req.search_attributes.clone() }
+    let _ = qs.start_schedule(req.schedule_id, schedule, req.initial_patch, start, now) catch {
+        e => {
+            if !(e.kind is .AlreadyExists) { fail e }
+            fail temporal.Error { kind: .AlreadyExists, message: "schedule \"${req.schedule_id}\" is already registered", already_started: .Some(temporal.api.errordetails.v1.WorkflowExecutionAlreadyStartedFailure {}) }
+        },
+    }
+    temporal.api.workflowservice.v1.CreateScheduleResponse { conflict_token: token_bytes(1) }
+}
+
+pub fn Queries.update_schedule(mut qs: Queries, req: temporal.api.workflowservice.v1.UpdateScheduleRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_request_id(req.request_id)?
+    let sent = req.schedule.clone() ?? temporal.api.schedule.v1.Schedule {}
+    check_scheduled_workflow(sent)?
+    if sent.policies is .Some(p) { check_overlap_policy(p.overlap_policy, "schedule policies")? }
+    let schedule = canonical_schedule(sent)?
+    check_search_attributes(req.search_attributes)?
+    if workflow_of(schedule).is_none() { fail error(.InvalidArgument, "Only StartWorkflow action is supported for schedules") }
+    check_blob(schedule.encoded_len())?
+    if req.memo.is_some() { fail error(.FailedPrecondition, "memo updates are not supported on workflow-backed schedules") }
+    let update = temporal.server.scheduler.Update { schedule, conflict_token: token_of(req.conflict_token), search_attributes: req.search_attributes.clone() }
+    qs.change_schedule(req.schedule_id, req.request_id, temporal.server.scheduler.Requests { update: .Some(update) }, now)?
+}
+
+pub fn Queries.patch_schedule(mut qs: Queries, req: temporal.api.workflowservice.v1.PatchScheduleRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let patch = req.patch ?? fail error(.InvalidArgument, "Patch is not set on request.")
+    check_request_id(req.request_id)?
+    if patch.pause.len() > MAX_NOTE || patch.unpause.len() > MAX_NOTE { fail error(.InvalidArgument, "Schedule notes exceeds limit.") }
+    check_patch(patch)?
+    check_no_time_skipping(patch)?
+    check_blob(patch.encoded_len())?
+    qs.change_schedule(req.schedule_id, req.request_id, temporal.server.scheduler.Requests { patch: .Some(patch.clone()) }, now)?
+}
+
+/// A schedule ends when its workflow is terminated. What it started goes on.
+pub fn Queries.delete_schedule(mut qs: Queries, req: temporal.api.workflowservice.v1.DeleteScheduleRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    qs.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: schedule_workflow_id(req.schedule_id) }), reason: "terminated by DeleteSchedule", identity: req.identity.clone(),
+    }, now)?
+}
+
+/// What clients aren't shown of a schedule's own workflow.
+priv fn shown_attributes(all: temporal.api.common.v1.SearchAttributes) -> Option<temporal.api.common.v1.SearchAttributes> {
+    let out = with_types(all)
+    out.indexed_fields.retain { f => !(f.key == "TemporalSchedulePaused" || f.key == "TemporalNamespaceDivision" || f.key == "BinaryChecksums" || f.key == "BuildIds") }
+    if out.indexed_fields.is_empty() { .None } else { .Some(out) }
+}
+
+/// Whether the workflow that began with this run is still open.
+priv fn is_open(w: temporal.api.common.v1.WorkflowExecution) -> bool needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let cur = temporal.server.persistence.executions.Executions.current_run(w.workflow_id) catch { e => fail error_from_executions(e) }
+    let .Some(run_id) = cur else { return false }
+    let state = temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }
+    state.status == .Running && state.first_execution_run_id == w.run_id
+}
+
+pub fn describe_schedule(req: temporal.api.workflowservice.v1.DescribeScheduleRequest) -> temporal.api.workflowservice.v1.DescribeScheduleResponse needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let (s, state) = stored_schedule(req.schedule_id)?
+    if state.status != .Running { fail error(.NotFound, "schedule not found") }
+    let schedule = s.schedule.clone()
+    if schedule.spec is .Some(spec) { schedule.spec = .Some(temporal.server.scheduler.clean_spec(spec)) }
+    if workflow_of(schedule) is .Some(w) && w.search_attributes is .Some(sent) {
+        w.search_attributes = .Some(with_types(sent))
+        schedule.action = .Some(temporal.api.schedule.v1.ScheduleAction { action: .Some(.StartWorkflow(w)) })
+    }
+    let info = s.described_info()
+    // The schedule may not have heard yet that one has closed.
+    info.running_workflows = [w.clone() for w in s.info.running_workflows if is_open(w)?]
+    temporal.api.workflowservice.v1.DescribeScheduleResponse {
+        schedule: .Some(schedule), info: .Some(info), memo: if state.memo.fields.is_empty() { .None } else { .Some(state.memo.clone()) },
+        search_attributes: shown_attributes(to_wire_search_attributes(state.search_attributes)), conflict_token: token_bytes(s.conflict_token),
+    }
+}
+
+/// On Temporal's server this is a query, so a schedule that was deleted still
+/// answers.
+pub fn list_schedule_matching_times(req: temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest) -> temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_timestamp(req.start_time, "start time")?
+    check_timestamp(req.end_time, "end time")?
+    let (s, _) = stored_schedule(req.schedule_id)?
+    let (.Some(from), .Some(to)) = (temporal.from_wire_timestamp(req.start_time), temporal.from_wire_timestamp(req.end_time)) else { fail error(.InvalidArgument, "missing or invalid query") }
+    let times = s.matching_times(from, to) catch {
+        temporal.server.scheduler.SpecError { message } => fail error(.InvalidArgument, "invalid schedule: $message"),
+        temporal.server.scheduler.TooManyExclusions {} => fail error(.InvalidArgument, "the schedule calendar specification has too many exclusions. Please modify the specification."),
+    }
+    temporal.api.workflowservice.v1.ListScheduleMatchingTimesResponse { start_time: [temporal.to_wire_timestamp(t) for t in times] }
+}

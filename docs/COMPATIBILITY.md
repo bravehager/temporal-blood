@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 75 | 0 | 59 | 7 |
+| Features | 141 | 80 | 0 | 54 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
 | Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
@@ -37,7 +37,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 1 | 1 |
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
-| schedules | server | Keeping and running schedules, as the client works with a Temporal server | 6 | 6 | 0 | 0 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
@@ -45,6 +44,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
+| schedules | server | Listing schedules, as the client works with a Temporal server | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -158,12 +158,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
 | reset/reset_and_delete | blocked | deletion, describing workflows |
-| schedule/backfill | blocked | schedules |
+| schedule/backfill | works | "the requests about schedules are the same on our server" |
 | schedule/basic | blocked | schedules |
-| schedule/cron | blocked | schedules |
-| schedule/duplicate_error | blocked | schedules |
-| schedule/pause | blocked | schedules |
-| schedule/trigger | blocked | schedules |
+| schedule/cron | works | "the requests about schedules are the same on our server" |
+| schedule/duplicate_error | works | "a schedule's whole life on our server" |
+| schedule/pause | works | "a schedule's whole life on our server" |
+| schedule/trigger | works | "a schedule's whole life on our server" |
 | search_attributes/set (specification only) | blocked | search attributes, describing workflows |
 | search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
 | serialization_context/activity_payloads | blocked | payload conversion |

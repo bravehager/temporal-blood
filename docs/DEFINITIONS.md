@@ -1901,10 +1901,10 @@ In `temporal.testing.simulate`, a test can't list or count workflows.
 
 ### Schedules
 
-A schedule starts a workflow at set times. It needs a Temporal server, as ours
-doesn't run schedules ([SUPPORT.md](SUPPORT.md#schedules)), so its calls are in
-a service of their own, `temporal.Schedules`. `temporal.Client.Live` provides
-it too:
+A schedule starts a workflow at set times. Our server keeps and runs schedules
+too, but doesn't list them ([SUPPORT.md](SUPPORT.md#schedules)). The calls are
+in a service of their own, `temporal.Schedules`, which `temporal.Client.Live`
+provides:
 
 ```blood
 fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error } {
@@ -1978,7 +1978,8 @@ client:
 provide { temporal.Client.Live(options), Encrypted } { .. }
 ```
 
-A test on our server in its own process has no schedules, so there it is
+A test on our server in its own process has no `temporal.Schedules` unless it
+provides `temporal.server.Schedules.Served`. Without that it is
 `temporal.Frontend.Encoded`.
 
 [samples/encryption](../samples/encryption/) is a whole one, with AES-GCM and keys
