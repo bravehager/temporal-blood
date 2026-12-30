@@ -283,6 +283,8 @@ A partition that is behind may still send a workflow's first task to the version
 
 History decides whether a task starts (`pkg/server/worker_versioning.blood`). A workflow that isn't pinned moves when a worker of another version gets its next workflow task. It is then in transition until a worker of that version completes one. If such a worker would get one of its activities first, that starts the move, and the activity waits: a workflow never has activities on a version that hasn't seen it, unless they are on a queue that its own version doesn't poll. During a move no activity starts, and afterwards history gives matching those that wait once more.
 
+`pkg/server/overrides.blood` decides what a run starts with: an override from whoever starts it, or the version of its parent or of the run before it. The start event says so, and a reset reads it from there. For a child or a run on another task queue, history first asks matching whether the version has workers there. An override counts before what the workers say, so a pinned run doesn't move while it has one. One for a single task goes when a worker of its version completes a task.
+
 ### gRPC
 
 `serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.

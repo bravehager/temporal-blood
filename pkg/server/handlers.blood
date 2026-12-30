@@ -67,6 +67,8 @@ struct Transaction {
     now: std.time.Timestamp
     /// Events are buffered that the workflow task being answered didn't show.
     unseen: bool = false
+    /// Set for a workflow task that continues the run as new.
+    successor_shares_version: bool = false
     /// The messages of the workflow task being answered that nothing has
     /// taken yet.
     messages: Vec<temporal.api.protocol.v1.Message> = []
@@ -365,9 +367,6 @@ priv fn unsupported_start_option(req: temporal.api.workflowservice.v1.StartWorkf
     if req.continued_failure is .Some(_) { return .Some("continued_failure") }
     if req.last_completion_result is .Some(p) && !p.payloads.is_empty() { return .Some("last_completion_result") }
     if !req.completion_callbacks.is_empty() { return .Some("completion_callbacks") }
-    if req.versioning_override is .Some(v) && (v.override.is_some() || !(v.behavior is .Unspecified) || v.deployment.is_some() || !v.pinned_version.is_empty()) {
-        return .Some("versioning_override")
-    }
     if req.time_skipping_config is .Some(c) && (c.enabled || c.fast_forward_config.is_some()) { return .Some("time_skipping_config") }
     if req.time_skipping_state_propagation is .Some(t) && (t.initial_skipped_duration.is_some() || t.fast_forward_target_time.is_some() || t.initial_skip_count != 0) {
         return .Some("time_skipping_state_propagation")
@@ -379,7 +378,7 @@ fn unsupported_start(option: str) -> temporal.Error {
     error(.InvalidArgument, "unsupported start option: $option asks for something the temporal-blood server does not do")
 }
 
-pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     if req.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
     if system_id(req.workflow_id) is .Some(why) { fail error(.InvalidArgument, why) }
     check_request_id(req.request_id)?
@@ -400,11 +399,14 @@ pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workf
 struct StartedBy {
     parent: Option<temporal.server.persistence.executions.Parent> = .None
     owner: Option<temporal.server.persistence.executions.Owner> = .None
+    /// What it has from its parent of versions. Its override is in the request.
+    origin: Origin = Origin {}
 }
 
 /// Starts a run as `req` asks, once that is found to be well-formed, or finds
 /// the one that is there already.
-fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, by: StartedBy, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, by: StartedBy, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    qs.check_override(req.versioning_override, req.task_queue)?
     let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
     let replaced: Option<temporal.server.persistence.executions.MutableState> = .None
     if cur is .Some(current) {
@@ -456,6 +458,7 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         last_completion_result: req.last_completion_result.clone(), continued_failure: req.continued_failure.clone(),
     }
     if by.parent is .Some(p) { set_parent(mut start, p, req.r#namespace) }
+    set_origin(mut start, Origin { versioning_override: if req.versioning_override is .Some(o) && !Bugs.planted(.OverrideIgnored) { .Some(current_form(o)) } else { .None }, ..by.origin.clone() })
     let created = new_workflow(req.workflow_id, run_id, req.request_id, move start, req.user_metadata, signal, now)
     created.state.owner = by.owner.clone()
     if move replaced is .Some(state) {
@@ -1084,7 +1087,7 @@ priv fn Transaction.cancel_activity(mut t: Transaction, scheduled_id: u64, compl
 
 /// Takes a worker's answer to a workflow task. Also returns the updates it
 /// rejected.
-fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> (temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, Vec<Rejected>) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> (temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, Vec<Rejected>) needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
     let t = qs.load(token.run_id, now)?
     // Nothing has changed yet, so what is in memory stays.
@@ -1112,11 +1115,14 @@ fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.R
             worker_deployment_name: deployment_name.clone(), deployment_version: version.clone(), versioning_behavior: behavior,
         }))
         t.end_workflow_task()
+        let held: Option<temporal.api.workflow.v1.VersioningOverride> = if Bugs.planted(.OnceForGood) { versioning_info(t.state).versioning_override } else { .None }
         if complete_version(mut t.state, if behavior is .Pinned && Bugs.planted(.PinIgnored) { .AutoUpgrade } else { behavior }, version) && !Bugs.planted(.HeldActivitiesForgotten) { t.transfer_activities(scheduled_at) }
+        if held.is_some() { let v = versioning_info(t.state); v.versioning_override = held; t.state.versioning = .Some(std.Box.new(v)) }
         let attributes = with_versions(t.state, req.worker_version_stamp, deployment_name, version)
         if attributes != t.state.search_attributes { t.state.search_attributes = attributes; t.record_change() }
         t.state.last_completed_workflow_task_started_event_id = task.started_id
         add_reset_point(mut t.state, build_id_of(version, req.worker_version_stamp), req.binary_checksum, completed, now)
+        t.successor_shares_version = qs.successor_shares_version(t.state, req.commands.view_of())?
         if t.run_commands(completed, req)? is .Some(wrong) { qs.fail_workflow_task(failing, token.run_id, wrong, req.identity, now)? }
     } else { t.end_workflow_task() }
     if t.take_other_messages()? is .Err(e) { qs.fail_workflow_task(failing, token.run_id, wrong_message(e), req.identity, now)? }

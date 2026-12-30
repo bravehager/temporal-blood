@@ -380,7 +380,7 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 
 ### Worker deployments
 
-`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
+`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. Some starts have an override, and some workflows continue as new or have a child on any of the queues. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
 
 - Once the deployment says that all queues have heard, each queue knows whether a version that polls it is the current or the ramping one.
 - In the end each queue knows all versions that poll it.
@@ -389,10 +389,12 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 - At most one version is current, and at most one other is ramping.
 - A pinned workflow stays with its version. Other tasks go where the deployment says, once all have heard.
 - A workflow doesn't go back to where an older routing had sent it.
+- A workflow whose start has an override only runs on that version, or until a worker of it has completed one task if the override is for one.
+- The run after a pinned one, and its child, begin on its version. A child on a queue without workers of that version doesn't.
 - An activity on its workflow's queue goes to a worker of the version that last completed one of the workflow's tasks.
 - In the end every workflow has completed.
 
-It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests run the same stories on our server and on a real one.
+It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
 
 ### The worker's loops
 

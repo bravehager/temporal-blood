@@ -1496,9 +1496,12 @@ only. The start of a child and of a schedule's workflow take the same option.
 Without it, the child of a pinned workflow starts on its parent's version, and
 any other goes where the deployment sends new workflows.
 
-Our server refuses a start that has an override, and a continue-as-new that has
-an `initial_versioning_behavior`. It starts every child, and every run after a
-continue-as-new, where the deployment sends new workflows.
+`.Pinned` also holds for the workflow's children and for every run that follows
+it, by a continue-as-new, a retry or a cron schedule. A child or a run on another
+task queue only keeps the version if a worker of that version polls the queue. A
+start fails if its override names a version that no worker of the task queue has
+had. A workflow keeps the override that it started with: a client can't change it
+later, and our server has no `UpdateWorkflowExecutionOptions`.
 
 ### Names
 

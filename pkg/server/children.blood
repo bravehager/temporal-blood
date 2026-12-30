@@ -82,6 +82,7 @@ fn Transaction.start_child(mut t: Transaction, sent: temporal.api.command.v1.Sta
         workflow_execution_timeout: a.workflow_execution_timeout.clone(), workflow_run_timeout: a.workflow_run_timeout.clone(), workflow_task_timeout: a.workflow_task_timeout.clone(),
         parent_close_policy: a.parent_close_policy, workflow_id_reuse_policy: a.workflow_id_reuse_policy, retry_policy: a.retry_policy.clone(), cron_schedule: a.cron_schedule.clone(),
         memo: starting_memo(a.memo), search_attributes: starting_search_attributes(a.search_attributes), inherit_build_id: a.inherit_build_id, priority: a.priority.clone(),
+        versioning_override: if a.versioning_override is .Some(o) { .Some(current_form(o)) } else { .None },
     }
     let id = t.add(.StartChildWorkflowExecutionInitiated, .StartChildWorkflowExecutionInitiatedEventAttributes(initiated.clone()))
     let run_id = t.state.run_id.clone()
@@ -95,7 +96,6 @@ fn Transaction.start_child(mut t: Transaction, sent: temporal.api.command.v1.Sta
 /// do, if any.
 priv fn unsupported_child_option(a: temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes, ours: str) -> Option<str> {
     if a.r#namespace != ours { return .Some("namespace") }
-    if a.versioning_override is .Some(v) && (v.override.is_some() || !(v.behavior is .Unspecified) || v.deployment.is_some() || !v.pinned_version.is_empty()) { return .Some("versioning_override") }
     .None
 }
 
@@ -132,6 +132,7 @@ priv fn fill_in_child(state: temporal.server.persistence.executions.MutableState
     let run_timeout = run_timeout_within(capped(a.workflow_execution_timeout), capped(a.workflow_run_timeout))
     a.workflow_run_timeout = .Some(temporal.to_wire_duration(run_timeout))
     a.workflow_task_timeout = .Some(temporal.to_wire_duration(task_timeout_within(run_timeout, capped(a.workflow_task_timeout))))
+    if a.versioning_override is .Some(o) && wrong_override(o) is .Some(why) { return bad(cause, why) }
     if a.inherit_build_id && name != state.task_queue { return bad(cause, "StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue.") }
     if a.parent_close_policy is .Unspecified { a.parent_close_policy = .Terminate }
     if a.workflow_id_reuse_policy is .Unspecified { a.workflow_id_reuse_policy = .AllowDuplicate }
@@ -152,7 +153,7 @@ fn pending_child(run_id: str, id: u64, batch_id: u64, a: temporal.api.history.v1
 
 /// Starts the child that event `initiated_id` of `state`'s run asked for,
 /// tells that run, and then gives the child its first workflow task.
-fn Queries.start_child_run(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, initiated_id: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+fn Queries.start_child_run(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, initiated_id: u64, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let .Some(i) = child_index(state, initiated_id) else { return }
     let child = state.children[i].clone()
     if !child.run_id.is_empty() {
@@ -169,8 +170,8 @@ fn Queries.start_child_run(mut qs: Queries, state: temporal.server.persistence.e
         match started {
             .Ok(id) => id,
             .Err(e) => {
-                if !(e.kind is .AlreadyExists) { fail e }
-                if state.status == .Running { qs.record_start_failed(state.run_id, child, initiated, now)? }
+                let cause: temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause = if e.kind is .AlreadyExists { .WorkflowAlreadyExists } else if initiated.versioning_override.is_some() && is_unknown_version(e) { .InvalidVersioningOverride } else { fail e }
+                if state.status == .Running { qs.record_start_failed(state.run_id, child, initiated, cause, now)? }
                 return
             },
         }
@@ -218,7 +219,7 @@ priv fn earlier_child(state: temporal.server.persistence.executions.MutableState
 /// Creates the child's run, or finds the one an earlier try created. Fails
 /// `AlreadyExists` if another run has the workflow ID, by the child's reuse
 /// policy.
-priv fn Queries.create_child(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, child: temporal.server.persistence.executions.PendingChild, a: temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes, metadata: Option<temporal.api.sdk.v1.UserMetadata>, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+priv fn Queries.create_child(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, child: temporal.server.persistence.executions.PendingChild, a: temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes, metadata: Option<temporal.api.sdk.v1.UserMetadata>, now: std.time.Timestamp) -> str needs { temporal.server.persistence.tasks.Tasks, temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
         r#namespace: a.r#namespace.clone(), workflow_id: a.workflow_id.clone(), workflow_type: a.workflow_type.clone(), task_queue: a.task_queue.clone(),
         input: a.input.clone(), header: a.header.clone(), workflow_execution_timeout: a.workflow_execution_timeout.clone(), workflow_run_timeout: a.workflow_run_timeout.clone(), workflow_task_timeout: a.workflow_task_timeout.clone(),
@@ -231,7 +232,12 @@ priv fn Queries.create_child(mut qs: Queries, state: temporal.server.persistence
     let parent = temporal.server.persistence.executions.Parent { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), initiated_id: child.initiated_id, root_workflow_id, root_run_id }
     let timeouts = start_timeouts(req)?
     let policies = id_policies(req, .Fail)
-    qs.between_runs { mut qs => try qs.start_checked(req, policies, timeouts, StartedBy { parent: .Some(parent.clone()) }, now) }?.run_id
+    qs.between_runs { mut qs => try {
+        let shared = state.versioning.is_some() && a.versioning_override.is_none() && !Bugs.planted(.ChildLosesVersion) && (Bugs.planted(.ChildQueueUnasked) || qs.shares_version(state, if a.task_queue is .Some(q) { q.name.clone() } else { "" })?)
+        let origin = origin_of_child(state, a.versioning_override, shared)
+        req.versioning_override = origin.versioning_override.clone()
+        qs.start_checked(req, policies, timeouts, StartedBy { parent: .Some(parent.clone()), origin }, now)?
+    } }?.run_id
 }
 
 /// The priority in the run's start event.
@@ -284,12 +290,12 @@ priv fn Queries.record_child_started(mut qs: Queries, run_id: str, child: tempor
 }
 
 /// Tells the parent that its child couldn't start.
-priv fn Queries.record_start_failed(mut qs: Queries, run_id: str, child: temporal.server.persistence.executions.PendingChild, a: temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+priv fn Queries.record_start_failed(mut qs: Queries, run_id: str, child: temporal.server.persistence.executions.PendingChild, a: temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes, cause: temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let t = qs.begin(run_id, now)?
     t.state.children.retain { c => c.initiated_id != child.initiated_id }
     t.external(.StartChildWorkflowExecutionFailed, .StartChildWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionFailedEventAttributes {
         r#namespace: child.temporal_namespace.clone(), namespace_id: NAMESPACE_ID, workflow_id: child.workflow_id.clone(), workflow_type: a.workflow_type.clone(),
-        cause: .WorkflowAlreadyExists, control: a.control.clone(), initiated_event_id: child.initiated_id.to_i64(),
+        cause, control: a.control.clone(), initiated_event_id: child.initiated_id.to_i64(),
     }))
     qs.commit(move t)?
 }

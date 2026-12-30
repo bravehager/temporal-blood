@@ -2,7 +2,8 @@
 /// runs itself (docs/TESTING.md#simulator). Workers of new versions come to
 /// poll, a client chooses the current and the ramping version, and matching has
 /// to hear of all that, with the same faults as machine_sim.blood. Meanwhile
-/// the workers do workflows, some of which are pinned.
+/// the workers do workflows, some of which are pinned, by them or by whoever
+/// starts them. The workflows continue as new and have children.
 namespace temporal.tests.deployment
 
 @derive(Copy, Eq, Show) pub enum Invariant {
@@ -30,6 +31,12 @@ namespace temporal.tests.deployment
     /// An activity on its workflow's queue goes to a worker of the version that
     /// last completed one of the workflow's tasks.
     WorkflowMovesFirst
+    /// A workflow whose start says which version it gets only runs there: every
+    /// run of it, or until a worker of that version has done one task.
+    OverrideHolds
+    /// A run that continues a pinned one, and its child, begin on its version. A
+    /// child on a queue without such workers doesn't.
+    VersionInherited
     /// Every workflow ends, once every version has workers on every queue.
     NothingLost
 }
@@ -44,10 +51,13 @@ namespace temporal.tests.deployment
     HistoryRestarted
     /// Workflows and activities on their way through the versions.
     StayedPinned, RunMoved, MoveFailed, LeftVersioning, ActivityDone, ActivityElsewhere
+    /// What starts and earlier runs say of versions.
+    OverrideHeld, OverrideOver, UnknownRefused, Continued, ChildFollowed, ChildElsewhere
 }
 
-pub fn all_coverage() -> [Coverage; 17] {
+pub fn all_coverage() -> [Coverage; 23] {
     [
+        .OverrideHeld, .OverrideOver, .UnknownRefused, .Continued, .ChildFollowed, .ChildElsewhere,
         .StayedPinned, .RunMoved, .MoveFailed, .LeftVersioning, .ActivityDone, .ActivityElsewhere,
         .BecameCurrent, .Ramped, .RampEnded, .TookOver, .WithoutVersioning, .StaleRefused, .MissingRefused, .LeftBehind, .SaidInProgress, .SaidCompleted, .HistoryRestarted,
     ]
@@ -77,7 +87,11 @@ struct Poller { build_id: str, queue: str, kind: temporal.server.api.TaskKind }
 
 /// A workflow, and the oldest routing that can have sent it where it is.
 /// `may_move`: it can have begun to move before it was pinned, and then goes on.
-struct Flow { id: str, queue: str, since: i64 = 0, may_move: bool = false }
+/// `pin`: the version that its start says it gets, for one task only if `once`.
+/// `began`: how the run began, if another came before it or started it.
+/// `unsure`: it may have begun in another way. `may_hold`: it may have got its
+/// parent's override. `lost`: it may not be there.
+struct Flow { id: str, queue: str, since: i64 = 0, may_move: bool = false, pin: str = "", once: bool = false, began: Option<Answered> = .None, unsure: bool = false, may_hold: bool = false, lost: bool = false }
 
 /// What the deployment said at some revision.
 struct Routing { revision: i64, current: str, ramping: str, percentage: f32 }
@@ -87,7 +101,7 @@ struct Routing { revision: i64, current: str, ramping: str, percentage: f32 }
 struct Held { build_id: str, token: Vec<u8>, flow: u64, of: temporal.server.api.TaskKind, may_move: bool = false }
 
 /// How the last worker that completed a task of a workflow wanted it.
-struct Answered { behavior: temporal.api.enums.v1.VersioningBehavior = .Unspecified, build_id: str = "", waiting: u64 = 0 }
+struct Answered { behavior: temporal.api.enums.v1.VersioningBehavior = .Unspecified, build_id: str = "", waiting: u64 = 0, tasks: u64 = 0 }
 
 struct Sim {
     flows: Vec<Flow> = []
@@ -137,8 +151,9 @@ priv const MAX_TRIES: u64 = 200
 /// True if the call is worth another try.
 priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.Chaos } {
     s.note("$what: ${e.kind}: ${e.message}")
-    if e.kind is .Unavailable { temporal.tests.moves.time_passes(); return true }
-    let expected = e.kind is .NotFound || e.kind is .FailedPrecondition && (e.message.ends_with("is already current") || e.message.ends_with("conflict token mismatch") || e.message.contains("is missing active task queues"))
+    // The server takes no signals while a run that couldn't end for one tries again.
+    if e.kind is .Unavailable || e.message.ends_with("workflow is closing") { temporal.tests.moves.time_passes(); return true }
+    let expected = e.kind is .NotFound || e.kind is .FailedPrecondition && (e.message.ends_with("is already current") || e.message.ends_with("conflict token mismatch") || e.message.contains("is missing active task queues") || e.message.contains("is not present in task queue"))
     if !expected { s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}") }
     if e.message.ends_with("conflict token mismatch") { s.cover(.StaleRefused) }
     if e.message.contains("is missing active task queues") { s.cover(.MissingRefused) }
@@ -180,10 +195,27 @@ priv fn Sim.start(mut s: Sim) needs { temporal.Frontend, temporal.testing.Chaos,
     s.calls += 1
     let queue = some_queue()
     let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: "w-${s.calls}", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "w" }), task_queue: temporal.task_queue(queue), request_id: "call-${s.calls}" }
+    let which = temporal.testing.Chaos.pick(10)
+    let (pin, once) = if which < 3 { ("${1 + which}", temporal.testing.Chaos.pick(2) == 0) } else { ("", false) }
+    if !pin.is_empty() {
+        let version = Option.Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: NAME, build_id: pin.clone() })
+        let override: temporal.api.workflow.v1.VersioningOverride_Override = if once { .OneTime(temporal.api.workflow.v1.VersioningOverride_OneTimeOverride { target_deployment_version: version }) } else { .Pinned(temporal.api.workflow.v1.VersioningOverride_PinnedOverride { behavior: .Pinned, version }) }
+        start.versioning_override = .Some(temporal.api.workflow.v1.VersioningOverride { override: .Some(override) })
+    }
     for _ in 0..MAX_TRIES {
         match try temporal.Frontend.start_workflow_execution(start) {
-            .Ok(_) => { s.note("w-${s.calls} starts on $queue"); s.flows.push(Flow { id: "w-${s.calls}", queue }); return },
-            .Err(e) => if !s.again("start", e) { return },
+            .Ok(_) => {
+                s.note("w-${s.calls} starts on $queue${if pin.is_empty() { "" } else { ", ${if once { "once" } else { "pinned" }} on $pin" }}")
+                if !pin.is_empty() && !has(s.tried.view_of(), pin, queue, .Workflow) { s.violate(.OverrideHolds, "w-${s.calls} starts on version $pin, which nobody on $queue has") }
+                s.flows.push(Flow { id: "w-${s.calls}", queue, pin, once })
+                return
+            },
+            .Err(e) => {
+                let unknown = e.message.contains("is not present in task queue")
+                if unknown { s.cover(.UnknownRefused) }
+                if unknown && s.settled && has(s.pollers.view_of(), pin, queue, .Workflow) { s.violate(.OverrideHolds, "w-${s.calls} can't start on version $pin, though $queue knows it") }
+                if !s.again("start", e) { return }
+            },
         }
     }
 }
@@ -239,8 +271,10 @@ priv fn Sim.compare(mut s: Sim, end: bool) needs { temporal.Frontend, temporal.s
     let info = d.worker_deployment_info ?? temporal.api.deployment.v1.WorkerDeploymentInfo {}
     let routing = info.routing_config ?? temporal.api.deployment.v1.RoutingConfig {}
     let settled = info.routing_config_update_state is .Completed
-    // A partition may not have heard of workers that are new to the queue.
-    s.settled = settled && temporal.tests.family.all_runs().all({ r => if r.state.machine is .Some(m) { m.actions.is_empty() } else { true } })
+    // A partition may not have heard of workers that are new to the queue. There
+    // are no runs here if the store failed.
+    let runs = temporal.tests.family.all_runs()
+    s.settled = settled && !runs.is_empty() && runs.all({ r => if r.state.machine is .Some(m) { m.actions.is_empty() } else { true } })
     s.seen = true
     let now_routed = Routing { revision: routing.revision_number, current: build_of(routing.current_deployment_version), ramping: build_of(routing.ramping_deployment_version), percentage: routing.ramping_version_percentage }
     if !s.routings.any({ r => r.revision == now_routed.revision }) { s.routings.push(now_routed) }
@@ -293,7 +327,7 @@ priv fn Sim.answered(mut s: Sim, id: str) -> Option<Answered> needs { temporal.F
                 let a = Answered {}
                 for e in events {
                     match e.attributes {
-                        .Some(.WorkflowTaskCompletedEventAttributes(x)) => { a.behavior = x.versioning_behavior; a.build_id = if x.versioning_behavior is .Unspecified { "" } else { build_of(x.deployment_version) } },
+                        .Some(.WorkflowTaskCompletedEventAttributes(x)) => { a.tasks += 1; a.behavior = x.versioning_behavior; a.build_id = if x.versioning_behavior is .Unspecified { "" } else { build_of(x.deployment_version) } },
                         .Some(.ActivityTaskScheduledEventAttributes(_)) => { a.waiting += 1 },
                         .Some(.ActivityTaskCompletedEventAttributes(_)) => { a.waiting -= 1 },
                         _ => {},
@@ -335,10 +369,34 @@ priv fn Sim.sent_by(s: Sim, since: i64, build_id: str) -> Option<i64> {
 
 priv fn Sim.flow_of(s: Sim, e: Option<temporal.api.common.v1.WorkflowExecution>) -> Option<u64> { let x = e ?? return .None; s.flows.find_index { f => f.id == x.workflow_id } }
 
+/// How the workflow is versioned. `.None` if nobody can say.
+priv fn Sim.stands(mut s: Sim, i: u64) -> Option<Answered> needs { temporal.Frontend, temporal.server.Memory, temporal.testing.Chaos, std.sys.Clock } {
+    let f = s.flows[i].clone()
+    if f.may_hold { return .None }
+    let .Some(last) = s.answered(f.id) else { return .None }
+    if !f.pin.is_empty() && !f.once { return .Some(Answered { behavior: .Pinned, build_id: f.pin.clone(), ..last }) }
+    if last.tasks > 0 { return .Some(last) }
+    if f.unsure { return .None }
+    if f.began is .Some(b) { return .Some(b.clone()) }
+    if f.pin.is_empty() { .Some(last) } else { .Some(Answered { behavior: .Pinned, build_id: f.pin.clone(), ..last }) }
+}
+
 /// A worker of version `build_id` got a workflow task. Was it for it?
 priv fn Sim.check_flow(mut s: Sim, i: u64, build_id: str) needs { temporal.Frontend, temporal.server.Memory, temporal.testing.Chaos, std.sys.Clock } {
     let f = s.flows[i].clone()
-    let .Some(last) = s.answered(f.id) else { return }
+    let .Some(last) = s.stands(i) else { return }
+    let by_override = !f.pin.is_empty() && (!f.once || last.tasks == 0 && f.began.is_none())
+    if by_override {
+        s.cover(.OverrideHeld)
+        if build_id != f.pin { s.violate(.OverrideHolds, "${who(build_id)} got a task of ${f.id}, which is to be done by version ${f.pin}") }
+        return
+    }
+    if f.once && last.build_id == f.pin && build_id != f.pin { s.cover(.OverrideOver) }
+    if last.behavior is .Pinned && last.tasks == 0 {
+        s.cover(if f.id.contains("child") { .ChildFollowed } else { .Continued })
+        if build_id != last.build_id { s.violate(.VersionInherited, "${who(build_id)} got the first task of ${f.id}, which comes from ${last.build_id}") }
+        return
+    }
     if last.behavior is .Pinned {
         s.cover(.StayedPinned)
         if build_id != last.build_id && !f.may_move { s.violate(.TasksRouted, "${who(build_id)} got a task of ${f.id}, which is pinned to ${last.build_id}") }
@@ -358,7 +416,7 @@ priv fn Sim.check_flow(mut s: Sim, i: u64, build_id: str) needs { temporal.Front
 
 priv fn Sim.check_activity(mut s: Sim, i: u64, queue: str, build_id: str) needs { temporal.Frontend, temporal.server.Memory, temporal.testing.Chaos, std.sys.Clock } {
     let f = s.flows[i].clone()
-    let .Some(last) = s.answered(f.id) else { return }
+    let .Some(last) = s.stands(i) else { return }
     // Until the queue has heard of the version, others do its activities.
     if last.behavior is .Pinned && (f.may_move || !s.settled) { return }
     let pinned_here = last.behavior is .Pinned && has(s.pollers.view_of(), last.build_id, queue, .Activity)
@@ -411,6 +469,31 @@ priv fn activity(id: str, queue: str) -> temporal.api.command.v1.Command {
     })) }
 }
 
+/// The version that a run keeps which continues this one or is its child on
+/// `queue`, as the worker of version `build_id` completes a task of it. `.None`
+/// if nobody can say.
+priv fn Sim.passed_on(s: Sim, i: u64, build_id: str, behavior: temporal.api.enums.v1.VersioningBehavior, queue: str) -> Option<Answered> {
+    let f = s.flows[i]
+    let held = !f.pin.is_empty() && !f.once
+    if f.may_move && !held { return .None }
+    let on = if held { f.pin.clone() } else { build_id.clone() }
+    let pinned = held || behavior is .Pinned
+    if on.is_empty() { return .Some(Answered {}) }
+    // One that isn't pinned goes where the routing says, and that is all that is checked.
+    if !pinned { return .Some(Answered { behavior: .AutoUpgrade, build_id: on }) }
+    if queue == f.queue || s.settled && has(s.pollers.view_of(), on, queue, .Workflow) { return .Some(Answered { behavior: .Pinned, build_id: on }) }
+    if has(s.tried.view_of(), on, queue, .Workflow) { .None } else { .Some(Answered {}) }
+}
+
+priv fn continued(way: temporal.api.enums.v1.ContinueAsNewVersioningBehavior) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { initial_versioning_behavior: way })) }
+}
+priv fn child(id: str, queue: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .StartChildWorkflowExecution, attributes: .Some(.StartChildWorkflowExecutionCommandAttributes(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "w" }), task_queue: temporal.task_queue(queue), parent_close_policy: .Abandon,
+    })) }
+}
+
 /// A worker is done with one of the tasks that it has. In the `end`, workflows
 /// only wait for their activities, and then complete.
 priv fn Sim.finish(mut s: Sim, end: bool) needs { temporal.Frontend, temporal.server.Memory, temporal.testing.Chaos, std.sys.Clock } {
@@ -437,6 +520,29 @@ priv fn Sim.finish(mut s: Sim, end: bool) needs { temporal.Frontend, temporal.se
     }
     let completes = h.of is .Workflow && !fails
     if completes && h.may_move { s.flows[h.flow].may_move = true }
+    let follow = if completes && !end { temporal.testing.Chaos.pick(8) } else { 9 }
+    let next: Option<Flow> = .None
+    let child_at: Option<u64> = .None
+    if follow == 0 {
+        let way = [temporal.api.enums.v1.ContinueAsNewVersioningBehavior.Unspecified, .Unspecified, .AutoUpgrade][temporal.testing.Chaos.pick(3)]
+        commands.push(continued(way))
+        let began = s.passed_on(h.flow, h.build_id, behavior, f.queue)
+        if began is .Some(b) && b.behavior is .Pinned && way is .AutoUpgrade { began = .Some(Answered { behavior: .AutoUpgrade, ..b.clone() }) }
+        next = .Some(Flow { began, unsure: began.is_none(), may_move: false, ..f.clone() })
+        // Until that is known.
+        s.flows[h.flow].unsure = true
+    } else if follow == 1 && s.flows.len() < 8 {
+        let queue = some_queue()
+        let id = "child-${s.calls}"
+        commands.push(child(id, queue))
+        let began = s.passed_on(h.flow, h.build_id, behavior, queue)
+        if queue != f.queue && began is .Some(b) && b.behavior is .Unspecified && behavior is .Pinned { s.cover(.ChildElsewhere) }
+        // An override goes on to a child where its version does.
+        let may_hold = f.may_hold || !f.pin.is_empty() && !f.once && began.is_none()
+        let held = !f.pin.is_empty() && !f.once && began is .Some(b) && b.behavior is .Pinned
+        child_at = .Some(s.flows.len())
+        s.flows.push(Flow { id, queue, began, unsure: began.is_none(), may_hold, lost: true, pin: if held { f.pin.clone() } else { "" } })
+    }
     for _ in 0..MAX_TRIES {
         let went: Result<(), temporal.Error> = try { match (h.of, fails) {
             (.Workflow, true) => { let _ = temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: h.token.clone(), cause: .WorkflowWorkerUnhandledFailure, deployment_options: deployment_options.clone() })? },
@@ -445,8 +551,21 @@ priv fn Sim.finish(mut s: Sim, end: bool) needs { temporal.Frontend, temporal.se
             (.Activity, false) => { let _ = temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: h.token.clone(), deployment_options: deployment_options.clone() })? },
         } }
         match went {
-            .Ok(_) => { s.note("$what, $behavior, ${commands.len()} commands"); if completes { s.flows[h.flow].may_move = h.may_move }; if h.of is .Activity { s.cover(.ActivityDone) } else if fails { s.cover(.MoveFailed) }; return },
-            .Err(e) => if !s.again(what, e) { return },
+            .Ok(_) => {
+                s.note("$what, $behavior, ${commands.len()} commands")
+                if completes { s.flows[h.flow].may_move = h.may_move }
+                if next is .Some(n) {
+                    s.flows[h.flow] = n.clone()
+                    s.note("${f.id} continues as new")
+                    // A child that hasn't started by now never does.
+                    for i in 0..s.flows.len() { if s.flows[i].id.starts_with("child-") { s.flows[i].lost = true } }
+                }
+                if child_at is .Some(c) { s.note("${f.id} has a child, ${s.flows[c].id}"); s.flows[c].lost = false }
+                if h.of is .Activity { s.cover(.ActivityDone) } else if fails { s.cover(.MoveFailed) }
+                return
+            },
+            // Something came in the meantime, so the run goes on.
+            .Err(e) => if (end || follow == 0) && e.message == "UnhandledCommand" { s.note("$what: ${e.message}"); s.flows[h.flow].unsure = f.unsure; return } else if !s.again(what, e) { return },
         }
     }
 }
@@ -474,7 +593,7 @@ priv fn Sim.work_off(mut s: Sim) needs { temporal.Frontend, temporal.server.Memo
 }
 
 /// True if the workflow has completed.
-priv fn has_ended(id: str) -> bool needs { temporal.Frontend } { (try temporal.tests.final_history(id)) is .Ok(events) && events.any({ e => e.event_type is .WorkflowExecutionCompleted }) }
+fn has_ended(id: str) -> bool needs { temporal.Frontend } { (try temporal.tests.final_history(id)) is .Ok(events) && events.any({ e => e.event_type is .WorkflowExecutionCompleted }) }
 
 // ---------------------------------------------------------------------------
 // The run
@@ -536,6 +655,6 @@ pub fn run(steps: u64) -> Report needs { temporal.Frontend, temporal.testing.Cha
         s.work_off()
         let _ = s.advance(temporal.later(now(), std.time.seconds(10)))
     }
-    for f in s.flows.clone() { if !has_ended(f.id) { s.violate(.NothingLost, "${f.id} on ${f.queue} never ends") } }
+    for f in s.flows.clone() { if !has_ended(f.id) && !(f.lost && (try temporal.tests.final_history(f.id)) is .Err(_)) { s.violate(.NothingLost, "${f.id} on ${f.queue} never ends") } }
     Report { faults, steps: s.step, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() }
 }
