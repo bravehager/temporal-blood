@@ -355,8 +355,11 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 - Every run of a child names its parent and the root of the family.
 - A run hears once how each of its requests to other workflows went, a signal arrives once if it is told so, and one for its own child reaches no other workflow.
 - A child is stopped for its parent only after that has closed, and as its parent close policy says.
+- When no visibility task waits, visibility has every run as its history says. A record is never replaced by an earlier one, and none is of a run that isn't there.
 
-It has the same two tests of the checks, with the planted bugs in `child_bugs`.
+The tasks for visibility are done late and in any order here, and its store fails (`tests/visibility_sim.blood`). `simulate` never does them, as a test can't list workflows there.
+
+It has the same two tests of the checks, with the planted bugs in `child_bugs` and `visibility_bugs`.
 
 ### The worker's loops
 

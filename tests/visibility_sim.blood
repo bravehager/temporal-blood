@@ -1,0 +1,131 @@
+/// Visibility in the simulation of parents and children: its tasks are done
+/// late and in any order, its store fails, and what it has of each run is
+/// compared with that run's history.
+namespace temporal.tests.family
+
+/// Visibility's tasks overtake one another, and one time in eight history
+/// leaves them for later.
+pub layer temporal.server.Dispatch.Recording: temporal.server.Dispatch needs { temporal.server.Dispatch, temporal.testing.Chaos } {
+    fn next_visibility(waiting: u64) -> Option<u64> {
+        if temporal.testing.Chaos.pick(8) == 7 { return .None }
+        .Some(if waiting <= 1 { 0 } else { temporal.testing.Chaos.pick(waiting) })
+    }
+    ..
+}
+
+/// A write that the store told nobody about yet.
+priv struct LateRecord { priv first: bool, priv record: temporal.server.persistence.visibility.Record }
+
+priv fn late_record(first: bool, move record: temporal.server.persistence.visibility.Record) -> LateRecord { LateRecord { first, record } }
+
+priv fn no_late_records() -> std.sync.Mutex<Vec<LateRecord>> { std.sync.Mutex.new([]) }
+
+priv fn store_failed(what: str) -> temporal.server.persistence.visibility.Visibility.Error { .Unavailable { message: "injected: $what" } }
+
+/// Makes the write, or fails: before it, after it, or with the write still to
+/// come, maybe after later ones.
+priv fn write_record(late: std.sync.Mutex<Vec<LateRecord>>, move w: LateRecord) needs { temporal.server.persistence.visibility.Visibility, temporal.testing.Chaos } fails { temporal.server.persistence.visibility.Visibility.Error } {
+    if temporal.testing.Chaos.strikes(.StoreUnavailable) {
+        if temporal.testing.Chaos.pick(2) == 0 { late.with { mut l => l.push(late_record(w.first, w.record.clone())) } }
+        fail store_failed("visibility unavailable")
+    }
+    land(w)?
+    let waiting = late.with { mut l => l.len() }
+    if waiting > 0 && temporal.testing.Chaos.pick(2) == 0 && late.with({ mut l => l.try_remove(0) }) is .Some(earlier) { land(earlier)? }
+    if temporal.testing.Chaos.strikes(.StoreLostReply) { fail store_failed("record written, reply lost") }
+}
+
+priv fn land(w: LateRecord) needs { temporal.server.persistence.visibility.Visibility } fails { temporal.server.persistence.visibility.Visibility.Error } {
+    if w.first { temporal.server.persistence.visibility.Visibility.insert(w.record.clone())? } else { temporal.server.persistence.visibility.Visibility.replace(w.record.clone())? }
+}
+
+pub layer temporal.server.persistence.visibility.Visibility.Faulty: temporal.server.persistence.visibility.Visibility needs { temporal.server.persistence.visibility.Visibility, temporal.testing.Chaos } {
+    let late: std.sync.Mutex<Vec<LateRecord>> = no_late_records()
+    fn insert(move record: temporal.server.persistence.visibility.Record) fails { temporal.server.persistence.visibility.Visibility.Error } { write_record(late, late_record(true, move record))? }
+    fn replace(move record: temporal.server.persistence.visibility.Record) fails { temporal.server.persistence.visibility.Visibility.Error } { write_record(late, late_record(false, move record))? }
+    ..
+}
+
+/// `commands`, after one that notes in the memo how far the workflow is.
+fn with_memo(move commands: Vec<temporal.api.command.v1.Command>, events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
+    if commands.is_empty() { return commands }
+    let memo = temporal.api.common.v1.Memo { fields: [temporal.api.common.v1.Memo_FieldsEntry { key: "at", value: .Some(temporal.text("${events.len()}").to_wire()) }] }
+    let out: Vec<temporal.api.command.v1.Command> = [temporal.api.command.v1.Command {
+        command_type: .ModifyWorkflowProperties, attributes: .Some(.ModifyWorkflowPropertiesCommandAttributes(temporal.api.command.v1.ModifyWorkflowPropertiesCommandAttributes { upserted_memo: .Some(memo) })),
+    }]
+    out.append_move(move commands)
+    out
+}
+
+/// What the history of `r` says of its memo.
+priv fn Run.noted(r: Run) -> Option<temporal.api.common.v1.Payload> {
+    let last: Option<temporal.api.common.v1.Payload> = .None
+    let look: Vec<Option<temporal.api.common.v1.Memo>> = [r.start.memo.clone()]
+    for e in r.events { if e.attributes is .Some(.WorkflowPropertiesModifiedEventAttributes(a)) { look.push(a.upserted_memo.clone()) } }
+    for m in look { if m is .Some(m) { for f in m.fields { last = f.value.clone() } } }
+    last
+}
+
+priv fn Run.ended_as(r: Run) -> temporal.api.enums.v1.WorkflowExecutionStatus {
+    match r.last().event_type {
+        .WorkflowExecutionCompleted => .Completed, .WorkflowExecutionFailed => .Failed, .WorkflowExecutionCanceled => .Canceled, .WorkflowExecutionTerminated => .Terminated,
+        .WorkflowExecutionTimedOut => .TimedOut, .WorkflowExecutionContinuedAsNew => .ContinuedAsNew, _ => .Running,
+    }
+}
+
+/// How `r`'s record differs from the run.
+priv fn Run.difference(r: Run, x: temporal.server.persistence.visibility.Record) -> Option<str> {
+    let status = r.ended_as()
+    if x.status != status { return .Some("is ${x.status}, not $status") }
+    let ended: Option<std.time.Timestamp> = if status == .Running { .None } else { Option.Some(at(r.last())) }
+    let closed: Option<std.time.Timestamp> = if x.closed is .Some(c) { Option.Some(c.time) } else { .None }
+    if closed != ended { return .Some("closed $closed, not $ended") }
+    if x.closed is .Some(c) && (c.history_length != r.events.len() || c.history_size != r.state.history_size || c.duration != std.time.between(r.state.execution_time, c.time)) { return .Some("has $c, not ${r.events.len()} events") }
+    let memo: Option<temporal.api.common.v1.Payload> = .None
+    for f in x.memo.fields { memo = f.value.clone() }
+    if memo != r.noted() { return .Some("has the memo $memo, not ${r.noted()}") }
+    if (if r.start.workflow_type is .Some(t) { t.name.clone() } else { "" }) != x.workflow_type { return .Some("is a ${x.workflow_type}") }
+    let parent = if r.start.parent_workflow_execution is .Some(p) { p.run_id.clone() } else { "" }
+    if (if x.parent is .Some(p) { p.run_id.clone() } else { "" }) != parent { return .Some("has the parent ${x.parent}, not $parent") }
+    let root = if r.start.root_workflow_execution is .Some(p) { p.run_id.clone() } else { "" }
+    if x.root.run_id != (if root.is_empty() { r.run_id.clone() } else { root }) { return .Some("has the root ${x.root}, not $root") }
+    .None
+}
+
+/// Compares visibility's records with the runs, as far as it can be expected to
+/// have them.
+fn Sim.check_records(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, std.sys.Clock } {
+    let runs = all_runs()
+    // The store of the runs failed.
+    if runs.is_empty() { return }
+    let records = temporal.server.persistence.visibility.Visibility.list(.None, 10_000) ?? []
+    let behind = (try temporal.server.has_unrecorded()).ok() ?? true
+    for x in records {
+        let .Some(i) = runs.find_index { r => r.run_id == x.run_id } else { s.violate(.RecordsAreRuns, "${x.workflow_id} ${x.run_id} is listed, and isn't there"); continue }
+        if s.records.get_view(x.run_id) is .Some(old) {
+            if x.version < old.version || (old.closed.is_some() && x.closed.is_none()) { s.violate(.RecordsGoForward, "${runs[i].name()} went from task ${old.version} back to ${x.version}") }
+        } else if x.closed.is_some() { s.cover(.RecordedAfterClose) }
+        if x.closed.is_none() && !runs[i].is_open() { s.cover(.RecordBehind) }
+        if x.closed.is_none() && !x.memo.fields.is_empty() { s.cover(.ChangeRecorded) }
+    }
+    if !behind {
+        for r in runs {
+            let .Some(i) = records.find_index { x => x.run_id == r.run_id } else { s.violate(.RecordsMatchRuns, "${r.name()} has no record"); continue }
+            if r.difference(records[i]) is .Some(what) { s.violate(.RecordsMatchRuns, "the record of ${r.name()} $what") }
+        }
+    }
+    for x in move records { let id = x.run_id.clone(); s.records.insert(id, move x) }
+}
+
+/// Once the faults are over, visibility gets to know everything.
+fn Sim.check_last_records(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Random } {
+    for i in 0..200 {
+        // A shard that went away and came back before its host heard of either
+        // stays with nobody until that host writes.
+        if i == 100 { temporal.server.restart_history() }
+        for host in temporal.server.hosts_behind() { temporal.server.tell_host(host) }
+        let _ = (try temporal.server.tick(now())).is_ok()
+        if (try temporal.server.has_unrecorded()) is .Ok(false) { return s.check_records() }
+    }
+    s.violate(.RecordsMatchRuns, "visibility never knows every run")
+}
