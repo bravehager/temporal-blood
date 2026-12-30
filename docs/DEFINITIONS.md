@@ -1696,7 +1696,7 @@ it too:
 ```blood
 fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error } {
     let nightly = temporal.Client.create_schedule("nightly-report", temporal.CreateScheduleOptions {
-        action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports"),
+        action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports")?,
         spec: temporal.ScheduleSpec { cron_strings: ["0 3 * * *"], timezone_name: "Europe/London" },
         overlap_policy: .BufferOne,
     })?
@@ -1712,8 +1712,10 @@ fetches a page when `next` needs one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
-The workflows start with the `memo`, `static_summary` and `static_details`
-given to `start_workflow_action`. A schedule has no `start_delay`.
+`start_workflow_action` takes the options of `start_workflow`. It fails with
+`InvalidArgument` if they have a `start_delay` or an `id_conflict_policy`, which a
+schedule can't pass on. Temporal's server refuses a schedule with an
+`id_reuse_policy` other than `AllowDuplicate`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
