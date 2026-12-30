@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Our worker beside the Rust one: the same server, client and scenarios.
 
-    harness/perf/compare.py [ROUNDS [SCENARIO...]]
+    harness/perf/compare.py [--server SERVER] [ROUNDS [SCENARIO...]]
+
+SERVER is `ours`, which keeps everything in memory, `ours-file` or
+`temporal-file`. These two keep it in a new SQLite file. Temporal's dev server
+is the one that tools/dev-server.sh downloads.
 
 Needs Linux with four cores or more, and these programs in build/:
 
@@ -16,12 +20,21 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 BUILD = Path(__file__).resolve().parents[2] / "build"
 RUST = str(BUILD / "perf-rust/release/temporal-perf-rust")
 WORKERS = {"blood": [str(BUILD / "temporal-perf-worker")], "rust": [RUST, "worker"]}
+OURS = str(BUILD / "temporal-blood-server")
+SERVERS = {
+    "ours": lambda port, file: [OURS, port],
+    "ours-file": lambda port, file: [OURS, port, "--db-filename", file],
+    "temporal-file": lambda port, file: [
+        str(BUILD / "temporal-cli/temporal"), "server", "start-dev", "--headless", "--ip", "127.0.0.1", "--port", port, "--db-filename", file, "--log-level", "error"
+    ],
+}
 # What to load the worker with: kind, its size, workflows open at once, seconds.
 SCENARIOS = {
     "1 activity": ("steps", 1, 20, 5),
@@ -32,7 +45,7 @@ SCENARIOS = {
     "1000 open at once": ("signals", 2, 1000, 3),
     "5 x 100 KB": ("big", 100_000, 10, 5),
 }
-COLUMNS = ("per s", "p50 ms", "p99 ms", "worker CPU ms", "server CPU ms", "worker MB")
+COLUMNS = ("per s", "p50 ms", "p99 ms", "worker CPU ms", "server CPU ms", "worker MB", "server MB")
 
 
 def on_cores(cores, command):
@@ -50,11 +63,27 @@ def free_port():
         return s.getsockname()[1]
 
 
-def run(worker, kind, size, at_once, seconds):
+def wait_for(port):
+    for _ in range(200):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.1)
+    sys.exit("the server didn't start")
+
+
+def run(server_command, worker, kind, size, at_once, seconds):
+    with tempfile.TemporaryDirectory() as folder:
+        return run_on(server_command, str(Path(folder) / "temporal.db"), worker, kind, size, at_once, seconds)
+
+
+def run_on(server_command, file, worker, kind, size, at_once, seconds):
     port = free_port()
     address = f"127.0.0.1:{port}"
-    server = on_cores("0,1", [str(BUILD / "temporal-blood-server"), str(port)])
-    time.sleep(0.3)
+    server = on_cores("0,1", server_command(str(port), file))
+    wait_for(port)
+    # Temporal's opens its port before its default namespace can be used.
+    time.sleep(3 if "temporal-cli" in server_command("", "")[0] else 0.1)
     process = on_cores("3", [*worker, address, "q"])
     try:
         time.sleep(0.8)
@@ -66,8 +95,8 @@ def run(worker, kind, size, at_once, seconds):
             sys.exit(f"the client failed: {said.stderr.strip()}")
         done = int(found[1])
         used = cpu_seconds(process.pid) - before[0], cpu_seconds(server.pid) - before[1]
-        memory = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{process.pid}/status").read_text())[1]) / 1024
-        return float(found[2]), float(found[3]), float(found[4]), 1000 * used[0] / done, 1000 * used[1] / done, memory
+        memory = [int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{p.pid}/status").read_text())[1]) / 1024 for p in (process, server)]
+        return float(found[2]), float(found[3]), float(found[4]), 1000 * used[0] / done, 1000 * used[1] / done, *memory
     finally:
         for p in (process, server):
             p.kill()
@@ -78,9 +107,13 @@ def shown(value):
     return f"{value:.0f}" if value >= 100 else f"{value:.3g}"
 
 
-rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-for name in sys.argv[2:] or SCENARIOS:
+args = sys.argv[1:]
+server_name = "ours"
+if args[:1] == ["--server"]:
+    server_name, args = args[1], args[2:]
+rounds = int(args[0]) if args else 3
+for name in args[1:] or SCENARIOS:
     for language, worker in WORKERS.items():
-        rows = [run(worker, *SCENARIOS[name]) for _ in range(rounds)]
+        rows = [run(SERVERS[server_name], worker, *SCENARIOS[name]) for _ in range(rounds)]
         spans = [f"{column} {shown(min(values))} to {shown(max(values))}" for column, values in zip(COLUMNS, zip(*rows))]
-        print(f"{name:18} {language:6} {' | '.join(spans)}", flush=True)
+        print(f"{server_name:13} {name:18} {language:6} {' | '.join(spans)}", flush=True)
