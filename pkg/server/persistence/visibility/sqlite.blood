@@ -1,0 +1,131 @@
+/// `Visibility` on SQLite: the `executions_visibility` table of Temporal's SQL
+/// visibility (schema/sqlite/v3/visibility), without the columns it makes from
+/// the search attributes, and without its index, which `bsqlite` can't have
+/// (it is on an expression). Times are numbers of nanoseconds. It can use the
+/// same file as the other stores.
+namespace temporal.server.persistence.visibility
+
+priv const NAMESPACE_ID: str = "default"
+priv const ENCODING: str = "Proto3"
+
+/// The close time that an open run is sorted by.
+priv const OPEN: i64 = 9_223_372_036_854_775_807
+
+priv fn schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS executions_visibility (
+      namespace_id TEXT NOT NULL, run_id TEXT NOT NULL, _version INTEGER NOT NULL, start_time INTEGER NOT NULL, execution_time INTEGER NOT NULL,
+      workflow_id TEXT NOT NULL, workflow_type_name TEXT NOT NULL, status INTEGER NOT NULL, close_time INTEGER NULL, history_length INTEGER NULL,
+      history_size_bytes INTEGER NULL, execution_duration INTEGER NULL, state_transition_count INTEGER NULL, memo BLOB NULL, encoding TEXT NOT NULL,
+      task_queue TEXT NOT NULL, search_attributes TEXT NULL, parent_workflow_id TEXT NULL, parent_run_id TEXT NULL, root_workflow_id TEXT NOT NULL,
+      root_run_id TEXT NOT NULL, PRIMARY KEY (namespace_id, run_id));
+    """
+}
+
+priv fn columns() -> Vec<str> {
+    ["namespace_id", "run_id", "_version", "start_time", "execution_time", "workflow_id", "workflow_type_name", "status", "close_time", "history_length",
+     "history_size_bytes", "execution_duration", "state_transition_count", "memo", "encoding", "task_queue", "search_attributes", "parent_workflow_id", "parent_run_id", "root_workflow_id", "root_run_id"]
+}
+
+priv fn corrupt(what: str) -> Visibility.Error { Visibility.Error.Unavailable { message: "corrupt record: $what" } }
+priv fn sql_err(e: bsqlite.Error) -> Visibility.Error { Visibility.Error.Unavailable { message: "sqlite: $e" } }
+
+priv fn exec(mut db: bsqlite.Database, sql: str, move params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { Visibility.Error } {
+    let _ = db.exec_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+}
+
+priv fn int(v: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(v) }
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn time(t: std.time.Timestamp) -> bsqlite.OwnedVal { int(std.time.between(temporal.epoch(), t).ns) }
+
+priv fn cell_int(r: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> { if r.cell(row, col) is .Some(.Int(v)) { .Some(v) } else { .None } }
+priv fn cell_text(r: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match r.cell(row, col) {
+        .Some(.Text(b)) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        _ => "",
+    }
+}
+priv fn cell_time(r: bsqlite.RowSet, row: u64, col: u64) -> std.time.Timestamp { temporal.later(temporal.epoch(), std.time.Duration { ns: cell_int(r, row, col) ?? 0 }) }
+
+/// The search attributes as one JSON object.
+priv fn to_json(all: [Attribute]) -> str { "{${std.text.join(["${std.json.encode(a.name)}:${a.value}" for a in all], ",")}}" }
+
+priv fn from_json(text: str) -> Vec<Attribute> fails { Visibility.Error } {
+    let v = std.json.decode<std.json.Value>(text) catch { _ => fail corrupt("search attributes") }
+    let .Object { keys, values } = v else { fail corrupt("search attributes") }
+    [Attribute { name: keys[i].clone(), value: std.json.encode(values[i]) } for i in 0..keys.len()]
+}
+
+priv fn values(r: Record) -> Vec<bsqlite.OwnedVal> {
+    let c = r.closed
+    [
+        txt(NAMESPACE_ID), txt(r.run_id), int(r.version.to_i64()), time(r.start_time), time(r.execution_time), txt(r.workflow_id), txt(r.workflow_type), int(r.status.to_i32().to_i64()),
+        if c is .Some(x) { int(std.time.between(temporal.epoch(), x.time).ns) } else { .Null }, if c is .Some(x) { int(x.history_length.to_i64()) } else { .Null }, if c is .Some(x) { int(x.history_size.to_i64()) } else { .Null },
+        if c is .Some(x) { int(x.duration.ns) } else { .Null }, if c is .Some(x) { int(x.state_transitions.to_i64()) } else { .Null }, bsqlite.OwnedVal.blob(r.memo.encode().view_of()), txt(ENCODING), txt(r.task_queue),
+        if r.search_attributes.is_empty() { .Null } else { txt(to_json(r.search_attributes)) },
+        if r.parent is .Some(p) { txt(p.workflow_id) } else { .Null }, if r.parent is .Some(p) { txt(p.run_id) } else { .Null }, txt(r.root.workflow_id), txt(r.root.run_id),
+    ]
+}
+
+/// Writes `r`, unless the run has a record that isn't earlier.
+priv fn write(mut db: bsqlite.Database, r: Record, if_absent: bool) needs { std.sys.Fs } fails { Visibility.Error } {
+    let named: Vec<bsqlite.OwnedVal> = [txt(NAMESPACE_ID), txt(r.run_id)]
+    let there = db.query_params("SELECT _version FROM executions_visibility WHERE namespace_id = ? AND run_id = ?", named.view_of()) catch { e => fail sql_err(e) }
+    if there.len() > 0 && (if_absent || (cell_int(there, 0, 0) ?? 0).to_u64() >= r.version) { return }
+    let marks: Vec<str> = ["?" for _ in columns()]
+    exec(mut db, "INSERT OR REPLACE INTO executions_visibility (${std.text.join(columns(), ", ")}) VALUES (${std.text.join(marks, ", ")})", values(r))?
+}
+
+priv fn read(rows: bsqlite.RowSet, i: u64) -> Record fails { Visibility.Error } {
+    let memo = if rows.cell(i, 13) is .Some(.Blob(b)) { temporal.api.common.v1.Memo.decode(b, proto.Options {}) catch { proto.Error { .. } => fail corrupt("memo") } } else { temporal.api.common.v1.Memo {} }
+    let attributes = cell_text(rows, i, 16)
+    let parent = cell_text(rows, i, 17)
+    Record {
+        run_id: cell_text(rows, i, 1), version: (cell_int(rows, i, 2) ?? 0).to_u64(), start_time: cell_time(rows, i, 3), execution_time: cell_time(rows, i, 4), workflow_id: cell_text(rows, i, 5),
+        workflow_type: cell_text(rows, i, 6), status: temporal.api.enums.v1.WorkflowExecutionStatus.from_i32((cell_int(rows, i, 7) ?? 0).to_i32()),
+        closed: if cell_int(rows, i, 8).is_some() {
+            .Some(Closed {
+                time: cell_time(rows, i, 8), history_length: (cell_int(rows, i, 9) ?? 0).to_u64(), history_size: (cell_int(rows, i, 10) ?? 0).to_u64(),
+                duration: std.time.Duration { ns: cell_int(rows, i, 11) ?? 0 }, state_transitions: (cell_int(rows, i, 12) ?? 0).to_u64(),
+            })
+        } else { .None },
+        memo, task_queue: cell_text(rows, i, 15), search_attributes: if attributes.is_empty() { [] } else { from_json(attributes)? },
+        parent: if parent.is_empty() { .None } else { .Some(RunRef { workflow_id: parent, run_id: cell_text(rows, i, 18) }) },
+        root: RunRef { workflow_id: cell_text(rows, i, 19), run_id: cell_text(rows, i, 20) },
+    }
+}
+
+priv fn sqlite_list(mut db: bsqlite.Database, after: Option<Place>, limit: u64) -> Vec<Record> needs { std.sys.Fs } fails { Visibility.Error } {
+    let closing = "coalesce(close_time, $OPEN)"
+    let sql = "SELECT ${std.text.join(columns(), ", ")} FROM executions_visibility WHERE namespace_id = ?"
+    let params: Vec<bsqlite.OwnedVal> = [txt(NAMESPACE_ID)]
+    if after is .Some(p) {
+        sql.push(" AND (($closing = ? AND start_time = ? AND run_id > ?) OR ($closing = ? AND start_time < ?) OR $closing < ?)")
+        let close = if p.close_time is .Some(t) { std.time.between(temporal.epoch(), t).ns } else { OPEN }
+        params.append_move([int(close), time(p.start_time), txt(p.run_id), int(close), time(p.start_time), int(close)])
+    }
+    sql.push(" ORDER BY $closing DESC, start_time DESC, run_id LIMIT ?")
+    params.push(int(limit.to_i64()))
+    let rows = db.query_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+    let out: Vec<Record> = []
+    for i in 0..rows.len() { out.push(read(rows, i)?) }
+    out
+}
+
+/// The connection, once it has this store's table.
+priv fn opened() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { temporal.server.persistence.sqlite.Connection } fails { Visibility.Error } {
+    temporal.server.persistence.sqlite.Connection.exec(schema()) catch { e => fail sql_err(e) }
+    temporal.server.persistence.sqlite.Connection.share()
+}
+
+/// `Visibility` in the file that `Connection` has open.
+pub layer Visibility.Sqlite: Visibility needs { temporal.server.persistence.sqlite.Connection, std.sys.Fs } fails { Visibility.Error } {
+    let db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = opened()?
+    defer temporal.server.persistence.sqlite.release(move db)
+    fn insert(move record: Record) fails { Visibility.Error } { std.sync.Shared.with_mutex(db) { mut d => write(mut d, record, true)? } }
+    fn replace(move record: Record) fails { Visibility.Error } { std.sync.Shared.with_mutex(db) { mut d => write(mut d, record, false)? } }
+    fn delete(run_id: str) fails { Visibility.Error } {
+        std.sync.Shared.with_mutex(db) { mut d => exec(mut d, "DELETE FROM executions_visibility WHERE namespace_id = ? AND run_id = ?", [txt(NAMESPACE_ID), txt(run_id)])? }
+    }
+    fn list(after: Option<Place>, limit: u64) -> Vec<Record> fails { Visibility.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_list(mut d, after, limit)? } }
+}

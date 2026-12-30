@@ -102,7 +102,16 @@ Finished tasks are deleted in ranges here too, about every 15 seconds. Temporal 
 
 ### Records, for visibility
 
-`record_started`, `record_closed`, `upsert`, `delete`, `list` and `count`, as in [Temporal's](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/visibility/manager/visibility_manager.go). History writes them only through its visibility queue.
+| Operation | What it does | Temporal's |
+|---|---|---|
+| `insert` | Adds a run's first record | `RecordWorkflowExecutionStarted` |
+| `replace` | Adds a run's record, or replaces an earlier one | `UpsertWorkflowExecution`, `RecordWorkflowExecutionClosed` |
+| `delete` | Deletes a run's record | `DeleteWorkflowExecution` |
+| `list` | Reads a page of records: open runs first, then those that closed last | `ListWorkflowExecutions`, `CountWorkflowExecutions` |
+
+A record has the ID of the task that made it, and gives way only to one with a higher ID. So a task that is done again, or late, changes nothing.
+
+Temporal has the database apply the query of a list. Our store returns all records in order, and the caller picks. One search language then serves both stores, but a search reads every run.
 
 ## How a workflow task reaches a worker
 
@@ -169,7 +178,7 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 
 A dependency covers a whole package. With one persistence package per owner, history can't open matching's tables.
 
-`api` and the packages under `persistence` exist, except `.visibility`. The services are still one package, `temporal.server`, which lists both stores. So this is what Blood refuses today:
+`api` and the packages under `persistence` exist. The services are still one package, `temporal.server`, which lists all stores. So this is what Blood refuses today:
 
 - One store using the other, or the server.
 - The server using the SQLite connection, and so any table except through a store.

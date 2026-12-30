@@ -185,6 +185,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer and transfer queues | yes | `timer_tasks` and `transfer_tasks`. Each shard has its own of both. How far they are is stored with the shard |
+| Visibility's records | not used yet | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
 | Shards, range IDs | yes | `shards`. A workflow is in the shard that Temporal would put it in. There is one shard unless a program that embeds the server asks for more |
 | Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
 | Number of shards | yes | in `cluster_metadata_info`, decided when the database is new |
