@@ -22,7 +22,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
-| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `cron_schedule` is refused | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
+| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `cron_schedule` or `initial_versioning_behavior` is refused | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
 | Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all runs of a workflow together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
 | Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
@@ -68,7 +68,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks. Our SDK sends the Rust SDK's flag 2 with a run's first patch | same |
-| Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning (tasks sent to a build ID) | no | a worker that asks for it is refused, and so are a versioning override and a continue-as-new with `initial_versioning_behavior`. A worker that only names its version gets any task | `WorkflowExecutionInfo.versioning_info` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
