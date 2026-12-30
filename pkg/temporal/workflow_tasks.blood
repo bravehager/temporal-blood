@@ -161,6 +161,12 @@ service temporal.internal.WorkflowWork {
     fn leave_local_slots(number: u64) -> bool;
     /// `send_failed`.
     fn send_failed(e: Error);
+    /// The queue where the tasks come of the runs whose history this worker
+    /// keeps, if it keeps any.
+    fn own_queue() -> Option<temporal.api.taskqueue.v1.TaskQueue>;
+    /// `internal.KeptHistories.take` and `put`.
+    fn take_history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent>;
+    fn keep_history(run_id: str, move events: Vec<temporal.api.history.v1.HistoryEvent>);
     /// What all of the pollers saw, once they have returned.
     fn report() -> PollerReport;
 }
@@ -188,7 +194,9 @@ priv fn temporal.internal.close_local_slots(move all: std.sync.Mutex<internal.Lo
     let internal.LocalSlots { waiting, .. } = std.sync.Mutex.into_inner(move all)
     for internal.SlotWaiter { news, .. } in move waiting { std.sync.Sink.release(move news) }
 }
-priv fn new_board(options: WorkerOptions) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { pollers: polls_of(options.workflow_task_poller_behavior) + 1 }) }
+/// How many pollers a worker has. One that keeps histories polls two queues.
+priv fn polls_with(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>) -> u64 { std.num.max(polls_of(options.workflow_task_poller_behavior), if own.is_some() { 2 } else { 1 }) }
+priv fn new_board(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { pollers: polls_with(options, own) + 1 }) }
 priv fn new_ends() -> std.sync.Channel<internal.TaskEnd> { std.sync.Channel.new(0) }
 priv fn not_stopping() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.new_atomic(0) }
 priv fn a_sink(ends: std.sync.Channel<internal.TaskEnd>) -> std.sync.Sink<internal.TaskEnd> { ends.sink() }
@@ -196,14 +204,15 @@ priv fn close_sink(move s: std.sync.Sink<internal.TaskEnd>) { std.sync.Sink.rele
 priv fn close_ends(move ends: std.sync.Channel<internal.TaskEnd>) { std.sync.Channel.release(move ends) }
 priv fn drop_stopping(move stopping: std.sync.Shared<std.sync.Atomic<u64>>) { std.sync.Shared.release_atomic(move stopping) }
 
-layer temporal.internal.WorkflowWork.Of(options: WorkerOptions): internal.WorkflowWork needs { std.Log } {
+layer temporal.internal.WorkflowWork.Of(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>): internal.WorkflowWork needs { std.Log } {
     let slots: std.sync.Shared<std.sync.Semaphore> = workflow_slots(options)
     defer drop_slots(move slots)
     let eager: std.sync.Channel<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = first_tasks()
     defer close_first_tasks(move eager)
     let local_slots: std.sync.Mutex<internal.LocalSlots> = internal.new_local_slots(options)
     defer internal.close_local_slots(move local_slots)
-    let board: std.sync.Mutex<Board> = new_board(options)
+    let board: std.sync.Mutex<Board> = new_board(options, own)
+    let histories: std.sync.Mutex<internal.KeptHistories> = internal.kept_histories(options)
     let failures: std.sync.Mutex<Vec<Error>> = no_errors()
     let ends: std.sync.Channel<internal.TaskEnd> = new_ends()
     defer close_ends(move ends)
@@ -266,6 +275,9 @@ layer temporal.internal.WorkflowWork.Of(options: WorkerOptions): internal.Workfl
     }
     fn poll_went(failed: bool) -> bool { board.with { mut b => std.mem.replace(mut b.failing, failed) != failed } }
     fn send_failed(e: Error) { send_failed(failures, e) }
+    fn own_queue() -> Option<temporal.api.taskqueue.v1.TaskQueue> { own.clone() }
+    fn take_history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> { histories.with { mut k => k.take(run_id) } }
+    fn keep_history(run_id: str, move events: Vec<temporal.api.history.v1.HistoryEvent>) { histories.with { mut k => k.put(run_id, move events) } }
     fn report() -> PollerReport {
         let unsent = failures.with { all => all.clone() }
         board.with { b => PollerReport { tasks: b.given, ..joined(b.reports, unsent) } }
@@ -281,12 +293,12 @@ priv fn has_threads() -> bool needs { std.tasks.Tasks } { std.tasks.Tasks.width(
 // in a `defer` from outside, nor in a scope opened there, so that is where
 // the next two functions work.
 
-/// Reads the rest of `task`'s history. `.None` if that failed, or if it can't
+/// Reads the rest of `task`'s history, of which the worker has `before`. `.None` if that failed, or if it can't
 /// be decoded: `unreadable` says why then.
-priv fn fetch_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, mut full: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, mut unreadable: Option<str>) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks } {
+priv fn fetch_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, mut before: Vec<temporal.api.history.v1.HistoryEvent>, mut full: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, mut unreadable: Option<str>) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks } {
     defer {
         scope {
-            match try fetch_full_history(task) {
+            match try fetch_full_history(task, std.mem.take(mut before)) {
                 .Ok(t) => { full = .Some(t) },
                 .Err(e) => if e.kind == .PayloadConversion { unreadable = .Some(e.message.clone()) } else { internal.WorkflowWork.send_failed(e) },
             }
@@ -295,8 +307,8 @@ priv fn fetch_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTa
 }
 
 /// Sends `reply`, the answer to `task`. `next` is the task that the server
-/// gave in return, if it did.
-priv fn answer_workflow_task(reply: internal.WorkflowReply, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+/// gave in return, if it did, and `accepted` says that it took the answer.
+priv fn answer_workflow_task(reply: internal.WorkflowReply, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, mut next: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, mut accepted: bool) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
     // Only a task's first failure is told, as in the Rust SDK. The server
     // sends a failed task again at once, so the next ones are left to time
     // out, or the two would go back and forth.
@@ -304,7 +316,7 @@ priv fn answer_workflow_task(reply: internal.WorkflowReply, task: temporal.api.w
     defer {
         scope {
             match try send_workflow_reply(reply) {
-                .Ok(t) => { next = t.clone(); measure_closed_run(task, reply) },
+                .Ok(t) => { next = t.clone(); accepted = true; measure_closed_run(task, reply) },
                 .Err(e) if e.kind == .PayloadConversion && !(reply is .Failed(_)) => {
                     let failed = failed_reply(task, "Failed encoding completion: ${e.message}", identity)
                     log_failed_task(failed, task)
@@ -334,17 +346,20 @@ priv fn go_on_with_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice
     needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     if held.is_none() {
         if internal.WorkflowWork.is_endless(task) {
-            answer_workflow_task(endless_reply(task, identity), task, identity, mut next)
+            let accepted = false
+            answer_workflow_task(endless_reply(task, identity), task, identity, mut next, mut accepted)
             return .Done
         }
         let came = locals.clock.now()
         let fetched: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
         let unreadable: Option<str> = .None
-        fetch_workflow_task(task, mut fetched, mut unreadable)
+        let before = internal.WorkflowWork.take_history(run_of(task))
+        fetch_workflow_task(task, mut before, mut fetched, mut unreadable)
         if unreadable is .Some(why) {
             let failed = failed_reply(task, "Failed decoding activation: $why", identity)
             log_failed_task(failed, task)
-            answer_workflow_task(failed, task, identity, mut next)
+            let accepted = false
+            answer_workflow_task(failed, task, identity, mut next, mut accepted)
         }
         let .Some(full) = fetched else { return .Done }
         if task.query.is_none() && task.task_token != locals.inline { locals.jobs.drop_all() }
@@ -381,10 +396,13 @@ priv fn go_on_with_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice
             pass_on_logs(h.take_logs(), task)
             pass_on_metrics(h.take_metrics(), task)
         } else if h.is_done(locals.jobs, now) {
-            let reply = h.answer()
+            let reply = h.answer().stay_on(internal.WorkflowWork.own_queue())
             log_failed_task(reply, task)
             measure_workflow_task(task, reply, locals.began)
-            answer_workflow_task(reply, h.task, identity, mut next)
+            let accepted = false
+            answer_workflow_task(reply, h.task, identity, mut next, mut accepted)
+            // The run's next task has to wait for this thread, so it finds them.
+            if accepted && reply.keeps_history() && std.mem.replace(mut h.task.history, .None) is .Some(all) { internal.WorkflowWork.keep_history(run_of(task), all.events) }
             return .Done
         } else {
             let wait = std.time.between(now, h.next_change(locals.jobs))
@@ -502,15 +520,16 @@ priv fn watch_endless<W: WorkflowSet>(w: W, queue: str, identity: str, rest_done
     stopped_with_workflows_that_never_end(internal.WorkflowWork.asleep())
 }
 
-/// Polls `queue` until there is a workflow task. `.None` once `stop` or
+/// Polls `on`, which is `queue` or the worker's own, until there is a workflow
+/// task. `.None` once `stop` or
 /// `quit` is cancelled or a poll fails for good.
-priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+priv fn next_workflow_task(mut r: PollerReport, on: Option<temporal.api.taskqueue.v1.TaskQueue>, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
     let b = Backoff {}
     note_poll("workflow_task", 1)
     defer note_poll("workflow_task", -1)
     loop {
         if stop.is_cancelled() || quit.is_cancelled() { break .None }
-        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: internal.task_queue(queue), identity: identity.clone() }
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: on.clone(), identity: identity.clone() }
         match try Frontend.poll_workflow_task_queue(req) {
             .Ok(.Some(task)) => { let _ = internal.WorkflowWork.poll_went(false); count_one("temporal_workflow_task_queue_poll_succeed"); break .Some(task) },
             .Ok(.None) => { let _ = internal.WorkflowWork.poll_went(false); b = Backoff {}; count_one("temporal_workflow_task_queue_poll_empty") },
@@ -526,7 +545,7 @@ priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// for good, which stops the others too, by `quit`. Returns once the tasks it
 /// took are answered. Without `number` it doesn't poll, but takes the tasks of
 /// eager starts. Its client knows the worker by that number.
-priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     let r = PollerReport {}
     // Tasks on their way to the threads that run them.
     let taken: std.sync.Mutex<Vec<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)>> = std.sync.Mutex.new([])
@@ -536,7 +555,7 @@ priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, i
             // The slot comes before the poll: a task's timeout runs from when
             // the server hands it out.
             if number.is_some() { internal.WorkflowWork.take_slot() }
-            let next = if number.is_some() { next_workflow_task(mut r, queue, identity, stop, quit) } else { internal.WorkflowWork.next_eager() }
+            let next = if number.is_some() { next_workflow_task(mut r, on, queue, identity, stop, quit) } else { internal.WorkflowWork.next_eager() }
             let .Some(task) = next else {
                 // Another poller may be waiting for it, to find that it is over.
                 if number.is_some() { internal.WorkflowWork.free_slot() }
@@ -565,11 +584,11 @@ priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, i
 
 /// Poller `i` of a worker. The first also answers for workflows that never
 /// end.
-priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    if i > 0 || !has_threads() { workflow_poller(number, w, queue, identity, stop, quit); return }
+priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if i > 0 || !has_threads() { workflow_poller(number, on, w, queue, identity, stop, quit); return }
     scope {
         let watcher = fork { watch_endless(w, queue, identity, rest_done) }
-        workflow_poller(number, w, queue, identity, stop, quit)
+        workflow_poller(number, on, w, queue, identity, stop, quit)
         watcher.join_ok()
     }
 }
@@ -594,21 +613,39 @@ pub fn temporal.internal.poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, i
     report
 }
 
+/// Where poller `i` of `polls` polls.
+priv fn queue_of_poll(i: u64, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, polls: u64) -> Option<temporal.api.taskqueue.v1.TaskQueue> { if own.is_some() && i >= normal_polls(polls) { own.clone() } else { internal.task_queue(queue) } }
+
+/// Tells the server that nobody polls `own` any more, if this worker had a
+/// queue of its own. If that fails, the server finds out by itself.
+priv fn leave_queue(own: Option<temporal.api.taskqueue.v1.TaskQueue>, queue: str, identity: str) needs { Frontend, std.tasks.Tasks } {
+    let .Some(q) = own else { return }
+    // In a `defer`, as above: the worker may be stopping.
+    defer {
+        scope { let _ = (try Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { sticky_task_queue: q.name.clone(), task_queue: queue.clone(), identity: identity.clone(), reason: "graceful shutdown" })).is_ok() }
+    }
+}
+
 /// `poll_workflow_tasks`, for a worker the rest of which has finished once
 /// `rest_done` is set.
 priv fn workflow_pollers<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, rest_done: std.sync.WaitFlag) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    provide { internal.WorkflowWork.Of(options) } {
+    // Where forks don't have threads, one poller begins once the one before ends.
+    let own: Option<temporal.api.taskqueue.v1.TaskQueue> = if options.max_cached_workflows == 0 || !has_threads() { .None } else {
+        .Some(temporal.api.taskqueue.v1.TaskQueue { name: "$identity-$queue-${std.sys.Clock.wall().ns}", kind: .Sticky, normal_name: queue.clone() })
+    }
+    provide { internal.WorkflowWork.Of(options, own) } {
         scope {
             let quit = std.tasks.scope_token()
             let number = Frontend.add_eager_worker(internal.WorkflowWork.as_eager_worker(queue))
-            let polls = polls_of(options.workflow_task_poller_behavior)
+            let polls = polls_with(options, own)
             scope {
                 // The one for eager starts is the last, so that it ends where forks
                 // run one after another.
-                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
+                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, own, polls), w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
                 for p in move pollers { p.join_ok() }
             }
         }
+        leave_queue(own, queue, identity)
         internal.WorkflowWork.report()
     }
 }
