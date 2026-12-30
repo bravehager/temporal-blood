@@ -348,9 +348,23 @@ priv fn builtin(name: str) -> Option<FieldType> {
     }
 }
 
-priv fn field(n: Node) -> Field fails { temporal.Error } {
+/// What a list of schedules can ask for besides. Only Temporal's newer kind of
+/// schedule, which it doesn't make unless it is configured to, has a value.
+priv fn schedule_attribute(name: str) -> Option<FieldType> {
+    match name {
+        "ScheduleNextActionTime" | "ScheduleIdleCloseTime" => .Some(.Datetime),
+        "ScheduleRunningWorkflowCount" | "ScheduleBufferedStartsCount" => .Some(.Int),
+        _ => .None,
+    }
+}
+
+/// What a query is read for. `now` is in microseconds.
+@derive(Copy) priv struct Purpose { now: i64, schedules: bool }
+
+priv fn field(n: Node, by: Purpose) -> Field fails { temporal.Error } {
     let .Column(alias) = n else { fail invalid("invalid expression: must be a column name but was ${n.kind()}") }
     if builtin(alias) is .Some(ty) { return Field { alias: alias.clone(), name: alias.clone(), ty } }
+    if by.schedules && schedule_attribute(alias) is .Some(ty) { return Field { alias: alias.clone(), name: alias.clone(), ty } }
     // `ScheduleId` is the ID of the schedule's own workflow. Any other name
     // may have `Temporal` in front, or lack it.
     let name = if alias == "ScheduleId" || alias == "TemporalScheduleId" { "WorkflowId" } else if alias.starts_with("Temporal") { alias[8..alias.len()].clone() } else { "Temporal$alias" }
@@ -363,7 +377,7 @@ priv fn field(n: Node) -> Field fails { temporal.Error } {
 /// A value, as the SQL stores compare it: a time to the microsecond, and a
 /// status by its number.
 @derive(Copy, Show) priv enum Number { Whole(i64), Decimal(f64) }
-@derive(Show) priv enum FieldValue { Text(str), Number(Number), Time(i64), Bool(bool) }
+@derive(Show) priv enum FieldValue { Text(str), Number(Number), Time(i64), Bool(bool), List(Vec<str>) }
 
 /// A query that has been checked.
 priv enum Filter {
@@ -381,6 +395,27 @@ pub struct VisibilityQuery {
     priv filter: Option<Filter>
     /// The attribute a count is to be split by.
     pub group_by: Option<str>
+}
+
+/// What one group of a count has in common.
+@derive(Eq, Show) enum QueryGroup { Status(i64), Text(str) }
+
+/// As SQLite sorts groups.
+fn QueryGroup.cmp(a: QueryGroup, b: QueryGroup) -> Ordering {
+    match (a, b) {
+        (.Status(x), .Status(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => x.cmp(y),
+        _ => .Equal,
+    }
+}
+
+fn QueryGroup.payload(g: QueryGroup) -> temporal.api.common.v1.Payload {
+    let p = match g {
+        .Status(n) => json_payload("\"${STATUS_NAMES[n.to_u64()]}\""),
+        .Text(s) => json_payload(std.json.encode(s)),
+    }
+    p.metadata.push(temporal.api.common.v1.Payload_MetadataEntry { key: "type", value: std.bytes.of_str("Keyword") })
+    p
 }
 
 /// Go's `%#v` and `%T` of a value.
@@ -492,15 +527,15 @@ priv fn check_now(n: Node) fails { temporal.Error } {
     if !(n is .Call { name, of } && lower(name) == "now" && of.is_empty()) { fail invalid("operation is not supported: function \"${n.shown()}\"") }
 }
 
-priv fn checked(n: Node, now: i64) -> Filter fails { temporal.Error } {
+priv fn checked(n: Node, by: Purpose) -> Filter fails { temporal.Error } {
     match n {
-        .Paren { of } => checked(of[0], now)?,
-        .Not { of } => .Not { of: [checked(of[0], now)?] },
-        .And { of } => { let left = checked(of[0], now)?; .And { of: [left, checked(of[1], now)?] } },
-        .Or { of } => { let left = checked(of[0], now)?; .Or { of: [left, checked(of[1], now)?] } },
+        .Paren { of } => checked(of[0], by)?,
+        .Not { of } => .Not { of: [checked(of[0], by)?] },
+        .And { of } => { let left = checked(of[0], by)?; .And { of: [left, checked(of[1], by)?] } },
+        .Or { of } => { let left = checked(of[0], by)?; .Or { of: [left, checked(of[1], by)?] } },
         .Compare { op, of } => {
-            let f = field(of[0])?
-            let vs = values(f, of[1], now)?
+            let f = field(of[0], by)?
+            let vs = values(f, of[1], by.now)?
             let equality = ["=", "!=", "in", "not in"].any({ o => o == op })
             let prefix = op == "starts_with" || op == "not starts_with"
             let ordered = ["<", ">", "<=", ">="].any({ o => o == op })
@@ -510,17 +545,18 @@ priv fn checked(n: Node, now: i64) -> Filter fails { temporal.Error } {
                 let got = if of[1] is .Text(t) { t.clone() } else { of[1].shown() }
                 fail invalid("invalid expression: right-hand side of \"$op\" operator must be a literal string (got: $got)")
             }
+            if by.schedules && f.alias == "ScheduleId" { return schedule_id_filter(op, vs) }
             .Compare { name: f.name.clone(), op: op.clone(), values: vs }
         },
         .Range { negated, of } => {
-            let f = field(of[0])?
+            let f = field(of[0], by)?
             if f.ty is .Bool | .KeywordList { fail invalid("invalid expression: cannot do range condition on search attribute '${f.alias}' of type ${f.ty.name()}") }
-            let from = values(f, of[1], now)?
-            let to = values(f, of[2], now)?
+            let from = values(f, of[1], by.now)?
+            let to = values(f, of[2], by.now)?
             .Range { name: f.name.clone(), negated, from: from[0].clone(), to: to[0].clone() }
         },
         .Is { what, of } => {
-            let f = field(of[0])?
+            let f = field(of[0], by)?
             match what {
                 "is null" => .Null { name: f.name.clone(), negated: false },
                 "is not null" => .Null { name: f.name.clone(), negated: true },
@@ -533,20 +569,29 @@ priv fn checked(n: Node, now: i64) -> Filter fails { temporal.Error } {
     }
 }
 
+/// A schedule's own workflow has something in front of the schedule's ID.
+/// Temporal has another kind that doesn't, and looks for both.
+priv fn schedule_id_filter(op: str, ids: Vec<FieldValue>) -> Filter {
+    let longer: Vec<FieldValue> = [if v is .Text(id) { FieldValue.Text(schedule_workflow_id(id)) } else { v.clone() } for v in ids]
+    let both: Vec<Filter> = [.Compare { name: "WorkflowId", op: op.clone(), values: longer }, .Compare { name: "WorkflowId", op: op.clone(), values: ids.clone() }]
+    if op == "!=" || op.starts_with("not ") { .And { of: both } } else { .Or { of: both } }
+}
+
 priv fn upper(s: str) -> str {
     let out: Vec<u8> = [if b >= 97 && b <= 122 { b - 32 } else { b } for b in std.bytes.of_str(s)]
     std.text.from_utf8_slice(out.view_of()) ?? ""
 }
 
-/// Reads a list or count query, received at `now`. Fails with
-/// `InvalidArgument` if it isn't one, with what Temporal's server says.
-pub fn VisibilityQuery.parse(query: str, now: std.time.Timestamp) -> VisibilityQuery fails { temporal.Error } {
+/// The parts of a query, as they are written.
+priv struct Clauses { filter: Option<Node>, groups: Vec<Node>, orders: Vec<Node> }
+
+priv fn Clauses.read(query: str) -> Clauses fails { temporal.Error } {
     let text = query.trim()
     let low = lower(text)
     let bare = text.is_empty() || low.starts_with("order by") || low.starts_with("group by")
     let sql = "$STATEMENT${if bare { "" } else { "where " }}$text"
     let r = Reader { tokens: words(sql, STATEMENT.len()) }
-    let where_clause: Option<Node> = if r.takes("where") { .Some(r.either()?) } else { .None }
+    let filter: Option<Node> = if r.takes("where") { .Some(r.either()?) } else { .None }
     let groups: Vec<Node> = []
     if r.takes("group") {
         r.expect("by")?
@@ -566,21 +611,97 @@ pub fn VisibilityQuery.parse(query: str, now: std.time.Timestamp) -> VisibilityQ
     let limited = r.takes("limit")
     if limited { let _ = r.either()?; if r.takes(",") { let _ = r.either()? } }
     if r.tokens[r.i].kind != .End { fail r.wrong("syntax error") }
-
     if limited { fail invalid("operation is not supported: 'LIMIT' clause") }
-    let micros = std.time.between(temporal.epoch(), now).ns / 1_000
-    let filter: Option<Filter> = if where_clause is .Some(n) { .Some(checked(n, micros)?) } else { .None }
-    if groups.len() > 1 { fail invalid("operation is not supported: 'GROUP BY' clause supports only a single field") }
+    Clauses { filter, groups, orders }
+}
+
+/// The filter, and what to group by.
+priv fn Clauses.checked(c: Clauses, by: Purpose) -> (Option<Filter>, Option<str>) fails { temporal.Error } {
+    let filter: Option<Filter> = if c.filter is .Some(n) { .Some(checked(n, by)?) } else { .None }
+    if c.groups.len() > 1 { fail invalid("operation is not supported: 'GROUP BY' clause supports only a single field") }
     let group_by: Option<str> = .None
-    for g in groups {
-        let f = field(g)?
+    for g in c.groups {
+        let f = field(g, by)?
         if f.name != "ExecutionStatus" && f.name != "TemporalNamespaceDivision" { fail invalid("operation is not supported: 'GROUP BY' clause is not supported for search attribute ${f.alias}") }
         group_by = .Some(f.name.clone())
     }
-    for o in orders { let _ = field(o)? }
+    for o in c.orders { let _ = field(o, by)? }
+    (filter, group_by)
+}
+
+priv fn micros(at: std.time.Timestamp) -> i64 { std.time.between(temporal.epoch(), at).ns / 1_000 }
+
+/// Reads a list or count query, received at `now`. Fails with
+/// `InvalidArgument` if it isn't one, with what Temporal's server says.
+pub fn VisibilityQuery.parse(query: str, now: std.time.Timestamp) -> VisibilityQuery fails { temporal.Error } {
+    let c = Clauses.read(query)?
+    let (filter, group_by) = c.checked(Purpose { now: micros(now), schedules: false })?
     // Elasticsearch can sort. The SQL stores, like the development server's, can't.
-    if !orders.is_empty() { fail invalid("operation is not supported: 'ORDER BY' clause") }
+    if !c.orders.is_empty() { fail invalid("operation is not supported: 'ORDER BY' clause") }
+    // Runs of the server's own workflows have a division. Only a query that
+    // names it finds them.
+    let divided = group_by == .Some(DIVISION) || (filter is .Some(f) && f.names(DIVISION))
+    if !divided {
+        let ordinary: Filter = .Null { name: DIVISION, negated: false }
+        filter = .Some(if filter is .Some(f) { .And { of: [f, ordinary] } } else { ordinary })
+    }
     VisibilityQuery { filter, group_by }
+}
+
+/// What Temporal puts before a query for schedules. It counts in the position
+/// of a syntax error. The number is that of its newer kind.
+priv const ALL_SCHEDULES: str = "((TemporalNamespaceDivision = 'TemporalScheduler' AND TemporalSystemExecutionStatus = 'Running') OR (TemporalNamespaceDivision = '403648407' AND ExecutionStatus = 'Running'))"
+
+/// The same for schedules, of those that run (`prepareSchedulerQuery` in
+/// Temporal's frontend). Hardly anything but `ScheduleId` and
+/// `TemporalSchedulePaused` can be asked for.
+pub fn VisibilityQuery.parse_for_schedules(query: str, now: std.time.Timestamp) -> VisibilityQuery fails { temporal.Error } {
+    let all = VisibilityQuery.parse("$DIVISION = 'TemporalScheduler' AND ExecutionStatus = 'Running'", now)?
+    if query.trim().is_empty() { return all }
+    let c = Clauses.read(query)?
+    let (filter, _) = c.checked(Purpose { now: micros(now), schedules: true })?
+    let names: Vec<str> = []
+    if c.filter is .Some(n) { n.fields(mut names) }
+    for n in c.groups { n.fields(mut names) }
+    for n in c.orders { n.fields(mut names) }
+    for n in names { if n != "TemporalSchedulePaused" && (n.starts_with("Temporal") || builtin(n).is_some()) { fail error(.InvalidArgument, "invalid query filter for schedules: cannot filter on \"$n\"") } }
+    // Temporal puts the query in parentheses, so only a condition can be read.
+    // To look for an ID, it writes the query anew, and forgets the order.
+    let anew = c.filter is .Some(n) && n.asks_for_schedule_id()
+    if !c.groups.is_empty() || (!c.orders.is_empty() && !anew) { let _ = Clauses.read("$ALL_SCHEDULES AND ($query)")? }
+    let .Some(f) = filter else { return all }
+    let both: Vec<Filter> = [f]
+    if all.filter is .Some(a) { both.push(a.clone()) }
+    VisibilityQuery { filter: .Some(.And { of: both }), group_by: .None }
+}
+
+/// Adds the fields that `n` asks for, as they are written.
+priv fn Node.fields(n: Node, mut out: Vec<str>) {
+    match n {
+        .Paren { of } | .Not { of } | .And { of } | .Or { of } => for x in of { x.fields(mut out) },
+        .Compare { of, .. } | .Range { of, .. } | .Is { of, .. } => of[0].fields(mut out),
+        .Column(name) => out.push(name.clone()),
+        _ => {},
+    }
+}
+
+/// Whether some condition other than BETWEEN is about `ScheduleId`.
+priv fn Node.asks_for_schedule_id(n: Node) -> bool {
+    match n {
+        .Paren { of } | .Not { of } | .And { of } | .Or { of } => of.any({ x => x.asks_for_schedule_id() }),
+        .Compare { of, .. } | .Is { of, .. } => of[0] is .Column(name) && name == "ScheduleId",
+        _ => false,
+    }
+}
+
+priv const DIVISION: str = "TemporalNamespaceDivision"
+
+/// Whether `f` asks for the attribute `name`.
+priv fn Filter.names(f: Filter, name: str) -> bool {
+    match f {
+        .Not { of } | .And { of } | .Or { of } => of.any({ x => x.names(name) }),
+        .Compare { name: n, .. } | .Range { name: n, .. } | .Null { name: n, .. } => n == name,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,9 +715,10 @@ priv fn whole_number(s: str) -> Option<i64> {
 
 priv fn floor_micros(ns: i64) -> i64 { if ns >= 0 { ns / 1_000 } else { 0 - (999 - ns) / 1_000 } }
 
+priv const STATUS_NAMES: [str; 9] = ["Unspecified", "Running", "Completed", "Failed", "Canceled", "Terminated", "ContinuedAsNew", "TimedOut", "Paused"]
+
 priv fn status_number(s: str) -> Option<i64> {
-    let names = ["Unspecified", "Running", "Completed", "Failed", "Canceled", "Terminated", "ContinuedAsNew", "TimedOut", "Paused"]
-    for i in 0..names.len() { if names[i] == s { return .Some(i.to_i64()) } }
+    for i in 0..STATUS_NAMES.len() { if STATUS_NAMES[i] == s { return .Some(i.to_i64()) } }
     .None
 }
 
@@ -714,9 +836,30 @@ priv fn value_of(r: temporal.api.workflow.v1.WorkflowExecutionInfo, name: str) -
         "HistorySizeBytes" => once_closed(r, r.history_size_bytes),
         "StateTransitionCount" => once_closed(r, r.state_transition_count),
         "ExecutionDuration" => if r.execution_duration is .Some(d) { .Some(.Number(.Whole(d.seconds * 1_000_000_000 + d.nanos.to_i64()))) } else { .None },
-        // Nothing here sets the others.
+        _ => attribute_of(r, name),
+    }
+}
+
+/// An attribute that the workflow or the server set.
+priv fn attribute_of(r: temporal.api.workflow.v1.WorkflowExecutionInfo, name: str) -> Option<FieldValue> {
+    let set = r.search_attributes?
+    let i = set.indexed_fields.find_index({ f => f.key == name })?
+    let v = json_of(set.indexed_fields[i].value?)?
+    match (builtin(name)?, v) {
+        (.KeywordList, .List { items }) => .Some(.List([items[k].as_str() ?? "" for k in 0..items.len()])),
+        (.Keyword, .Str { value }) => .Some(.Text(value.clone())),
+        (.Datetime, .Str { value }) => .Some(.Time(parse_rfc3339(value)?)),
+        (.Bool, .Bool { value }) => .Some(.Bool(value)),
+        (.Int, .Number { .. }) => .Some(.Number(.Whole(v.as_i64()?))),
         _ => .None,
     }
+}
+
+/// Whether the list `v` has one of `values`. SQLite's text index, which
+/// Temporal looks in, doesn't tell `a` from `A`.
+priv fn lists_any(v: Option<FieldValue>, values: Vec<FieldValue>) -> bool {
+    let .Some(.List(items)) = v else { return false }
+    items.any({ i => values.any({ x => x is .Text(s) && lower(s) == lower(i) }) })
 }
 
 priv fn order(less: bool, same: bool) -> i64 { if less { -1 } else if same { 0 } else { 1 } }
@@ -746,6 +889,8 @@ priv fn Filter.holds(f: Filter, r: temporal.api.workflow.v1.WorkflowExecutionInf
             .Some((compared(v, from) >= 0 && compared(v, to) <= 0) != negated)
         },
         .Compare { name, op, values } => {
+            // A run without the list has none of the values.
+            if builtin(name) is .Some(.KeywordList) { return .Some(lists_any(value_of(r, name), values) == (op == "=" || op == "in")) }
             let v = value_of(r, name)?
             .Some(match op {
                 "=" => compared(v, values[0]) == 0,
@@ -769,4 +914,11 @@ priv fn begins(v: FieldValue, prefix: FieldValue) -> bool { v is .Text(s) && pre
 /// Whether a list with this query has run `r`.
 pub fn VisibilityQuery.matches(q: VisibilityQuery, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> bool {
     match q.filter { .Some(f) => f.holds(r) ?? false, .None => true }
+}
+
+/// Which of the groups of `GROUP BY` the run is in, if the query has that. One
+/// without the attribute is in the group of the empty text.
+fn VisibilityQuery.group_of(q: VisibilityQuery, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> Option<QueryGroup> {
+    let name = q.group_by?
+    .Some(match value_of(r, name) { .Some(.Number(.Whole(n))) => .Status(n), .Some(.Text(s)) => .Text(s.clone()), _ => .Text("") })
 }

@@ -46,6 +46,7 @@ priv fn reapplied(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionReq
 /// new run, which is told what became of them since.
 fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
     let base = load_named(.Some(execution.clone()))?
+    if base.machine.is_some() { fail not_for_clients(base) }
     let finish = req.workflow_task_finish_event_id
     if finish <= 1 || finish >= base.next_event_id.to_i64() { fail error(.InvalidArgument, "Workflow task finish ID must be > 1 && <= workflow last event ID.") }
     if unsupported_operation(req.post_reset_operations.view_of()) is .Some(why) { fail error(.InvalidArgument, why) }
@@ -60,16 +61,19 @@ fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Reset
     let batches = temporal.server.persistence.executions.Executions.history_by_batch(base.run_id) catch { e => fail error_from_executions(e) }
     let run_id = new_id()?
     let base_run_id = base.run_id.clone()
+    let base_owner = base.owner.clone()
     if current.state.status == .Running { current.terminate(req.reason, .None, RESETTER) }
     let closing = current.events.clone()
+    let s = current.shard
 
     // The history branch comes first, in a step of its own. If the rest
     // fails, no run has it.
     let branch = temporal.server.persistence.executions.Executions.fork_events(base_run_id, finish.to_u64(), run_id) catch { e => fail error_from_executions(e) }
-    let t = Transaction { state: rebuilt(base, run_id, batches, finish.to_u64(), now)?, events: [], now }
+    let t = Transaction { state: rebuilt(base, run_id, batches, finish.to_u64(), now)?, events: [], now, record: .Some(.Start) }
     t.state.branch = .Some(branch)
     t.state.last_first_event_txn_id = base.last_first_event_txn_id
     t.state.start_request_id = req.request_id.clone()
+    t.state.owner = base_owner
     t.fail_for_reset(base_run_id, req.reason, finish)?
     t.reapply_all(reapplied(req), base_run_id, batches, finish.to_u64(), current.state.run_id, closing)?
     // At once, also in a run that began with a backoff.
@@ -77,12 +81,14 @@ fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Reset
     for a in t.state.activities.clone() { t.transfer(.Activity, a.task_queue, a.scheduled_id, a.attempt) }
     // One that has started may still wait for its first workflow task.
     if !Bugs.planted(.ResetForgetsChildren) { for c in t.state.children.clone() { t.transfer(.StartChild, "", c.initiated_id, 0) } }
+    // Passed on again, as on Temporal's server, if the answer came after the reset point.
+    if !Bugs.planted(.ResetForgetsRequests) { for r in t.state.requests.clone() { t.pass_on(r) } }
 
     // The base run keeps the ID of the run made from it.
     let updates: Vec<temporal.server.persistence.executions.RunWrite> = []
     let kept: Vec<RunMemory> = []
     if base_run_id == current.state.run_id { current.state.reset_run_id = run_id.clone() } else {
-        let t = qs.take(move base, now)
+        let t = qs.take(move base, now)?
         t.state.reset_run_id = run_id.clone()
         let (write, memory) = t.finished()
         updates.push(write)
@@ -92,10 +98,11 @@ fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Reset
     updates.push(write)
     kept.push(memory)
     let (new, _) = t.finished()
-    for i in 0..updates.len() { qs.keep_in_sight(mut updates[i]) }
-    qs.keep_in_sight(mut new)
-    temporal.server.persistence.executions.Executions.update_with_new(updates, move new) catch { e => fail error_from_executions(e) }
-    for m in move kept { qs.hold(m) }
+    for i in 0..updates.len() { qs.prepare(s, mut updates[i], now)? }
+    qs.prepare(s, mut new, now)?
+    let at = qs.to_write(s)?
+    qs.wrote(s, try temporal.server.persistence.executions.Executions.update_with_new(at, updates, move new))?
+    for m in move kept { qs.hold(s, m) }
     temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id }
 }
 
@@ -140,8 +147,10 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
             state.workflow_task = .Idle
             attempt = 1
             state.last_completed_workflow_task_started_event_id = a.started_event_id.to_u64()
-            add_reset_point(mut state, if a.worker_version is .Some(v) { v.build_id.clone() } else { "" }, a.binary_checksum, id, now)
-            state.search_attributes = with_build_id(state.search_attributes.view_of(), a.worker_version)
+            // Its activities go to matching with the new run in any case.
+            let _ = complete_version(mut state, a.versioning_behavior, a.deployment_version)
+            add_reset_point(mut state, build_id_of(a.deployment_version, a.worker_version), a.binary_checksum, id, now)
+            state.search_attributes = with_versions(state, a.worker_version, a.worker_deployment_name, a.deployment_version)
         },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) =>
             state.search_attributes = merge_search_attributes(state.search_attributes.view_of(), a.search_attributes ?? temporal.api.common.v1.SearchAttributes {}),
@@ -174,7 +183,7 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
         .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => set_update(mut state, a.protocol_instance_id, .Accepted { accepted_id: id }),
         .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => set_update(mut state, if a.meta is .Some(m) { m.update_id.clone() } else { "" }, .Completed { completed_id: id, batch_id }),
         .Some(.StartChildWorkflowExecutionFailedEventAttributes(a)) => drop_child(mut state, a.initiated_event_id),
-        _ => if ended_child(e) is .Some(initiated_id) { drop_child(mut state, initiated_id) },
+        _ => if ended_child(e) is .Some(initiated_id) { drop_child(mut state, initiated_id) } else { replay_request(mut state, e, batch_id) },
     }
 }
 
@@ -246,7 +255,8 @@ priv fn Transaction.reapply_all(mut t: Transaction, what: Reapplied, base_run_id
 priv fn Transaction.reapply(mut t: Transaction, what: Reapplied, e: temporal.api.history.v1.HistoryEvent) fails { temporal.Error } {
     match e.attributes {
         .Some(.WorkflowExecutionSignaledEventAttributes(a)) if what.signals => {
-            let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(a.clone()))
+            // As on Temporal's server, not who sent it, if that was a workflow.
+            let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { external_workflow_execution: .None, ..a.clone() }))
             t.events[t.events.len() - 1].links = e.links.clone()
         },
         .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) if what.updates => t.add_admitted(a.request, a.origin)?,

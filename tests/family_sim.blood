@@ -26,6 +26,27 @@ namespace temporal.tests.family
     FirstTaskWaits
     /// Every run of a child names its parent and the root of the family.
     ChildrenHaveParents
+    /// A child is stopped for its parent only once that has closed, and as the
+    /// child's own parent close policy says. That one that should be stopped is
+    /// shows in `Liveness`: some children never end by themselves.
+    PoliciesFollowed
+    /// A run hears once how each of its requests to other workflows went.
+    RequestsAnsweredOnce
+    /// A signal to another workflow arrives once, if the run that sent it is
+    /// told so, and not if it is told that nobody was there.
+    SignalsArriveOnce
+    /// A request for a child alone only reaches one of that run.
+    OnlyOwnChildren
+    /// A run with a cron schedule is followed by another, unless it was
+    /// stopped, and that begins at a time of the schedule.
+    CronGoesOn
+    /// When no visibility task waits, visibility has every run as its history
+    /// is.
+    RecordsMatchRuns
+    /// A record is never replaced by an earlier one.
+    RecordsGoForward
+    /// Visibility has no run that isn't there.
+    RecordsAreRuns
 }
 
 /// What happened in a run, to see that the invariants had something to check.
@@ -51,12 +72,37 @@ namespace temporal.tests.family
     WokenEarly
     HistoryRestarted
     UnhandledCommand
+    ChildStoppedByPolicy, ChildAskedToCancelByPolicy, ChildAbandoned
+    /// A policy reached a child that had continued as new.
+    PolicyReachedLaterRun
+    ParentContinued
+    /// Nobody stops a child of a run that was reset.
+    ChildLeftBehind
+    ChildSignaled, ChildAskedToCancel, StrangerSignaled, StrangerAskedToCancel, SignalRefused, CancelRefused
+    /// A run closed before it heard of its request.
+    ClosedBeforeAnswer
+    /// A reset had a run ask again.
+    AskedAgain
+    /// A run called another whose shard is on another host.
+    CalledAcrossHosts
+    /// A shard moved while it was called so.
+    ShardLostInCall
+    CronCompleted, CronFailed
+    /// Visibility still had a closed run as open.
+    RecordBehind
+    /// It heard of a run only after that had closed.
+    RecordedAfterClose
+    /// It had the new memo of an open run.
+    ChangeRecorded
 }
 
-pub fn all_coverage() -> [Coverage; 19] {
+pub fn all_coverage() -> [Coverage; 40] {
     [
         .ChildCompleted, .ChildFailed, .ChildCanceled, .ChildTimedOut, .ChildTerminated, .ChildRefused, .ClosedBeforeChild, .ChildOutlivedParent, .StartedAndEndedAtOnce, .ToldWhileTaskHeld,
         .ChildContinued, .ChildReset, .ParentReset, .EndAfterReset, .GrandchildEnded, .ChildStranded, .WokenEarly, .HistoryRestarted, .UnhandledCommand,
+        .ChildStoppedByPolicy, .ChildAskedToCancelByPolicy, .ChildAbandoned, .PolicyReachedLaterRun, .ParentContinued, .ChildLeftBehind,
+        .ChildSignaled, .ChildAskedToCancel, .StrangerSignaled, .StrangerAskedToCancel, .SignalRefused, .CancelRefused, .ClosedBeforeAnswer, .AskedAgain, .CalledAcrossHosts, .ShardLostInCall,
+        .CronCompleted, .CronFailed, .RecordBehind, .RecordedAfterClose, .ChangeRecorded,
     ]
 }
 
@@ -84,7 +130,7 @@ pub fn Report.show(r: Report) -> str {
 }
 
 /// Something that happens at a time.
-priv enum Delivery {
+enum Delivery {
     /// A worker answers the workflow task it holds.
     Answer(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
     /// A client does something to a workflow that is there.
@@ -92,60 +138,81 @@ priv enum Delivery {
 }
 
 /// `who` is the workflow, or empty for any.
-priv struct Pending { priv due: std.time.Timestamp, priv what: Delivery, priv who: str = "" }
+struct Pending { due: std.time.Timestamp, what: Delivery, who: str = "" }
 
-priv struct Sim {
-    priv step: u64 = 0
-    priv calls: u64 = 0
-    priv pending: Vec<Pending> = []
-    priv violations: Vec<Violation> = []
-    priv covered: Set<Coverage> = Set.new()
-    priv log: Vec<str> = []
+struct Sim {
+    step: u64 = 0
+    calls: u64 = 0
+    pending: Vec<Pending> = []
+    violations: Vec<Violation> = []
+    covered: Set<Coverage> = Set.new()
+    log: Vec<str> = []
+    /// What visibility had when it was last looked at, by run ID.
+    records: Map<str, temporal.server.persistence.visibility.Record> = Map.new()
 }
 
-priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
 
 priv fn Sim.note(mut s: Sim, msg: str) needs { std.sys.Clock } { s.log.push("[${s.step} @${temporal.testing.seconds_text(std.time.between(temporal.epoch(), now()))}] $msg") }
 
-priv fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } {
+fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } {
     s.note("FAIL $inv: $detail")
     s.violations.push(Violation { invariant: inv, detail: detail.clone() })
 }
 
-priv fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
+fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
 
 priv fn soon(lo_ms: u64, span_ms: u64) -> std.time.Timestamp needs { temporal.testing.Chaos, std.sys.Clock } { temporal.later(now(), std.time.millis((lo_ms + temporal.testing.Chaos.pick(span_ms)).to_i64())) }
 
 // ---------------------------------------------------------------------------
 // The workflows
 
-priv const KINDS: [str; 7] = ["quick", "chain", "flaky", "slow", "slow", "stuck", "patient"]
+priv const KINDS: [str; 8] = ["quick", "chain", "flaky", "slow", "slow", "stuck", "patient", "cron"]
 
 /// A parent's workflow type says what its children are and when it completes:
 /// after they ended (`wait`), once it knows that they started (`leave`), or in
-/// the task that asks for them (`rush`). It asks for two at once and for a
-/// third when both are over, with the ID of the first. `twin` also has the ID
-/// of the first, which is taken then. Which of the first two has which ID
-/// depends on the run, so after a reset an event can ask for another child
-/// than the same event did before.
+/// the task that asks for them (`rush`). `again` continues as new the first
+/// time it could leave. It asks for two at once and for a third when both are
+/// over, with the ID of the first. `twin` also has the ID of the first, which
+/// is taken then. Which of the first two has which ID depends on the run, so
+/// after a reset an event can ask for another child than the same event did
+/// before.
+///
+/// `endless` continues as new and then waits until it is stopped, so only
+/// parents that don't wait have one. A child's parent close policy follows a
+/// colon, and is to terminate it if there is none.
+///
+/// After a plus is what the parent asks of others once a child has started, and
+/// it waits for the answers: it signals its first child (`signal`), asks that to
+/// cancel (`cancel`), or does both to the other parent, and to the other's child
+/// as if it were its own (`meddle`).
 priv fn a_parent() -> str needs { temporal.testing.Chaos } {
     let kids: Vec<str> = []
-    for _ in 0..1 + temporal.testing.Chaos.pick(3) { kids.push(if temporal.testing.Chaos.pick(4) == 0 { "mother" } else { KINDS[temporal.testing.Chaos.pick(KINDS.len())].clone() }) }
+    let count = 1 + temporal.testing.Chaos.pick(3)
+    let style = ["wait", "wait", "wait", "wait", "leave", "leave", "again", "rush"][temporal.testing.Chaos.pick(8)]
+    for _ in 0..count {
+        if count < 3 && style != "wait" && temporal.testing.Chaos.pick(2) == 0 { kids.push("endless${["", ":cancel"][temporal.testing.Chaos.pick(2)]}"); continue }
+        let kind = if temporal.testing.Chaos.pick(4) == 0 { "mother" } else { KINDS[temporal.testing.Chaos.pick(KINDS.len())] }
+        kids.push("$kind${["", ":cancel", ":abandon"][temporal.testing.Chaos.pick(3)]}")
+    }
     if kids.len() > 1 && temporal.testing.Chaos.pick(4) == 0 { kids[1] = "twin" }
-    let style = ["wait", "wait", "wait", "leave", "rush"][temporal.testing.Chaos.pick(5)]
-    "parent ${std.text.join(kids, " ")} $style"
+    "parent ${std.text.join(kids, " ")} $style${["", "", "+signal", "+cancel", "+meddle"][temporal.testing.Chaos.pick(5)]}"
 }
 
 priv fn ty(name: str) -> Option<temporal.api.common.v1.WorkflowType> { .Some(temporal.api.common.v1.WorkflowType { name: name.clone() }) }
 
 priv fn wait(seconds: i64) -> Option<google.protobuf.Duration> { .Some(google.protobuf.Duration { seconds }) }
 
-priv fn child(id: str, kind: str, number: u64, flip: u64) -> temporal.api.command.v1.Command {
+priv fn child(id: str, word: str, number: u64, flip: u64) -> temporal.api.command.v1.Command {
+    let parts = [p.clone() for p in word.split(":")]
+    let kind = parts[0]
+    let policy = if parts.len() == 1 { "" } else { parts[1].clone() }
     let a = temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
-        workflow_id: "$id/${if kind == "twin" || number == 2 { flip } else { number ^ flip }}", parent_close_policy: .Abandon,
+        workflow_id: "$id/${if kind == "twin" || number == 2 { flip } else { number ^ flip }}", parent_close_policy: match policy { "cancel" => .RequestCancel, "abandon" => .Abandon, _ => .Unspecified },
         workflow_type: ty(match kind { "mother" => "parent quick wait", "twin" => "quick", _ => kind }),
     }
     if kind == "flaky" { a.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 2, initial_interval: wait(1) }) }
+    if kind == "cron" { a.cron_schedule = "@every 2s" }
     if kind == "stuck" { a.workflow_run_timeout = wait(10) }
     if kind == "patient" { a.workflow_run_timeout = wait(30) }
     temporal.api.command.v1.Command { command_type: .StartChildWorkflowExecution, attributes: .Some(.StartChildWorkflowExecutionCommandAttributes(a)) }
@@ -155,28 +222,67 @@ priv fn complete(result: str) -> temporal.api.command.v1.Command {
     temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: temporal.to_wire_args([temporal.text(result)]) })) }
 }
 
+priv fn fail_with(id: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .FailWorkflowExecution, attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes { failure: .Some(temporal.api.failure.v1.Failure { message: id.clone() }) })) }
+}
+
+priv fn cancel_itself() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {})) }
+}
+
+priv fn continue_as_new() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }
+}
+
+priv fn signal(id: str, child_workflow_only: bool) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .SignalExternalWorkflowExecution, attributes: .Some(.SignalExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }), signal_name: "from a workflow", child_workflow_only })) }
+}
+
+priv fn cancel(id: str, child_workflow_only: bool) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .RequestCancelExternalWorkflowExecution, attributes: .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes { workflow_id: id.clone(), child_workflow_only })) }
+}
+
+/// What the parent `id` asks of others.
+priv fn requests(id: str, what: str) -> Vec<temporal.api.command.v1.Command> {
+    let other = if id == "a" { "b" } else { "a" }
+    match what {
+        "signal" => [signal("$id/0", true)],
+        "cancel" => [cancel("$id/0", true)],
+        "meddle" => [signal(other, false), cancel(other, false), signal("$other/0", true), cancel("$other/0", true)],
+        _ => [],
+    }
+}
+
+/// Whether the run with these events continues another.
+priv fn continues(events: [temporal.api.history.v1.HistoryEvent]) -> bool { events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && !a.continued_execution_run_id.is_empty() }
+
 /// What the workflow `id` of type `name` does next.
-priv fn decide(id: str, run_id: str, name: str, events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
+pub fn decide(id: str, run_id: str, name: str, events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
     match name {
         "quick" => [complete(id)],
-        "chain" => if events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.continued_execution_run_id.is_empty() {
-            [temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }]
-        } else { [complete(id)] },
-        "flaky" => [temporal.api.command.v1.Command { command_type: .FailWorkflowExecution, attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes { failure: .Some(temporal.api.failure.v1.Failure { message: id.clone() }) })) }],
+        "chain" => if continues(events) { [complete(id)] } else { [continue_as_new()] },
+        "flaky" => [fail_with(id)],
         "slow" => if events.any({ e => e.event_type is .TimerFired }) { [complete(id)] } else if events.any({ e => e.event_type is .TimerStarted }) { [] } else {
             [temporal.api.command.v1.Command { command_type: .StartTimer, attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "t", start_to_fire_timeout: wait(5) })) }]
         },
+        // It completes, then fails, and then stops its schedule.
+        "cron" => if events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.continued_failure.is_some() { [cancel_itself()] } else if events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.last_completion_result.is_some() { [fail_with(id)] } else { [complete(id)] },
         "stuck" => [],
-        "patient" => if events.any({ e => e.event_type is .WorkflowExecutionCancelRequested }) {
-            [temporal.api.command.v1.Command { command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {})) }]
-        } else { [] },
+        "patient" | "endless" => if events.any({ e => e.event_type is .WorkflowExecutionCancelRequested }) {
+            [cancel_itself()]
+        } else if name == "endless" && !continues(events) { [continue_as_new()] } else { [] },
         _ => decide_parent(id, if "02468ace".contains(run_id[run_id.len() - 1..run_id.len()].clone()) { 0 } else { 1 }, [w.clone() for w in name.split(" ")], events),
     }
 }
 
 priv fn decide_parent(id: str, flip: u64, words: [str], events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
     let count = words.len() - 2
-    let style = words[count + 1]
+    let manner = [w.clone() for w in words[count + 1].split("+")]
+    let style = manner[0]
+    let sends = if manner.len() > 1 { requests(id, manner[1]) } else { [] }
+    let sent: u64 = 0
+    let answered: u64 = 0
+    for e in events { match request_in(e) { .Asked(_) => sent += 1, .Answered(_, _) => answered += 1, .Other => {} } }
     let asked: u64 = 0
     let up: u64 = 0
     let over: u64 = 0
@@ -193,7 +299,9 @@ priv fn decide_parent(id: str, flip: u64, words: [str], events: [temporal.api.hi
     if asked == 0 {
         for i in 0..std.num.min(count, 2) { out.push(child(id, words[1 + i], i, flip)) }
         if style == "rush" { out.push(complete("$id rushed")) }
-    } else if over == asked && asked < count { out.push(child(id, words[1 + asked], asked, flip)) } else if over >= count || style != "wait" && up >= count { out.push(complete("$id: $over")) }
+    } else if up > 0 && sent == 0 && !sends.is_empty() { return sends } else if sent > answered { return out } else if over == asked && asked < count { out.push(child(id, words[1 + asked], asked, flip)) } else if over >= count || style != "wait" && up >= count {
+        out.push(if style == "again" && !continues(events) { continue_as_new() } else { complete("$id: $over") })
+    }
     out
 }
 
@@ -214,15 +322,31 @@ priv fn news(e: temporal.api.history.v1.HistoryEvent) -> News {
     }
 }
 
+/// What an event says about a request to another workflow, with the event that
+/// asked and whether the other was there.
+@derive(Copy) priv enum Request { Asked(i64), Answered(i64, bool), Other }
+
+priv fn request_in(e: temporal.api.history.v1.HistoryEvent) -> Request {
+    match e.attributes {
+        .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(_)) => .Asked(e.event_id),
+        .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)) => .Asked(e.event_id),
+        .Some(.ExternalWorkflowExecutionSignaledEventAttributes(a)) => .Answered(a.initiated_event_id, true),
+        .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(a)) => .Answered(a.initiated_event_id, true),
+        .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(a)) => .Answered(a.initiated_event_id, false),
+        .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(a)) => .Answered(a.initiated_event_id, false),
+        _ => .Other,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Workers and clients
 
 /// True if the call is worth another try. Anything but an outage, a stale
 /// call or a close with news in the way is a bug.
-priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock } {
+priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.Chaos } {
     s.note("$what: ${e.kind}: ${e.message}")
     match e.kind {
-        .Unavailable => true,
+        .Unavailable => { temporal.tests.moves.time_passes(); true },
         .NotFound => false,
         // A close that had news in the way was tried again.
         .ResourceExhausted if e.message.ends_with("because workflow is closing") => false,
@@ -234,7 +358,7 @@ priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.
 /// How often a client tries a call.
 priv const MAX_TRIES: u64 = 200
 
-priv fn Sim.start_parents(mut s: Sim) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
+priv fn Sim.start_parents(mut s: Sim) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock, temporal.server.Memory } {
     for which in ["a", "b"] {
         let id = which.clone()
         let name = a_parent()
@@ -249,7 +373,7 @@ priv fn Sim.start_parents(mut s: Sim) needs { temporal.Frontend, temporal.testin
 }
 
 /// A client does `what` to workflow `who`, or to one of them if that is empty.
-priv fn Sim.disturb(mut s: Sim, what: Delivery, who: str) needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock } {
+priv fn Sim.disturb(mut s: Sim, what: Delivery, who: str) needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
     let found: Set<str> = Set.new()
     let ids: Vec<str> = []
     for r in all_runs() { if found.insert(r.workflow_id.clone()) { ids.push(r.workflow_id.clone()) } }
@@ -262,12 +386,14 @@ priv fn Sim.disturb(mut s: Sim, what: Delivery, who: str) needs { temporal.Front
     let run_id = ""
     if what is .Reset {
         let .Some(r) = current(id) else { return }
+        // After its parent has closed nothing would stop the new run.
+        if r.start.workflow_type is .Some(t) && t.name == "endless" { return }
         run_id = r.run_id.clone()
         ends = [e.event_id for e in r.events if e.event_type is .WorkflowTaskCompleted | .WorkflowTaskFailed]
         if ends.is_empty() { return }
         ex = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run_id.clone() })
     }
-    let to = if ends.is_empty() { 0i64 } else { match temporal.testing.Chaos.pick(5) { 0 => ends[0], 1 | 2 => ends[ends.len() - 1], _ => ends[temporal.testing.Chaos.pick(ends.len())] } }
+    let to = if ends.is_empty() { 0i64 } else { match temporal.testing.Chaos.pick(5) { 0 => ends[0], 1 | 2 => ends[ends.len() - 1], 3 if ends.len() > 1 => ends[ends.len() - 2], _ => ends[temporal.testing.Chaos.pick(ends.len())] } }
     let name = match what { .Signal => "signal", .Cancel => "cancel", .Terminate => "terminate", .Reset => "reset to $to", .Answer(_) => "answer" }
     for _ in 0..MAX_TRIES {
         let r: Result<(), temporal.Error> = try {
@@ -295,7 +421,7 @@ priv fn Sim.disturb(mut s: Sim, what: Delivery, who: str) needs { temporal.Front
     }
 }
 
-priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
+priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock, temporal.server.Memory } {
     let task = match try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "worker" }) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return false,
@@ -307,7 +433,7 @@ priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing
     }
     let (.Some(ex), .Some(name), .Some(h)) = (full.workflow_execution.clone(), full.workflow_type.clone(), full.history.clone()) else { return true }
     if temporal.testing.Chaos.strikes(.WorkerCrashWorkflowTask) { s.note("a worker crashed with the task of ${ex.run_id}"); return true }
-    let commands = decide(ex.workflow_id, ex.run_id, name.name, h.events.view_of())
+    let commands = with_memo(decide(ex.workflow_id, ex.run_id, name.name, h.events.view_of()), h.events.view_of())
     s.note("${ex.workflow_id} ${ex.run_id} at ${full.started_event_id}: ${commands.len()} commands")
     let answer = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: full.task_token.clone(), commands: commands.clone() }
     // Now and then the parent closes while its children are being started.
@@ -316,11 +442,11 @@ priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing
     true
 }
 
-priv fn Sim.answer(mut s: Sim, move r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock } {
+priv fn Sim.answer(mut s: Sim, move r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) needs { temporal.Frontend, temporal.testing.Chaos, std.sys.Clock, temporal.server.Memory } {
     if (try temporal.Frontend.respond_workflow_task_completed(r)) is .Err(e) && s.again("answer", e) { s.pending.push(Pending { due: soon(100, 2_000), what: .Answer(r) }) }
 }
 
-priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock } {
+priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
     let t = now()
     let .Some(i) = s.pending.find_index { p => p.due <= t } else { return false }
     let .Some(p) = s.pending.try_remove(i) else { return false }
@@ -333,7 +459,7 @@ priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.
 
 /// Moves the clock to the next thing that can happen, maybe late, and has the
 /// server do what is due. False if nothing is.
-priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
+priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     let target: Option<std.time.Timestamp> = (try temporal.server.next_wakeup()).ok() ?? .None
     for p in s.pending { target = .Some(if target is .Some(x) { std.num.min(x, p.due) } else { p.due }) }
     let .Some(target) = target else { return false }
@@ -341,12 +467,13 @@ priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.Chaos, temporal
     let to = temporal.later(std.num.max(now(), target), late)
     std.sys.Clock.Test.advance(std.time.between(now(), to))
     if (try temporal.server.tick(now())) is .Err(e) && e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
+    s.check_records()
     true
 }
 
 priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.server.Memory, std.sys.Clock } {
     let done = temporal.server.finished_tasks()
-    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.queued) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
+    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.visibility || done.queued) || !temporal.testing.Chaos.strikes(.ServerRestart) { return }
     let what = temporal.testing.Chaos.pick(3)
     match what { 0 => temporal.server.restart(), 1 => temporal.server.restart_history(), _ => temporal.server.restart_matching() }
     if what != 2 { s.cover(.HistoryRestarted) }
@@ -354,12 +481,17 @@ priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.Chaos, temporal.ser
 }
 
 /// One simulation, with faults for `chaos_steps` steps.
-pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
+pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility } {
+    provide { temporal.server.Dispatch.Recording, temporal.server.scheduler.TimeZones.Utc, temporal.server.persistence.visibility.Visibility.Faulty } { run_with(chaos_steps, max_steps) }
+}
+
+priv fn run_with(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.testing.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     let s = Sim {}
     let faults = temporal.testing.Chaos.describe()
+    let moves = temporal.tests.moves.begin()
     s.start_parents()
     for _ in 0..temporal.testing.Chaos.pick(12) {
-        let what: Delivery = match temporal.testing.Chaos.pick(6) { 0 | 1 => .Signal, 2 => .Cancel, 3 => .Terminate, _ => .Reset }
+        let what: Delivery = match temporal.testing.Chaos.pick(8) { 0 | 1 => .Signal, 2 => .Cancel, 3 => .Terminate, _ => .Reset }
         s.pending.push(Pending { due: temporal.later(temporal.epoch(), std.time.millis(temporal.testing.Chaos.pick(25_000).to_i64())), what })
     }
     loop (idle: u64 = 0) {
@@ -368,6 +500,7 @@ pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend
         s.step += 1
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
         s.may_restart()
+        if moves.step(s.step > chaos_steps) is .Some(what) { s.note(what) }
         let polls = temporal.testing.Chaos.pick(2) == 0
         if (if polls { s.poll() || s.deliver_due() } else { s.deliver_due() || s.poll() }) { continue(0) }
         if s.pending.is_empty() && all_done() { break }
@@ -375,8 +508,12 @@ pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend
         if idle > 200 && s.step > chaos_steps { s.violate(.Liveness, "stuck: ${std.text.join([r.name() for r in all_runs() if r.is_open()], ", ")} open, and nothing scheduled"); break }
         continue(idle + 1)
     }
+    let seen = temporal.server.host_events()
+    if seen.called_across { s.cover(.CalledAcrossHosts) }
+    if seen.lost_in_call { s.cover(.ShardLostInCall) }
     temporal.testing.Chaos.heal()
     s.check()
+    s.check_last_records()
     if !s.violations.is_empty() { for r in all_runs() { s.note("${r.name()} (${r.state.status}): ${std.text.join([brief(e) for e in r.events], " ")}") } }
     Report { faults, steps: s.step, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() }
 }
@@ -384,24 +521,24 @@ pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend
 // ---------------------------------------------------------------------------
 // Invariants, checked on the final histories
 
-priv struct Run {
-    priv run_id: str
-    priv workflow_id: str
-    priv state: temporal.server.persistence.executions.MutableState
-    priv start: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes
-    priv events: Vec<temporal.api.history.v1.HistoryEvent>
+struct Run {
+    run_id: str
+    workflow_id: str
+    state: temporal.server.persistence.executions.MutableState
+    start: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes
+    events: Vec<temporal.api.history.v1.HistoryEvent>
 }
 
-priv fn Run.name(r: Run) -> str { "${r.workflow_id} ${r.run_id}" }
-priv fn Run.is_open(r: Run) -> bool { r.state.status == .Running }
-priv fn Run.last(r: Run) -> temporal.api.history.v1.HistoryEvent { r.events[r.events.len() - 1].clone() }
+fn Run.name(r: Run) -> str { "${r.workflow_id} ${r.run_id}" }
+fn Run.is_open(r: Run) -> bool { r.state.status == .Running }
+fn Run.last(r: Run) -> temporal.api.history.v1.HistoryEvent { r.events[r.events.len() - 1].clone() }
 /// The run that asked for this one, and the event.
 priv fn Run.asked_by(r: Run) -> Option<(str, i64)> { if r.start.parent_workflow_execution is .Some(p) { .Some((p.run_id.clone(), r.start.parent_initiated_event_id)) } else { .None } }
 /// Whether a child began with this run.
 priv fn Run.is_first(r: Run) -> bool { r.start.first_execution_run_id == r.run_id && r.start.original_execution_run_id == r.run_id }
 
 /// When `e` happened.
-priv fn at(e: temporal.api.history.v1.HistoryEvent) -> std.time.Timestamp { temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch() }
+fn at(e: temporal.api.history.v1.HistoryEvent) -> std.time.Timestamp { temporal.from_wire_timestamp(e.event_time) ?? temporal.epoch() }
 
 /// `e` in a few words, for the log.
 priv fn brief(e: temporal.api.history.v1.HistoryEvent) -> str {
@@ -414,7 +551,7 @@ priv fn brief(e: temporal.api.history.v1.HistoryEvent) -> str {
 }
 
 /// Every run, or none if a fault hides one.
-priv fn all_runs() -> Vec<Run> needs { temporal.server.persistence.executions.Executions } { (try read_runs()).ok() ?? [] }
+fn all_runs() -> Vec<Run> needs { temporal.server.persistence.executions.Executions } { (try read_runs()).ok() ?? [] }
 
 priv fn read_runs() -> Vec<Run> needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Executions.Error } {
     let out: Vec<Run> = []
@@ -460,11 +597,49 @@ priv fn told_of_start(runs: [Run], r: Run) -> Option<std.time.Timestamp> {
     first
 }
 
-/// The parent closed before it knew of the child, so the child has nobody to
-/// give it its first task. It is so on Temporal's server too.
+/// What `r`'s parent says is to become of it, and that parent.
+priv fn policy_of(runs: [Run], r: Run) -> Option<(temporal.api.enums.v1.ParentClosePolicy, Run)> {
+    let .Some((by, id)) = r.asked_by() else { return .None }
+    let .Some(i) = runs.find_index { p => p.run_id == by } else { return .None }
+    for e in runs[i].events { if e.event_id == id && e.attributes is .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) { return .Some((a.parent_close_policy, runs[i].clone())) } }
+    .None
+}
+
+priv fn Run.was_reset(r: Run) -> bool { r.last().attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(a)) && a.identity == "history-resetter" }
+
+/// Nobody will do anything with this child, on Temporal's server too:
+///
+/// - Its parent closed before it knew of the child, and is to leave it alone.
+///   So the child has no workflow task.
+/// - A reset closed its parent before the child had a workflow task. The new
+///   run may not have the child, and the old one gives it a task only if it is
+///   to be left alone.
+/// - The run that a reset made of its parent has closed. Close policies only
+///   reach children that the run started itself.
+/// - Its parent didn't hear that it had started, and asked again when the child
+///   had continued as new. The new run doesn't know that request, so the parent
+///   takes the ID to be someone else's.
+/// - A reset gave its parent the late end of an earlier child, which had the
+///   same workflow ID and the same event number. The parent takes that for the
+///   end of this one, of which it didn't know yet.
 priv fn is_stranded(runs: [Run], r: Run) -> bool {
-    let .Some((by, _)) = r.asked_by() else { return false }
-    r.is_open() && r.is_first() && r.events.len() == 1 && told_of_start(runs, r).is_none() && !(runs.any { p => p.is_open() && relatives(runs, by).any({ id => id == p.run_id }) })
+    let .Some((policy, by)) = policy_of(runs, r) else { return false }
+    if !r.is_open() || runs.any({ p => p.is_open() && relatives(runs, by.run_id).any({ id => id == p.run_id }) }) { return false }
+    // A signal gives a run its first workflow task, but not one that waits for
+    // the time of its cron schedule.
+    let idle = r.events.len() == 1 || !r.start.cron_schedule.is_empty() && !(r.events.any { e => e.event_type is .WorkflowTaskScheduled })
+    let taskless = r.is_first() && idle
+    if !r.is_first() && was_refused(by, r.start.parent_initiated_event_id) || was_mistaken(by, r) { return true }
+    if by.was_reset() { taskless || r.start.workflow_type is .Some(t) && t.name == "endless" } else { taskless && policy is .Abandon && told_of_start(runs, r).is_none() }
+}
+
+/// Whether `parent` was told that the child of event `id` couldn't start.
+priv fn was_refused(parent: Run, id: i64) -> bool { parent.events.any { e => e.attributes is .Some(.StartChildWorkflowExecutionFailedEventAttributes(a)) && a.initiated_event_id == id } }
+
+/// Whether `parent` was told that another child started for the event that asked
+/// for `r`.
+priv fn was_mistaken(parent: Run, r: Run) -> bool {
+    parent.events.any { e => e.attributes is .Some(.ChildWorkflowExecutionStartedEventAttributes(a)) && a.initiated_event_id == r.start.parent_initiated_event_id && a.workflow_execution is .Some(ex) && ex.run_id != r.start.first_execution_run_id }
 }
 
 /// Whether `r` can't go on, on Temporal's server too: a reset made it before
@@ -500,7 +675,31 @@ priv fn Sim.check(mut s: Sim) needs { temporal.server.persistence.executions.Exe
         s.check_told(runs, r)
         s.check_place(runs, r)
         s.check_start(runs, r)
+        s.check_policy(runs, r)
+        s.check_cron(runs, r)
+        s.check_requests(runs, r)
+        if is_stranded(runs, r) { s.cover(if r.events[r.events.len() - 1].event_type is .WorkflowExecutionStarted | .WorkflowExecutionSignaled { .ChildStranded } else { .ChildLeftBehind }) }
     }
+}
+
+/// What follows `r` by its cron schedule, which is every two seconds.
+priv fn Sim.check_cron(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock } {
+    if r.start.cron_schedule.is_empty() { return }
+    let next = match r.last().attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => { s.cover(.CronCompleted); a.new_execution_run_id.clone() },
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => { s.cover(.CronFailed); a.new_execution_run_id.clone() },
+        _ => return,
+    }
+    let .Some(i) = runs.find_index { x => x.run_id == next } else { s.violate(.CronGoesOn, "nothing follows ${r.name()}"); return }
+    let second: i64 = 1_000_000_000
+    let begins = runs[i].state.execution_time.ns
+    // A request to cancel can have a run begin before its time. If it has also
+    // ended by then, the next one takes that time.
+    let planned = r.state.execution_time
+    let earliest = if at(r.last()) < planned { planned.ns } else { (planned.ns / second + 2) * second }
+    // The first time not before the end, and a wait is in whole seconds.
+    let latest = std.num.max(earliest, at(r.last()).ns + 2 * second) + second
+    if begins < earliest || begins > latest { s.violate(.CronGoesOn, "${runs[i].name()} begins at $begins, and not from $earliest to $latest") }
 }
 
 /// What `r` was told of its children.
@@ -588,6 +787,77 @@ priv fn Sim.check_place(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock }
     if !m.is_open() && (r.is_open() || at(m.last()) < at(r.last())) { s.cover(.ChildOutlivedParent) }
 }
 
+/// Whether `r` was only stopped for its parent if it should.
+priv fn Sim.check_policy(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock } {
+    if r.start.parent_workflow_execution.is_none() && continues(r.events.view_of()) { s.cover(.ParentContinued) }
+    let .Some((policy, by)) = policy_of(runs, r) else { return }
+    if policy is .Abandon && !by.is_open() && !by.was_reset() && at(by.last()) < at(r.last()) { s.cover(.ChildAbandoned) }
+    for e in r.events {
+        let (wanted, what) = match e.attributes {
+            .Some(.WorkflowExecutionTerminatedEventAttributes(a)) if a.reason == "by parent close policy" => (temporal.api.enums.v1.ParentClosePolicy.Terminate, Coverage.ChildStoppedByPolicy),
+            .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) if a.external_workflow_execution.is_some() && a.external_initiated_event_id == 0 => (temporal.api.enums.v1.ParentClosePolicy.RequestCancel, Coverage.ChildAskedToCancelByPolicy),
+            _ => continue,
+        }
+        s.cover(what)
+        if continues(r.events.view_of()) { s.cover(.PolicyReachedLaterRun) }
+        // A parent that asked again for a child with this ID means either.
+        let said = by.events.any { x => x.attributes is .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) && a.workflow_id == r.workflow_id && a.parent_close_policy == wanted }
+        if !said || by.is_open() || by.was_reset() || at(e) < at(by.last()) { s.violate(.PoliciesFollowed, "${r.name()}: ${e.event_type} for ${by.name()}, which is ${by.state.status} and says $policy") }
+    }
+}
+
+/// What `r` asked of other workflows, and what others asked of `r`.
+priv fn Sim.check_requests(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock } {
+    let answers: Map<i64, bool> = Map.new()
+    let kin = [k.clone() for k in relatives(runs, r.run_id) if k != r.run_id]
+    for e in r.events {
+        let .Answered(id, there) = request_in(e) else { continue }
+        if answers.contains(id) { s.violate(.RequestsAnsweredOnce, "${r.name()}: event $id was answered twice") }
+        answers.insert(id, there)
+    }
+    for e in r.events {
+        if request_in(e) is .Asked(id) && !answers.contains(id) && !r.is_open() { s.cover(.ClosedBeforeAnswer) }
+        let (to, own, is_signal) = match e.attributes {
+            .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => (a.workflow_execution.clone(), a.child_workflow_only, true),
+            .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => (a.workflow_execution.clone(), a.child_workflow_only, false),
+            _ => continue,
+        }
+        let id = if to is .Some(x) { x.workflow_id.clone() } else { "" }
+        let targets = [t.clone() for t in runs if t.workflow_id == id]
+        // A run signals no workflow twice.
+        let came: u64 = 0
+        for t in targets {
+            let here: u64 = 0
+            // What an open run got in the middle of a workflow task isn't in its
+            // history yet.
+            let all = t.events.clone()
+            for b in t.state.buffered { all.push(b.event.clone()) }
+            for x in all {
+                let from = match x.attributes {
+                    .Some(.WorkflowExecutionSignaledEventAttributes(a)) => is_signal && a.external_workflow_execution is .Some(c) && c.run_id == r.run_id,
+                    .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) if !is_signal && a.external_initiated_event_id == e.event_id => a.external_workflow_execution is .Some(c) && c.run_id == r.run_id,
+                    _ => false,
+                }
+                if from { here += 1 }
+            }
+            // A run made by a reset has the signals of the one before, but doesn't know
+            // their request IDs.
+            if here > 1 && t.start.original_execution_run_id == t.run_id { s.violate(.SignalsArriveOnce, "${r.name()}: event ${e.event_id} came to ${t.name()} $here times") }
+            if here > 0 && own && !(t.state.parent is .Some(p) && p.run_id == r.run_id) { s.violate(.OnlyOwnChildren, "${r.name()}: event ${e.event_id} came to ${t.name()}") }
+            came += here
+        }
+        let .Some(there) = answers.get_cloned(e.event_id) else { continue }
+        // A run that a reset made has the first events of another, and asks again
+        // for what was answered after them.
+        let before = targets.any { t => t.events.any { x => x.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(a)) && kin.any { k => a.request_id == "$k:${e.event_id}" } } }
+        if came > 0 && before { s.cover(.AskedAgain) }
+        if !there { s.cover(if is_signal { .SignalRefused } else { .CancelRefused }) } else { s.cover(match (own, is_signal) { (true, true) => .ChildSignaled, (true, false) => .ChildAskedToCancel, (false, true) => .StrangerSignaled, (false, false) => .StrangerAskedToCancel }) }
+        // Only the current run of a workflow ID knows of a request.
+        if is_signal && there && came == 0 && !before { s.violate(.SignalsArriveOnce, "${r.name()}: the signal of event ${e.event_id} came to nobody") }
+        if is_signal && !there && came > 0 && targets.len() == 1 { s.violate(.SignalsArriveOnce, "${r.name()}: the signal of event ${e.event_id} came to $id all the same") }
+    }
+}
+
 /// How the child that begins with `r` began.
 priv fn Sim.check_start(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock } {
     let .Some((by, id)) = r.asked_by() else { return }
@@ -596,7 +866,6 @@ priv fn Sim.check_start(mut s: Sim, runs: [Run], r: Run) needs { std.sys.Clock }
     for p in runs { if p.run_id == by && !p.is_open() && at(p.last()) < began { s.violate(.NoLateStarts, "${r.name()} started after ${p.name()} had closed") } }
     // A request is only known by the current run of a workflow ID.
     for o in runs { if o.run_id != r.run_id && o.is_first() && o.asked_by() == .Some((by.clone(), id)) && !(runs.any { x => x.workflow_id == r.workflow_id && x.run_id != r.run_id && x.run_id != o.run_id }) { s.violate(.ChildrenStartOnce, "$by's event $id started ${r.name()} and ${o.name()}") } }
-    if is_stranded(runs, r) { s.cover(.ChildStranded) }
     let .Some(i) = r.events.find_index { e => e.event_type is .WorkflowTaskScheduled } else { return }
     if i > 1 { s.cover(.WokenEarly); return }
     let given = at(r.events[i])

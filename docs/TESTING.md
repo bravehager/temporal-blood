@@ -298,7 +298,9 @@ Local activities that run at once also end in every order, and calls come betwee
 
 `tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
-A restart is of the whole server, or of its history or matching service alone.
+A restart is of the whole server, or of its history or matching service alone. History has one to three shards.
+
+In half of the runs, history also has two or three hosts, and shards move between them, sometimes while a request is being written. Each host hears of that at its own time (`tests/shard_moves.blood`). A client that waits to try again gives them time to.
 
 The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
 
@@ -342,17 +344,57 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 ### Parents and children
 
-`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be canceled, and two may want the same workflow ID. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
+`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, follow a cron schedule, time out, or wait to be stopped, and two may want the same workflow ID. Some parents close or continue as new before their children end, and some signal or cancel a child, or the other parent. Its faults are those above, and a client signals, cancels, terminates and resets any of them. A parent and its child are often in different shards, on different hosts, and a shard may move while one calls the other. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
 
-- Every workflow closes once the faults stop, so no parent waits for an end it never hears of.
+- Every workflow closes once the faults stop, so no parent waits for an end it never hears of, and no child that its parent's close should stop goes on. The few that Temporal's server also leaves waiting are excepted (`is_stranded` and `waits_in_vain`).
 - A run is told once that a child started or couldn't, and once how it ended.
 - What it is told is how the child's last run closed.
 - Asking for a child starts one, and none if the parent is told that it couldn't start.
 - No child starts after its parent has closed.
 - A child's first workflow task waits until its parent knows of it.
 - Every run of a child names its parent and the root of the family.
+- A run hears once how each of its requests to other workflows went, a signal arrives once if it is told so, and one for its own child reaches no other workflow.
+- A child is stopped for its parent only after that has closed, and as its parent close policy says.
+- A run with a cron schedule that ends by itself is followed by another, at a time of the schedule.
+- When no visibility task waits, visibility has every run as its history says. A record is never replaced by an earlier one, and none is of a run that isn't there.
 
-It has the same two tests of the checks, with the planted bugs in `child_bugs`.
+The tasks for visibility are done late and in any order here, and its store fails (`tests/visibility_sim.blood`). `simulate` never does them, as a test can't list workflows there.
+
+It has the same two tests of the checks, with the planted bugs in `child_bugs`, `visibility_bugs` and `cron_bugs`.
+
+### Schedules
+
+`tests/machine_sim.blood` runs one schedule, which is a workflow of the server's own. It starts a workflow every few seconds, sometimes with jitter, an end or a limited number of actions, under each overlap policy. What it starts completes, fails, continues as new or waits to be stopped. A client triggers, backfills, pauses, resumes and changes the schedule, and cancels, terminates and resets what it started. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+
+- A scheduled time starts one workflow at most.
+- Each time is accounted for: it started a workflow, or the schedule counts it as skipped, missed or dropped. This holds exactly unless the schedule was paused, has a limit, may give up a start after 10 seconds, or stops the workflow before.
+- It counts as many starts as there were.
+- Unless the policy allows it, no workflow starts while another is open, and only the policies for that stop one.
+- Nothing starts for a time at which the schedule was paused, or beyond its limit.
+- What it says of a workflow's end is how that closed, and the next workflow gets the last result.
+- Once the faults stop, it keeps up with the clock, hears of every end, and closes when it has nothing left to do.
+- What is stored of it stays small.
+- A list of schedules shows it as it is.
+
+It has the same two tests of the checks, with the planted bugs in `machine_bugs`.
+
+### Worker deployments
+
+`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. Some starts have an override, and some workflows continue as new or have a child on any of the queues. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
+
+- Once the deployment says that all queues have heard, each queue knows whether a version that polls it is the current or the ramping one.
+- In the end each queue knows all versions that poll it.
+- What a queue knows never gets older.
+- A choice made from an older state doesn't count.
+- At most one version is current, and at most one other is ramping.
+- A pinned workflow stays with its version. Other tasks go where the deployment says, once all have heard.
+- A workflow doesn't go back to where an older routing had sent it.
+- A workflow whose start has an override only runs on that version, or until a worker of it has completed one task if the override is for one.
+- The run after a pinned one, and its child, begin on its version. A child on a queue without workers of that version doesn't.
+- An activity on its workflow's queue goes to a worker of the version that last completed one of the workflow's tasks.
+- In the end every workflow has completed.
+
+It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
 
 ### The worker's loops
 
@@ -364,7 +406,7 @@ Every run is checked for these:
 
 - Every workflow finishes once the faults stop, and its history passes the checks above.
 - A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute, and a workflow task that waits for another of its run only if a newer one comes.
-- A worker never runs more activities, local activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
+- A worker never runs more activities, whether they come from a poll or with the answer to a workflow task, local activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
 - A worker never does two tasks of one run at once.
 - A worker answers a workflow task before it times out, though local activities still run. One that has run out of time is told to stop, and each result in history comes from an attempt that succeeded.
 - Faults and outages don't stop a worker, and its report counts every task it took.
@@ -434,7 +476,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code and the counts in COMPATIBILITY.md, uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code and the counts in COMPATIBILITY.md, checks that the compiler refuses workflows that read the real clock (`tools/check-determinism.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 ### Tags
 

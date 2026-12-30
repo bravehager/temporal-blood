@@ -1,0 +1,182 @@
+/// Which version a run starts on: the one that whoever starts it says, or the
+/// one of the run that it is a child of or continues. Modeled on Temporal
+/// v1.33.0's common/worker_versioning and on where its history service starts
+/// children, continues runs and tries them again.
+///
+/// An override that pins a run holds for as long as the run does, and goes on to
+/// its children and to the runs that continue it. One for a single workflow task
+/// is over once a worker of its version has completed one.
+namespace temporal.server
+
+/// What a new run knows of versions before a worker has had it.
+struct Origin {
+    versioning_override: Option<temporal.api.workflow.v1.VersioningOverride> = .None
+    /// The version it stays on.
+    pinned: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = .None
+    /// The version it comes from, and the routing that had sent the run before
+    /// it there.
+    routed: Option<temporal.api.deployment.v1.InheritedAutoUpgradeInfo> = .None
+}
+
+/// The version that an override sends a run to, if it names one.
+fn override_target(o: temporal.api.workflow.v1.VersioningOverride) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion> {
+    match o.override {
+        .Some(.Pinned(p)) => p.version.clone(),
+        .Some(.OneTime(p)) => p.target_deployment_version.clone(),
+        .Some(.AutoUpgrade(_)) | .None => .None,
+    }
+}
+
+/// How a run with this override is versioned.
+fn override_behavior(o: temporal.api.workflow.v1.VersioningOverride) -> temporal.api.enums.v1.VersioningBehavior {
+    match o.override { .Some(.Pinned(_)) | .Some(.OneTime(_)) => .Pinned, .Some(.AutoUpgrade(_)) => .AutoUpgrade, .None => .Unspecified }
+}
+
+/// What is wrong with an override, if anything.
+fn wrong_override(o: temporal.api.workflow.v1.VersioningOverride) -> Option<str> {
+    match o.override {
+        .Some(.AutoUpgrade(yes)) => return if yes { .None } else { .Some("auto-upgrade override must be true") },
+        .Some(.Pinned(p)) => {
+            if p.version.is_none() { return .Some("must provide version if override is pinned.") }
+            return if p.behavior is .Unspecified { .Some("must specify pinned override behavior if override is pinned.") } else { .None }
+        },
+        .Some(.OneTime(p)) => return if p.target_deployment_version.is_none() { .Some("must provide target deployment version if override is one-time.") } else { .None },
+        .None => {},
+    }
+    // As clients before Temporal's API v1.46 say it.
+    match o.behavior {
+        .Pinned => {
+            if o.deployment is .Some(d) {
+                if d.series_name.is_empty() { return .Some("deployment name cannot be empty") }
+                if d.series_name.contains(".") || d.series_name.contains(":") { return .Some("deployment name cannot contain '.' or ':'") }
+                return if d.build_id.is_empty() { .Some("deployment build ID cannot be empty") } else { .None }
+            }
+            if o.pinned_version.is_empty() { return .Some("must provide deployment (deprecated) or pinned version if behavior is 'PINNED'") }
+            if cut_version(o.pinned_version) is .Some((name, build_id)) && !name.is_empty() && !build_id.is_empty() { return .None }
+            .Some("invalid version string \"${o.pinned_version}\", expected format is \"<deployment_name>.<build_id>\"")
+        },
+        .AutoUpgrade => {
+            if o.deployment.is_some() { return .Some("only provide deployment if behavior is 'PINNED'") }
+            if o.pinned_version.is_empty() { .None } else { .Some("only provide pinned version if behavior is 'PINNED'") }
+        },
+        .Unspecified => .Some("override behavior is required"),
+        .Unknown(n) => .Some("override behavior $n not recognized"),
+    }
+}
+
+/// The override in the form that events and runs have it. It is a right one.
+fn current_form(o: temporal.api.workflow.v1.VersioningOverride) -> temporal.api.workflow.v1.VersioningOverride {
+    if o.override.is_some() { return temporal.api.workflow.v1.VersioningOverride { override: o.override.clone() } }
+    if o.behavior is .AutoUpgrade { return temporal.api.workflow.v1.VersioningOverride { override: .Some(.AutoUpgrade(true)) } }
+    let (deployment_name, build_id) = if o.deployment is .Some(d) { (d.series_name.clone(), d.build_id.clone()) } else { cut_version(o.pinned_version) ?? ("", "") }
+    let version = Option.Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name, build_id })
+    temporal.api.workflow.v1.VersioningOverride { override: .Some(.Pinned(temporal.api.workflow.v1.VersioningOverride_PinnedOverride { behavior: .Pinned, version })) }
+}
+
+priv const UNKNOWN_VERSION: str = "is not present in task queue"
+
+/// Whether a start failed because its queue has had no workers of the version.
+fn is_unknown_version(e: temporal.Error) -> bool { e.kind is .FailedPrecondition && e.message.contains(UNKNOWN_VERSION) }
+
+/// Refuses an override that is wrong, or that names a version which no worker
+/// of the queue ever had.
+fn Queries.check_override(mut qs: Queries, sent: Option<temporal.api.workflow.v1.VersioningOverride>, task_queue: Option<temporal.api.taskqueue.v1.TaskQueue>) needs { temporal.server.persistence.tasks.Tasks, Dispatch } fails { temporal.Error } {
+    let .Some(o) = sent else { return }
+    if wrong_override(o) is .Some(why) { fail error(.InvalidArgument, why) }
+    // Temporal takes this form without asking.
+    if o.override.is_none() && o.deployment.is_some() { return }
+    let .Some(version) = override_target(current_form(o)) else { return }
+    let queue = if task_queue is .Some(q) { q.name.clone() } else { "" }
+    if !qs.has_workers_of(queue, version)? { fail error(.FailedPrecondition, "Pinned version '${version.deployment_name}:${version.build_id}' $UNKNOWN_VERSION '$queue' of type 'Workflow'") }
+}
+
+/// Asks matching whether workers of `version` have polled the queue for
+/// workflow tasks.
+priv fn Queries.has_workers_of(mut qs: Queries, queue: str, version: temporal.api.deployment.v1.WorkerDeploymentVersion) -> bool needs { temporal.server.persistence.tasks.Tasks, Dispatch } fails { temporal.Error } {
+    Dispatch.before_call()?
+    let known = qs.matching.knows_version(queue, .Workflow, version)?
+    Dispatch.after_call()?
+    known
+}
+
+/// Whether a run that `state`'s run starts on `queue` can be on the same
+/// version: on another queue only if the version has workers there.
+fn Queries.shares_version(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, queue: str) -> bool needs { temporal.server.persistence.tasks.Tasks, Dispatch } fails { temporal.Error } {
+    if queue == state.task_queue { return true }
+    if version_of(state) is .Some(v) { qs.has_workers_of(queue, v)? } else { false }
+}
+
+/// Where a run comes from that isn't pinned.
+priv fn version_left(state: temporal.server.persistence.executions.MutableState, initial: temporal.api.enums.v1.ContinueAsNewVersioningBehavior) -> Option<temporal.api.deployment.v1.InheritedAutoUpgradeInfo> {
+    let .Some(version) = version_of(state) else { return .None }
+    let revision = versioning_info(state).revision_number
+    if revision == 0 { return .None }
+    .Some(temporal.api.deployment.v1.InheritedAutoUpgradeInfo { source_deployment_version: .Some(version), source_deployment_revision_number: revision, continue_as_new_initial_versioning_behavior: initial })
+}
+
+/// The run's override, if it is one that pins it, for good or, if `or_once`,
+/// for a task.
+priv fn pinning(state: temporal.server.persistence.executions.MutableState, or_once: bool) -> Option<temporal.api.workflow.v1.VersioningOverride> {
+    let .Some(known) = state.versioning else { return .None }
+    let .Some(o) = known.view().versioning_override else { return .None }
+    if o.override is .Some(.Pinned(_)) || or_once && o.override is .Some(.OneTime(_)) { .Some(o.clone()) } else { .None }
+}
+
+/// What a child of the run starts with. `own` is what the run asked for: then
+/// nothing else counts. `shared`: `Queries.shares_version` of the child's queue.
+fn origin_of_child(state: temporal.server.persistence.executions.MutableState, own: Option<temporal.api.workflow.v1.VersioningOverride>, shared: bool) -> Origin {
+    if own is .Some(o) { return Origin { versioning_override: .Some(current_form(o)) } }
+    if !shared { return Origin {} }
+    match behavior_of(state) {
+        .Pinned => Origin { versioning_override: pinning(state, true), pinned: version_of(state) },
+        .AutoUpgrade => Origin { routed: version_left(state, .Unspecified) },
+        .Unspecified | .Unknown(_) => Origin {},
+    }
+}
+
+/// What the run starts with that this one continues as new in. With an `initial`
+/// behavior it leaves the version that this one is pinned to.
+fn origin_of_successor(state: temporal.server.persistence.executions.MutableState, initial: temporal.api.enums.v1.ContinueAsNewVersioningBehavior, same_queue: bool, shared: bool) -> Origin {
+    let behavior = behavior_of(state)
+    if behavior is .Pinned && initial is .Unspecified { return if shared { Origin { versioning_override: pinning(state, false), pinned: version_of(state) } } else { Origin {} } }
+    let out = Origin {}
+    // An override that pins holds on, unless the queue changes.
+    if behavior is .Pinned && same_queue { out.versioning_override = pinning(state, false) }
+    if shared && !(behavior is .Unspecified) { out.routed = version_left(state, initial) }
+    out
+}
+
+/// What the next run starts with if this one is tried again or by its cron
+/// schedule. `before` is this one's start event. A retry keeps what this run
+/// got from the one before it, and not what it came to by itself.
+fn origin_of_repeat(state: temporal.server.persistence.executions.MutableState, before: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes, retried: bool) -> Origin {
+    let out = Origin { versioning_override: pinning(state, false) }
+    if !retried { return out }
+    match behavior_of(state) {
+        .Pinned => if before.inherited_pinned_version.is_some() { out.pinned = version_of(state) },
+        .AutoUpgrade => { out.routed = version_left(state, versioning_info(state).continue_as_new_initial_versioning_behavior) },
+        .Unspecified | .Unknown(_) => {},
+    }
+    out
+}
+
+/// Notes in the start event of a run what it starts with.
+fn set_origin(mut start: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes, from: Origin) {
+    start.versioning_override = from.versioning_override.clone()
+    start.inherited_pinned_version = from.pinned.clone()
+    start.inherited_auto_upgrade_info = from.routed.clone()
+}
+
+/// How a run that began with `start` is versioned before a worker has had it.
+fn starting_versioning(start: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes) -> Option<std.Box<temporal.api.workflow.v1.WorkflowExecutionVersioningInfo>> {
+    if start.versioning_override.is_none() && start.inherited_pinned_version.is_none() && start.inherited_auto_upgrade_info.is_none() { return .None }
+    let v = temporal.api.workflow.v1.WorkflowExecutionVersioningInfo { versioning_override: start.versioning_override.clone() }
+    if start.inherited_pinned_version.is_some() { v.behavior = .Pinned; v.deployment_version = start.inherited_pinned_version.clone() }
+    if start.inherited_auto_upgrade_info is .Some(i) {
+        v.behavior = .AutoUpgrade
+        v.deployment_version = i.source_deployment_version.clone()
+        v.revision_number = i.source_deployment_revision_number
+        v.continue_as_new_initial_versioning_behavior = i.continue_as_new_initial_versioning_behavior
+    }
+    .Some(std.Box.new(v))
+}

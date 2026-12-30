@@ -1,0 +1,113 @@
+/// Signals and cancels from a workflow to another, whether that is its child or
+/// was started by somebody else. docs/DEFINITIONS.md shows how to use them.
+namespace temporal
+
+/// A workflow that a workflow can send to.
+@derive(Eq, Show) pub struct WorkflowTarget {
+    pub workflow_id: str
+    /// Empty for the run that is current when the server passes it on.
+    pub run_id: str = ""
+    /// Whether it has to be a child of this workflow.
+    pub is_child: bool = false
+}
+
+/// What a workflow can send to another.
+@derive(Eq, Show) pub enum WorkflowRequest {
+    Signal { name: str, args: Vec<Payload>, headers: Headers }
+    Cancel { reason: str }
+}
+
+/// A workflow `W` that this one didn't start.
+pub struct ExternalWorkflowHandle<W> {
+    pub workflow_id: str
+    /// Empty for whichever run is current.
+    pub run_id: str = ""
+}
+
+/// The handle of workflow `w` that has this ID, to signal or cancel it. This
+/// doesn't ask whether it exists.
+pub fn Workflow.get_external_workflow_handle<I, O, H, W>(w: WorkflowDef<I, O, H, W>, workflow_id: str, run_id: str = "") -> ExternalWorkflowHandle<W> {
+    ExternalWorkflowHandle { workflow_id: workflow_id.clone(), run_id: run_id.clone() }
+}
+
+/// `get_external_workflow_handle` for a workflow without a definition. Its
+/// signals are `temporal.Signal<temporal.Untyped, T>`.
+pub fn Workflow.get_external_workflow_handle_untyped(workflow_id: str, run_id: str = "") -> ExternalWorkflowHandle<Untyped> {
+    ExternalWorkflowHandle { workflow_id: workflow_id.clone(), run_id: run_id.clone() }
+}
+
+/// Sends signal `s` carrying `value`, and waits until the workflow has it in its
+/// history. Fails with `Failure` if there is no such workflow, or it has closed.
+pub fn ExternalWorkflowHandle.signal<W, T: std.Json>(h: ExternalWorkflowHandle<W>, s: Signal<W, T>, value: T, options: SignalOptions = SignalOptions {}) needs { Workflow } fails { Suspend, Failure, Canceled } {
+    send_signal(target_of(h), s.name, value_args(value), options.headers)?
+}
+
+/// Asks the workflow to stop and says why, and waits until the server has passed
+/// that on, not until the workflow has stopped. One that has closed counts as
+/// asked. Fails with `Failure` if there is no such workflow.
+///
+/// Canceling this workflow doesn't get in the way, so that cleanup can use it.
+pub fn ExternalWorkflowHandle.cancel<W>(h: ExternalWorkflowHandle<W>, reason: str) needs { Workflow } fails { Suspend, Failure, Canceled } {
+    provide { Workflow.Detached } { let _ = Workflow.wait(Workflow.start_request(target_of(h), .Cancel { reason: reason.clone() })?)? }
+}
+
+/// Sends the child signal `s` carrying `value`, and waits until it has it in its
+/// history. Fails with `Failure` if it has closed.
+pub fn ChildWorkflowHandle.signal<O, W, T: std.Json>(h: ChildWorkflowHandle<O, W>, s: Signal<W, T>, value: T, options: SignalOptions = SignalOptions {}) needs { Workflow } fails { Suspend, Failure, Canceled } {
+    send_signal(WorkflowTarget { workflow_id: h.workflow_id.clone(), is_child: true }, s.name, value_args(value), options.headers)?
+}
+
+priv fn target_of<W>(h: ExternalWorkflowHandle<W>) -> WorkflowTarget { WorkflowTarget { workflow_id: h.workflow_id.clone(), run_id: h.run_id.clone() } }
+
+priv fn send_signal(to: WorkflowTarget, name: str, args: Vec<Payload>, headers: Headers) needs { Workflow } fails { Suspend, Failure, Canceled } {
+    let _ = Workflow.wait(Workflow.start_request(to, .Signal { name: name.clone(), args: args.clone(), headers: headers.clone() })?)?
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+
+/// Once the server has been sent a request, canceling it does nothing. So a wait
+/// for it lasts until the answer.
+fn Context.start_request(mut c: Context, to: WorkflowTarget, what: WorkflowRequest) -> Handle fails { Suspend, Canceled } {
+    c.may_start()?
+    if c.recall() is .Some(.Started(h)) { return h }
+    c.start(.Request, .WaitCompleted, 0, match what {
+        .Signal { name, args, headers } => temporal.api.command.v1.Command {
+            command_type: .SignalExternalWorkflowExecution,
+            attributes: .Some(.SignalExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes {
+                execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: to.workflow_id.clone(), run_id: to.run_id.clone() }),
+                signal_name: name.clone(), input: to_wire_args(args), child_workflow_only: to.is_child, header: headers.to_wire(),
+            })),
+        },
+        .Cancel { reason } => cancel_command(to, reason),
+    })?
+}
+
+fn cancel_command(to: WorkflowTarget, reason: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .RequestCancelExternalWorkflowExecution,
+        attributes: .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes {
+            workflow_id: to.workflow_id.clone(), run_id: to.run_id.clone(), child_workflow_only: to.is_child, reason: reason.clone(),
+        })),
+    }
+}
+
+/// What event `e` says of a request to another workflow.
+fn request_answer_in(e: temporal.api.history.v1.HistoryEvent) -> Option<(i64, Outcome)> {
+    .Some(match e.attributes {
+        .Some(.ExternalWorkflowExecutionSignaledEventAttributes(a)) => (a.initiated_event_id, .Completed(Payload.empty())),
+        .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(a)) => (a.initiated_event_id, .Completed(Payload.empty())),
+        .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(a)) => (a.initiated_event_id, .Failed(match a.cause {
+            .ExternalWorkflowExecutionNotFound => Failure.from_kind("ExternalWorkflowExecutionNotFound", "Unable to signal external workflow because it was not found"),
+            .NamespaceNotFound => Failure.from_kind("NamespaceNotFound", "Unable to signal external workflow because its namespace was not found"),
+            .SignalCountLimitExceeded => Failure.from_kind("SignalCountLimitExceeded", "Unable to signal external workflow because it has had as many signals as it can"),
+            .Unspecified | .Unknown(_) => Failure.from_kind("Unspecified", "Unable to signal external workflow because of an unknown reason"),
+        })),
+        .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(a)) => (a.initiated_event_id, .Failed(match a.cause {
+            .ExternalWorkflowExecutionNotFound => Failure.from_kind("ExternalWorkflowExecutionNotFound", "Unable to cancel external workflow because it was not found"),
+            .NamespaceNotFound => Failure.from_kind("NamespaceNotFound", "Unable to cancel external workflow because its namespace was not found"),
+            .Unspecified | .Unknown(_) => Failure.from_kind("Unspecified", "Unable to cancel external workflow because of an unknown reason"),
+        })),
+        _ => return .None,
+    })
+}

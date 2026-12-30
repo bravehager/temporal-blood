@@ -1,0 +1,310 @@
+/// Interceptors: layers around the services that calls go through. Several
+/// are cases of the Rust SDK's `interceptors.rs`, `activities.rs` and
+/// `client_interactions.rs`.
+namespace temporal.interceptors_tests
+
+/// `p` with `by` after it, if it is a string.
+fn signed(p: temporal.Payload, by: str) -> temporal.Payload { if (try p.decode<str>()) is .Ok(s) { temporal.text("$s>$by") } else { p.clone() } }
+fn all_signed(args: [temporal.Payload], by: str) -> Vec<temporal.Payload> { [signed(p, by) for p in args] }
+
+/// Signs all that goes through it: what the code is given, what it gives, and
+/// what it asks of others.
+priv layer temporal.Workflow.Signing(by: str): temporal.Workflow needs { temporal.Workflow } {
+    fn call() -> temporal.Call {
+        let c = temporal.Workflow.call()
+        temporal.Call { key: c.key.clone(), args: all_signed(c.args, by) }
+    }
+    fn call_done(result: temporal.Payload) { temporal.Workflow.call_done(signed(result, by)) }
+    fn start_activity(activity_type: str, args: Vec<temporal.Payload>, options: temporal.ActivityOptions) -> temporal.Handle fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.start_activity(activity_type, all_signed(args, by), options)? }
+    fn start_local_activity(activity_type: str, args: Vec<temporal.Payload>, options: temporal.LocalActivityOptions) -> temporal.Handle fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.start_local_activity(activity_type, all_signed(args, by), options)? }
+    fn start_child(workflow_type: str, args: Vec<temporal.Payload>, options: temporal.ChildWorkflowOptions) -> temporal.ChildStarting fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.start_child(workflow_type, all_signed(args, by), options)? }
+    fn wait(h: temporal.Handle) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { signed(temporal.Workflow.wait(h)?, by) }
+    fn continue_run(workflow_type: str, args: Vec<temporal.Payload>, options: temporal.ContinueAsNewOptions) -> temporal.Suspend { temporal.Workflow.continue_run(workflow_type, all_signed(args, by), options) }
+    ..
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Echo { fn echo(s: str) -> str; fn refuse(s: str) -> str fails { temporal.Failure }; }
+priv layer Echo.Live: Echo {
+    fn echo(s: str) -> str { "echo $s" }
+    fn refuse(s: str) -> str fails { temporal.Failure } { fail temporal.Failure { non_retryable: true, ..temporal.Failure.application("refused $s") } }
+}
+
+priv const SOON: temporal.ActivityOptions = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) }
+priv const LOCAL: temporal.LocalActivityOptions = temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) }
+
+@derive(temporal.WorkflowFunction)
+pub fn child(s: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } { "child $s" }
+
+/// The layers are around what the function does, and not around its own input
+/// and result.
+@derive(temporal.WorkflowFunction)
+pub fn plain(s: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Signing("a"), temporal.Workflow.Signing("b") } {
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        let a = Echo.execute_echo(s, SOON.clone())?
+        let c = temporal.Workflow.execute_child_workflow(child_workflow, s)?
+        "$a; $c"
+    }
+}
+
+test "layers around a workflow change what it sends and what it gets, each in its turn" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Echo.Live, Echo.Worker } {
+        let h = temporal.Client.start_workflow(plain_workflow, "x", id: "p", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(plain_workflow).register_workflow(child_workflow).register_activities(Echo.activities()))?
+        std.test.assert_eq("result", h.result()?, "echo x>b>a>a>b; child x>b>a>a>b")
+        assert temporal.replay(plain_workflow, temporal.tests.final_history("p")?) == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+pub struct Log { pub lines: Vec<str> = [], pub done: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service Desk {
+    @temporal.init   fn start(s: str) -> Log;
+    @temporal.run    fn run(state: temporal.State<Log>, s: str) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn note(mut l: Log, s: str);
+    @temporal.signal fn slow(state: temporal.State<Log>, s: str) fails { temporal.Suspend };
+    @temporal.signal fn close(mut l: Log);
+    @temporal.update fn change(mut l: Log, s: str) -> str fails { temporal.Failure };
+    @temporal.validator(of: "change") fn check(l: Log, s: str) fails { temporal.Failure };
+    @temporal.query  fn read(l: Log, s: str) -> str;
+}
+priv layer Desk.Live: Desk needs { temporal.Workflow } {
+    fn start(s: str) -> Log { Log { lines: ["init $s"] } }
+    fn run(state: temporal.State<Log>, s: str) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { l => l.done }?
+        "run $s: ${std.text.join(state.read { l => l.lines.clone() }, ", ")}"
+    }
+    fn note(mut l: Log, s: str) { l.lines.push("note $s") }
+    fn slow(state: temporal.State<Log>, s: str) fails { temporal.Suspend } {
+        let got = Echo.execute_echo(s, SOON.clone()) catch { temporal.Failure { .. } => "failed", temporal.Canceled { .. } => "canceled", _ => ? }
+        state.update { mut l => l.lines.push("slow $got") }
+    }
+    fn close(mut l: Log) { l.done = true }
+    fn change(mut l: Log, s: str) -> str fails { temporal.Failure } {
+        if std.text.starts_with(s, "break") { fail temporal.Failure.application("broke at $s") }
+        l.lines.push("change $s")
+        "changed $s"
+    }
+    fn check(l: Log, s: str) fails { temporal.Failure } { if std.text.starts_with(s, "bad") { fail temporal.Failure.application("won't take $s") } }
+    fn read(l: Log, s: str) -> str { "${l.lines.len()} for $s" }
+}
+/// Beside the layers, code around the whole call. It waits before the slow
+/// handler and calls an activity, and says more about a failed update.
+@derive(temporal.WorkflowWorker)
+pub fn desk(state: temporal.State<Log>) -> temporal.Served<Desk.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Signing("a"), temporal.Workflow.Signing("b"), Desk.Live } {
+        let key = temporal.Workflow.call().key
+        if key == "signal:slow" {
+            temporal.Workflow.sleep(std.time.seconds(5))?
+            let first = Echo.execute_echo("early", SOON.clone())?
+            state.update { mut l => l.lines.push(first.clone()) }
+        }
+        Desk.serve(state) catch { temporal.Failure { message, .. } => fail temporal.Failure.application("$key: $message"), _ => ? }
+    }
+}
+
+test "layers around a workflow with handlers are around each of its calls" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Echo.Live, Echo.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(desk_workflow).register_activities(Echo.activities())
+        let h = temporal.Client.start_workflow(Desk.definition(), "x", id: "d", task_queue: "q")?
+        h.note("n")?
+        h.slow("s")?
+        temporal.registry_tests.work(w)?
+        let change = Desk.updates().change
+        let sent = [h.handle.send_update(change, s)? for s in ["c", "bad", "break"]]
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("update", sent[0].result()?, "changed c>a>b>b>a")
+        for (i, why) in [(1u64, "validator:change: won't take bad>a>b"), (2, "update:change: broke at break>a>b")] {
+            let said = sent[i].result() catch { temporal.Failure { message, .. } => message.clone(), _ => ? }
+            std.test.assert_eq("failure $i", said, why)
+        }
+        let read: temporal.Query<Desk.Workflow, str, str> = temporal.Query { name: "read" }
+        let asked = h.handle.start_query(read, "q")?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("query", asked.answer()?, .Some("3 for q>a>b>b>a"))
+        temporal.handlers_tests.work_through_time(w)?
+        h.close()?
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("result", h.result()?, "run x>a>b: init x>a>b, note n>a>b, change c>a>b, echo early>b>a>a>b, slow echo s>a>b>b>a>a>b>b>a")
+        // The wait of the interceptor is a timer like any other.
+        let events = temporal.tests.final_history("d")?
+        assert events.count({ e => e.attributes is .Some(.TimerFiredEventAttributes(_)) }) == 1
+        assert temporal.replay(desk_workflow, events) == .None
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn sides(s: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let (l, r) = temporal.both(
+        { => provide { temporal.Workflow.Signing("left") } { temporal.Workflow.sleep(std.time.seconds(1))?; Echo.execute_echo(s, SOON.clone())? } },
+        { => provide { temporal.Workflow.Signing("right") } { Echo.execute_echo(s, SOON.clone())? } },
+    )?
+    "$l; $r; ${Echo.execute_echo(s, SOON.clone())?}"
+}
+
+test "a layer in a branch is around that branch alone" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Echo.Live, Echo.Worker } {
+        let h = temporal.Client.start_workflow(sides_workflow, "x", id: "s", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(sides_workflow).register_activities(Echo.activities()))?
+        std.test.assert_eq("result", h.result()?, "echo x>left>left; echo x>right>right; echo x")
+        assert temporal.replay(sides_workflow, temporal.tests.final_history("s")?) == .None
+    }
+}
+
+/// Numbers the activities of a run.
+priv layer temporal.Workflow.Numbering: temporal.Workflow needs { temporal.Workflow } {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn start_activity(activity_type: str, args: Vec<temporal.Payload>, options: temporal.ActivityOptions) -> temporal.Handle fails { temporal.Suspend, temporal.Canceled } {
+        let n = count.with { mut c => c += 1; c }
+        temporal.Workflow.start_activity(activity_type, all_signed(args, "${temporal.Workflow.info().workflow_id}-$n"), options)?
+    }
+    ..
+}
+
+/// Seals what waits bring.
+priv layer temporal.Workflow.Sealing: temporal.Workflow needs { temporal.Workflow } {
+    fn wait(h: temporal.Handle) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { signed(temporal.Workflow.wait(h)?, "sealed") }
+    ..
+}
+
+/// One name for both, which any number of workflows can list.
+priv layer Ours = { temporal.Workflow.Numbering, temporal.Workflow.Sealing }
+
+@derive(temporal.WorkflowFunction)
+pub fn numbered(s: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { Ours } {
+        let a = Echo.execute_echo(s, SOON.clone())?
+        temporal.Workflow.sleep(std.time.seconds(1))?
+        "$a; ${Echo.execute_echo(s, SOON.clone())?}"
+    }
+}
+
+/// The code runs from the start for each task, and the layer starts anew
+/// with it.
+test "what a layer keeps is of one run, and the same when that runs again" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Echo.Live, Echo.Worker } {
+        let a = temporal.Client.start_workflow(numbered_workflow, "x", id: "a", task_queue: "q")?
+        let b = temporal.Client.start_workflow(numbered_workflow, "y", id: "b", task_queue: "q")?
+        temporal.handlers_tests.work_through_time(temporal.Worker.new("q").register_workflow(numbered_workflow).register_activities(Echo.activities()))?
+        std.test.assert_eq("a", a.result()?, "echo x>a-1>sealed; echo x>a-2>sealed")
+        std.test.assert_eq("b", b.result()?, "echo y>b-1>sealed; echo y>b-2>sealed")
+        assert temporal.replay(numbered_workflow, temporal.tests.final_history("a")?) == .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Activities
+
+priv service Seen { fn add(line: str); fn all() -> Vec<str>; }
+priv fn unseen() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Seen.Memory: Seen {
+    let lines: std.sync.Mutex<Vec<str>> = unseen()
+    fn add(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+
+/// Changes what an activity is given and gives, and notes how it ended.
+priv layer temporal.Activities.Signing(by: str): temporal.Activities needs { temporal.Activities, temporal.Activity, Seen } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled, temporal.WillCompleteAsync } {
+        let info = temporal.Activity.info()
+        Seen.add("$by begins ${info.activity_type}${if info.is_local { " here" } else { "" }}")
+        let got = temporal.Activities.execute(activity_type, all_signed(args, by), attempt) catch { temporal.Failure { message, .. } => { Seen.add("$by: $message"); fail temporal.Failure { non_retryable: true, ..temporal.Failure.application("$message, says $by") } }, _ => ? }
+        Seen.add("$by ends")
+        signed(got, by)
+    }
+    ..
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn asks(s: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let a = Echo.execute_echo(s, SOON.clone())?
+    let l = provide { temporal.Workflow.Signing("w") } { Echo.execute_local_echo(s, LOCAL.clone())? }
+    let r = Echo.execute_refuse(s, SOON.clone()) catch { temporal.Failure { message, .. } => message.clone(), _ => ? }
+    "$a; $l; $r"
+}
+
+test "layers around activities change their input and result, and see how they end" {
+    provide { temporal.Worker.Live, Seen.Memory, Echo.Live, Echo.Worker, temporal.Activities.Signing("a"), temporal.Activities.Signing("b") } {
+        std.test.assert_eq("result", temporal.testing.execute_locally(asks_workflow, "x")?, "echo x>b>a>a>b; echo x>w>b>a>a>b>w; refused x>b>a, says a, says b")
+        std.test.assert_eq("seen", Seen.all(), [
+            "b begins echo", "a begins echo", "a ends", "b ends", "b begins echo here", "a begins echo here", "a ends", "b ends",
+            "b begins refuse", "a begins refuse", "a: refused x>b>a", "b: refused x>b>a, says a",
+        ])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client
+
+/// Notes each call of a client, and signs its header.
+priv layer temporal.Frontend.Signing(by: str): temporal.Frontend needs { temporal.Frontend, Seen } {
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { temporal.Error } {
+        Seen.add("$by start")
+        let got = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { header: signed_header(req.header, by), ..req.clone() })?
+        Seen.add("$by started")
+        got
+    }
+    fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { temporal.Error } {
+        Seen.add("$by signal")
+        temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { header: signed_header(req.header, by), ..req.clone() })?
+    }
+    fn query_workflow(req: temporal.api.workflowservice.v1.QueryWorkflowRequest) -> temporal.QueryProgress fails { temporal.Error } {
+        Seen.add("$by query")
+        let q = req.query.clone() ?? temporal.api.query.v1.WorkflowQuery {}
+        q.query_args = temporal.to_wire_args(all_signed(temporal.from_wire_args(q.query_args), by))
+        temporal.Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest { query: .Some(q), ..req.clone() })?
+    }
+    fn update_workflow_execution(req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> temporal.UpdateProgress fails { temporal.Error } {
+        Seen.add("$by update")
+        let r = req.request.clone() ?? temporal.api.update.v1.Request {}
+        let input = r.input.clone() ?? temporal.api.update.v1.Input {}
+        input.args = temporal.to_wire_args(all_signed(temporal.from_wire_args(input.args), by))
+        r.input = .Some(input)
+        temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { request: .Some(r), ..req.clone() })?
+    }
+    ..
+}
+priv fn signed_header(h: Option<temporal.api.common.v1.Header>, by: str) -> Option<temporal.api.common.v1.Header> {
+    let headers = temporal.Headers.from_wire(h)
+    let before = (headers.get<str>("by") ?? .None) ?? "nobody"
+    headers.insert("by", "$before>$by")
+    headers.to_wire()
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn whose(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let s = temporal.Workflow.recv_signal("go")?
+    "${temporal.Workflow.headers().get<str>("by")? ?? "?"}, ${s.headers.get<str>("by")? ?? "?"}"
+}
+
+test "layers around a client run in order, the last one first" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Seen.Memory } {
+        let h = provide { temporal.Frontend.Signing("a"), temporal.Frontend.Signing("b") } {
+            let h = temporal.Client.start_workflow(whose_workflow, temporal.NoValue {}, id: "w", task_queue: "q")?
+            let go: temporal.Signal<whose.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+            h.signal(go, temporal.NoValue {})?
+            h
+        }
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(whose_workflow))?
+        std.test.assert_eq("result", h.result()?, "nobody>b>a, nobody>b>a")
+        std.test.assert_eq("seen", Seen.all(), ["b start", "a start", "a started", "b started", "b signal", "a signal"])
+    }
+}
+
+test "layers around a client change what a query and an update are given" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live, Seen.Memory, Echo.Live, Echo.Worker } {
+        let w = temporal.Worker.new("q").register_workflow(desk_workflow).register_activities(Echo.activities())
+        let h = temporal.Client.start_workflow(Desk.definition(), "x", id: "d", task_queue: "q")?
+        let read: temporal.Query<Desk.Workflow, str, str> = temporal.Query { name: "read" }
+        let (update, query) = provide { temporal.Frontend.Signing("client") } { (h.handle.send_update(Desk.updates().change, "c")?, h.handle.start_query(read, "q")?) }
+        temporal.registry_tests.work(w)?
+        std.test.assert_eq("update", update.result()?, "changed c>client>a>b>b>a")
+        std.test.assert_eq("query", query.answer()?, .Some("2 for q>client>a>b>b>a"))
+        std.test.assert_eq("seen", Seen.all(), ["client update", "client query"])
+    }
+}

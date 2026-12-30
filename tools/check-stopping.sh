@@ -35,6 +35,7 @@ done
 stop_with INT TERM
 [ "$status" = 143 ] && [ "$took" -lt 1000 ] && ! grep -q finished "$work/log"
 
-status=0; "$work/stopping" early 2> "$work/log" || status=$?
+# If it isn't refused it runs on, so it has a time limit.
+status=0; timeout 60 "$work/stopping" early 2> "$work/log" || status=$?
 cat "$work/log"
 [ "$status" = 1 ] && grep -q "started tasks before Worker.run" "$work/log"

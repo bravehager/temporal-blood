@@ -1,0 +1,155 @@
+/// The machine that is a schedule (machines.blood). What a schedule decides is
+/// in scheduler/. This gives it what happens, and turns what it decides into
+/// actions.
+///
+/// Temporal's scheduler workflow does one thing after another: it takes no
+/// other start while it tries to make one. So this one decides nothing new
+/// while it has actions left. It does go on buffering starts.
+namespace temporal.server
+
+/// What the actions are. A start has its `BufferedStart` as data, the others
+/// the workflow with its first run.
+priv const START_ALONE: u32 = 1
+priv const START_OVERLAPPING: u32 = 2
+priv const CANCEL_RUNNING: u32 = 3
+priv const TERMINATE_RUNNING: u32 = 4
+
+/// Where the schedule's run has what a list of schedules shows of it, as on
+/// Temporal's server.
+const LISTED_INFO: str = "ScheduleInfo"
+const PAUSED: str = "TemporalSchedulePaused"
+
+priv fn listed_info(mut s: temporal.server.scheduler.Scheduler) -> temporal.api.common.v1.Payload {
+    temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("binary/plain") }], data: s.list_info().encode() }
+}
+
+/// The workflow that keeps a schedule, as Temporal calls it.
+fn schedule_workflow_id(schedule_id: str) -> str { "temporal-sys-scheduler:$schedule_id" }
+
+fn step_schedule(mut s: temporal.server.scheduler.Scheduler, input: MachineInput, busy: bool, now: std.time.Timestamp) -> Step needs { temporal.server.scheduler.TimeZones } {
+    let requests = temporal.server.scheduler.Requests {}
+    let from_action = false
+    match input {
+        .Began | .Woken => {},
+        .Asked(.Schedule(r)) => requests = r.clone(),
+        .Asked(_) => {},
+        .Did { action, went } => {
+            from_action = true
+            if action.what == START_ALONE || action.what == START_OVERLAPPING { note_start(mut s, action, went, now) }
+        },
+        .Closed(ended) => {
+            s.closed(ended.workflow_id, temporal.server.scheduler.Closed { status: ended.status, result: ended.result.clone(), failure: ended.failure.clone() })
+            // Those that wait for it may have to wait for an action first.
+            s.need_refresh = true
+        },
+    }
+    let token = s.conflict_token
+    let next = s.turn(requests, now)
+    let out = Step {}
+    let attributes = temporal.api.common.v1.SearchAttributes {}
+    // A new token says that the update was taken. Temporal takes away what an
+    // update leaves out if the namespace defined it, which ours doesn't do.
+    if requests.update is .Some(u) && s.conflict_token != token && u.search_attributes is .Some(sent) { attributes = sent.clone() }
+    // The end of an action by itself is no reason to act: whoever waits for
+    // the running workflow to stop would ask it to again.
+    if !busy && (!from_action || s.need_refresh) { out.actions = decide(mut s, now) }
+    out.wake = s.wakes(next, now)
+    out.done = s.expires(next) is .Some(at) && at <= now
+    attributes.indexed_fields.retain { f => f.key != PAUSED }
+    attributes.indexed_fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: PAUSED, value: .Some(json_payload("${s.state().paused}")) })
+    out.search_attributes = .Some(attributes)
+    out.memo.fields = [temporal.api.common.v1.Memo_FieldsEntry { key: LISTED_INFO, value: .Some(listed_info(mut s)) }]
+    out
+}
+
+/// A start has succeeded or not. If not, the next that waits gets its turn.
+priv fn note_start(mut s: temporal.server.scheduler.Scheduler, a: temporal.server.persistence.executions.MachineAction, went: Result<str, temporal.Error>, now: std.time.Timestamp) {
+    let .Some((start, workflow_id)) = read_start(a.data) else { return }
+    match went {
+        .Ok(run_id) => s.started(start, temporal.api.common.v1.WorkflowExecution { workflow_id, run_id: run_id.clone() }, a.what == START_OVERLAPPING, now),
+        .Err(_) => s.need_refresh = true,
+    }
+}
+
+/// What to do now, by the buffer and the overlap policies.
+priv fn decide(mut s: temporal.server.scheduler.Scheduler, now: std.time.Timestamp) -> Vec<Action> {
+    let out: Vec<Action> = []
+    s.need_refresh = false
+    loop {
+        let a = s.take_actions()
+        for start in a.overlapping { out.push(start_action(s, START_OVERLAPPING, start, now)) }
+        if a.alone is .Some(start) { out.push(start_action(s, START_ALONE, start, now)) }
+        if a.cancel || a.terminate { for w in s.info.running_workflows { out.push(Action { what: if a.terminate { TERMINATE_RUNNING } else { CANCEL_RUNNING }, data: w.encode() }) } }
+        // What is left waits for that one.
+        if !a.again || a.alone.is_some() { break }
+    }
+    out
+}
+
+/// The workflow ID is decided here, so that a change of the schedule doesn't
+/// make two workflows of one start.
+priv fn start_action(s: temporal.server.scheduler.Scheduler, what: u32, start: temporal.server.scheduler.BufferedStart, now: std.time.Timestamp) -> Action {
+    let record = start.to_record()
+    if s.start_request(start, "") is .Some(req) { record.workflow_id = req.workflow_id.clone() }
+    Action { what, data: record.encode(), time: s.start_timeout(start, now) }
+}
+
+priv fn read_start(data: Vec<u8>) -> Option<(temporal.server.scheduler.BufferedStart, str)> {
+    let r = temporal.server.api.schedule.v1.BufferedStart.decode(data.view_of(), proto.Options {}) catch { proto.Error { .. } => return .None }
+    .Some((temporal.server.scheduler.BufferedStart.from_record(r), r.workflow_id.clone()))
+}
+
+fn schedule_call(s: temporal.server.scheduler.Scheduler, a: temporal.server.persistence.executions.MachineAction, request_id: str) -> Option<MachineCall> {
+    if a.what == START_ALONE || a.what == START_OVERLAPPING {
+        let .Some((start, workflow_id)) = read_start(a.data) else { return .None }
+        let .Some(req) = s.start_request(start, request_id) else { return .None }
+        req.workflow_id = workflow_id
+        return .Some(.Start(req))
+    }
+    let w = temporal.api.common.v1.WorkflowExecution.decode(a.data.view_of(), proto.Options {}) catch { proto.Error { .. } => return .None }
+    let to = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: w.workflow_id.clone() })
+    .Some(if a.what == TERMINATE_RUNNING {
+        .Terminate(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: to, first_execution_run_id: w.run_id.clone(), identity: s.identity(), reason: "terminated by schedule overlap policy" })
+    } else {
+        .Cancel(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: to, first_execution_run_id: w.run_id.clone(), identity: s.identity(), request_id: request_id.clone(), reason: "cancelled by schedule overlap policy" })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// From outside
+
+/// Makes a schedule and has it begin. `patch` is the first thing it is asked.
+/// Gives the run that keeps it.
+pub fn Queries.start_schedule(mut qs: Queries, schedule_id: str, schedule: temporal.api.schedule.v1.Schedule, patch: Option<temporal.api.schedule.v1.SchedulePatch>, request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let s = temporal.server.scheduler.Scheduler.new(temporal.server.scheduler.ScheduleName { namespace_name: "default", namespace_id: NAMESPACE_ID, schedule_id: schedule_id.clone() }, schedule, now)
+    if patch is .Some(p) { let _ = s.turn(temporal.server.scheduler.Requests { patch: .Some(p.clone()) }, now) }
+    let start = request.clone()
+    start.workflow_id = schedule_workflow_id(schedule_id)
+    start.workflow_type = .Some(temporal.api.common.v1.WorkflowType { name: "temporal-sys-scheduler-workflow" })
+    start.task_queue = temporal.task_queue("temporal-sys-per-ns-tq")
+    // Keeps it out of lists of workflows.
+    let attributes = start.search_attributes.clone() ?? temporal.api.common.v1.SearchAttributes {}
+    attributes.indexed_fields = attributes.indexed_fields.filter { f => f.key != "TemporalNamespaceDivision" }
+    attributes.indexed_fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "TemporalNamespaceDivision", value: .Some(temporal.text("TemporalScheduler").to_wire()) })
+    start.search_attributes = .Some(attributes)
+    qs.start_machine(.Schedule(move s), start, now)?
+}
+
+/// Patches or updates a schedule. The same `request_id` does so once.
+pub fn Queries.change_schedule(mut qs: Queries, schedule_id: str, request_id: str, r: temporal.server.scheduler.Requests, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    qs.ask_machine(schedule_workflow_id(schedule_id), request_id, .Schedule(r.clone()), now)?
+}
+
+/// A schedule as it was stored last, and the run that keeps it, which may have
+/// closed.
+priv fn stored_schedule(schedule_id: str) -> (temporal.server.scheduler.Scheduler, temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let state = describe_run(schedule_workflow_id(schedule_id))?
+    let .Some(stored) = state.machine else { fail error(.NotFound, "schedule not found") }
+    match move Machine.decode(stored)? { .Schedule(s) => (s, state), _ => fail error(.Internal, "corrupt record: ${state.workflow_id} is not a schedule") }
+}
+
+/// The schedule, if it is running.
+pub fn schedule_of(schedule_id: str) -> temporal.server.scheduler.Scheduler needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let (m, _) = machine_of(schedule_workflow_id(schedule_id))?
+    match move m { .Schedule(s) => s, _ => fail error(.Internal, "corrupt record: $schedule_id is not a schedule") }
+}

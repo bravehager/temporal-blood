@@ -1,5 +1,6 @@
 /// History's transfer queue: the workflow and activity tasks it has to give to
-/// matching, and what a run has to tell others (children.blood), as in
+/// matching, and what a run has to tell others (children.blood,
+/// external.blood), as in
 /// Temporal's service/history (transfer_queue_active_task_executor.go).
 ///
 /// A task is written together with the run's state that makes it, so none is
@@ -16,6 +17,9 @@
 /// (`Queries.take_update`).
 namespace temporal.server
 
+/// How long a run that takes no signals, as it is closing, is left alone.
+priv const BUSY_WAIT: std.time.Duration = std.time.seconds(1)
+
 /// How far history is with the transfer queue.
 @derive(Eq, Show) struct TransferQueue {
     /// The last task read. All before it have been read too.
@@ -26,6 +30,8 @@ namespace temporal.server
     unfinished: Vec<temporal.server.persistence.executions.TransferTask> = []
     /// The last try to do them all left some.
     behind: bool = false
+    /// When to try those again that another run had no time for.
+    retry_at: Option<std.time.Timestamp> = .None
     /// When to delete the ones done since the last time, if there are any.
     delete_at: Option<std.time.Timestamp> = .None
 }
@@ -49,59 +55,91 @@ fn is_needed(x: temporal.server.persistence.executions.TransferTask, state: temp
     match x.kind {
         .Workflow => is_waiting(x.task, .Workflow, state),
         .Activity => is_waiting(x.task, .Activity, state),
-        .StartChild => state.status == .Running,
-        .Close => state.new_execution_run_id.is_empty() || Bugs.planted(.ContinuedChildEnds),
+        .StartChild | .Cancel | .Signal => state.status == .Running,
+        .Machine => has_action(state, x.task.scheduled_id),
+        .Close => (state.parent.is_some() || state.owner.is_some()) && (state.new_execution_run_id.is_empty() || Bugs.planted(.ContinuedChildEnds)) || has_dependents(state),
     }
 }
 
-/// Does the transfer tasks. One that fails is done again
-/// the next time, and doesn't hold up the others.
-fn Queries.hand_over(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+/// Does the transfer tasks of every shard. One that fails is done again the
+/// next time, and doesn't hold up the others.
+fn Queries.hand_over(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let failed: Option<temporal.Error> = .None
-    let again: Vec<temporal.server.persistence.executions.TransferTask> = []
-    loop {
-        if qs.transfers.unfinished.is_empty() {
-            if !qs.transfers.unread { break }
-            if (try qs.read_transfer_tasks()) is .Err(e) { failed = .Some(failed ?? e); break }
-            continue
-        }
-        let .Some(i) = Dispatch.next_transfer(qs.transfers.unfinished.view_of()) else { break }
-        let .Some(t) = qs.transfers.unfinished.try_remove(i) else { break }
-        if (try qs.do_transfer(t, now)) is .Err(e) {
-            failed = .Some(failed ?? e)
-            if !Bugs.planted(.FailedTransferForgotten) { again.push(move t); continue }
-        }
-        if qs.transfers.delete_at.is_none() { qs.transfers.delete_at = .Some(temporal.later(now, DELETE_INTERVAL)) }
+    let count = qs.places()?
+    for s in 0..count { if (try qs.hand_over_shard(s, now)) is .Err(e) { failed = .Some(failed ?? e) } }
+    // A task can lead to one in a shard that was done already.
+    while failed.is_none() && qs.shards.any({ s => s.open && s.transfers.has_new() }) {
+        for s in 0..count { if qs.shards[s].open && qs.shards[s].transfers.has_new() && (try qs.hand_over_shard(s, now)) is .Err(e) { failed = .Some(failed ?? e) } }
     }
-    for t in move again { qs.transfers.unfinished.push(move t) }
-    qs.transfers.behind = failed.is_some() || !qs.transfers.unfinished.is_empty()
     if failed is .Some(e) { fail e }
 }
 
-priv fn Queries.read_transfer_tasks(mut qs: Queries) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let tasks = temporal.server.persistence.executions.Executions.transfer_tasks(qs.transfers.read_to, TASK_PAGE) catch { e => fail error_from_executions(e) }
-    if tasks.len() < TASK_PAGE { qs.transfers.unread = false }
-    if tasks.is_empty() { return }
-    qs.transfers.read_to = tasks[tasks.len() - 1].id
-    qs.transfers.unfinished = tasks
+/// There are tasks to read, and none before them that had to be left.
+priv fn TransferQueue.has_new(q: TransferQueue) -> bool { q.unread && !q.behind }
+
+priv fn Queries.hand_over_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if !qs.serves(s) { return }
+    qs.open_shard(s)?
+    let failed: Option<temporal.Error> = .None
+    let again: Vec<temporal.server.persistence.executions.TransferTask> = []
+    let busy: Vec<temporal.server.persistence.executions.TransferTask> = []
+    loop {
+        // A task can lose the shard and still go well, at the new owner.
+        if !qs.shards[s].open { if failed is .Some(e) { fail e }; return }
+        if qs.shards[s].transfers.unfinished.is_empty() {
+            if !qs.shards[s].transfers.unread { break }
+            if (try qs.read_transfer_tasks(s)) is .Err(e) { failed = .Some(failed ?? e); break }
+            continue
+        }
+        let .Some(i) = Dispatch.next_transfer(qs.shards[s].transfers.unfinished.view_of()) else { break }
+        let .Some(t) = qs.shards[s].transfers.unfinished.try_remove(i) else { break }
+        if (try qs.at_place(s) { mut q => try q.do_transfer(t, now) }) is .Err(e) {
+            // Whoever has the shard now does it.
+            if !qs.shards[s].open { fail failed ?? e }
+            // Nothing is wrong, so nobody has to hear of it.
+            if e.kind is .ResourceExhausted { busy.push(move t); continue }
+            failed = .Some(failed ?? e)
+            if !Bugs.planted(.FailedTransferForgotten) { again.push(move t); continue }
+        }
+        qs.shards[s].done += 1
+        if qs.shards[s].transfers.delete_at.is_none() { qs.shards[s].transfers.delete_at = .Some(temporal.later(now, DELETE_INTERVAL)) }
+    }
+    for t in move again { qs.shards[s].transfers.unfinished.push(move t) }
+    qs.shards[s].transfers.behind = failed.is_some() || !qs.shards[s].transfers.unfinished.is_empty()
+    qs.shards[s].transfers.retry_at = if busy.is_empty() { .None } else { .Some(temporal.later(now, BUSY_WAIT)) }
+    for t in move busy { qs.shards[s].transfers.unfinished.push(move t) }
+    if failed is .Some(e) { fail e }
 }
 
-priv fn Queries.do_transfer(mut qs: Queries, t: temporal.server.persistence.executions.TransferTask, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+priv fn Queries.read_transfer_tasks(mut qs: Queries, s: u64) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let tasks = temporal.server.persistence.executions.Executions.transfer_tasks(qs.shards[s].info.id, qs.shards[s].transfers.read_to, TASK_PAGE) catch { e => fail error_from_executions(e) }
+    if tasks.len() < TASK_PAGE { qs.shards[s].transfers.unread = false }
+    if tasks.is_empty() { return }
+    qs.shards[s].transfers.read_to = tasks[tasks.len() - 1].id
+    qs.shards[s].transfers.unfinished = tasks
+}
+
+priv fn Queries.do_transfer(mut qs: Queries, t: temporal.server.persistence.executions.TransferTask, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let state = temporal.server.persistence.executions.Executions.load(t.task.run_id) catch { e => fail error_from_executions(e) }
     match t.kind {
-        .Workflow => if is_waiting(t.task, .Workflow, state) { qs.matching.add(.Workflow, t.queue, t.task, now)? },
-        .Activity => if is_waiting(t.task, .Activity, state) { qs.matching.add(.Activity, t.queue, t.task, now)? },
+        .Workflow => if is_waiting(t.task, .Workflow, state) { qs.matching.add(.Workflow, t.queue, t.task, task_version(state), now)? },
+        .Activity => if is_waiting(t.task, .Activity, state) { qs.matching.add(.Activity, t.queue, t.task, task_version(state), now)? },
         .StartChild => qs.start_child_run(state, t.task.scheduled_id, now)?,
-        .Close => qs.report_close(state, now)?,
+        .Cancel | .Signal => qs.pass_on_request(state, t.task.scheduled_id, now)?,
+        .Machine => qs.do_action(state, t.task.scheduled_id, now)?,
+        .Close => { qs.report_close(state, now)?; qs.report_to_owner(state, now)?; qs.apply_close_policies(state, now)? },
     }
 }
 
 /// Deletes the tasks before the first that isn't done, if it is time. If that
 /// fails, the next `tick` tries again.
-fn Queries.delete_transfer_tasks(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } {
+fn Queries.delete_transfer_tasks(mut qs: Queries, s: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } {
     let careless = Bugs.planted(.UnfinishedTransferDeleted)
-    if !(careless && qs.transfers.behind) && !(qs.transfers.delete_at is .Some(at) && at <= now) { return }
-    let last = qs.transfers.read_to
-    if !careless { for t in qs.transfers.unfinished { last = std.num.min(last, t.id - 1) } }
-    if (try temporal.server.persistence.executions.Executions.complete_transfer_tasks(last)).is_ok() { qs.transfers.delete_at = .None }
+    if !(careless && qs.shards[s].transfers.behind) && !(qs.shards[s].transfers.delete_at is .Some(at) && at <= now) { return }
+    let last = qs.shards[s].transfers.read_to
+    if !careless { for t in qs.shards[s].transfers.unfinished { last = std.num.min(last, t.id - 1) } }
+    if (try temporal.server.persistence.executions.Executions.complete_transfer_tasks(qs.shards[s].info.id, last)).is_err() { return }
+    qs.shards[s].transfers.delete_at = .None
+    qs.shards[s].info.transfers_done = if Bugs.planted(.PositionPastUnfinished) { qs.shards[s].transfers.read_to } else { last }
+    qs.tasks_deleted(s, now)
 }

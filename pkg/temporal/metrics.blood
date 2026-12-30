@@ -1,14 +1,14 @@
-/// Metrics: what the worker counts and measures, under the names that the
-/// Rust and Go SDKs use. They go to the layer of `Metrics` provided. The
-/// default takes nothing.
+/// Metrics: what the worker and the client count and measure, under the names
+/// that the Rust and Go SDKs use. They go to the layer of `Metrics` provided.
+/// The default takes nothing.
 namespace temporal
 
-/// Activities can use it for metrics of their own. Workflow code can't, since
-/// it runs again and again.
-pub service Metrics default Metrics.None {
+/// Workflows and activities can use it for metrics of their own.
+pub shareable service Metrics default Metrics.None {
     /// Nanoseconds on a clock that only goes forward, for measuring. `.None`
-    /// says that nothing takes metrics, and then the worker makes none.
-    fn now() -> Option<u64>;
+    /// says that nothing takes metrics, and then the worker makes none. In
+    /// workflow code it is the workflow's own time, and always there.
+    fn clock() -> Option<u64>;
     /// Adds `by` to a counter. A label is a name and a value.
     fn count(name: str, labels: [(str, str)], by: u64);
     /// Moves a gauge up or down by `by`.
@@ -21,7 +21,7 @@ pub service Metrics default Metrics.None {
 }
 
 pub layer Metrics.None: Metrics {
-    fn now() -> Option<u64> { .None }
+    fn clock() -> Option<u64> { .None }
     fn count(name: str, labels: [(str, str)], by: u64) {}
     fn gauge(name: str, labels: [(str, str)], by: i64) {}
     fn record(name: str, labels: [(str, str)], took: std.time.Duration) {}
@@ -108,7 +108,7 @@ priv fn no_series() -> std.sync.Mutex<Vec<Series>> { std.sync.Mutex.new([]) }
 pub layer Metrics.Memory: Metrics needs { Metrics, std.sys.Clock } {
     let all: std.sync.Mutex<Vec<Series>> = no_series()
 
-    fn now() -> Option<u64> { .Some(std.sys.Clock.now()) }
+    fn clock() -> Option<u64> { .Some(std.sys.Clock.now()) }
     fn count(name: str, labels: [(str, str)], by: u64) { add_to(all, "counter", name, labels, by.to_i64()); Metrics.count(name, labels, by) }
     fn gauge(name: str, labels: [(str, str)], by: i64) { add_to(all, "gauge", name, labels, by); Metrics.gauge(name, labels, by) }
     fn record(name: str, labels: [(str, str)], took: std.time.Duration) { add_to(all, "histogram", name, labels, std.num.max(took.ns / 1_000_000, 0)); Metrics.record(name, labels, took) }
@@ -132,6 +132,94 @@ pub layer Metrics.Memory: Metrics needs { Metrics, std.sys.Clock } {
     }
 }
 
+// What workflow code measures.
+
+/// A metric of a workflow's own, from a workflow task. Workflow code can't
+/// reach a `Metrics` outside, so the worker passes it on once the code has run.
+@derive(Eq, Show) pub struct WorkflowMetric {
+    pub name: str
+    pub labels: Vec<(str, str)>
+    pub change: MetricChange
+}
+
+@derive(Eq, Show) pub enum MetricChange {
+    Count(u64)
+    Gauge(i64)
+    Record(std.time.Duration)
+}
+
+/// Keeps a change that is new, as `Context.log` does a line.
+fn Context.measure(mut c: Context, name: str, labels: [(str, str)], change: MetricChange) {
+    if c.repeats_line() || !c.is_new() { return }
+    c.metrics.push(WorkflowMetric { name: name.clone(), labels: labels.to_vec(), change: change.clone() })
+}
+
+/// Passes on what the workflow of `task` measured.
+fn pass_on_metrics(metrics: Vec<WorkflowMetric>, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { Metrics } {
+    for m in metrics {
+        let labels = joined_labels([("workflow_type", type_of(task))], m.labels)
+        match m.change {
+            .Count(by) => Metrics.count(m.name, labels, by),
+            .Gauge(by) => Metrics.gauge(m.name, labels, by),
+            .Record(took) => Metrics.record(m.name, labels, took),
+        }
+    }
+}
+
+// What the client measures.
+
+/// A call to the server.
+struct ServerCall {
+    /// The name of the RPC.
+    operation: str
+    temporal_namespace: str
+    /// For those that the Rust SDK says it of.
+    task_queue: str = ""
+    /// Whether the Rust SDK counts it as one that the server holds. It doesn't
+    /// count `PollWorkflowExecutionUpdate` so.
+    is_long: bool = false
+}
+
+/// The `status_code` of a call that got no answer, as its connection failed.
+const TRANSPORT_ERROR: str = "TRANSPORT_ERROR"
+
+/// The call has ended, since `started`, with status `failed` unless it went
+/// well.
+fn ServerCall.measure(c: ServerCall, started: Option<u64>, failed: Option<str>) needs { Metrics } {
+    if started.is_none() { return }
+    let labels: Vec<(str, str)> = [("operation", c.operation.clone()), ("namespace", c.temporal_namespace.clone())]
+    if !c.task_queue.is_empty() { labels.push(("task_queue", c.task_queue.clone())) }
+    let name = if c.is_long { "temporal_long_request" } else { "temporal_request" }
+    Metrics.count(name, labels, 1)
+    Metrics.record("${name}_latency", labels, time_since(started))
+    let .Some(code) = failed else { return }
+    labels.push(("status_code", code.clone()))
+    Metrics.count("${name}_failure", labels, 1)
+}
+
+/// As gRPC spells it.
+fn status_code(c: grpc.Code) -> str {
+    match c {
+        .Ok => "OK",
+        .Cancelled => "CANCELLED",
+        .Unknown => "UNKNOWN",
+        .InvalidArgument => "INVALID_ARGUMENT",
+        .DeadlineExceeded => "DEADLINE_EXCEEDED",
+        .NotFound => "NOT_FOUND",
+        .AlreadyExists => "ALREADY_EXISTS",
+        .PermissionDenied => "PERMISSION_DENIED",
+        .ResourceExhausted => "RESOURCE_EXHAUSTED",
+        .FailedPrecondition => "FAILED_PRECONDITION",
+        .Aborted => "ABORTED",
+        .OutOfRange => "OUT_OF_RANGE",
+        .Unimplemented => "UNIMPLEMENTED",
+        .Internal => "INTERNAL",
+        .Unavailable => "UNAVAILABLE",
+        .DataLoss => "DATA_LOSS",
+        .Unauthenticated => "UNAUTHENTICATED",
+    }
+}
+
 // What the worker measures.
 
 const WORKFLOW_WORKER: str = "WorkflowWorker"
@@ -139,14 +227,14 @@ const ACTIVITY_WORKER: str = "ActivityWorker"
 const LOCAL_ACTIVITY_WORKER: str = "LocalActivityWorker"
 
 /// Counts one, if anything takes metrics.
-fn count_one(name: str, labels: [(str, str)] = []) needs { Metrics } { if Metrics.now().is_some() { Metrics.count(name, labels, 1) } }
+fn count_one(name: str, labels: [(str, str)] = []) needs { Metrics } { if Metrics.clock().is_some() { Metrics.count(name, labels, 1) } }
 
 /// Another poll waits, or with -1 it is over.
-fn note_poll(poller_type: str, by: i64) needs { Metrics } { if Metrics.now().is_some() { Metrics.gauge("temporal_num_pollers", [("poller_type", poller_type.clone())], by) } }
+fn note_poll(poller_type: str, by: i64) needs { Metrics } { if Metrics.clock().is_some() { Metrics.gauge("temporal_num_pollers", [("poller_type", poller_type.clone())], by) } }
 
 /// A worker has `slots` for tasks of `worker_type`, or with `up` false no longer.
 fn note_slots(worker_type: str, slots: u64, up: bool) needs { Metrics } {
-    if Metrics.now().is_none() { return }
+    if Metrics.clock().is_none() { return }
     let labels = [("worker_type", worker_type.clone())]
     let n = slots.to_i64()
     Metrics.gauge("temporal_worker_task_slots_available", labels, if up { n } else { 0 - n })
@@ -155,7 +243,7 @@ fn note_slots(worker_type: str, slots: u64, up: bool) needs { Metrics } {
 
 /// A task takes a slot, or with `taken` false gives it back.
 fn note_slot(worker_type: str, taken: bool) needs { Metrics } {
-    if Metrics.now().is_none() { return }
+    if Metrics.clock().is_none() { return }
     let labels = [("worker_type", worker_type.clone())]
     Metrics.gauge("temporal_worker_task_slots_available", labels, if taken { -1 } else { 1 })
     Metrics.gauge("temporal_worker_task_slots_used", labels, if taken { 1 } else { -1 })
@@ -167,7 +255,7 @@ priv fn time_between(a: Option<google.protobuf.Timestamp>, b: Option<google.prot
     .Some(std.time.nanos(if to.ns > from.ns { (to.ns - from.ns).to_u64() } else { 0 }))
 }
 priv fn time_since(started: Option<u64>) -> std.time.Duration needs { Metrics } {
-    let (.Some(from), .Some(to)) = (started, Metrics.now()) else { return std.time.nanos(0) }
+    let (.Some(from), .Some(to)) = (started, Metrics.clock()) else { return std.time.nanos(0) }
     std.time.nanos(to - from)
 }
 
@@ -184,7 +272,7 @@ fn measure_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQ
 
 /// The server has taken `reply` to `task`, which has the whole history. Counts how the run closed, if it did.
 fn measure_closed_run(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, reply: WorkflowReply) needs { Metrics } {
-    if Metrics.now().is_none() { return }
+    if Metrics.clock().is_none() { return }
     let .Completed(r) = reply else { return }
     let began: Option<google.protobuf.Timestamp> = if task.history is .Some(h) && !h.events.is_empty() { h.events[0].event_time.clone() } else { .None }
     for c in r.commands {
@@ -201,10 +289,22 @@ fn measure_closed_run(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueu
     }
 }
 
+/// The worker has got `task` from a poll, or with `eager` along with the
+/// answer to a workflow task.
+fn count_received(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, eager: bool) needs { Metrics } {
+    if Metrics.clock().is_none() { return }
+    let labels = activity_labels(task)
+    labels.push(("eager", "$eager"))
+    Metrics.count("temporal_activity_task_received", labels, 1)
+}
+priv fn activity_labels(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> Vec<(str, str)> {
+    [("activity_type", type_name(task.activity_type)), ("workflow_type", if task.workflow_type is .Some(t) { t.name.clone() } else { "" })]
+}
+
 /// An attempt of an activity has run, since `started`.
 fn measure_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, reply: ActivityReply, started: Option<u64>) needs { Metrics } {
     if started.is_none() { return }
-    let labels: Vec<(str, str)> = [("activity_type", type_name(task.activity_type)), ("workflow_type", if task.workflow_type is .Some(t) { t.name.clone() } else { "" })]
+    let labels = activity_labels(task)
     if time_between(task.current_attempt_scheduled_time, task.started_time) is .Some(d) { Metrics.record("temporal_activity_schedule_to_start_latency", labels, d) }
     let took = time_since(started)
     Metrics.record("temporal_activity_execution_latency", labels, took)
@@ -214,14 +314,14 @@ fn measure_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueR
             labels.push(("failure_reason", "ActivityError"))
             Metrics.count("temporal_activity_execution_failed", labels, 1)
         },
-        .Canceled(_) => {},
+        .Canceled(_) | .WillCompleteAsync => {},
     }
 }
 
 /// Attempts at local activities of a workflow of type `workflow_type` have
 /// begun or ended, as `tallies` say.
 fn measure_local_attempts(tallies: Vec<LocalTally>, workflow_type: str) needs { Metrics } {
-    if tallies.is_empty() || Metrics.now().is_none() { return }
+    if tallies.is_empty() || Metrics.clock().is_none() { return }
     for t in tallies {
         let labels: Vec<(str, str)> = [("activity_type", t.activity_type.clone()), ("workflow_type", workflow_type.clone())]
         let .Some(end) = t.end else { Metrics.count("temporal_local_activity_total", labels, 1); continue }

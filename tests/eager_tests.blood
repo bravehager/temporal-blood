@@ -1,0 +1,179 @@
+/// Workflows that start eagerly, and activities that come with the answer to
+/// the workflow task that scheduled them. The first is the SDK features'
+/// `eager_workflow/successful_start` and the Rust SDK's `eager.rs`.
+namespace temporal.tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Bells { fn ring(which: str) -> str; }
+priv layer Bells.Live: Bells { fn ring(which: str) -> str { "$which rang, hush" } }
+
+/// Rings a bell for each word, all at once.
+@derive(temporal.WorkflowFunction)
+pub fn peal(words: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let options = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)) }
+    let rung = [Bells.start_ring(w, options)? for w in std.text.split(words, " ")]
+    let got: Vec<str> = []
+    for b in rung { got.push(Bells.wait_ring(b)?) }
+    "${got.len()}: ${got[0]}"
+}
+
+/// Waits a second for someone to ring.
+@derive(temporal.WorkflowFunction)
+pub fn doorbell(which: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    Bells.execute_ring(which, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)), schedule_to_start_timeout: .Some(std.time.seconds(1)) }) catch { temporal.Failure { .. } => "nobody rang", _ => ? }
+}
+
+/// What came without a poll, as the client got it from the server.
+priv service Came {
+    fn note_first(readable: bool);
+    fn note_activities(count: u64, readable: bool);
+    fn take() -> str;
+}
+priv struct Arrivals { first: u64 = 0, activities: Vec<u64> = [], readable: bool = false }
+priv fn no_arrivals() -> std.sync.Mutex<Arrivals> { std.sync.Mutex.new(Arrivals {}) }
+priv layer Came.Counted: Came {
+    let all: std.sync.Mutex<Arrivals> = no_arrivals()
+    fn note_first(readable: bool) { all.with { mut a => a.first += 1; a.readable = a.readable || readable } }
+    fn note_activities(count: u64, readable: bool) { all.with { mut a => a.activities.push(count); a.readable = a.readable || readable } }
+    fn take() -> str {
+        all.with { mut a =>
+            let came = std.text.join(["$n" for n in a.activities if n > 0], " and ")
+            let said = "${a.first} first, ${if came.is_empty() { "no" } else { came }} activities${if a.readable { ", readable" } else { "" }}"
+            a = Arrivals {}
+            said
+        }
+    }
+}
+
+priv fn says_hush(bytes: Vec<u8>) -> bool { std.text.from_utf8_lossy(bytes.view_of()).contains("hush") }
+
+priv layer temporal.Frontend.Arriving: temporal.Frontend needs { temporal.Frontend, Came } {
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { temporal.Error } {
+        let r = temporal.Frontend.start_workflow_execution(req)?
+        if r.eager_workflow_task is .Some(t) { Came.note_first(says_hush(t.encode())) }
+        r
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
+        let r = temporal.Frontend.respond_workflow_task_completed(req)?
+        Came.note_activities(r.activity_tasks.len(), r.activity_tasks.any { t => says_hush(t.encode()) })
+        r
+    }
+    ..
+}
+
+/// The result of a workflow that asks for an eager start.
+priv fn rings(id: str) -> str needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    temporal.Client.execute_workflow(peal_workflow, "hush hush hush hush hush", id: id.clone(), task_queue: id.clone(), enable_eager_workflow_start: true) catch {
+        temporal.Failure { message, .. } => "failed: $message",
+        temporal.Canceled { .. } => "canceled",
+        _ => ?
+    }
+}
+
+/// Rings on a worker that has the workflow only.
+priv fn rings_alone(id: str) -> str needs { temporal.Frontend, temporal.Connection, Came, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.start_workflow(doorbell_workflow, "hush", id: id.clone(), task_queue: id.clone())?
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new(id).register_workflow(doorbell_workflow).run_until(stop)? }
+        let got = h.result() catch { temporal.Failure { message, .. } => "failed: $message", temporal.Error { message, .. } => "error: $message", temporal.Canceled { .. } => "canceled" }
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        "$got; ${Came.take()}"
+    }
+}
+
+/// Runs one workflow, on a worker with `options` that shares the client
+/// unless `apart`. The worker has a queue of its own.
+priv fn peals(at: temporal.ClientOptions, id: str, apart: bool, options: temporal.WorkerOptions) -> str
+    needs { temporal.Frontend, temporal.Connection, Came, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let result = scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork {
+            let w = temporal.Worker.new(id).register_workflow(peal_workflow).register_activities(Bells.activities())
+            provide { Bells.Live, Bells.Worker } { w.run_until(stop, options)? }
+        }
+        // A worker takes a moment to start.
+        std.tasks.sleep(std.time.millis(300)) ?? ()
+        let got = try {
+            if apart { provide { temporal.Client.Live(at), temporal.Frontend.Arriving } { rings(id)? } } else { rings(id)? }
+        }
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        got?
+    }
+    let events = temporal.tests.final_history(id)?
+    let eager = events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.eager_execution_accepted
+    "$result; ${if eager { "eager" } else { "from a poll" }}; ${Came.take()}"
+}
+
+priv const PEALS: [str; 7] = [
+    "together: 5: hush rang, hush; eager; 1 first, 3 activities, readable",
+    "apart: 5: hush rang, hush; from a poll; 0 first, 3 activities, readable",
+    "two slots left: 5: hush rang, hush; eager; 1 first, 2 activities, readable",
+    "turned off: 5: hush rang, hush; eager; 1 first, no activities, readable",
+    "no activities on the worker: nobody rang; 0 first, no activities",
+    "encoded: 5: hush rang, hush; eager; 1 first, 3 activities",
+    "no worker left: from a poll; 0 first, no activities",
+]
+
+priv fn all_peals(at: temporal.ClientOptions, id: str) -> Vec<str>
+    needs { std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let out: Vec<str> = []
+    provide { Came.Counted, temporal.Client.Live(at), temporal.Frontend.Arriving } {
+        out.push("together: ${peals(at, "$id-1", false, temporal.WorkerOptions {})?}")
+        out.push("apart: ${peals(at, "$id-2", true, temporal.WorkerOptions {})?}")
+        // One of the three is for the poll.
+        out.push("two slots left: ${peals(at, "$id-3", false, temporal.WorkerOptions { max_concurrent_activities: 3 })?}")
+        out.push("turned off: ${peals(at, "$id-4", false, temporal.WorkerOptions { max_eager_activity_reservations_per_workflow_task: 0 })?}")
+        out.push("no activities on the worker: ${rings_alone("$id-7")?}")
+        provide { temporal.PayloadCodec.Stamp("k"), temporal.Frontend.Encoded } { out.push("encoded: ${peals(at, "$id-5", false, temporal.WorkerOptions {})?}") }
+        let from: u64 = 0
+        for w in readable_of("$id-5", "", ["hush", "json/plain"], mut from)? { out.push("overheard: $w") }
+        let _ = temporal.Client.start_workflow(peal_workflow, "hush", id: "$id-6", task_queue: "$id-5", enable_eager_workflow_start: true)?
+        let started = temporal.tests.final_history("$id-6")?
+        let eager = started[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.eager_execution_accepted
+        out.push("no worker left: ${if eager { "eager" } else { "from a poll" }}; ${Came.take()}")
+    }
+    out
+}
+
+/// The same, or why it failed.
+priv fn all_told(at: temporal.ClientOptions, id: str) -> Vec<str>
+    needs { std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    all_peals(at, id) catch { temporal.Error { message, .. } => ["error: $message"].to_vec() }
+}
+
+@tag("live")
+test "a worker gets tasks without a poll on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        same_story(all_peals(at, "peal-${fresh_suffix()}")?, PEALS)
+    }
+}
+
+test "a worker gets tasks without a poll on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = all_told(at, "peal")
+            stop.cancel()
+            server.join()?
+            same_story(got, PEALS)
+        }
+    }
+}
+
+test "starts that can't be eager refuse to be asked for it" {
+    provide { ServerFamily } {
+        let options = temporal.StartWorkflowOptions { id: "w", task_queue: "q", enable_eager_workflow_start: true }
+        assert (try temporal.start_workflow_action(peal_workflow, "hush", options)) is .Err(e) && e.message == "a schedule can't start workflows with enable_eager_workflow_start"
+        let s: temporal.Signal<peal.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+        assert (try temporal.Client.signal_with_start_workflow(peal_workflow, "hush", s, temporal.NoValue {}, options)) is .Err(e) && e.message == "signal_with_start_workflow can't start workflows with enable_eager_workflow_start"
+    }
+}

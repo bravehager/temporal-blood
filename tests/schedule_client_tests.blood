@@ -66,24 +66,86 @@ priv fn info() -> temporal.api.schedule.v1.ScheduleInfo {
     }
 }
 
-priv fn action() -> temporal.ScheduleAction { temporal.start_workflow_action_untyped("report", [temporal.text("sales")], id: "report", task_queue: "reports") }
+priv fn action() -> temporal.ScheduleAction fails { temporal.Error } { temporal.start_workflow_action_untyped("report", [temporal.text("sales")], id: "report", task_queue: "reports")? }
 
-test "a schedule's workflows start with the memo, summary and details it was given" {
+test "a schedule's workflows start with the memo, headers, summary and details it was given" {
     provide { std.sys.Random.Live, Recording } {
         let memo = temporal.Memo.new()
         memo.insert("team", "sales")
-        let action = temporal.start_workflow_action_untyped("report", [], id: "report", task_queue: "reports", memo: memo.clone(), static_summary: .Some("Sales"), static_details: .Some("Every day"))
+        let headers = temporal.Headers.new()
+        headers.insert("user", "Ann")
+        let action = temporal.start_workflow_action_untyped("report", [], id: "report", task_queue: "reports", memo: memo.clone(), headers: headers.clone(), static_summary: .Some("Sales"), static_details: .Some("Every day"))?
         let _ = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions { action, spec: temporal.ScheduleSpec { cron_strings: ["@daily"] } })?
         let sent = Sent.created()[0].clone()
-        assert sent.schedule is .Some(s) && s.action is .Some(a) && a.action is .Some(.StartWorkflow(w)) && w.memo.is_some() && w.memo == memo.to_wire()
+        assert sent.schedule is .Some(s) && s.action is .Some(a) && a.action is .Some(.StartWorkflow(w)) && w.memo.is_some() && w.memo == memo.to_wire() && w.header.is_some() && w.header == headers.to_wire()
             && w.user_metadata == .Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(temporal.text("Sales").to_wire()), details: .Some(temporal.text("Every day").to_wire()) })
+    }
+}
+
+/// Zips what the codec below it then stamps.
+priv layer temporal.PayloadCodec.Zip: temporal.PayloadCodec needs { temporal.PayloadCodec } {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        temporal.PayloadCodec.encode([temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("binary/zip") }], data: std.compress.gzip.compress(p.encode().view_of()) } for p in payloads], context)?
+    }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        [unzipped(p)? for p in temporal.PayloadCodec.decode(payloads, context)?]
+    }
+}
+priv fn unzipped(p: temporal.api.common.v1.Payload) -> temporal.api.common.v1.Payload fails { temporal.PayloadConversionError } {
+    if !p.metadata.any({ m => m.key == "encoding" && std.text.from_utf8_lossy(m.value.view_of()) == "binary/zip" }) { return p.clone() }
+    let data = std.compress.gzip.decompress(p.data.view_of(), 1_000_000) catch { _ => fail temporal.PayloadConversionError { message: "not zipped" } }
+    temporal.api.common.v1.Payload.decode(data.view_of(), proto.Options {}) catch { _ => fail temporal.PayloadConversionError { message: "broken" } }
+}
+
+test "with a codec, or two in a chain, a schedule's values can't be read on the server" {
+    provide { temporal.registry_tests.OwnServer, Recording, temporal.PayloadCodec.Stamp("k"), temporal.PayloadCodec.Zip, temporal.Schedules.Encoded } {
+        let memo = temporal.Memo.new()
+        memo.insert("team", "sales")
+        let action = temporal.start_workflow_action_untyped("report", [temporal.text("Friday")], id: "report", task_queue: "reports", memo: memo.clone(), static_summary: .Some("Sales"))?
+        let h = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions { action, spec: temporal.ScheduleSpec { cron_strings: ["@daily"] } })?
+        let sent = std.text.from_utf8_lossy(Sent.created()[0].encode().view_of())
+        assert sent.contains("binary/stamped") && !sent.contains("ales") && !sent.contains("Friday") && !sent.contains("binary/zip")
+        let read = std.text.from_utf8_lossy(h.describe()?.raw.encode().view_of())
+        assert read.contains("Sales") && read.contains("Friday") && !read.contains("binary/")
+        h.update({ mut u => u.set_note("quiet") })?
+        let sent = std.text.from_utf8_lossy(Sent.updated()[0].encode().view_of())
+        assert sent.contains("quiet") && !sent.contains("ales") && !sent.contains("Friday")
+    }
+}
+
+test "a schedule passes on the timeouts, policies and versioning override, and refuses what it can't pass on" {
+    let action = temporal.start_workflow_action_untyped("report", [], temporal.StartWorkflowOptions {
+        id: "report", task_queue: "reports", execution_timeout: .Some(std.time.seconds(60)), run_timeout: .Some(std.time.seconds(20)), task_timeout: .Some(std.time.seconds(5)),
+        id_reuse_policy: .AllowDuplicate, versioning_override: .Some(.AutoUpgrade), retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(3) }),
+    })?
+    provide { std.sys.Random.Live, Recording } {
+        let _ = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions { action, spec: temporal.ScheduleSpec { cron_strings: ["@daily"] } })?
+        let sent = Sent.created()[0].clone()
+        let schedule = sent.schedule ?? temporal.api.schedule.v1.Schedule {}
+        let wire = if schedule.action is .Some(a) && a.action is .Some(.StartWorkflow(w)) { w.clone() } else { temporal.api.workflow.v1.NewWorkflowExecutionInfo {} }
+        std.test.assert_eq("whole", wire.workflow_execution_timeout, .Some(google.protobuf.Duration { seconds: 60 }))
+        std.test.assert_eq("run", wire.workflow_run_timeout, .Some(google.protobuf.Duration { seconds: 20 }))
+        std.test.assert_eq("task", wire.workflow_task_timeout, .Some(google.protobuf.Duration { seconds: 5 }))
+        std.test.assert_eq("reuse", wire.workflow_id_reuse_policy, temporal.api.enums.v1.WorkflowIdReusePolicy.AllowDuplicate)
+        std.test.assert_eq("attempts", (wire.retry_policy ?? temporal.api.common.v1.RetryPolicy {}).maximum_attempts, 3)
+        std.test.assert_eq("override", wire.versioning_override, .Some(temporal.api.workflow.v1.VersioningOverride { override: .Some(.AutoUpgrade(true)) }))
+    }
+    for (name, options) in [
+        ("start_delay", temporal.StartWorkflowOptions { id: "report", task_queue: "reports", start_delay: .Some(std.time.seconds(1)) }),
+        ("cron_schedule", temporal.StartWorkflowOptions { id: "report", task_queue: "reports", cron_schedule: .Some("@daily") }),
+        ("id_conflict_policy", temporal.StartWorkflowOptions { id: "report", task_queue: "reports", id_conflict_policy: .UseExisting }),
+    ] {
+        match try temporal.start_workflow_action_untyped("report", [], options) {
+            .Ok(_) => std.test.fail_msg("$name was accepted"),
+            .Err(e) => { assert e.kind == .InvalidArgument && e.message.contains(name) },
+        }
     }
 }
 
 test "creating a schedule sends all of it" {
     provide { std.sys.Random.Live, Recording } {
         let h = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions {
-            action: action(),
+            action: action()?,
             spec: temporal.ScheduleSpec {
                 intervals: [temporal.ScheduleIntervalSpec { every: std.time.seconds(60), offset: .Some(std.time.seconds(5)) }],
                 calendars: [temporal.ScheduleCalendarSpec { hour: "3" }], exclude_calendars: [temporal.ScheduleCalendarSpec { day_of_week: "sun" }],
@@ -104,7 +166,7 @@ test "creating a schedule sends all of it" {
         std.test.assert_eq("first action", req.initial_patch, .Some(temporal.api.schedule.v1.SchedulePatch { trigger_immediately: .Some(temporal.api.schedule.v1.TriggerImmediatelyRequest { overlap_policy: .AllowAll }) }))
         assert !req.request_id.is_empty()
         // What isn't set is left to the server.
-        let _ = temporal.Client.create_schedule("plain", temporal.CreateScheduleOptions { action: action(), spec: temporal.ScheduleSpec.from_interval(std.time.seconds(60)) })?
+        let _ = temporal.Client.create_schedule("plain", temporal.CreateScheduleOptions { action: action()?, spec: temporal.ScheduleSpec.from_interval(std.time.seconds(60)) })?
         let plain = Sent.created()[1].clone()
         assert plain.initial_patch.is_none() && (plain.schedule ?? temporal.api.schedule.v1.Schedule {}).policies.is_none()
     }
@@ -112,7 +174,7 @@ test "creating a schedule sends all of it" {
 
 test "describing and updating a schedule" {
     provide { std.sys.Random.Live, Recording } {
-        let h = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions { action: action(), spec: temporal.ScheduleSpec { cron_strings: ["@daily"] }, paused: true, note: "wait" })?
+        let h = temporal.Client.create_schedule("nightly", temporal.CreateScheduleOptions { action: action()?, spec: temporal.ScheduleSpec { cron_strings: ["@daily"] }, paused: true, note: "wait" })?
         let d = h.describe()?
         std.test.assert_eq("action", d.action(), temporal.ScheduleDescriptionAction { workflow_type: "report", task_queue: "reports", workflow_id: "report", args: [temporal.text("sales")] })
         std.test.assert_eq("state", (d.paused(), d.note()), (true, .Some("wait")))
@@ -159,15 +221,20 @@ test "a list of schedules fetches a page when it needs one" {
         std.test.assert_eq("first", (first.schedule_id(), first.workflow_type(), first.paused(), first.note()), ("a", .Some("report"), true, .None))
         std.test.assert_eq("one page so far", Sent.listed().len(), 1)
         std.test.assert_eq("the rest", [s.schedule_id() for s in l.collect()?], ["b", "c"])
-        assert l.next()? is .None
-        std.test.assert_eq("two requests", [(r.maximum_page_size, r.query.clone(), r.next_page_token.clone()) for r in Sent.listed()], [(2, "q", []), (2, "q", [2])])
+        std.test.assert_eq("all at once", temporal.Client.list_schedules().collect()?.len(), 3)
+        std.test.assert_eq("four requests", [(r.maximum_page_size, r.query.clone(), r.next_page_token.clone()) for r in Sent.listed()], [(2, "q", []), (2, "q", [2]), (0, "", []), (0, "", [2])])
     }
 }
 
-/// A connection to the server on 127.0.0.1:7233 for the calls that the
-/// client doesn't make.
-priv fn connect() -> temporal.api.workflowservice.v1.WorkflowServiceClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
-    temporal.api.workflowservice.v1.WorkflowServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", 7233)?.with_private_ips())?)
+/// A connection to the server on 127.0.0.1 for the calls that the client
+/// doesn't make.
+priv fn connect(port: u16) -> temporal.api.workflowservice.v1.WorkflowServiceClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    temporal.api.workflowservice.v1.WorkflowServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?)
+}
+
+/// Our server, with the time zones of this machine.
+priv fn serve(listener: std.os.Fd, stop: std.tasks.CancelToken) needs { temporal.server.scheduler.TimeZones, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo } { temporal.server.serve_grpc(listener, stop)? }
 }
 
 priv fn day(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) ?? temporal.epoch() }
@@ -196,60 +263,145 @@ priv fn live_specs() -> Vec<(str, temporal.ScheduleSpec, str, str)> {
     ]
 }
 
+priv fn unexpected(why: str) -> temporal.Error { temporal.Error { kind: .Internal, message: why.clone() } }
+
+priv fn matching_times_at(port: u16) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, temporal.server.scheduler.TimeZones, std.test.Asserts } fails { temporal.Error } {
+    let at = temporal.ClientOptions { target: "127.0.0.1:$port" }
+    let c = connect(port) catch { e => fail unexpected("$e") }
+    defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
+    let ns = c.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: at.temporal_namespace.clone() }) catch { e => fail unexpected("$e") }
+    let ns_id = if ns.namespace_info is .Some(i) { i.id.clone() } else { "" }
+    let run = "${std.sys.Clock.wall().ns}"
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+        for (name, spec, from, to) in live_specs() {
+            let id = "blood-matching-times-$run-$name"
+            let h = temporal.Client.create_schedule(id, temporal.CreateScheduleOptions { action: action()?, spec: spec.clone(), paused: true })?
+            let real = try c.list_schedule_matching_times(temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest {
+                r#namespace: at.temporal_namespace.clone(), schedule_id: id.clone(), start_time: .Some(temporal.to_wire_timestamp(day(from))), end_time: .Some(temporal.to_wire_timestamp(day(to))),
+            })
+            let shown = try h.describe()
+            h.delete()?
+            let compiled = temporal.server.scheduler.compile_spec(spec.to_wire()) catch { e => fail unexpected(e.message) }
+            let ours = compiled.matching_times("$ns_id-$id", day(from), day(to)) catch { temporal.server.scheduler.TooManyExclusions {} => fail unexpected("too many exclusions") }
+            let times = match real { .Ok(r) => r.clone(), .Err(e) => fail unexpected("$e") }
+            let theirs = [std.time.format_rfc3339(temporal.from_wire_timestamp(.Some(t.clone())) ?? temporal.epoch()) for t in times.start_time]
+            std.test.assert_eq(name, [std.time.format_rfc3339(t) for t in ours], theirs)
+            assert !ours.is_empty()
+            // The server also shows the spec in its canonical form.
+            let canonical = temporal.server.scheduler.clean_spec(temporal.server.scheduler.canonical_spec(spec.to_wire()) catch { e => fail unexpected(e.message) })
+            std.test.assert_eq("$name, canonical", (shown?.raw.schedule ?? temporal.api.schedule.v1.Schedule {}).spec, .Some(canonical))
+        }
+    }
+}
+
 @tag("live")
 test "matching times are a real server's, jitter and all" {
     provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System } {
-        let at = temporal.ClientOptions {}
-        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
-        let c = connect()?
-        defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
-        let ns = c.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: at.temporal_namespace.clone() })?
-        let ns_id = if ns.namespace_info is .Some(i) { i.id.clone() } else { "" }
-        let run = (std.Uuid.v4()?).text()
-        provide { temporal.Client.Live(at) } {
-            for (name, spec, from, to) in live_specs() {
-                let id = "blood-matching-times-$run-$name"
-                let h = temporal.Client.create_schedule(id, temporal.CreateScheduleOptions { action: action(), spec: spec.clone(), paused: true })?
-                let real = try c.list_schedule_matching_times(temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest {
-                    r#namespace: at.temporal_namespace.clone(), schedule_id: id.clone(), start_time: .Some(temporal.to_wire_timestamp(day(from))), end_time: .Some(temporal.to_wire_timestamp(day(to))),
-                })
-                let shown = try h.describe()
-                h.delete()?
-                let ours = temporal.server.scheduler.compile_spec(spec.to_wire())?.matching_times("$ns_id-$id", day(from), day(to))?
-                let theirs = [std.time.format_rfc3339(temporal.from_wire_timestamp(.Some(t.clone())) ?? temporal.epoch()) for t in real?.start_time]
-                std.test.assert_eq(name, [std.time.format_rfc3339(t) for t in ours], theirs)
-                assert !ours.is_empty()
-                // The server also shows the spec in its canonical form.
-                let canonical = temporal.server.scheduler.clean_spec(temporal.server.scheduler.canonical_spec(spec.to_wire())?)
-                std.test.assert_eq("$name, canonical", (shown?.raw.schedule ?? temporal.api.schedule.v1.Schedule {}).spec, .Some(canonical))
-            }
+        if !temporal.tests.reachable(temporal.ClientOptions {}) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
+        matching_times_at(7_233)?
+    }
+}
+
+test "matching times are the same on our server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve(listener, stop)? }
+            let went = try matching_times_at(port)
+            stop.cancel()
+            server.join()?
+            went?
         }
+    }
+}
+
+priv fn bad_specs_at(port: u16) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, temporal.server.scheduler.TimeZones, std.test.Asserts } fails { temporal.Error } {
+    let at = temporal.ClientOptions { target: "127.0.0.1:$port" }
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+        let wrong: Vec<str> = []
+        for line in ["133 0 * * *", "18-13 25 * * *", "2/3/5 0 * * *", "0 0 * * 1-5-7", "1/0 0 * * *", "1/x 0 * * *", "1/99999999999999999999 0 * * *", "* * *", "TZ=UTC", "@every", "@every 5x", "@every 5", "@every soon", "@every 1ms", "@every 1h/1h", "@every 1.5dx", "@every -.5d", "@every .", "@every 9999999h", "CRON_TZ=Foo/Bar 0 0 * * *", "CRON_TZ=../x 0 0 * * *"] {
+            let spec = temporal.ScheduleSpec { cron_strings: [line.clone()] }
+            let said = match try temporal.Client.create_schedule("blood-refused", temporal.CreateScheduleOptions { action: action()?, spec: spec.clone(), paused: true }) {
+                .Ok(h) => {
+                    h.delete()?
+                    "accepted"
+                },
+                .Err(e) => "${e.kind}: ${e.message}",
+            }
+            let ours = match try temporal.server.scheduler.compile_spec(spec.to_wire()) {
+                .Ok(_) => "accepted",
+                .Err(e) => "Kind.InvalidArgument: Code.InvalidArgument: Invalid schedule spec: ${e.message}",
+            }
+            if ours != said { wrong.push("$line\n  ours:   $ours\n  theirs: $said") }
+        }
+        std.test.assert_eq("differences", std.text.join(wrong, "\n"), "")
     }
 }
 
 @tag("live")
 test "bad specs are refused in a real server's words" {
     provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System } {
-        let at = temporal.ClientOptions {}
-        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
-        provide { temporal.Client.Live(at) } {
-            let wrong: Vec<str> = []
-            for line in ["133 0 * * *", "18-13 25 * * *", "2/3/5 0 * * *", "0 0 * * 1-5-7", "1/0 0 * * *", "1/x 0 * * *", "1/99999999999999999999 0 * * *", "* * *", "TZ=UTC", "@every", "@every 5x", "@every 5", "@every soon", "@every 1ms", "@every 1h/1h", "@every 1.5dx", "@every -.5d", "@every .", "@every 9999999h", "CRON_TZ=Foo/Bar 0 0 * * *", "CRON_TZ=../x 0 0 * * *"] {
-                let spec = temporal.ScheduleSpec { cron_strings: [line.clone()] }
-                let said = match try temporal.Client.create_schedule("blood-refused", temporal.CreateScheduleOptions { action: action(), spec: spec.clone(), paused: true }) {
-                    .Ok(h) => {
-                        h.delete()?
-                        "accepted"
-                    },
-                    .Err(e) => "${e.kind}: ${e.message}",
-                }
-                let ours = match try temporal.server.scheduler.compile_spec(spec.to_wire()) {
-                    .Ok(_) => "accepted",
-                    .Err(e) => "Kind.InvalidArgument: Code.InvalidArgument: Invalid schedule spec: ${e.message}",
-                }
-                if ours != said { wrong.push("$line\n  ours:   $ours\n  theirs: $said") }
-            }
-            std.test.assert_eq("differences", std.text.join(wrong, "\n"), "")
+        if !temporal.tests.reachable(temporal.ClientOptions {}) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
+        bad_specs_at(7_233)?
+    }
+}
+
+test "bad specs are refused in the same words on our server" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve(listener, stop)? }
+            let went = try bad_specs_at(port)
+            stop.cancel()
+            server.join()?
+            went?
+        }
+    }
+}
+
+priv fn whole_life_at(port: u16) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.test.Asserts } fails { temporal.Error } {
+    let at = temporal.ClientOptions { target: "127.0.0.1:$port" }
+    let id = "blood-schedule-${std.sys.Clock.wall().ns}"
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+        let options = temporal.CreateScheduleOptions {
+            action: temporal.start_workflow_action_untyped("report", [temporal.text("sales")], id: id.clone(), task_queue: id.clone(), run_timeout: .Some(std.time.seconds(77)))?,
+            spec: temporal.ScheduleSpec { cron_strings: ["0 3 1 1 *"] }, paused: true, note: "made", catchup_window: .Some(std.time.seconds(60)), remaining_actions: .Some(5),
+        }
+        let h = temporal.Client.create_schedule(id, options)?
+        defer { h.delete() catch { e => std.test.fail_msg("delete: ${e.message}") } }
+        let again = try temporal.Client.create_schedule(id, options)
+        assert again is .Err(e) && e.kind == .AlreadyExists
+        let first = h.describe()?
+        std.test.assert_eq("made", (first.paused(), first.note(), first.action_count(), first.future_action_times().len()), (true, .Some("made"), 0, 5))
+        h.trigger(.AllowAll)?
+        let then = wait_until(h) { d => d.action_count() == 1 }?
+        let started = then.recent_actions()[0].clone()
+        assert started.workflow_id.starts_with("$id-20")
+        let events = temporal.tests.final_history(started.workflow_id)?
+        assert events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && a.workflow_run_timeout == .Some(google.protobuf.Duration { seconds: 77 })
+        temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
+            workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: started.workflow_id.clone() }),
+        })?
+        h.update { mut u =>
+            u.set_note("changed")
+            u.set_remaining_actions(.None)
+        }?
+        let _ = wait_until(h) { d => d.note() == .Some("changed") && d.future_action_times().len() == 10 }?
+        h.unpause()?
+        let _ = wait_until(h) { d => !d.paused() && d.note() == .Some("Unpaused via Blood SDK") }?
+        // A list has the change a moment later.
+        loop (tries: u64 = 0) {
+            let found = temporal.Client.list_schedules(temporal.ListSchedulesOptions { query: "ScheduleId = '$id' AND TemporalSchedulePaused = false" }).collect()?
+            if found.is_empty() && tries < 100 { std.tasks.sleep(std.time.millis(100)) catch { _ => fail temporal.Error { kind: .Unavailable, message: "cancelled" } }; continue(tries + 1) }
+            std.test.assert_eq("listed", [(s.schedule_id(), s.workflow_type(), s.note(), s.recent_actions()[0].workflow_id.clone()) for s in found], [(id.clone(), .Some("report"), .Some("Unpaused via Blood SDK"), started.workflow_id.clone())])
+            std.test.assert_eq("to come", found[0].future_action_times().len(), 5)
+            break
         }
     }
 }
@@ -257,34 +409,23 @@ test "bad specs are refused in a real server's words" {
 @tag("live")
 test "a schedule's whole life on a real server" {
     provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let at = temporal.ClientOptions {}
-        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
-        let id = "blood-schedule-${(std.Uuid.v4()?).text()}"
-        provide { temporal.Client.Live(at) } {
-            let options = temporal.CreateScheduleOptions {
-                action: temporal.start_workflow_action_untyped("report", [temporal.text("sales")], id: id.clone(), task_queue: id.clone()),
-                spec: temporal.ScheduleSpec { cron_strings: ["0 3 1 1 *"] }, paused: true, note: "made", catchup_window: .Some(std.time.seconds(60)), remaining_actions: .Some(5),
-            }
-            let h = temporal.Client.create_schedule(id, options)?
-            defer { h.delete() catch { e => std.test.fail_msg("delete: ${e.message}") } }
-            let again = try temporal.Client.create_schedule(id, options)
-            assert again is .Err(e) && e.kind == .AlreadyExists
-            let first = h.describe()?
-            std.test.assert_eq("made", (first.paused(), first.note(), first.action_count(), first.future_action_times().len()), (true, .Some("made"), 0, 5))
-            h.trigger(.AllowAll)?
-            let then = wait_until(h) { d => d.action_count() == 1 }?
-            let started = then.recent_actions()[0].clone()
-            assert started.workflow_id.starts_with("$id-20")
-            temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest {
-                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: started.workflow_id.clone() }),
-            })?
-            h.update { mut u =>
-                u.set_note("changed")
-                u.set_remaining_actions(.None)
-            }?
-            let _ = wait_until(h) { d => d.note() == .Some("changed") && d.future_action_times().len() == 10 }?
-            h.unpause()?
-            let _ = wait_until(h) { d => !d.paused() && d.note() == .Some("Unpaused via Blood SDK") }?
+        if !temporal.tests.reachable(temporal.ClientOptions {}) { std.test.skip("no Temporal server at 127.0.0.1:7233; run `temporal server start-dev`"); return }
+        whole_life_at(7_233)?
+    }
+}
+
+test "a schedule's whole life on our server" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve(listener, stop)? }
+            let went = try whole_life_at(port)
+            stop.cancel()
+            server.join()?
+            went?
         }
     }
 }

@@ -174,10 +174,10 @@ pub fn workflow_input<T: std.Json>(args: [Payload]) -> T fails { Failure } {
 
 /// Receives the next `s` signal, in delivery order, waiting for one if none
 /// has arrived. A signal whose value isn't a `T` is skipped, as other SDKs
-/// do; `recv_signal` returns the payloads as they came.
+/// do; `recv_signal` returns the payloads as they came, and the signal's headers.
 pub fn Workflow.recv<W, T: std.Json>(s: Signal<W, T>) -> T needs { Workflow } fails { Suspend, Canceled } {
     loop {
-        match try value_from<T>(Workflow.recv_signal(s.name)?) {
+        match try value_from<T>(Workflow.recv_signal(s.name)?.args) {
             .Ok(v) => break v,
             .Err(_) => {},
         }
@@ -251,6 +251,25 @@ priv fn new_request_id() -> str needs { std.sys.Random } fails { Error } {
     /// How to retry the workflow, each time in a new run, if it fails or a
     /// run times out. `.None` means it isn't retried.
     pub retry_policy: Option<RetryPolicy> = .None
+    /// When to run the workflow, again and again: `0 3 * * *`, `@hourly` or
+    /// `@every 90s`, in UTC unless it begins with `CRON_TZ=<zone>`. Each time
+    /// is a run of its own with the same input. `.None` runs it once, now.
+    pub cron_schedule: Option<str> = .None
+    /// How long to wait before the first workflow task. A cancel request or
+    /// `Client.signal_with_start_workflow` ends the wait, and an ordinary
+    /// signal doesn't.
+    pub start_delay: Option<std.time.Duration> = .None
+    /// Values to send with the start, apart from the input. The workflow can read
+    /// them. `Client.signal_with_start_workflow` sends them with the signal too.
+    pub headers: Headers = Headers {}
+    /// Whether a worker on the same client may take the first workflow task
+    /// with the answer to the start, rather than from a poll. That is faster.
+    /// It is an ordinary start if no such worker has a free slot, the server
+    /// doesn't agree, or there is a `start_delay` or a `cron_schedule`.
+    pub enable_eager_workflow_start: bool = false
+    /// Which version of its worker the workflow goes to, whatever the worker
+    /// deployment and the workflow's own behavior say. `.None` leaves it to them.
+    pub versioning_override: Option<VersioningOverride> = .None
 }
 
 /// Whether a workflow ID may be used again once its last run has closed.
@@ -261,6 +280,10 @@ priv fn new_request_id() -> str needs { std.sys.Random } fails { Error } {
     /// Unless the last run completed.
     AllowDuplicateFailedOnly
     RejectDuplicate
+}
+
+fn WorkflowIdReusePolicy.to_wire(p: WorkflowIdReusePolicy) -> temporal.api.enums.v1.WorkflowIdReusePolicy {
+    match p { .Unspecified => .Unspecified, .AllowDuplicate => .AllowDuplicate, .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly, .RejectDuplicate => .RejectDuplicate }
 }
 
 /// What starting a workflow does while a run with its ID is open.
@@ -330,22 +353,33 @@ pub fn Client.start_workflow_untyped(workflow_type: str, args: Vec<Payload>, opt
 /// Both happen or neither, and a run that this starts has the signal in its
 /// first workflow task. The options are as for `Client.start_workflow`, and are
 /// ignored if the workflow is running. `id_conflict_policy` is `UseExisting`
-/// unless it says otherwise, and can't be `Fail`.
+/// unless it says otherwise, and can't be `Fail`. Fails with `InvalidArgument`
+/// if they have `enable_eager_workflow_start`, which the server can't do here.
 pub fn Client.signal_with_start_workflow<I: std.Json, O, H: Opens, W, T: std.Json>(w: WorkflowDef<I, O, H, W>, input: I, s: Signal<W, T>, value: T, options: StartWorkflowOptions) -> H needs { Frontend, std.sys.Random } fails { Error } {
+    if options.enable_eager_workflow_start { fail error(.InvalidArgument, "signal_with_start_workflow can't start workflows with enable_eager_workflow_start") }
     let r = request_to_start(w.name, value_args(input), options)?
     let resp = Frontend.signal_with_start_workflow_execution(temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
         workflow_id: r.workflow_id.clone(), workflow_type: r.workflow_type.clone(), task_queue: r.task_queue.clone(), input: r.input.clone(),
-        signal_name: s.name.clone(), signal_input: to_wire_args(value_args(value)),
+        signal_name: s.name.clone(), signal_input: to_wire_args(value_args(value)), header: r.header.clone(),
         request_id: r.request_id.clone(), memo: r.memo.clone(), user_metadata: r.user_metadata.clone(),
         workflow_id_reuse_policy: r.workflow_id_reuse_policy, workflow_id_conflict_policy: r.workflow_id_conflict_policy,
         workflow_execution_timeout: r.workflow_execution_timeout.clone(), workflow_run_timeout: r.workflow_run_timeout.clone(), workflow_task_timeout: r.workflow_task_timeout.clone(),
-        retry_policy: r.retry_policy.clone(),
+        retry_policy: r.retry_policy.clone(), cron_schedule: r.cron_schedule.clone(), workflow_start_delay: r.workflow_start_delay.clone(), versioning_override: r.versioning_override.clone(),
     })?
     H.opened(options.id, .Some(started_run(resp.run_id, resp.first_execution_run_id)))
 }
 
 priv fn start_named(workflow_type: str, args: Vec<Payload>, options: StartWorkflowOptions) -> StartedRun needs { Frontend, std.sys.Random } fails { Error } {
-    let resp = Frontend.start_workflow_execution(request_to_start(workflow_type, args, options)?)?
+    let req = request_to_start(workflow_type, args, options)?
+    let slot: Option<EagerSlot> = if options.enable_eager_workflow_start { Frontend.reserve_eager_slot(options.task_queue) } else { .None }
+    req.request_eager_execution = slot.is_some()
+    if slot is .Some(s) && s.deployment_options is .Some(d) { req.eager_worker_deployment_options = .Some(d.to_wire()) }
+    let sent = try Frontend.start_workflow_execution(req)
+    if move slot is .Some(s) {
+        let first: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = if sent is .Ok(r) { r.eager_workflow_task.clone() } else { .None }
+        EagerSlot.fill(move s, first)
+    }
+    let resp = sent?
     started_run(resp.run_id, resp.first_execution_run_id)
 }
 
@@ -359,15 +393,19 @@ priv fn request_to_start(workflow_type: str, args: Vec<Payload>, options: StartW
         workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type.clone() }),
         task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: options.task_queue.clone() }),
         input: to_wire_args(args),
+        header: options.headers.to_wire(),
         request_id: new_request_id()?,
         memo: options.memo.to_wire(),
         user_metadata: user_metadata(options.static_summary, options.static_details),
-        workflow_id_reuse_policy: match options.id_reuse_policy { .Unspecified => .Unspecified, .AllowDuplicate => .AllowDuplicate, .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly, .RejectDuplicate => .RejectDuplicate },
+        workflow_id_reuse_policy: options.id_reuse_policy.to_wire(),
         workflow_id_conflict_policy: match options.id_conflict_policy { .Unspecified => .Unspecified, .Fail => .Fail, .UseExisting => .UseExisting, .TerminateExisting => .TerminateExisting },
         workflow_execution_timeout: options.execution_timeout.map { move d => to_wire_duration(d) },
         workflow_run_timeout: options.run_timeout.map { move d => to_wire_duration(d) },
         workflow_task_timeout: options.task_timeout.map { move d => to_wire_duration(d) },
         retry_policy: if options.retry_policy is .Some(p) { .Some(p.to_wire()) } else { .None },
+        cron_schedule: options.cron_schedule.clone() ?? "",
+        workflow_start_delay: options.start_delay.map { move d => to_wire_duration(d) },
+        versioning_override: if options.versioning_override is .Some(v) { .Some(v.to_wire()) } else { .None },
     }
 }
 
@@ -443,8 +481,16 @@ pub fn Workflow.answer<W, A: std.Json, R: std.Json>(q: Query<W, A, R>, f: A -> R
     NotCompletedCleanly
 }
 
-@derive(Copy) pub struct QueryOptions {
+pub struct QueryOptions {
     pub reject: QueryReject = .Never
+    /// Values to send with it, apart from its input. The handler can read them.
+    pub headers: Headers = Headers {}
+}
+
+/// How to send a signal.
+@derive(Eq, Show) pub struct SignalOptions {
+    /// Values to send with it, apart from its input. The handler can read them.
+    pub headers: Headers = Headers {}
 }
 
 /// Why a query has no answer.
@@ -477,7 +523,7 @@ pub fn WorkflowHandle.query<O, W, A: std.Json, R: std.Json>(h: WorkflowHandle<O,
 pub fn WorkflowHandle.start_query<O, W, A: std.Json, R>(h: WorkflowHandle<O, W>, q: Query<W, A, R>, args: A, options: QueryOptions = QueryOptions {}) -> QueryHandle<R> needs { Frontend } fails { Error, QueryError } {
     let progress = Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest {
         execution: execution_of(h),
-        query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: q.name.clone(), query_args: to_wire_args(value_args(args)) }),
+        query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: q.name.clone(), query_args: to_wire_args(value_args(args)), header: options.headers.to_wire() }),
         query_reject_condition: match options.reject { .Never => .None, .NotOpen => .NotOpen, .NotCompletedCleanly => .NotCompletedCleanly },
     }) catch { e => fail_query(e)? }
     QueryHandle { progress }
@@ -504,11 +550,12 @@ pub fn QueryHandle.answer<R: std.Json>(h: QueryHandle<R>) -> Option<R> needs { F
 
 /// Sends signal `s` carrying `value`. Fails with `NotFound` if the workflow
 /// has closed, or the run this handle is for has.
-pub fn WorkflowHandle.signal<O, W, T: std.Json>(h: WorkflowHandle<O, W>, s: Signal<W, T>, value: T) needs { Frontend, std.sys.Random } fails { Error } {
+pub fn WorkflowHandle.signal<O, W, T: std.Json>(h: WorkflowHandle<O, W>, s: Signal<W, T>, value: T, options: SignalOptions = SignalOptions {}) needs { Frontend, std.sys.Random } fails { Error } {
     Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
         workflow_execution: execution_of(h),
         signal_name: s.name.clone(),
         input: to_wire_args(value_args(value)),
+        header: options.headers.to_wire(),
         request_id: new_request_id()?,
     })?
 }

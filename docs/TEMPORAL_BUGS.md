@@ -1,6 +1,6 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that our simulator found, each confirmed on a real server. Our server copies them, because it does what Temporal does.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
 
 ## An update that a reset carried over never ends
 
@@ -24,3 +24,83 @@ again:              Admitted, no outcome, after 20.0 s
 **Cause.** When Temporal loads a run, `NewRegistry` (`service/history/workflow/update/registry.go`) rebuilds its updates from the stored state. If the run has closed, it aborts those that were accepted, but not those that were only admitted. Such an update then waits for a workflow task that never comes. Aborting it too, with `AbortReasonWorkflowCompleted`, should fix it. We haven't tried that.
 
 **How we found it.** In the simulation of our server, a client was still asking after 20,000 steps. Now the simulated client gives up in this case (`Sim.change_went` in `tests/sim.blood`).
+
+## A retry of a cron run forgets the last result
+
+Seen on v1.33.0. Not reported yet.
+
+A run with a cron schedule is told the result of the last run that completed (`last_completion_result`). If a run fails and its retry policy gives it another attempt, that attempt isn't told, and neither are the runs after it, until one completes again. If a run times out and is retried, or fails without a retry, the result is kept.
+
+To see it, start a workflow with the cron schedule `@every 2s` and a retry policy of two attempts. Complete the first run with `1`, and fail the next two:
+
+```
+run  initiator     last result  ends
+1    CronSchedule  none         completes with 1
+2    CronSchedule  1            fails
+3    Retry         none         fails
+4    CronSchedule  none
+```
+
+**Cause.** `handleRetry` (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go`) gives the new run no last result, and `handleCron` later copies that from the run's start event. The same step for a run that timed out, in `timer_queue_active_task_executor.go`, passes the result on.
+
+**How we found it.** The test "a cron schedule's runs are what they should be on a real server" (`tests/cron_tests.blood`) shows both.
+
+## A request to cancel breaks a schedule
+
+Seen on v1.33.0. Not reported yet.
+
+A schedule is a workflow, `temporal-sys-scheduler:` and the schedule's ID, in the client's own namespace. If a client asks to cancel that workflow, its next workflow task fails, and so does each attempt after it. The schedule starts nothing more, and describing it waits until the client's deadline.
+
+To see it, create schedule `s`, call `RequestCancelWorkflowExecution` for the workflow `temporal-sys-scheduler:s`, and describe `s`.
+
+A client can also start an ordinary workflow with such an ID while there is no schedule by that name. Describing the schedule then waits in the same way, as no worker answers.
+
+**What ours does.** This is an exception: it refuses the request, and a start with such an ID. A client can only terminate the workflow.
+
+## A schedule loses one of two changes that come together
+
+Seen on v1.33.0. v1.34.0-170.0 has the same code. Not reported yet. Our server keeps both changes.
+
+If a client patches a schedule twice, and the second patch comes before the schedule has taken in the first, the first never happens. Both calls succeed. A patch is what triggers, backfills, pauses and resumes a schedule, so a trigger or a backfill can be lost.
+
+To see it, trigger a schedule twice in a row with the overlap policy `AllowAll`, wait, and look at how many workflows it has started. We did so with 100 schedules on each server:
+
+```
+             both started  only the second
+Temporal     17            83
+our server   100           0
+```
+
+**Cause.** A schedule is a workflow, and a patch is a signal to it. `sleep` (`service/worker/scheduler/workflow.go`) receives all signals that have come, and puts each patch in the one field `pendingPatch`. Only after that does `processSignals` look at the field, which has the last patch by then. `pendingUpdate` works the same way, so an update can be lost too. We haven't tried that. A list of patches should fix it.
+
+**How we found it.** A test that triggers a schedule twice (`tests/schedule_server_tests.blood`) failed once in a while on the real server. It waits in between now.
+
+## A deployment that was terminated isn't heard at first
+
+Seen on v1.33.0. Not reported yet.
+
+A worker deployment is a workflow too, `temporal-sys-worker-deployment:` and the deployment's name, and a client can terminate it. When a worker polls again, or a client chooses a version, there is a new deployment, whose routing starts again at revision 0. The task queues still have the old routing with its revision, and take only what is newer. So they ignore the new deployment's choices until it has made more of them than the old one had, while describing it says that they count.
+
+To see it, make version 1 current and then version 2, terminate the workflow, and choose again:
+
+```
+choice                  revision  new workflows go to
+2 current, before       2         2
+1 current               1         2
+2 current               2         2
+1 current               3         1
+```
+
+**How we found it.** The test "a real server sends tasks to versions in the same way: terminated" (`tests/version_routing_tests.blood`) shows it.
+
+## A workflow that moves cuts its activities' backoff short
+
+Seen on v1.33.0. Not reported yet.
+
+If an activity waits to be tried again and its workflow moves to another version, the activity is tried at once, whatever its retry policy or the failure's own delay says.
+
+To see it, have a workflow that upgrades on version 1 start an activity, and fail that with a `next_retry_delay` of a minute. Make version 2 current, signal the workflow, and complete its workflow task on version 2. A poll for activities then gets attempt 2, seconds after the first failed.
+
+**Cause.** When a move ends, `reschedulePendingActivities` (`service/history/workflow/mutable_state_impl.go`) gives matching every activity that hasn't started. A comment there says that those in backoff should be left out.
+
+**How we found it.** By reading that comment. The test "a real server sends tasks to versions in the same way: backoff" shows it.

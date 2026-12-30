@@ -117,7 +117,24 @@ priv fn take_line(lines: std.sync.Mutex<Lines>, server: (str, u16), asked_at: u6
     }
 }
 
-/// Makes `call` on one of `lines`, once one of `slots` is free.
+priv fn named(queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> str { if queue is .Some(q) { q.name.clone() } else { "" } }
+
+/// Why an attempt at a call failed.
+priv struct Failed {
+    /// The server's answer, or `Unavailable` if the connection failed.
+    status: grpc.Status
+    error: Error
+    /// The server never took the request.
+    unsent: bool = false
+}
+
+/// Whether `Channel` says that the server never took a call, because it was
+/// closing the connection: the call wasn't sent, or its stream is after the
+/// last one that the server's GOAWAY says it handles.
+priv fn is_unsent(s: grpc.Status) -> bool { s.code == .Unavailable && (s.message == "connection draining" || s.message == "http/2 stream refused") }
+
+/// Makes `call` on one of `lines`, once one of `slots` is free, and measures
+/// it as `what`.
 ///
 /// `Channel.failure` says whether the connection failed, and with what. A
 /// call that ends for the same reason was cut off, whatever its status code.
@@ -129,31 +146,70 @@ priv fn take_line(lines: std.sync.Mutex<Lines>, server: (str, u16), asked_at: u6
 /// Once a connection is lost, the idle ones most likely are too, so they are
 /// closed with it. The next call then opens another, rather than fail as
 /// well.
-priv fn on_a_line<R>(lines: std.sync.Mutex<Lines>, slots: std.sync.Semaphore, server: (str, u16), call: (mut temporal.api.workflowservice.v1.WorkflowServiceClient) -> Result<R, grpc.Status> from { call }) -> R
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+priv fn attempt<R>(what: ServerCall, lines: std.sync.Mutex<Lines>, slots: std.sync.Semaphore, server: (str, u16), call: (mut temporal.api.workflowservice.v1.WorkflowServiceClient) -> Result<R, grpc.Status> from { call }) -> Result<R, Failed>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, Metrics } {
     let asked_at = std.sys.Clock.now()
     slots.acquire(1)
     defer slots.release(1)
-    let c = take_line(lines, server, asked_at)?
+    let started = Metrics.clock()
+    let c = take_line(lines, server, asked_at) catch {
+        e => {
+            what.measure(started, .Some(TRANSPORT_ERROR))
+            return .Err(Failed { status: grpc.Status.unavailable(e.message), error: e })
+        },
+    }
     match call(mut c) {
         .Ok(r) => {
+            what.measure(started, .None)
             lines.with { mut l => l.idle.push(move c) }
-            r
+            .Ok(r)
         },
         .Err(s) => {
             let lost = c.channel.failure()
             let cut_off = lost is .Some(why) && why.code == s.code && why.message == s.message
+            what.measure(started, .Some(if cut_off { TRANSPORT_ERROR } else { status_code(s.code) }))
+            let unsent = lost.is_none() && is_unsent(s)
             if lost.is_some() || s.code == .Unavailable {
                 close_all([c])
                 close_all(lines.with { mut l => std.mem.replace(mut l.idle, []) })
             } else {
                 lines.with { mut l => l.idle.push(move c) }
             }
-            if cut_off { fail error(.Unavailable, "connection lost: ${s.message}") }
-            fail Error.from_status(s)
+            if cut_off { return .Err(Failed { status: grpc.Status.unavailable(s.message), error: error(.Unavailable, "connection lost: ${s.message}") }) }
+            .Err(Failed { status: s.clone(), error: Error.from_status(s), unsent })
         },
     }
 }
+
+/// Makes `call`, and makes it again as `options` say while it fails in a way
+/// that may pass. It is the same request each time, so one that the server had
+/// done already is recognized by its ID. Between two attempts the call has no
+/// slot and no connection, and the wait ends when the scope is canceled.
+priv fn on_a_line<R>(what: ServerCall, lines: std.sync.Mutex<Lines>, slots: std.sync.Semaphore, server: (str, u16), options: RetryOptions, call: (mut temporal.api.workflowservice.v1.WorkflowServiceClient) -> Result<R, grpc.Status> from { call }) -> R
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, Metrics } fails { Error } {
+    let attempts = Attempts.new(options, std.sys.Clock.now())
+    loop {
+        match attempt(what, lines, slots, server, call) {
+            .Ok(r) => return r,
+            .Err(f) => {
+                let .Some(wait) = attempts.next(f.status, f.unsent, std.sys.Clock.now()) else { fail f.error }
+                if !wait_to_retry(wait) { fail f.error }
+            },
+        }
+    }
+}
+
+/// For the calls of those who try again themselves: the worker, `wait_closed`
+/// and updates. The server in a test's process has no client that would do it
+/// for them, and a worker keeps at it for longer. So the client sends these
+/// once, or each try would be many.
+priv fn once() -> RetryOptions { RetryOptions.no_retries() }
+
+/// The retries for a call that both a worker and an `AsyncActivityHandle`
+/// make. A worker says that it is `sender`, which is the client's identity, and
+/// the handle leaves that to the client. If the client has no identity, there
+/// is no telling, and the call is sent once.
+priv fn retries_for(at: ClientOptions, identity: str, sender: str) -> RetryOptions { if sender.is_empty() && !identity.is_empty() { at.retry_options } else { once() } }
 
 priv fn timeout(ms: u64) -> grpc.CallOptions { grpc.CallOptions { deadline: .Timeout { ns: ms * 1_000_000 } } }
 
@@ -171,11 +227,13 @@ priv fn once_polled() -> grpc.CallOptions { timeout(POLL_TIMEOUT_MS) }
 /// provide { temporal.Client.Live(target: "temporal:7233", temporal_namespace: "orders") } { .. }
 /// ```
 ///
-/// A connection that is lost is opened again by the next call, and the call
-/// that lost it fails with `Unavailable`. Calls can be made at once, so a
-/// worker and everything else in a program can share one client.
+/// A connection that is lost is opened again by the next call. A call that
+/// fails in a way that may pass is sent again (`ClientOptions.retry_options`),
+/// but connecting here isn't tried again. Calls can be made at once, so a
+/// worker and everything else in a program can share one client. The calls are
+/// measured for the `Metrics` that it is provided after.
 pub layer Client.Live(options: ClientOptions): Frontend, Schedules, Connection
-    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { Error } {
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, Metrics } fails { Error } {
     let at: ClientOptions = settled(options)?
     let server: (str, u16) = server_of(at)?
     let identity: str = identity_of(at)
@@ -187,75 +245,91 @@ pub layer Client.Live(options: ClientOptions): Frontend, Schedules, Connection
     let many: std.sync.Semaphore = at_once(1_000_000)
     let waits: std.sync.Mutex<Lines> = no_lines()
     defer close_lines(move waits)
+    let workers: std.sync.Mutex<EagerWorkers> = EagerWorkers.none()
+    defer close_eager_workers(move workers)
 
+    fn temporal_namespace() -> str { at.temporal_namespace.clone() }
     fn options() -> ClientOptions { at.clone() }
+    fn add_eager_worker(move w: EagerWorker) -> u64 { workers.with { mut all => all.add(move w) } }
+    fn remove_eager_worker(number: u64) { workers.with { mut all => all.remove(number) } }
+    fn reserve_eager_slot(task_queue: str) -> Option<EagerSlot> { workers.with { all => all.reserve(task_queue) } }
 
     fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        on_a_line(calls, few, server) { mut c => try c.start_workflow_execution_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "StartWorkflowExecution", temporal_namespace: at.temporal_namespace.clone(), task_queue: named(r.task_queue) }, calls, few, server, at.retry_options) { mut c => try c.start_workflow_execution_with(r, soon()) }?
     }
     fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.signal_workflow_execution_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "SignalWorkflowExecution", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.signal_workflow_execution_with(r, soon()) }?
     }
     fn signal_with_start_workflow_execution(req: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        on_a_line(calls, few, server) { mut c => try c.signal_with_start_workflow_execution_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "SignalWithStartWorkflowExecution", temporal_namespace: at.temporal_namespace.clone(), task_queue: named(r.task_queue) }, calls, few, server, at.retry_options) { mut c => try c.signal_with_start_workflow_execution_with(r, soon()) }?
     }
     fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.request_cancel_workflow_execution_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "RequestCancelWorkflowExecution", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.request_cancel_workflow_execution_with(r, soon()) }?
     }
     fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.terminate_workflow_execution_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "TerminateWorkflowExecution", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.terminate_workflow_execution_with(r, soon()) }?
     }
     fn reset_workflow_execution(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        on_a_line(calls, few, server) { mut c => try c.reset_workflow_execution_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "ResetWorkflowExecution", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.reset_workflow_execution_with(r, soon()) }?
+    }
+    fn list_workflow_executions(req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        on_a_line(ServerCall { operation: "ListWorkflowExecutions", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.list_workflow_executions_with(r, soon()) }?
+    }
+    fn count_workflow_executions(req: temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        on_a_line(ServerCall { operation: "CountWorkflowExecutions", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.count_workflow_executions_with(r, soon()) }?
     }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         // `wait_new_event` is a long poll: the server holds it until an event.
         if r.wait_new_event {
-            on_a_line(waits, many, server) { mut c => try c.get_workflow_execution_history_with(r, once_polled()) }?
+            on_a_line(ServerCall { operation: "GetWorkflowExecutionHistory", temporal_namespace: at.temporal_namespace.clone(), is_long: true }, waits, many, server, once()) { mut c => try c.get_workflow_execution_history_with(r, once_polled()) }?
         } else {
-            on_a_line(calls, few, server) { mut c => try c.get_workflow_execution_history_with(r, soon()) }?
+            on_a_line(ServerCall { operation: "GetWorkflowExecutionHistory", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, once()) { mut c => try c.get_workflow_execution_history_with(r, soon()) }?
         }
     }
     fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let resp = on_a_line(waits, many, server) { mut c => try c.poll_workflow_task_queue_with(r, once_polled()) }?
+        let resp = on_a_line(ServerCall { operation: "PollWorkflowTaskQueue", temporal_namespace: at.temporal_namespace.clone(), task_queue: named(r.task_queue), is_long: true }, waits, many, server, once()) { mut c => try c.poll_workflow_task_queue_with(r, once_polled()) }?
         if resp.task_token.is_empty() { .None } else { .Some(resp) }
     }
     fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        on_a_line(calls, few, server) { mut c => try c.respond_workflow_task_completed_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "RespondWorkflowTaskCompleted", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, once()) { mut c => try c.respond_workflow_task_completed_with(r, soon()) }?
     }
     fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let _ = on_a_line(calls, few, server) { mut c => try c.respond_workflow_task_failed_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "RespondWorkflowTaskFailed", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, once()) { mut c => try c.respond_workflow_task_failed_with(r, soon()) }?
     }
     fn query_workflow(req: temporal.api.workflowservice.v1.QueryWorkflowRequest) -> QueryProgress fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        .Done(on_a_line(calls, few, server) { mut c => try c.query_workflow_with(r, soon()) }?)
+        .Done(on_a_line(ServerCall { operation: "QueryWorkflow", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.query_workflow_with(r, soon()) }?)
     }
     fn query_outcome(query_id: str) -> QueryProgress fails { Error } {
         fail error(.NotFound, "query $query_id was already answered: query_workflow waits for the answer here")
@@ -266,12 +340,12 @@ pub layer Client.Live(options: ClientOptions): Frontend, Schedules, Connection
         if r.request is .Some(asked) && asked.meta is .Some(m) && m.identity.is_empty() {
             r.request = .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { identity: identity.clone(), ..m.clone() }), ..asked.clone() })
         }
-        .Done(on_a_line(waits, many, server) { mut c => try c.update_workflow_execution_with(r, once_updated()) }?)
+        .Done(on_a_line(ServerCall { operation: "UpdateWorkflowExecution", temporal_namespace: at.temporal_namespace.clone(), is_long: true }, waits, many, server, once()) { mut c => try c.update_workflow_execution_with(r, once_updated()) }?)
     }
     fn poll_workflow_execution_update(req: temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest) -> UpdateProgress fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let resp = on_a_line(waits, many, server) { mut c => try c.poll_workflow_execution_update_with(r, once_updated()) }?
+        let resp = on_a_line(ServerCall { operation: "PollWorkflowExecutionUpdate", temporal_namespace: at.temporal_namespace.clone() }, waits, many, server, if r.wait_policy is .Some(p) && p.lifecycle_stage != .Unspecified { once() } else { at.retry_options }) { mut c => try c.poll_workflow_execution_update_with(r, once_updated()) }?
         .Done(temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse { update_ref: resp.update_ref.clone(), outcome: resp.outcome.clone(), stage: resp.stage })
     }
     fn update_outcome(wait_id: str) -> UpdateProgress fails { Error } {
@@ -280,33 +354,78 @@ pub layer Client.Live(options: ClientOptions): Frontend, Schedules, Connection
     fn respond_query_task_completed(req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let _ = on_a_line(calls, few, server) { mut c => try c.respond_query_task_completed_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "RespondQueryTaskCompleted", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, once()) { mut c => try c.respond_query_task_completed_with(r, soon()) }?
     }
     fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let resp = on_a_line(waits, many, server) { mut c => try c.poll_activity_task_queue_with(r, once_polled()) }?
+        let resp = on_a_line(ServerCall { operation: "PollActivityTaskQueue", temporal_namespace: at.temporal_namespace.clone(), task_queue: named(r.task_queue), is_long: true }, waits, many, server, once()) { mut c => try c.poll_activity_task_queue_with(r, once_polled()) }?
         if resp.task_token.is_empty() { .None } else { .Some(resp) }
     }
     fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        on_a_line(calls, few, server) { mut c => try c.record_activity_task_heartbeat_with(r, soon()) }?
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        on_a_line(ServerCall { operation: "RecordActivityTaskHeartbeat", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, retries_for(at, identity, req.identity)) { mut c => try c.record_activity_task_heartbeat_with(r, soon()) }?
     }
     fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let _ = on_a_line(calls, few, server) { mut c => try c.respond_activity_task_completed_with(r, soon()) }?
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskCompleted", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, retries_for(at, identity, req.identity)) { mut c => try c.respond_activity_task_completed_with(r, soon()) }?
     }
     fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let _ = on_a_line(calls, few, server) { mut c => try c.respond_activity_task_canceled_with(r, soon()) }?
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskCanceled", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, retries_for(at, identity, req.identity)) { mut c => try c.respond_activity_task_canceled_with(r, soon()) }?
     }
     fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        let _ = on_a_line(calls, few, server) { mut c => try c.respond_activity_task_failed_with(r, soon()) }?
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskFailed", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, retries_for(at, identity, req.identity)) { mut c => try c.respond_activity_task_failed_with(r, soon()) }?
+    }
+    fn record_activity_task_heartbeat_by_id(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        on_a_line(ServerCall { operation: "RecordActivityTaskHeartbeatById", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.record_activity_task_heartbeat_by_id_with(r, soon()) }?
+    }
+    fn respond_activity_task_completed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskCompletedById", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.respond_activity_task_completed_by_id_with(r, soon()) }?
+    }
+    fn respond_activity_task_canceled_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskCanceledById", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.respond_activity_task_canceled_by_id_with(r, soon()) }?
+    }
+    fn respond_activity_task_failed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest) fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        let _ = on_a_line(ServerCall { operation: "RespondActivityTaskFailedById", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.respond_activity_task_failed_by_id_with(r, soon()) }?
+    }
+    fn describe_worker_deployment(req: temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        on_a_line(ServerCall { operation: "DescribeWorkerDeployment", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.describe_worker_deployment_with(r, soon()) }?
+    }
+    fn set_worker_deployment_current_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        on_a_line(ServerCall { operation: "SetWorkerDeploymentCurrentVersion", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.set_worker_deployment_current_version_with(r, soon()) }?
+    }
+    fn set_worker_deployment_ramping_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        if r.identity.is_empty() { r.identity = identity.clone() }
+        on_a_line(ServerCall { operation: "SetWorkerDeploymentRampingVersion", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.set_worker_deployment_ramping_version_with(r, soon()) }?
     }
 
     // Schedules.
@@ -314,35 +433,35 @@ pub layer Client.Live(options: ClientOptions): Frontend, Schedules, Connection
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        on_a_line(calls, few, server) { mut c => try c.create_schedule_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "CreateSchedule", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.create_schedule_with(r, soon()) }?
     }
     fn describe_schedule(req: temporal.api.workflowservice.v1.DescribeScheduleRequest) -> temporal.api.workflowservice.v1.DescribeScheduleResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        on_a_line(calls, few, server) { mut c => try c.describe_schedule_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "DescribeSchedule", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.describe_schedule_with(r, soon()) }?
     }
     fn update_schedule(req: temporal.api.workflowservice.v1.UpdateScheduleRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.update_schedule_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "UpdateSchedule", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.update_schedule_with(r, soon()) }?
     }
     fn patch_schedule(req: temporal.api.workflowservice.v1.PatchScheduleRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.patch_schedule_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "PatchSchedule", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.patch_schedule_with(r, soon()) }?
     }
     fn delete_schedule(req: temporal.api.workflowservice.v1.DeleteScheduleRequest) fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
         if r.identity.is_empty() { r.identity = identity.clone() }
-        let _ = on_a_line(calls, few, server) { mut c => try c.delete_schedule_with(r, soon()) }?
+        let _ = on_a_line(ServerCall { operation: "DeleteSchedule", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.delete_schedule_with(r, soon()) }?
     }
     fn list_schedules(req: temporal.api.workflowservice.v1.ListSchedulesRequest) -> temporal.api.workflowservice.v1.ListSchedulesResponse fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        on_a_line(calls, few, server) { mut c => try c.list_schedules_with(r, soon()) }?
+        on_a_line(ServerCall { operation: "ListSchedules", temporal_namespace: at.temporal_namespace.clone() }, calls, few, server, at.retry_options) { mut c => try c.list_schedules_with(r, soon()) }?
     }
 }
 
@@ -358,7 +477,7 @@ pub fn Error.to_status(e: Error) -> grpc.Status {
         .QueryFailed => .InvalidArgument,
         .Unavailable => .Unavailable,
         .ResourceExhausted => .ResourceExhausted,
-        .Internal => .Internal,
+        .PayloadConversion | .Internal => .Internal,
     }
     let details: Option<Vec<u8>> = if e.kind == .QueryFailed {
         .Some(query_failed_details(e.message))

@@ -1,0 +1,773 @@
+/// Payload codecs: what a program does to every value before it leaves the
+/// process and after it comes in, such as encrypting it. After the Rust SDK's
+/// `PayloadCodec`.
+///
+/// ```blood
+/// layer Encrypted = { Encryption, temporal.Client.Encoded }
+///
+/// provide { temporal.Client.Live(at), Encrypted } { .. }
+/// ```
+///
+/// `Encryption` is a layer for `PayloadCodec`. `Client.Encoded` is what calls
+/// it. Workflow code runs on values that are decoded, so a codec needn't give
+/// the same bytes twice, and a workflow replays whatever the codec does.
+namespace temporal
+
+/// Whose payloads a codec is given. A workflow's activities, signals, queries
+/// and updates are its own, and a child's input and result are the child's.
+@derive(Eq, Show) pub struct SerializationContext {
+    pub temporal_namespace: str
+    /// Empty if it isn't known: in a schedule, whose server gives each workflow
+    /// its ID, and when an activity is finished by its task token.
+    pub workflow_id: str
+}
+
+/// Why payloads can't be encoded or decoded. Someone who may not read the
+/// payloads may see the message.
+@derive(Eq, Show) pub struct PayloadConversionError { pub message: str }
+
+/// Encodes payloads on their way out and decodes them on their way in. A layer
+/// that needs another `PayloadCodec` and calls it makes a chain.
+pub service PayloadCodec {
+    /// `payloads` as they are sent. They come one at a time, or as the list
+    /// they are sent in.
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { PayloadConversionError };
+    /// The other way. It also gets payloads that were never encoded, such as
+    /// those of runs that began before there was a codec, and what the server
+    /// writes itself. It has to leave them as they are.
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { PayloadConversionError };
+    /// Whether the message and the stack trace of a failure are encoded too.
+    /// Those who can't decode them read `Encoded failure`. The failure's type
+    /// can always be read.
+    fn encode_common_attributes() -> bool { false }
+}
+
+// ---------------------------------------------------------------------------
+// Failures
+
+priv const ENCODED_FAILURE: str = "Encoded failure"
+
+/// What is hidden of a failure, as every SDK writes it.
+@derive(std.Json) priv struct CommonAttributes {
+    pub message: str = ""
+    pub stack_trace: str = ""
+}
+
+/// `f` with its own message and stack trace, if they were put into
+/// `encoded_attributes` and can be read. Its causes are left as they are.
+fn with_attributes(f: temporal.api.failure.v1.Failure) -> temporal.api.failure.v1.Failure {
+    let .Some(p) = f.encoded_attributes else { return f.clone() }
+    match try Payload.from_wire(p).decode<CommonAttributes>() {
+        .Ok(a) => temporal.api.failure.v1.Failure { message: a.message.clone(), stack_trace: a.stack_trace.clone(), encoded_attributes: .None, ..f.clone() },
+        .Err(_) => f.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where the payloads are
+
+/// One message on its way out or in.
+priv struct Coding {
+    out: bool
+    context: SerializationContext
+}
+
+priv fn Coding.of(c: Coding, workflow_id: str) -> Coding {
+    Coding { out: c.out, context: SerializationContext { temporal_namespace: c.context.temporal_namespace.clone(), workflow_id: workflow_id.clone() } }
+}
+priv fn Coding.of_run(c: Coding, run: Option<temporal.api.common.v1.WorkflowExecution>) -> Coding { c.of(if run is .Some(r) { r.workflow_id.clone() } else { "" }) }
+
+priv fn Coding.all(c: Coding, payloads: Vec<temporal.api.common.v1.Payload>) -> Vec<temporal.api.common.v1.Payload> needs { PayloadCodec } fails { PayloadConversionError } {
+    if payloads.is_empty() { return [] }
+    if c.out { PayloadCodec.encode(payloads, c.context)? } else { PayloadCodec.decode(payloads, c.context)? }
+}
+
+priv fn Coding.one(c: Coding, mut p: Option<temporal.api.common.v1.Payload>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut p, .None) is .Some(v) {
+        let made = c.all([v])?
+        if made.len() != 1 { fail PayloadConversionError { message: "the codec made ${made.len()} payloads of one" } }
+        p = .Some(made[0].clone())
+    }
+}
+
+priv fn Coding.list(c: Coding, mut ps: Option<temporal.api.common.v1.Payloads>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut ps, .None) is .Some(list) { ps = .Some(temporal.api.common.v1.Payloads { payloads: c.all(list.payloads)? }) }
+}
+
+priv fn Coding.header(c: Coding, mut h: Option<temporal.api.common.v1.Header>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut h, .None) is .Some(all) {
+        for i in 0..all.fields.len() { c.one(mut all.fields[i].value)? }
+        h = .Some(all)
+    }
+}
+
+priv fn Coding.memo(c: Coding, mut m: Option<temporal.api.common.v1.Memo>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut m, .None) is .Some(all) {
+        for i in 0..all.fields.len() { c.one(mut all.fields[i].value)? }
+        m = .Some(all)
+    }
+}
+
+priv fn Coding.metadata(c: Coding, mut m: Option<temporal.api.sdk.v1.UserMetadata>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut m, .None) is .Some(all) {
+        c.one(mut all.summary)?
+        c.one(mut all.details)?
+        m = .Some(all)
+    }
+}
+
+priv fn Coding.group_marker(c: Coding, mut m: temporal.api.sdk.v1.EventGroupMarker) needs { PayloadCodec } fails { PayloadConversionError } {
+    if m.variant is .Some(.Label(l)) {
+        let n = l.clone()
+        c.one(mut n.label)?
+        m.variant = .Some(.Label(n))
+    }
+}
+
+priv fn Coding.failure(c: Coding, mut f: Option<temporal.api.failure.v1.Failure>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut f, .None) is .Some(w) { f = .Some(c.whole_failure(w)?) }
+}
+
+/// A failure that no workflow sees, so nothing depends on it. It is left as it
+/// is if it can't be decoded: a worker that has the wrong key for a moment
+/// would otherwise leave behind a history that nobody can read.
+priv fn Coding.remark(c: Coding, mut f: Option<temporal.api.failure.v1.Failure>) needs { PayloadCodec } {
+    let read = f.clone()
+    if (try c.failure(mut read)).is_ok() { f = read }
+}
+
+priv fn Coding.whole_failure(c: Coding, f: temporal.api.failure.v1.Failure) -> temporal.api.failure.v1.Failure needs { PayloadCodec } fails { PayloadConversionError } {
+    let w = f.clone()
+    if c.out && w.encoded_attributes.is_none() && PayloadCodec.encode_common_attributes() {
+        w.encoded_attributes = .Some(Payload.encode(CommonAttributes { message: w.message.clone(), stack_trace: w.stack_trace.clone() }).to_wire())
+        w.message = ENCODED_FAILURE
+        w.stack_trace = ""
+    }
+    c.one(mut w.encoded_attributes)?
+    if !c.out { w = with_attributes(w) }
+    if std.mem.replace(mut w.cause, .None) is .Some(cause) { w.cause = .Some(std.Box.new(c.whole_failure(cause.get())?)) }
+    w.failure_info = match w.failure_info {
+        .Some(.ApplicationFailureInfo(i)) => { let n = i.clone(); c.list(mut n.details)?; .Some(.ApplicationFailureInfo(n)) },
+        .Some(.CanceledFailureInfo(i)) => { let n = i.clone(); c.list(mut n.details)?; .Some(.CanceledFailureInfo(n)) },
+        .Some(.TimeoutFailureInfo(i)) => { let n = i.clone(); c.list(mut n.last_heartbeat_details)?; .Some(.TimeoutFailureInfo(n)) },
+        .Some(.ResetWorkflowFailureInfo(i)) => { let n = i.clone(); c.list(mut n.last_heartbeat_details)?; .Some(.ResetWorkflowFailureInfo(n)) },
+        // These have no payloads. A new kind has to be put here or above.
+        .Some(.TerminatedFailureInfo(_))
+        | .Some(.ServerFailureInfo(_))
+        | .Some(.ActivityFailureInfo(_))
+        | .Some(.ChildWorkflowExecutionFailureInfo(_))
+        | .Some(.NexusOperationExecutionFailureInfo(_))
+        | .Some(.NexusHandlerFailureInfo(_))
+        | .None => w.failure_info.clone(),
+    }
+    w
+}
+
+priv fn Coding.query(c: Coding, mut q: Option<temporal.api.query.v1.WorkflowQuery>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut q, .None) is .Some(asked) {
+        c.list(mut asked.query_args)?
+        c.header(mut asked.header)?
+        q = .Some(asked)
+    }
+}
+
+priv fn Coding.request(c: Coding, mut r: Option<temporal.api.update.v1.Request>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut r, .None) is .Some(asked) {
+        if std.mem.replace(mut asked.input, .None) is .Some(input) {
+            c.list(mut input.args)?
+            c.header(mut input.header)?
+            asked.input = .Some(input)
+        }
+        r = .Some(asked)
+    }
+}
+
+priv fn Coding.outcome(c: Coding, mut o: Option<temporal.api.update.v1.Outcome>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut o, .None) is .Some(end) {
+        end.value = match end.value {
+            .Some(.Success(p)) => .Some(.Success(temporal.api.common.v1.Payloads { payloads: c.all(p.payloads)? })),
+            .Some(.Failure(f)) => .Some(.Failure(c.whole_failure(f)?)),
+            .None => .None,
+        }
+        o = .Some(end)
+    }
+}
+
+priv fn unreadable(message_id: str) -> PayloadConversionError { PayloadConversionError { message: "update message $message_id can't be read" } }
+
+/// The parts of an update that go to and from a worker.
+priv fn Coding.message(c: Coding, mut m: temporal.api.protocol.v1.Message) needs { PayloadCodec } fails { PayloadConversionError } {
+    let .Some(body) = m.body.clone() else { return }
+    if body.type_url == update_type("Request") {
+        let r: Option<temporal.api.update.v1.Request> = .Some(temporal.api.update.v1.Request.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => fail unreadable(m.id) })
+        c.request(mut r)?
+        if r is .Some(x) { body.value = x.encode() }
+    } else if body.type_url == update_type("Acceptance") {
+        let a = temporal.api.update.v1.Acceptance.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => fail unreadable(m.id) }
+        c.request(mut a.accepted_request)?
+        body.value = a.encode()
+    } else if body.type_url == update_type("Rejection") {
+        let r = temporal.api.update.v1.Rejection.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => fail unreadable(m.id) }
+        c.request(mut r.rejected_request)?
+        c.failure(mut r.failure)?
+        body.value = r.encode()
+    } else if body.type_url == update_type("Response") {
+        let r = temporal.api.update.v1.Response.decode(body.value.view_of(), proto.Options {}) catch { proto.Error { .. } => fail unreadable(m.id) }
+        c.outcome(mut r.outcome)?
+        body.value = r.encode()
+    }
+    m.body = .Some(body)
+}
+
+/// Whether detail `key` of marker `name` is a program's own value. The rest is
+/// the SDK's, and stays readable, as other SDKs leave it.
+priv fn is_value_in_marker(name: str, key: str) -> bool { name == LOCAL_ACTIVITY_MARKER && key != "data" }
+
+priv fn Coding.command(c: Coding, mut command: temporal.api.command.v1.Command) needs { PayloadCodec } fails { PayloadConversionError } {
+    let its = c.of(c.context.workflow_id)
+    command.attributes = match command.attributes {
+        .Some(.ScheduleActivityTaskCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.ScheduleActivityTaskCommandAttributes(n)) },
+        .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.result)?; .Some(.CompleteWorkflowExecutionCommandAttributes(n)) },
+        .Some(.FailWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.FailWorkflowExecutionCommandAttributes(n)) },
+        .Some(.CancelWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.CancelWorkflowExecutionCommandAttributes(n)) },
+        .Some(.RecordMarkerCommandAttributes(a)) => {
+            let n = a.clone()
+            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { c.list(mut n.details[i].value)? } }
+            c.header(mut n.header)?
+            c.failure(mut n.failure)?
+            .Some(.RecordMarkerCommandAttributes(n))
+        },
+        .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(a)) => {
+            let n = a.clone()
+            c.list(mut n.input)?
+            c.failure(mut n.failure)?
+            c.list(mut n.last_completion_result)?
+            c.header(mut n.header)?
+            c.memo(mut n.memo)?
+            .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(n))
+        },
+        .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => {
+            let n = a.clone()
+            its = c.of(n.workflow_id)
+            its.list(mut n.input)?
+            its.header(mut n.header)?
+            its.memo(mut n.memo)?
+            .Some(.StartChildWorkflowExecutionCommandAttributes(n))
+        },
+        .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) => {
+            let n = a.clone()
+            its = c.of_run(n.execution)
+            its.list(mut n.input)?
+            its.header(mut n.header)?
+            .Some(.SignalExternalWorkflowExecutionCommandAttributes(n))
+        },
+        .Some(.ModifyWorkflowPropertiesCommandAttributes(a)) => { let n = a.clone(); c.memo(mut n.upserted_memo)?; .Some(.ModifyWorkflowPropertiesCommandAttributes(n)) },
+        .Some(.ScheduleNexusOperationCommandAttributes(a)) => { let n = a.clone(); c.one(mut n.input)?; .Some(.ScheduleNexusOperationCommandAttributes(n)) },
+        // These have no payloads. A new kind has to be put here or above. Search attributes stay readable.
+        .Some(.StartTimerCommandAttributes(_))
+        | .Some(.RequestCancelActivityTaskCommandAttributes(_))
+        | .Some(.CancelTimerCommandAttributes(_))
+        | .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(_))
+        | .Some(.UpsertWorkflowSearchAttributesCommandAttributes(_))
+        | .Some(.ProtocolMessageCommandAttributes(_))
+        | .Some(.RequestCancelNexusOperationCommandAttributes(_))
+        | .None => command.attributes.clone(),
+    }
+    its.metadata(mut command.user_metadata)?
+    for i in 0..command.event_group_markers.len() { c.group_marker(mut command.event_group_markers[i])? }
+}
+
+priv fn Coding.event(c: Coding, mut e: temporal.api.history.v1.HistoryEvent) needs { PayloadCodec } fails { PayloadConversionError } {
+    let its = c.of(c.context.workflow_id)
+    e.attributes = match e.attributes {
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
+            let n = a.clone()
+            c.list(mut n.input)?
+            c.failure(mut n.continued_failure)?
+            c.list(mut n.last_completion_result)?
+            c.memo(mut n.memo)?
+            c.header(mut n.header)?
+            .Some(.WorkflowExecutionStartedEventAttributes(n))
+        },
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => { let n = a.clone(); c.list(mut n.result)?; .Some(.WorkflowExecutionCompletedEventAttributes(n)) },
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.WorkflowExecutionFailedEventAttributes(n)) },
+        .Some(.WorkflowExecutionCanceledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.WorkflowExecutionCanceledEventAttributes(n)) },
+        .Some(.WorkflowExecutionTerminatedEventAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.WorkflowExecutionTerminatedEventAttributes(n)) },
+        .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) => {
+            let n = a.clone()
+            c.list(mut n.input)?
+            c.failure(mut n.failure)?
+            c.list(mut n.last_completion_result)?
+            c.header(mut n.header)?
+            c.memo(mut n.memo)?
+            .Some(.WorkflowExecutionContinuedAsNewEventAttributes(n))
+        },
+        .Some(.WorkflowTaskFailedEventAttributes(a)) => { let n = a.clone(); c.remark(mut n.failure); .Some(.WorkflowTaskFailedEventAttributes(n)) },
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.ActivityTaskScheduledEventAttributes(n)) },
+        .Some(.ActivityTaskStartedEventAttributes(a)) => { let n = a.clone(); c.remark(mut n.last_failure); .Some(.ActivityTaskStartedEventAttributes(n)) },
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => { let n = a.clone(); c.list(mut n.result)?; .Some(.ActivityTaskCompletedEventAttributes(n)) },
+        .Some(.ActivityTaskFailedEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.ActivityTaskFailedEventAttributes(n)) },
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.ActivityTaskTimedOutEventAttributes(n)) },
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.ActivityTaskCanceledEventAttributes(n)) },
+        .Some(.MarkerRecordedEventAttributes(a)) => {
+            let n = a.clone()
+            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { c.list(mut n.details[i].value)? } }
+            c.header(mut n.header)?
+            c.failure(mut n.failure)?
+            .Some(.MarkerRecordedEventAttributes(n))
+        },
+        .Some(.WorkflowExecutionSignaledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.WorkflowExecutionSignaledEventAttributes(n)) },
+        .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => {
+            let n = a.clone()
+            its = c.of(n.workflow_id)
+            its.list(mut n.input)?
+            its.header(mut n.header)?
+            its.memo(mut n.memo)?
+            .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(n))
+        },
+        .Some(.ChildWorkflowExecutionStartedEventAttributes(a)) => { let n = a.clone(); c.of_run(n.workflow_execution).header(mut n.header)?; .Some(.ChildWorkflowExecutionStartedEventAttributes(n)) },
+        .Some(.ChildWorkflowExecutionCompletedEventAttributes(a)) => { let n = a.clone(); c.of_run(n.workflow_execution).list(mut n.result)?; .Some(.ChildWorkflowExecutionCompletedEventAttributes(n)) },
+        .Some(.ChildWorkflowExecutionFailedEventAttributes(a)) => { let n = a.clone(); c.of_run(n.workflow_execution).failure(mut n.failure)?; .Some(.ChildWorkflowExecutionFailedEventAttributes(n)) },
+        .Some(.ChildWorkflowExecutionCanceledEventAttributes(a)) => { let n = a.clone(); c.of_run(n.workflow_execution).list(mut n.details)?; .Some(.ChildWorkflowExecutionCanceledEventAttributes(n)) },
+        .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+            let n = a.clone()
+            its = c.of_run(n.workflow_execution)
+            its.list(mut n.input)?
+            its.header(mut n.header)?
+            .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(n))
+        },
+        .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) => { let n = a.clone(); c.request(mut n.request)?; .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(n)) },
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => { let n = a.clone(); c.request(mut n.accepted_request)?; .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(n)) },
+        .Some(.WorkflowExecutionUpdateRejectedEventAttributes(a)) => { let n = a.clone(); c.request(mut n.rejected_request)?; c.failure(mut n.failure)?; .Some(.WorkflowExecutionUpdateRejectedEventAttributes(n)) },
+        .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => { let n = a.clone(); c.outcome(mut n.outcome)?; .Some(.WorkflowExecutionUpdateCompletedEventAttributes(n)) },
+        .Some(.WorkflowPropertiesModifiedEventAttributes(a)) => { let n = a.clone(); c.memo(mut n.upserted_memo)?; .Some(.WorkflowPropertiesModifiedEventAttributes(n)) },
+        .Some(.WorkflowPropertiesModifiedExternallyEventAttributes(a)) => { let n = a.clone(); c.memo(mut n.upserted_memo)?; .Some(.WorkflowPropertiesModifiedExternallyEventAttributes(n)) },
+        .Some(.NexusOperationScheduledEventAttributes(a)) => { let n = a.clone(); c.one(mut n.input)?; .Some(.NexusOperationScheduledEventAttributes(n)) },
+        .Some(.NexusOperationCompletedEventAttributes(a)) => { let n = a.clone(); c.one(mut n.result)?; .Some(.NexusOperationCompletedEventAttributes(n)) },
+        .Some(.NexusOperationFailedEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.NexusOperationFailedEventAttributes(n)) },
+        .Some(.NexusOperationCanceledEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.NexusOperationCanceledEventAttributes(n)) },
+        .Some(.NexusOperationTimedOutEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.NexusOperationTimedOutEventAttributes(n)) },
+        .Some(.NexusOperationCancelRequestFailedEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.NexusOperationCancelRequestFailedEventAttributes(n)) },
+        // These have no payloads. A new kind has to be put here or above.
+        .Some(.WorkflowExecutionTimedOutEventAttributes(_))
+        | .Some(.WorkflowTaskScheduledEventAttributes(_))
+        | .Some(.WorkflowTaskStartedEventAttributes(_))
+        | .Some(.WorkflowTaskCompletedEventAttributes(_))
+        | .Some(.WorkflowTaskTimedOutEventAttributes(_))
+        | .Some(.TimerStartedEventAttributes(_))
+        | .Some(.TimerFiredEventAttributes(_))
+        | .Some(.ActivityTaskCancelRequestedEventAttributes(_))
+        | .Some(.TimerCanceledEventAttributes(_))
+        | .Some(.WorkflowExecutionCancelRequestedEventAttributes(_))
+        | .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_))
+        | .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(_))
+        | .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(_))
+        | .Some(.StartChildWorkflowExecutionFailedEventAttributes(_))
+        | .Some(.ChildWorkflowExecutionTimedOutEventAttributes(_))
+        | .Some(.ChildWorkflowExecutionTerminatedEventAttributes(_))
+        | .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(_))
+        | .Some(.ExternalWorkflowExecutionSignaledEventAttributes(_))
+        | .Some(.UpsertWorkflowSearchAttributesEventAttributes(_))
+        | .Some(.ActivityPropertiesModifiedExternallyEventAttributes(_))
+        | .Some(.NexusOperationStartedEventAttributes(_))
+        | .Some(.NexusOperationCancelRequestedEventAttributes(_))
+        | .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(_))
+        | .Some(.NexusOperationCancelRequestCompletedEventAttributes(_))
+        | .Some(.WorkflowExecutionPausedEventAttributes(_))
+        | .Some(.WorkflowExecutionUnpausedEventAttributes(_))
+        | .Some(.WorkflowExecutionTimeSkippingTransitionedEventAttributes(_))
+        | .None => e.attributes.clone(),
+    }
+    its.metadata(mut e.user_metadata)?
+    for i in 0..e.event_group_markers.len() { c.group_marker(mut e.event_group_markers[i])? }
+}
+
+priv fn Coding.history(c: Coding, mut h: Option<temporal.api.history.v1.History>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut h, .None) is .Some(all) {
+        for i in 0..all.events.len() { c.event(mut all.events[i])? }
+        h = .Some(all)
+    }
+}
+
+/// `events`, the history of the workflow in `context`, decoded. This is for a
+/// history that didn't come from a client with `Client.Encoded`, such as a
+/// file, so that `replay` can read it.
+pub fn decode_history(events: Vec<temporal.api.history.v1.HistoryEvent>, context: SerializationContext) -> Vec<temporal.api.history.v1.HistoryEvent> needs { PayloadCodec } fails { PayloadConversionError } {
+    let c = Coding { out: false, context: context.clone() }
+    let out = events.clone()
+    for i in 0..out.len() { c.event(mut out[i])? }
+    out
+}
+
+priv fn Coding.workflow_task(c: Coding, mut t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { PayloadCodec } fails { PayloadConversionError } {
+    c.history(mut t.history)?
+    c.query(mut t.query)?
+    for i in 0..t.queries.len() { c.query(mut t.queries[i].value)? }
+    for i in 0..t.messages.len() { c.message(mut t.messages[i])? }
+}
+
+priv fn Coding.completion(c: Coding, mut r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) needs { PayloadCodec } fails { PayloadConversionError } {
+    for i in 0..r.commands.len() { c.command(mut r.commands[i])? }
+    for i in 0..r.messages.len() { c.message(mut r.messages[i])? }
+    for i in 0..r.query_results.len() {
+        if std.mem.replace(mut r.query_results[i].value, .None) is .Some(q) {
+            c.list(mut q.answer)?
+            if !q.error_message.is_empty() && PayloadCodec.encode_common_attributes() { q.error_message = ENCODED_FAILURE }
+            c.failure(mut q.failure)?
+            r.query_results[i].value = .Some(q)
+        }
+    }
+}
+
+priv fn Coding.schedule(c: Coding, mut s: Option<temporal.api.schedule.v1.Schedule>) needs { PayloadCodec } fails { PayloadConversionError } {
+    if std.mem.replace(mut s, .None) is .Some(whole) {
+        if whole.action is .Some(action) && action.action is .Some(.StartWorkflow(w)) {
+            let n = w.clone()
+            c.list(mut n.input)?
+            c.memo(mut n.memo)?
+            c.header(mut n.header)?
+            c.metadata(mut n.user_metadata)?
+            whole.action = .Some(temporal.api.schedule.v1.ScheduleAction { action: .Some(.StartWorkflow(n)) })
+        }
+        s = .Some(whole)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The calls
+
+priv fn PayloadConversionError.encoding(e: PayloadConversionError) -> Error { error(.PayloadConversion, "can't encode the payloads: ${e.message}") }
+priv fn PayloadConversionError.decoding(e: PayloadConversionError) -> Error { error(.PayloadConversion, "can't decode the payloads: ${e.message}") }
+
+priv fn sending(workflow_id: str) -> Coding needs { Frontend } { Coding { out: true, context: SerializationContext { temporal_namespace: Frontend.temporal_namespace(), workflow_id: workflow_id.clone() } } }
+priv fn receiving(workflow_id: str) -> Coding needs { Frontend } { Coding { out: false, context: SerializationContext { temporal_namespace: Frontend.temporal_namespace(), workflow_id: workflow_id.clone() } } }
+priv fn id_in(run: Option<temporal.api.common.v1.WorkflowExecution>) -> str { if run is .Some(r) { r.workflow_id.clone() } else { "" } }
+
+priv const WORKFLOW_RESOURCE: str = "workflow:"
+
+/// What the answer to a task of `run` names as its resource. The server finds
+/// the workflow by it, and so does `Frontend.Encoded`, which sees only the
+/// task's token otherwise.
+fn resource_of(run: Option<temporal.api.common.v1.WorkflowExecution>) -> str { "$WORKFLOW_RESOURCE${id_in(run)}" }
+priv fn id_in_resource(resource_id: str) -> str { std.text.strip_prefix(resource_id, WORKFLOW_RESOURCE) ?? "" }
+
+/// The workflows of query tasks that aren't answered yet, by their tokens: the
+/// answer to one doesn't name its workflow. Tasks that never are would add up,
+/// so only this many are kept. No worker has as many at once.
+priv const OPEN_QUERY_TASKS: u64 = 10_000
+priv fn no_query_tasks() -> std.sync.Mutex<Vec<(Vec<u8>, str)>> { std.sync.Mutex.new([]) }
+
+/// Tells the server that `task` can't be decoded. As with other failures, only
+/// the first is told. The worker's next tries are left to time out. `by` is the
+/// worker's version.
+priv fn refuse_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, e: PayloadConversionError, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) needs { Frontend, PayloadCodec, std.Log } {
+    let reply = failed_reply(task, "Failed decoding activation: ${e.message}", identity)
+    log_failed_task(reply, task)
+    if task.attempt > 1 { return }
+    let c = sending(id_in(task.workflow_execution))
+    let told: Option<Error> = match reply {
+        .Failed(f) => match try c.failure(mut f.failure) { .Ok(_) => (try Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { worker_version: stamp_of(by), deployment_options: by.clone(), ..f })).err(), .Err(why) => .Some(why.encoding()) },
+        .Query(q) => match try c.query_answer(mut q) { .Ok(_) => (try Frontend.respond_query_task_completed(q)).err(), .Err(why) => .Some(why.encoding()) },
+        .Completed(_) => .None,
+    }
+    if told is .Some(why) { emit_log(.Warn, WORKER_LOG_TARGET, "Can't fail workflow task", [.Str("error", why.message)], []) }
+}
+
+/// The same for an activity task. Its next attempt fails too, unless someone
+/// gives the codec what it lacks.
+priv fn refuse_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, e: PayloadConversionError, queue: str, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) needs { Frontend, PayloadCodec, std.Log } {
+    let reply = unreadable_activity(task, "Failed decoding activity task: ${e.message}", identity)
+    log_failed_activity(.Failed(reply.clone()), task, queue)
+    let told: Option<Error> = match try sending(id_in(task.workflow_execution)).failure(mut reply.failure) {
+        .Ok(_) => (try Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { worker_version: stamp_of(by), deployment_options: by.clone(), ..reply })).err(),
+        .Err(why) => .Some(why.encoding()),
+    }
+    if told is .Some(why) { emit_log(.Warn, WORKER_LOG_TARGET, "Can't fail activity task", [.Str("error", why.message)], []) }
+}
+
+priv fn Coding.query_answer(c: Coding, mut q: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) needs { PayloadCodec } fails { PayloadConversionError } {
+    c.list(mut q.query_result)?
+    if !q.error_message.is_empty() && PayloadCodec.encode_common_attributes() { q.error_message = ENCODED_FAILURE }
+    c.failure(mut q.failure)?
+}
+
+/// Decodes a task that came with an answer. If that fails, the task does too,
+/// and there is none.
+priv fn receive_task(mut came: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) needs { Frontend, PayloadCodec, std.Log } {
+    let .Some(task) = std.mem.replace(mut came, .None) else { return }
+    match try receiving(id_in(task.workflow_execution)).workflow_task(mut task) {
+        .Ok(_) => { came = .Some(task) },
+        .Err(e) => refuse_workflow_task(task, e, identity, by),
+    }
+}
+
+/// Decodes an activity's task. If that fails, the attempt does too, and the
+/// worker shouldn't see it.
+priv fn receive_activity(mut task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) -> bool needs { Frontend, PayloadCodec, std.Log } {
+    let c = receiving(id_in(task.workflow_execution))
+    let read = try { c.header(mut task.header)?; c.list(mut task.input)?; c.list(mut task.heartbeat_details)? }
+    if read is .Err(e) { refuse_activity_task(task, e, queue, identity, by) }
+    read.is_ok()
+}
+
+/// The queue that `req` schedules an activity on.
+priv fn queue_asked(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, activity_id: str) -> str {
+    for c in req.commands {
+        if c.attributes is .Some(.ScheduleActivityTaskCommandAttributes(a)) && a.activity_id == activity_id && a.task_queue is .Some(q) { return q.name.clone() }
+    }
+    ""
+}
+
+/// The client's calls with every payload in them encoded by `PayloadCodec`,
+/// and those in the answers decoded: arguments, results, details, signals,
+/// queries, updates, memos, summaries, headers and local activities' results.
+/// Search attributes aren't, as the server reads them. Without this layer a
+/// `PayloadCodec` does nothing, and payloads go out as they are.
+///
+/// It names every call rather than end in `..`, so that a new one can't send
+/// anything readable before someone has decided about it.
+///
+/// A call fails with `PayloadConversion` if the codec does. A worker fails the
+/// task instead, and the server tries it again.
+pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
+    let queries: std.sync.Mutex<Vec<(Vec<u8>, str)>> = no_query_tasks()
+
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
+        let r = req.clone()
+        let c = sending(r.workflow_id)
+        try {
+            c.list(mut r.input)?
+            c.memo(mut r.memo)?
+            c.header(mut r.header)?
+            c.metadata(mut r.user_metadata)?
+            c.failure(mut r.continued_failure)?
+            c.list(mut r.last_completion_result)?
+        } catch { e => fail e.encoding() }
+        let answer = Frontend.start_workflow_execution(r)?
+        receive_task(mut answer.eager_workflow_task, req.identity, req.eager_worker_deployment_options)
+        answer
+    }
+    // Only a workflow's ID and a reason.
+    fn request_cancel_workflow_execution(req: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest) fails { Error } { Frontend.request_cancel_workflow_execution(req)? }
+    fn temporal_namespace() -> str { Frontend.temporal_namespace() }
+    // No calls to the server. The tasks come with the answers below.
+    fn add_eager_worker(move w: EagerWorker) -> u64 { Frontend.add_eager_worker(move w) }
+    fn remove_eager_worker(number: u64) { Frontend.remove_eager_worker(number) }
+    fn reserve_eager_slot(task_queue: str) -> Option<EagerSlot> { Frontend.reserve_eager_slot(task_queue) }
+    fn reset_workflow_execution(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse fails { Error } {
+        let r = req.clone()
+        let c = sending(id_in(r.workflow_execution))
+        for i in 0..r.post_reset_operations.len() {
+            if r.post_reset_operations[i].variant is .Some(.SignalWorkflow(s)) {
+                let n = s.clone()
+                try { c.list(mut n.input)?; c.header(mut n.header)? } catch { e => fail e.encoding() }
+                r.post_reset_operations[i].variant = .Some(.SignalWorkflow(n))
+            }
+        }
+        Frontend.reset_workflow_execution(r)?
+    }
+    fn signal_workflow_execution(req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest) fails { Error } {
+        let r = req.clone()
+        let c = sending(id_in(r.workflow_execution))
+        try { c.list(mut r.input)?; c.header(mut r.header)? } catch { e => fail e.encoding() }
+        Frontend.signal_workflow_execution(r)?
+    }
+    fn signal_with_start_workflow_execution(req: temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse fails { Error } {
+        let r = req.clone()
+        let c = sending(r.workflow_id)
+        try {
+            c.list(mut r.input)?
+            c.list(mut r.signal_input)?
+            c.memo(mut r.memo)?
+            c.header(mut r.header)?
+            c.metadata(mut r.user_metadata)?
+        } catch { e => fail e.encoding() }
+        Frontend.signal_with_start_workflow_execution(r)?
+    }
+    fn terminate_workflow_execution(req: temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest) fails { Error } {
+        let r = req.clone()
+        sending(id_in(r.workflow_execution)).list(mut r.details) catch { e => fail e.encoding() }
+        Frontend.terminate_workflow_execution(r)?
+    }
+    fn list_workflow_executions(req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse fails { Error } {
+        let page = Frontend.list_workflow_executions(req)?
+        for i in 0..page.executions.len() {
+            let c = receiving(id_in(page.executions[i].execution))
+            c.memo(mut page.executions[i].memo) catch { e => fail e.decoding() }
+        }
+        page
+    }
+    /// The values that the groups are for are the server's own.
+    fn count_workflow_executions(req: temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse fails { Error } { Frontend.count_workflow_executions(req)? }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
+        let page = Frontend.get_workflow_execution_history(req)?
+        receiving(id_in(req.execution)).history(mut page.history) catch { e => fail e.decoding() }
+        page
+    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
+        let .Some(task) = Frontend.poll_workflow_task_queue(req)? else { return .None }
+        let workflow_id = id_in(task.workflow_execution)
+        if (try receiving(workflow_id).workflow_task(mut task)) is .Err(e) {
+            refuse_workflow_task(task, e, req.identity, req.deployment_options)
+            return .None
+        }
+        if task.query.is_some() {
+            queries.with { mut open =>
+                if open.len() >= OPEN_QUERY_TASKS { let _ = open.try_remove(0) }
+                open.push((task.task_token.clone(), workflow_id.clone()))
+            }
+        }
+        .Some(task)
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
+        let r = req.clone()
+        sending(id_in_resource(r.resource_id)).completion(mut r) catch { e => fail e.encoding() }
+        let answer = Frontend.respond_workflow_task_completed(r)?
+        receive_task(mut answer.workflow_task, req.identity, req.deployment_options)
+        let came = std.mem.take(mut answer.activity_tasks)
+        for i in 0..came.len() { if receive_activity(mut came[i], queue_asked(req, came[i].activity_id), req.identity, req.deployment_options) { answer.activity_tasks.push(came[i].clone()) } }
+        answer
+    }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
+        let r = req.clone()
+        sending(id_in_resource(r.resource_id)).failure(mut r.failure) catch { e => fail e.encoding() }
+        Frontend.respond_workflow_task_failed(r)?
+    }
+    fn respond_query_task_completed(req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest) fails { Error } {
+        let r = req.clone()
+        let workflow_id = queries.with { open =>
+            let found = ""
+            for (token, id) in open { if token == r.task_token { found = id.clone() } }
+            found
+        }
+        sending(workflow_id).query_answer(mut r) catch { e => fail e.encoding() }
+        Frontend.respond_query_task_completed(r)?
+        queries.with { mut open => if open.find_index({ q => q.0 == req.task_token }) is .Some(i) { let _ = open.try_remove(i) } }
+    }
+    fn query_workflow(req: temporal.api.workflowservice.v1.QueryWorkflowRequest) -> QueryProgress fails { Error } {
+        let r = req.clone()
+        let workflow_id = id_in(r.execution)
+        sending(workflow_id).query(mut r.query) catch { e => fail e.encoding() }
+        decoded_answer(Frontend.query_workflow(r)?, workflow_id)?
+    }
+    fn query_outcome(query_id: str) -> QueryProgress fails { Error } {
+        // `decoded_answer` put the workflow's ID behind the query's.
+        let (id, workflow_id) = match try std.text.split_once(query_id, " ") { .Ok(p) => (p.before.clone(), p.after.clone()), .Err(_) => (query_id.clone(), "") }
+        decoded_answer(Frontend.query_outcome(id)?, workflow_id)?
+    }
+    fn update_workflow_execution(req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> UpdateProgress fails { Error } {
+        let r = req.clone()
+        sending(id_in(r.workflow_execution)).request(mut r.request) catch { e => fail e.encoding() }
+        decoded_update(Frontend.update_workflow_execution(r)?)?
+    }
+    fn poll_workflow_execution_update(req: temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest) -> UpdateProgress fails { Error } { decoded_update(Frontend.poll_workflow_execution_update(req)?)? }
+    fn update_outcome(wait_id: str) -> UpdateProgress fails { Error } { decoded_update(Frontend.update_outcome(wait_id)?)? }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
+        let .Some(task) = Frontend.poll_activity_task_queue(req)? else { return .None }
+        if receive_activity(mut task, if req.task_queue is .Some(q) { q.name.clone() } else { "" }, req.identity, req.deployment_options) { .Some(task) } else { .None }
+    }
+    fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { Error } {
+        let r = req.clone()
+        sending(id_in_resource(r.resource_id)).list(mut r.details) catch { e => fail e.encoding() }
+        Frontend.record_activity_task_heartbeat(r)?
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
+        let r = req.clone()
+        sending(id_in_resource(r.resource_id)).list(mut r.result) catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_completed(r)?
+    }
+    fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { Error } {
+        let r = req.clone()
+        sending(id_in_resource(r.resource_id)).list(mut r.details) catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_canceled(r)?
+    }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
+        let r = req.clone()
+        let c = sending(id_in_resource(r.resource_id))
+        try { c.failure(mut r.failure)?; c.list(mut r.last_heartbeat_details)? } catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_failed(r)?
+    }
+    fn record_activity_task_heartbeat_by_id(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse fails { Error } {
+        let r = req.clone()
+        sending(r.workflow_id).list(mut r.details) catch { e => fail e.encoding() }
+        Frontend.record_activity_task_heartbeat_by_id(r)?
+    }
+    fn respond_activity_task_completed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest) fails { Error } {
+        let r = req.clone()
+        sending(r.workflow_id).list(mut r.result) catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_completed_by_id(r)?
+    }
+    fn respond_activity_task_canceled_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest) fails { Error } {
+        let r = req.clone()
+        sending(r.workflow_id).list(mut r.details) catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_canceled_by_id(r)?
+    }
+    fn respond_activity_task_failed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest) fails { Error } {
+        let r = req.clone()
+        let c = sending(r.workflow_id)
+        try { c.failure(mut r.failure)?; c.list(mut r.last_heartbeat_details)? } catch { e => fail e.encoding() }
+        Frontend.respond_activity_task_failed_by_id(r)?
+    }
+    // Names, versions and times.
+    fn describe_worker_deployment(req: temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse fails { Error } { Frontend.describe_worker_deployment(req)? }
+    fn set_worker_deployment_current_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse fails { Error } { Frontend.set_worker_deployment_current_version(req)? }
+    fn set_worker_deployment_ramping_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse fails { Error } { Frontend.set_worker_deployment_ramping_version(req)? }
+}
+
+priv fn decoded_answer(p: QueryProgress, workflow_id: str) -> QueryProgress needs { Frontend, PayloadCodec } fails { Error } {
+    match p {
+        .Waiting { query_id } => .Waiting { query_id: "$query_id $workflow_id" },
+        .Done(r) => {
+            let answer = r.clone()
+            receiving(workflow_id).list(mut answer.query_result) catch { e => fail e.decoding() }
+            .Done(answer)
+        },
+    }
+}
+
+priv fn decoded_update(p: UpdateProgress) -> UpdateProgress needs { Frontend, PayloadCodec } fails { Error } {
+    match p {
+        .Waiting { wait_id } => .Waiting { wait_id: wait_id.clone() },
+        .Done(r) => {
+            let answer = r.clone()
+            let run: Option<temporal.api.common.v1.WorkflowExecution> = if answer.update_ref is .Some(u) { u.workflow_execution.clone() } else { .None }
+            receiving(id_in(run)).outcome(mut answer.outcome) catch { e => fail e.decoding() }
+            .Done(answer)
+        },
+    }
+}
+
+/// The calls about schedules, encoded as `Frontend.Encoded` does it.
+pub layer Schedules.Encoded: Schedules needs { Schedules, Frontend, PayloadCodec } {
+    fn create_schedule(req: temporal.api.workflowservice.v1.CreateScheduleRequest) -> temporal.api.workflowservice.v1.CreateScheduleResponse fails { Error } {
+        let r = req.clone()
+        let c = sending("")
+        try { c.schedule(mut r.schedule)?; c.memo(mut r.memo)? } catch { e => fail e.encoding() }
+        Schedules.create_schedule(r)?
+    }
+    fn describe_schedule(req: temporal.api.workflowservice.v1.DescribeScheduleRequest) -> temporal.api.workflowservice.v1.DescribeScheduleResponse fails { Error } {
+        let r = Schedules.describe_schedule(req)?
+        let c = receiving("")
+        try { c.schedule(mut r.schedule)?; c.memo(mut r.memo)? } catch { e => fail e.decoding() }
+        r
+    }
+    fn update_schedule(req: temporal.api.workflowservice.v1.UpdateScheduleRequest) fails { Error } {
+        let r = req.clone()
+        let c = sending("")
+        try { c.schedule(mut r.schedule)?; c.memo(mut r.memo)? } catch { e => fail e.encoding() }
+        Schedules.update_schedule(r)?
+    }
+    fn list_schedules(req: temporal.api.workflowservice.v1.ListSchedulesRequest) -> temporal.api.workflowservice.v1.ListSchedulesResponse fails { Error } {
+        let r = Schedules.list_schedules(req)?
+        let c = receiving("")
+        for i in 0..r.schedules.len() { c.memo(mut r.schedules[i].memo) catch { e => fail e.decoding() } }
+        r
+    }
+    // Whether it is paused, times, and an ID.
+    fn patch_schedule(req: temporal.api.workflowservice.v1.PatchScheduleRequest) fails { Error } { Schedules.patch_schedule(req)? }
+    fn delete_schedule(req: temporal.api.workflowservice.v1.DeleteScheduleRequest) fails { Error } { Schedules.delete_schedule(req)? }
+}
+
+/// Everything that `Client.Live` provides, with its payloads encoded by
+/// `PayloadCodec`.
+pub layer Client.Encoded = { Frontend.Encoded, Schedules.Encoded }

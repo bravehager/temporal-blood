@@ -32,7 +32,7 @@ Everything said here about Temporal is from the source of [v1.33.0](https://gith
 
 **Visibility** answers list, count and search. Its records are copies, and can be behind.
 
-**Worker** runs Temporal's own workflows, such as the one behind a schedule. Most use only the public API. The one that applies close policies [calls history directly](https://github.com/temporalio/temporal/blob/v1.33.0/service/worker/parentclosepolicy/workflow.go#L87), because the public API can't say that a request is only for a child of a certain parent. History starts that workflow when a parent closes with 10 or more children to act on, and otherwise acts on them itself.
+**Worker** runs Temporal's own workflows, such as the one behind a schedule, which we [keep in history](#other-paths). Most use only the public API. The one that applies close policies [calls history directly](https://github.com/temporalio/temporal/blob/v1.33.0/service/worker/parentclosepolicy/workflow.go#L87), because the public API can't say that a request is only for a child of a certain parent. History starts that workflow when a parent closes with 10 or more children to act on, and otherwise acts on them itself.
 
 ## Persistence
 
@@ -47,7 +47,8 @@ Persistence is a separate interface for each owner, as in [Temporal's](https://g
 | `load`, `current_run` | Reads a run's state, or the current run of a workflow ID | `GetWorkflowExecution`, `GetCurrentExecution` |
 | `append_events`, `read_events` | Writes and reads events | `AppendHistoryNodes`, `ReadHistoryBranch` |
 | `fork_events` | Starts a new history from part of an old one, for a reset | `ForkHistoryBranch` |
-| `tasks`, `complete_tasks` | Reads the tasks due in one queue, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
+| `tasks`, `complete_tasks` | Reads the tasks due in one queue of a shard, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
+| `shard`, `update_shard` | Reads what is stored of a [shard](#shards), and replaces it | `GetOrCreateShard`, `UpdateShard` |
 
 A run's state and its tasks are written together. That is what makes the rest safe: once a workflow task is scheduled, the task that brings it to matching exists too, whatever crashes next.
 
@@ -61,9 +62,33 @@ The tasks are in queues by kind:
 - **Timer:** to be done at a set time. Fire a timer, time out a workflow task, an activity or a run, and start an activity's next attempt.
 - **Visibility:** copy the run's start, changes or close to visibility.
 
-A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. Temporal also notes in the shard's record how far each queue has got. We don't: the first task left in the store says it.
+A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. The shard's record also says how far each queue has got.
 
 A task that no longer matters usually stays until its turn comes. Temporal deletes the timeouts of a finished workflow task early [when it can](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/workflow/workflow_task_state_machine.go#L1027), but nothing depends on it.
+
+### Shards
+
+History's runs are divided into shards, so that several hosts can share them. A workflow ID's hash says which shard it is in, and all its runs and their tasks are there too. Each shard has its own queues, and one owner.
+
+Whoever takes a shard raises its **range ID**. A write names the shard and the range ID it was made under, and the store refuses it if the shard has another one by now. So an owner that has lost its shard without knowing can't change anything. It learns it from the refusal, and forgets all it had in memory of the shard.
+
+The range ID is also the upper part of the IDs that tasks get. A new owner's tasks therefore come after all of the old one's, and a queue that goes on from a stored place misses none.
+
+If a write fails in a way that leaves open whether it was made, the owner takes a new range ID before it writes again. Until then the old write could still arrive. After that it is refused.
+
+How far the queues are is saved with the shard [every 5 minutes, or after 1000 tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/context_impl.go#L1336), as each save is a write. A new owner starts there. It finds nothing in the part that was deleted since. A save is refused if another host has taken the shard, so a host saves every 5 minutes even if nothing is new: a shard may have gone away and come back before it heard of either.
+
+Membership says which host has which shard. A host that a request reaches by mistake [names the owner](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/controller_impl.go), and the caller goes there. If that is no help, the caller asks membership and tries once more. Then the client is told `Unavailable`, "shard unavailable, please backoff and retry".
+
+When membership changes, the hosts don't hear of it at the same moment. For a while two hosts can take a shard for theirs, and then only the last one to have raised the range ID can write. Or two hosts name each other, and nobody serves the shard. What was only in memory is lost with the shard:
+
+- A query that waits for a workflow task fails with `Unavailable`, "buffered query cleared, please retry".
+- An update that no worker has accepted is sent again.
+- A speculative workflow task is gone. An update sent again makes the next one.
+
+A write that is on its way when its host loses the shard may still be made, though the caller is told that it failed. The request ID keeps a second try from doing it twice.
+
+How many shards there are is decided once, when the database is new. Temporal keeps the number with its cluster metadata, and so do we.
 
 ### Tasks, for matching
 
@@ -77,7 +102,16 @@ Finished tasks are deleted in ranges here too, about every 15 seconds. Temporal 
 
 ### Records, for visibility
 
-`record_started`, `record_closed`, `upsert`, `delete`, `list` and `count`, as in [Temporal's](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/visibility/manager/visibility_manager.go). History writes them only through its visibility queue.
+| Operation | What it does | Temporal's |
+|---|---|---|
+| `insert` | Adds a run's first record | `RecordWorkflowExecutionStarted` |
+| `replace` | Adds a run's record, or replaces an earlier one | `UpsertWorkflowExecution`, `RecordWorkflowExecutionClosed` |
+| `delete` | Deletes a run's record | `DeleteWorkflowExecution` |
+| `list` | Reads a page of records: open runs first, then those that closed last | `ListWorkflowExecutions`, `CountWorkflowExecutions` |
+
+A record has the ID of the task that made it, and gives way only to one with a higher ID. So a task that is done again, or late, changes nothing.
+
+Temporal has the database apply the query of a list. Our store returns all records in order, and the caller picks. One search language then serves both stores, but a search reads every run.
 
 ## How a workflow task reaches a worker
 
@@ -104,9 +138,9 @@ A **speculative** workflow task, for an update, skips the first two steps. Histo
 
 **Queries.** History decides. If a workflow task is on its way, the query waits in memory and goes out with it. Otherwise history [asks matching](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/queryworkflow/api.go#L180) to give it to the next poll. Nothing is stored either way.
 
-**Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. If the parent has closed in the meantime, the task [stops there](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L869), unless the start was already recorded and the child is to be abandoned. So a child started in the same workflow task that closes its parent never starts. When the child closes, its own transfer task tells the parent. Signals and cancels to other workflows work the same way.
+**Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. If the parent has closed in the meantime, the task [stops there](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L869), unless the start was already recorded and the child is to be abandoned. So a child started in the same workflow task that closes its parent never starts. When the child closes, its own transfer task tells the parent. When the parent closes, its transfer task applies the close policies, to whichever run of the child is the current one, if that has the same first run and the same parent. Signals and cancels to other workflows (`pkg/server/external.blood`) work the same way: the task passes the request on, and then writes to the run that asked how it went. If that has closed, also in the same workflow task, nothing is passed on.
 
-What a parent and its child do to each other goes through `Queries.between_runs` (`pkg/server/children.blood`), which `Dispatch` can make fail, before the call or after it. This is what is left then:
+What a parent and its child do to each other goes through `Queries.between_runs` (`pkg/server/children.blood`), which `Dispatch` can make fail, before the call or after it. The call goes to the host that has the other run's shard, as a client's would. This is what is left then:
 
 | What fails | What happens |
 |---|---|
@@ -117,10 +151,27 @@ What a parent and its child do to each other goes through `Queries.between_runs`
 | The parent didn't hear how the child ended | The child's task is done again, and a parent that knows already ignores it. If the parent doesn't know yet that the child started, it is told both at once |
 | The child ended while the parent was closed, and a reset opened that again | The new run asks for its first workflow task again, finds the child closed, and has the end [reported once more](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L1559) |
 | The same, but no run of the parent had heard that the child started | The new run finds the child and records that it started, and is never told of its end. Temporal [drops the task](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L1093) there |
+| A signal or a request to cancel didn't arrive, or the run that sent it didn't hear so | The task is done again. The other run knows the signal by its request ID, and a second request to cancel changes nothing |
+| The other run is about to close and takes no signal | History tries again a second later, or at the next poll |
+| A close policy didn't reach a child | The parent's task is done again for all its children. One that is closed, or was asked to cancel before, stays as it is |
 
-A request ID is only known by the current run of a workflow ID. If the child has already continued as new, or another workflow has taken its ID, a repeated start is one of a new workflow, on Temporal's server too.
+A request ID is only known by the current run of a workflow ID. If the child has already continued as new, or another workflow has taken its ID, a repeated start is one of a new workflow, on Temporal's server too. In the same way, a repeated signal can come to the next run as well.
 
-**Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it.
+**The server's own workflows.** Temporal runs a schedule as a workflow on its own workers. Ours is a state machine in history (`pkg/server/machines.blood`). It is a run like any other, with a shard, a record in visibility and an event for its start and its end, but it has a machine in place of workflow tasks. One write has the machine's new state, the actions it decided on, each with a transfer task, and a timer task for when it goes on. Its actions reach other runs through `Queries.between_runs`, and a run that it started names it as its owner.
+
+| What fails | What happens |
+|---|---|
+| An action didn't arrive, or its answer was lost | The task is done again, until the action's time is up. A start first looks for a run with this owner and this action, and so finds the one from before |
+| An action's time is up | The machine is told that it failed, unless the workflow has started all the same |
+| The machine was told how an action went, and the task is done again | The action is off its list, so nothing happens |
+| The machine didn't hear how a workflow ended | The workflow's task is done again. If the machine doesn't know yet that it started, it is told both at once |
+| The machine is gone | Nobody has to know |
+
+What a list shows of a machine is in its run's memo and search attributes, as on Temporal's server. Each step says what they are, and visibility only gets a task if that is a change.
+
+A worker deployment is one of these. It tells the owner of a task queue which versions poll the queue and which version gets new workflows. What it says is always the newest it knows, with a revision, and a queue takes in only what is newer than what it has. So it does no harm to say it twice, and a deployment goes on until every partition of each queue has heard.
+
+**Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. The server in one process first does the visibility tasks that wait, so there it does, unless the store failed. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
 
 **Retries and continue-as-new.** Closing a run and creating the next is one `update`, so a workflow ID is never without a current run.
 
@@ -141,7 +192,7 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 
 A dependency covers a whole package. With one persistence package per owner, history can't open matching's tables.
 
-`api` and the packages under `persistence` exist, except `.visibility`. The services are still one package, `temporal.server`, which lists both stores. So this is what Blood refuses today:
+`api` and the packages under `persistence` exist. The services are still one package, `temporal.server`, which lists all stores. So this is what Blood refuses today:
 
 - One store using the other, or the server.
 - The server using the SQLite connection, and so any table except through a store.
@@ -198,7 +249,7 @@ The queues are functions outside the service, and reach other workflows through 
 
 **In one process.** The services are layers, and a call between them is a function call. After each request the server runs the queues until nothing is due, so a task is ready for the next poll at once. Whoever drives the server still decides when time passes.
 
-**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. History also needs sharding once there is more than one of it: Temporal gives each workflow ID to a shard and each shard to one host, and a write fails if the host has lost its shard. We have one history service and no shards.
+**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. With more than one history service, each has some of the [shards](#shards). In our process there is one host, which takes them all, unless `temporal.server.set_hosts` says otherwise. The simulation uses that to move shards around.
 
 ## Testing
 

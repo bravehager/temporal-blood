@@ -1,0 +1,166 @@
+/// Tasks that a server hands out without a poll. Each story runs on our server
+/// and on Temporal's, and reads the same on both.
+namespace temporal.tests
+
+priv fn eager_start(id: str, queue: str) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "hello" }), task_queue: temporal.task_queue(queue),
+        input: temporal.to_wire_args([temporal.text("Ann")]), request_id: "start-$id", identity: "starter", request_eager_execution: true,
+    }
+}
+
+/// An event, with what an eager task changes about it.
+priv fn event_told(e: temporal.api.history.v1.HistoryEvent) -> str {
+    let what = "${e.event_id} ${e.event_type}".replace("EventType.", "")
+    match e.attributes {
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => "$what${if a.eager_execution_accepted { ", eager" } else { "" }}",
+        .Some(.WorkflowTaskStartedEventAttributes(a)) => "$what by ${a.identity}",
+        .Some(.ActivityTaskStartedEventAttributes(a)) => "$what by ${a.identity}, attempt ${a.attempt}",
+        _ => what,
+    }
+}
+
+priv fn task_told(t: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> str {
+    let .Some(task) = t else { return "no task" }
+    let ty = if task.workflow_type is .Some(w) { w.name.clone() } else { "" }
+    let history = task.history.clone() ?? temporal.api.history.v1.History {}
+    let events = std.text.join([event_told(e) for e in history.events], ", ")
+    "$ty, attempt ${task.attempt}, after ${task.previous_started_event_id}: $events"
+}
+
+priv fn answer_eager(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command]) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.to_vec(), identity: "worker" })?
+}
+
+/// Starts workflows that ask for their first task.
+priv fn eager_starts(id: str) -> Vec<str> needs { temporal.Frontend } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let start = eager_start(id, id)
+    let first = temporal.Frontend.start_workflow_execution(start)?
+    out.push("started: ${task_told(first.eager_workflow_task)}")
+    let again = temporal.Frontend.start_workflow_execution(start)?
+    out.push("sent again: ${if again.run_id == first.run_id && again.eager_workflow_task.is_some() { "the same task" } else { "another" }}")
+    let _ = answer_eager(first.eager_workflow_task ?? fail temporal.Error { kind: .Internal, message: "no task" }, [complete()])?
+    out.push("history: ${std.text.join([event_told(e) for e in final_history(id)?], ", ")}")
+    out.push("sent once more: ${task_told(temporal.Frontend.start_workflow_execution(start)?.eager_workflow_task)}")
+    let later = eager_start("$id-later", id)
+    later.workflow_start_delay = .Some(google.protobuf.Duration { seconds: 60 })
+    out.push("delayed: ${task_told(temporal.Frontend.start_workflow_execution(later)?.eager_workflow_task)}, ${std.text.join([event_told(e) for e in final_history("$id-later")?], ", ")}")
+    // The first is due as soon as a schedule can be, in the next second.
+    for (name, line) in [("second", "@every 1s"), ("minute", "* * * * *")] {
+        let cron = eager_start("$id-$name", id)
+        cron.cron_schedule = line.clone()
+        let given = temporal.Frontend.start_workflow_execution(cron)?.eager_workflow_task
+        let begun = final_history("$id-$name")?[0].clone()
+        let waits = begun.attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && (temporal.from_wire_duration(a.first_workflow_task_backoff) ?? std.time.seconds(0)) >= std.time.seconds(1)
+        out.push("every $name: ${task_told(given)}, ${event_told(begun)}, waits $waits")
+    }
+    let plain = eager_start("$id-plain", id)
+    plain.request_eager_execution = false
+    let _ = temporal.Frontend.start_workflow_execution(plain)?
+    plain.request_eager_execution = true
+    out.push("asked for too late: ${task_told(temporal.Frontend.start_workflow_execution(plain)?.eager_workflow_task)}")
+    out
+}
+
+priv const EAGER_STARTS: [str; 8] = [
+    "started: hello, attempt 1, after 0: 1 WorkflowExecutionStarted, eager, 2 WorkflowTaskScheduled, 3 WorkflowTaskStarted by starter",
+    "sent again: the same task",
+    "history: 1 WorkflowExecutionStarted, eager, 2 WorkflowTaskScheduled, 3 WorkflowTaskStarted by starter, 4 WorkflowTaskCompleted, 5 WorkflowExecutionCompleted",
+    "sent once more: no task",
+    "delayed: no task, 1 WorkflowExecutionStarted",
+    "every second: no task, 1 WorkflowExecutionStarted, waits true",
+    "every minute: no task, 1 WorkflowExecutionStarted, waits true",
+    "asked for too late: no task",
+]
+
+pub fn same_story(got: Vec<str>, want: [str]) needs { std.test.Asserts } {
+    let story = std.text.join(got, "\n")
+    if story != std.text.join(want.to_vec(), "\n") { std.test.fail_msg(story) }
+}
+
+test "a workflow's first task comes with the answer to its start" {
+    provide { ServerFamily } { same_story(eager_starts("w")?, EAGER_STARTS) }
+}
+
+test "a first task that nobody answers comes from a poll after its timeout" {
+    provide { ServerFamily } {
+        let _ = temporal.Frontend.start_workflow_execution(eager_start("w", "q"))?
+        let poll = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue("q"), identity: "worker" }
+        assert temporal.Frontend.poll_workflow_task_queue(poll)?.is_none()
+        std.sys.Clock.TestControl.advance(std.time.seconds(10))
+        temporal.server.tick(std.sys.Clock.wall())?
+        let second = temporal.Frontend.poll_workflow_task_queue(poll)?
+        assert second is .Some(t) && t.attempt == 2
+        assert temporal.Frontend.start_workflow_execution(eager_start("w", "q"))?.eager_workflow_task.is_none()
+    }
+}
+
+test "a run that another continues as doesn't start eagerly" {
+    provide { ServerFamily } {
+        let task = temporal.Frontend.start_workflow_execution(eager_start("w", "q"))?.eager_workflow_task ?? fail temporal.Error { kind: .Internal, message: "no task" }
+        let _ = answer_eager(task, [temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }])?
+        // Its first task waits a second, as the run before was so short.
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        temporal.server.tick(std.sys.Clock.wall())?
+        same_story([event_told(e) for e in final_history("w")?], ["1 WorkflowExecutionStarted", "2 WorkflowTaskScheduled"])
+    }
+}
+
+/// Schedules activity `id`, and asks for it if `eager`.
+priv fn schedule_eager(queue: str, id: str, eager: bool) -> temporal.api.command.v1.Command {
+    let c = schedule_copy(queue, id, "copy", [temporal.text(id)], 30)
+    if c.attributes is .Some(.ScheduleActivityTaskCommandAttributes(a)) { c.attributes = .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { request_eager_execution: eager, ..a.clone() })) }
+    c
+}
+
+priv fn activity_told(t: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> str {
+    let ty = if t.activity_type is .Some(a) { a.name.clone() } else { "" }
+    let of = if t.workflow_type is .Some(w) { w.name.clone() } else { "" }
+    let limits = std.text.join(["${(temporal.from_wire_duration(d) ?? std.time.seconds(0)).ns / 1_000_000_000}" for d in [t.schedule_to_close_timeout.clone(), t.start_to_close_timeout.clone(), t.heartbeat_timeout.clone()]], " ")
+    "$ty ${t.activity_id} of $of, attempt ${t.attempt}, with ${temporal.Payload.from_wire_result(t.input).json}, limits $limits, started ${t.started_time.is_some()}"
+}
+
+/// A workflow that asks for some of the activities it schedules.
+priv fn eager_activities(id: str) -> Vec<str> needs { temporal.Frontend } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let first = temporal.Frontend.start_workflow_execution(eager_start(id, id))?.eager_workflow_task ?? fail temporal.Error { kind: .Internal, message: "no task" }
+    // Started, scheduled, started and completed come before the activities.
+    let given = answer_eager(first, [schedule_eager(id, "a", true), schedule_eager(id, "b", false), schedule_eager(id, "c", true), cancel_activity(7), schedule_eager("$id-other", "d", true)])?
+    for t in given.activity_tasks { out.push("given: ${activity_told(t)}") }
+    let poll = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue(id), identity: "poller" }
+    let polled = temporal.Frontend.poll_activity_task_queue(poll)? ?? fail temporal.Error { kind: .Internal, message: "no activity" }
+    out.push("polled: ${activity_told(polled)}")
+    let a = given.activity_tasks[0].clone()
+    let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: a.task_token.clone() })?
+    temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: a.task_token.clone(), result: temporal.to_wire_args([temporal.text("done")]), identity: "worker" })?
+    let next = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(id), identity: "worker" })? ?? fail temporal.Error { kind: .Internal, message: "no task" }
+    let closing = answer_eager(next, [schedule_eager(id, "e", true), complete()])?
+    out.push("given as it closes: ${closing.activity_tasks.len()}")
+    out.push("history: ${std.text.join([event_told(e) for e in final_history(id)?], ", ")}")
+    out
+}
+
+priv const EAGER_ACTIVITIES: [str; 5] = [
+    "given: copy a of hello, attempt 1, with \"a\", limits 0 120 30, started true",
+    "given: copy d of hello, attempt 1, with \"d\", limits 0 120 30, started true",
+    "polled: copy b of hello, attempt 1, with \"b\", limits 0 120 30, started true",
+    "given as it closes: 0",
+    "history: 1 WorkflowExecutionStarted, eager, 2 WorkflowTaskScheduled, 3 WorkflowTaskStarted by starter, 4 WorkflowTaskCompleted, 5 ActivityTaskScheduled, 6 ActivityTaskScheduled, 7 ActivityTaskScheduled, 8 ActivityTaskCancelRequested, 9 ActivityTaskScheduled, 10 ActivityTaskCanceled, 11 WorkflowTaskScheduled, 12 ActivityTaskStarted by worker, attempt 1, 13 ActivityTaskCompleted, 14 WorkflowTaskStarted by worker, 15 WorkflowTaskCompleted, 16 ActivityTaskScheduled, 17 WorkflowExecutionCompleted",
+]
+
+test "activities come with the answer to the workflow task that scheduled them" {
+    provide { ServerFamily } { same_story(eager_activities("w")?, EAGER_ACTIVITIES) }
+}
+
+@tag("live")
+test "a real server hands out tasks without a poll in the same way" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            same_story(eager_starts("eager-${fresh_suffix()}")?, EAGER_STARTS)
+            same_story(eager_activities("eager-${fresh_suffix()}")?, EAGER_ACTIVITIES)
+        }
+    }
+}

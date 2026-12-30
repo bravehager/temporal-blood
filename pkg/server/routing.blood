@@ -1,0 +1,93 @@
+/// Which version of a worker gets a task, modeled on Temporal v1.33.0's
+/// matching service: `CalculateTaskQueueVersioningInfo`,
+/// `FindTargetDeploymentVersionAndRevisionNumberForWorkflowID` and
+/// `getPhysicalQueuesForAdd`. It only decides; user_data.blood has what it
+/// decides from. Temporal also routes by an older form of that data, which this
+/// server never writes.
+namespace temporal.server
+
+/// The version a task goes to, `.None` for the workers without versioning, and
+/// the revision of the routing that says so.
+@derive(Eq, Show) struct Route {
+    to: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = .None
+    revision: u64 = 0
+}
+
+/// How a queue routes the tasks that aren't pinned: `ramp` percent of the
+/// workflows go to `ramping` and the others to `current`.
+@derive(Eq, Show) struct QueueRouting {
+    current: Route = Route {}
+    ramping: Route = Route {}
+    ramp: f32 = 0.0
+}
+
+/// Whether workers of `version` have polled the queue.
+fn has_version(deployments: [temporal.server.persistence.tasks.QueueDeployment], version: temporal.api.deployment.v1.WorkerDeploymentVersion) -> bool {
+    deployments.any { d => d.name == version.deployment_name && d.versions.any { v => v.build_id == version.build_id && !v.is_deleted } }
+}
+
+/// Of the deployments' choices, the one that counts for this queue: the last
+/// one for a version whose workers poll it, else the last one for the workers
+/// without versioning. One for another version doesn't count, as nobody here
+/// could take the task.
+priv fn last_choice(deployments: [temporal.server.persistence.tasks.QueueDeployment], version_of: fn(temporal.api.deployment.v1.RoutingConfig) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, changed_at: fn(temporal.api.deployment.v1.RoutingConfig) -> Option<google.protobuf.Timestamp>) -> Option<u64> {
+    let versioned: Option<u64> = .None
+    let versioned_at = temporal.epoch()
+    let unversioned: Option<u64> = .None
+    let unversioned_at = temporal.epoch()
+    for i in 0..deployments.len() {
+        let at = temporal.from_wire_timestamp(changed_at(deployments[i].routing)) ?? temporal.epoch()
+        if version_of(deployments[i].routing) is .Some(v) {
+            if at > versioned_at && has_version(deployments, v) { versioned = .Some(i); versioned_at = at }
+        } else if at > unversioned_at { unversioned = .Some(i); unversioned_at = at }
+    }
+    if versioned.is_some() { versioned } else { unversioned }
+}
+
+/// How the queue routes, from what a partition knows of its deployments.
+fn queue_routing(deployments: [temporal.server.persistence.tasks.QueueDeployment]) -> QueueRouting {
+    let out = QueueRouting {}
+    if last_choice(deployments, { c => c.current_deployment_version.clone() }, { c => c.current_version_changed_time.clone() }) is .Some(i) {
+        let c = deployments[i].routing
+        out.current = Route { to: c.current_deployment_version.clone(), revision: c.revision_number.to_u64() }
+    }
+    if last_choice(deployments, { c => c.ramping_deployment_version.clone() }, { c => c.ramping_version_percentage_changed_time.clone() }) is .Some(i) {
+        let c = deployments[i].routing
+        out.ramping = Route { to: c.ramping_deployment_version.clone(), revision: c.revision_number.to_u64() }
+        out.ramp = c.ramping_version_percentage
+    }
+    out
+}
+
+/// Where a workflow falls in a ramp, in `0..100`. The same on every partition
+/// and for each of its tasks.
+priv fn ramp_threshold(workflow_id: str) -> f64 { 100.0 * temporal.server.persistence.executions.fingerprint32(std.bytes.of_str(workflow_id).view_of()).to_f64() / 4294967296.0 }
+
+/// Where the queue sends a workflow's tasks.
+fn QueueRouting.route(r: QueueRouting, workflow_id: str, use_ramping: bool) -> Route {
+    let ramps = (use_ramping && r.ramping.to.is_some()) || r.ramp == 100.0 || (r.ramp > 0.0 && ramp_threshold(workflow_id) <= r.ramp.to_f64())
+    if ramps { r.ramping.clone() } else { r.current.clone() }
+}
+
+/// The queue's deployments, as far as tasks of this kind go.
+fn deployments_for(kind: temporal.server.api.TaskKind, data: temporal.server.persistence.tasks.UserData) -> [temporal.server.persistence.tasks.QueueDeployment] { match kind { .Workflow => data.workflow.view_of(), .Activity => data.activity.view_of() } }
+
+/// Where a task of this kind goes, from what a partition knows of its queue:
+/// the deployments, and what `queue_routing` makes of them.
+///
+/// An activity of a pinned workflow leaves the version if no worker of that
+/// version polls its queue, and goes where the queue routes it. A task whose
+/// workflow was routed by a later revision than the partition knows stays with
+/// the workflow's version: the partition's copy is out of date.
+fn route(kind: temporal.server.api.TaskKind, task: temporal.server.api.TaskVersion, deployments: [temporal.server.persistence.tasks.QueueDeployment], routing: QueueRouting, workflow_id: str) -> Route {
+    let (own, revision, use_ramping) = match task {
+        .Pinned { version, revision } => {
+            if kind is .Workflow || has_version(deployments, version) { return Route { to: .Some(version.clone()), revision } }
+            (Option.Some(version.clone()), revision, false)
+        },
+        .Routed { version, revision, use_ramping } => (version.clone(), revision, use_ramping),
+    }
+    let target = routing.route(workflow_id, use_ramping)
+    if target.to is .Some(t) && own is .Some(o) && t.deployment_name == o.deployment_name && target.revision < revision { return Route { to: .Some(o.clone()), revision } }
+    target
+}

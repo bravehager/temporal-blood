@@ -17,6 +17,13 @@
 ///   there, or polling the root itself, it gets a forwarded task if there
 ///   is one, in no fixed order, else the root's oldest task.
 ///
+/// - A queue that versioned workers have polled has a lane for each version
+///   in every partition, and one for the workers without versioning. A poll
+///   gets tasks from the lane of its version only, and each lane forwards
+///   its own. Which lane a task is in follows from what its partition knows
+///   of the queue (user_data.blood), so a task that waits changes lanes when
+///   the routing changes. A forwarded task is in the lane that the root says.
+///
 /// Polls never wait here: no task means the poll would wait.
 ///
 /// A task only names a workflow task or an activity's attempt. Whether it
@@ -48,25 +55,47 @@ const START_TRIES: u64 = 2
 /// (`taskGCInterval`). Temporal also deletes them once there are 100.
 priv const TASK_DELETE_INTERVAL: std.time.Duration = std.time.Duration { ns: 15_000_000_000 }
 
+/// How long a queue counts as one that gets tasks after the last one came, as
+/// Temporal measures their rate.
+priv const RATE_WINDOW: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
 /// A child partition's task waiting at the root, since `since`.
 @derive(Copy, Eq, Show) priv struct Forward {
     id: u64
     since: std.time.Timestamp
 }
 
+priv fn no_tasks() -> std.BTreeMap<u64, temporal.server.persistence.tasks.QueuedTask> { std.BTreeMap.new() }
+
 @derive(Eq, Show) priv struct Partition {
-    /// The tasks that aren't finished, oldest first.
-    waiting: Vec<temporal.server.persistence.tasks.QueuedTask> = []
+    /// The tasks that aren't finished, by their number. The oldest comes first.
+    waiting: std.BTreeMap<u64, temporal.server.persistence.tasks.QueuedTask> = no_tasks()
     /// The last task read from the store, or written to it.
     read_to: u64 = 0
     /// The store may have tasks after that.
     unread: bool = true
+    lanes: Vec<Lane> = [Lane {}]
+    /// The lanes have the tasks up to this one.
+    sorted_to: u64 = 0
+    /// Which data the queue's owner and this partition had when they were sorted.
+    sorted_owner: u64 = 0
+    sorted_by: u64 = 0
+    /// When to delete the tasks finished since the last time, if there are any.
+    delete_at: Option<std.time.Timestamp> = .None
+}
+
+/// What a partition has for the workers of one version. `.None` is for those
+/// without versioning, and always there.
+@derive(Eq, Show) priv struct Lane {
+    version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = .None
     /// When a poll last came.
     last_poll: Option<std.time.Timestamp> = .None
     /// The task a child has at the root.
     forwarded: Option<Forward> = .None
-    /// When to delete the tasks finished since the last time, if there are any.
-    delete_at: Option<std.time.Timestamp> = .None
+    /// The tasks that must have this version, and those that are routed to it,
+    /// each oldest first.
+    pinned: Vec<u64> = []
+    routed: Vec<u64> = []
 }
 
 /// A task queue's tasks of one kind. Temporal partitions workflow and
@@ -75,21 +104,61 @@ priv const TASK_DELETE_INTERVAL: std.time.Duration = std.time.Duration { ns: 15_
     kind: temporal.server.api.TaskKind
     name: str
     partitions: Vec<Partition>
+    /// Where `Matching.data` has what it knows of worker deployments.
+    data: u64
+    /// When the last task came from history.
+    added_at: Option<std.time.Timestamp> = .None
 }
 
 /// What matching has in memory.
-@derive(Eq, Show) struct Matching { priv queues: Vec<TaskQueue> = [] }
+@derive(Eq, Show) struct Matching {
+    priv queues: Vec<TaskQueue> = []
+    /// What the queues know of worker deployments.
+    priv data: Vec<KnownUserData> = []
+}
 
 /// The queue and the partition a poll went to.
 @derive(Copy) struct Poll { queue: u64, partition: u64 }
 
 /// A task a poll has got, if it can start: the place of its queue and
-/// partition, and the task.
-struct Picked { queue: u64, partition: u64, task: temporal.server.persistence.tasks.QueuedTask }
+/// partition, and the task. `revision` is that of the routing by which the task
+/// goes to the version that polled.
+struct Picked { queue: u64, partition: u64, task: temporal.server.persistence.tasks.QueuedTask, revision: u64 }
+
+/// How a partition sends its tasks to versions.
+priv struct View {
+    deployments: Vec<temporal.server.persistence.tasks.QueueDeployment>
+    routing: QueueRouting
+    /// Of the data that this is from.
+    version: u64
+}
+
+/// Those of all partitions of a queue. Empty if the queue has had no versioned
+/// workers.
+priv struct Views {
+    kind: temporal.server.api.TaskKind
+    parts: Vec<View> = []
+    /// What the queue's owner knows.
+    owner: Vec<temporal.server.persistence.tasks.QueueDeployment> = []
+    owner_version: u64 = 0
+}
+
+/// Where partition `p` sends a task.
+///
+/// An activity of a pinned workflow stays with its version if the owner knows
+/// workers of that version here, whether the partition has heard of them or not.
+/// Temporal would have the partition decide.
+priv fn Views.route(v: Views, p: u64, task: temporal.server.persistence.tasks.QueuedTask) -> Route {
+    if v.parts.is_empty() && task.version is .Routed { .. } { return Route {} }
+    if task.version is .Pinned { version, revision } && (v.kind is .Workflow || has_version(v.owner.view_of(), version)) { return Route { to: .Some(version.clone()), revision } }
+    if v.parts.is_empty() { return Route {} }
+    route(v.kind, task.version, v.parts[p].deployments.view_of(), v.parts[p].routing, task.task.workflow_id)
+}
 
 priv fn Matching.queue_index(mut m: Matching, kind: temporal.server.api.TaskKind, name: str) -> u64 needs { Dispatch } {
     if m.queues.find_index({ q => q.kind == kind && q.name == name }) is .Some(i) { return i }
-    m.queues.push(TaskQueue { kind, name: name.clone(), partitions: [Partition {} for _ in 0..std.num.max(Dispatch.partitions(), 1)] })
+    let data = m.data_index(name)
+    m.queues.push(TaskQueue { kind, name: name.clone(), data, partitions: [Partition {} for _ in 0..std.num.max(Dispatch.partitions(), 1)] })
     m.queues.len() - 1
 }
 
@@ -103,7 +172,7 @@ priv fn TaskQueue.read_all(mut q: TaskQueue) needs { temporal.server.persistence
         while q.partitions[p].unread {
             let .Ok(tasks) = try temporal.server.persistence.tasks.Tasks.tasks(q.key(p), q.partitions[p].read_to, TASK_PAGE) else { break }
             if tasks.len() < TASK_PAGE { q.partitions[p].unread = false }
-            for t in move tasks { q.partitions[p].read_to = t.id; q.partitions[p].waiting.push(move t) }
+            for t in move tasks { q.partitions[p].read_to = t.id; q.partitions[p].waiting.insert(t.id, move t) }
         }
     }
 }
@@ -111,24 +180,25 @@ priv fn TaskQueue.read_all(mut q: TaskQueue) needs { temporal.server.persistence
 /// Takes a task from history: Temporal's `AddWorkflowTask` and
 /// `AddActivityTask`. If this fails, matching may have it even so, and gets it
 /// twice when history gives it again.
-fn Matching.add(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+fn Matching.add(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
     Dispatch.before_call()?
-    m.take(kind, queue, task, now)?
+    m.take(kind, queue, task, version, now)?
     Dispatch.after_call()?
 }
 
-priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
     let i = m.queue_index(kind, queue)
+    m.queues[i].added_at = .Some(now)
     let n = m.queues[i].partitions.len()
     let p = std.num.min(Dispatch.write_partition(n), n - 1)
     m.queues[i].read_all()
     if m.queues[i].partitions[p].unread { fail error(.Unavailable, "matching can't read its tasks") }
-    let queued = temporal.server.persistence.tasks.QueuedTask { task: task.clone(), created_at: now }
+    let queued = temporal.server.persistence.tasks.QueuedTask { task: task.clone(), created_at: now, version: version.clone() }
     match try temporal.server.persistence.tasks.Tasks.create_task(m.queues[i].key(p), queued) {
         .Ok(id) => {
             queued.id = id
             m.queues[i].partitions[p].read_to = id
-            m.queues[i].partitions[p].waiting.push(move queued)
+            m.queues[i].partitions[p].waiting.insert(id, move queued)
         },
         .Err(e) => {
             m.queues[i].partitions[p].unread = true
@@ -144,25 +214,62 @@ fn Matching.poll(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str
     Poll { queue: i, partition: std.num.min(Dispatch.read_partition(n), n - 1) }
 }
 
+/// How each partition of queue `i` sends its tasks to versions. `.None` if
+/// what the queue knows can't be read now.
+priv fn Matching.views(mut m: Matching, i: u64) -> Option<Views> needs { temporal.server.persistence.tasks.Tasks } {
+    let (kind, d) = (m.queues[i].kind, m.queues[i].data)
+    let .Ok(known) = try m.data[d].at(.Workflow, 0) else { return .None }
+    let views = Views { kind, owner_version: known.version }
+    if known.version == 0 { return .Some(views) }
+    views.owner = deployments_for(kind, known).to_vec()
+    for p in 0..m.queues[i].partitions.len() {
+        let .Ok(data) = try m.data[d].at(kind, p) else { return .None }
+        let deployments = deployments_for(kind, data).to_vec()
+        let routing = queue_routing(deployments.view_of())
+        views.parts.push(View { deployments, routing, version: data.version })
+    }
+    .Some(views)
+}
+
+/// The partition that a poll came to asks the ones above it for what they
+/// know of the queue, now and then. For a version it hasn't heard of it has to.
+priv fn Matching.learn(mut m: Matching, poll: Poll, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) needs { temporal.server.persistence.tasks.Tasks, Dispatch } {
+    let (kind, d) = (m.queues[poll.queue].kind, m.queues[poll.queue].data)
+    let .Ok(known) = try m.data[d].at(.Workflow, 0) else { return }
+    if known.version == 0 { return }
+    let .Ok(data) = try m.data[d].at(kind, poll.partition) else { return }
+    if version is .Some(v) && !has_version(deployments_for(kind, data), v) { let _ = try m.data[d].fetch(kind, 0); let _ = try m.data[d].fetch(kind, poll.partition) }
+    else if Dispatch.hears_of_routing() { let _ = try m.data[d].fetch(kind, poll.partition) }
+}
+
 /// The task the poll gets if that can start, or none if it would wait. The
-/// task stays in matching until `finish`.
-fn Matching.pick(mut m: Matching, poll: Poll, now: std.time.Timestamp) -> Option<Picked> needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } {
+/// task stays in matching until `finish`. `version` is the worker's.
+fn Matching.pick(mut m: Matching, poll: Poll, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, now: std.time.Timestamp) -> Option<Picked> needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } {
     let Poll { queue: i, partition: r } = poll
     m.queues[i].read_all()
-    m.queues[i].forward(now)
-    let candidates = m.queues[i].reachable(r)
-    m.queues[i].partitions[r].last_poll = .Some(now)
+    m.learn(poll, version)
+    let version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = if Bugs.planted(.WorkerVersionIgnored) { .None } else { version.clone() }
+    let views = m.views(i) ?? return .None
+    for p in 0..m.queues[i].partitions.len() { m.queues[i].partitions[p].sort(views, p) }
+    m.queues[i].forward(views, now)
+    let candidates = m.queues[i].reachable(views, r, version)
+    let lane = m.queues[i].partitions[r].lane(version)
+    m.queues[i].partitions[r].lanes[lane].last_poll = .Some(now)
     if candidates.is_empty() { return .None }
-    let (p, at) = candidates[if candidates.len() == 1 { 0 } else { std.num.min(Dispatch.choose(candidates.len()), candidates.len() - 1) }]
-    .Some(Picked { queue: i, partition: p, task: m.queues[i].partitions[p].waiting[at].clone() })
+    let (p, id) = candidates[if candidates.len() == 1 { 0 } else { std.num.min(Dispatch.choose(candidates.len()), candidates.len() - 1) }]
+    let task = m.queues[i].partitions[p].waiting.get_cloned(id) ?? return .None
+    let revision = views.route(if p == r { r } else { 0 }, task).revision
+    .Some(Picked { queue: i, partition: p, task, revision })
 }
 
 /// Forgets a task that has started, or can't. The forwarders act at once.
-priv fn Matching.finish(mut m: Matching, picked: Picked, now: std.time.Timestamp) needs { Bugs } {
-    let Picked { queue, partition, task } = picked
-    m.queues[queue].partitions[partition].waiting.retain { w => w.id != task.id }
+priv fn Matching.finish(mut m: Matching, picked: Picked, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs } {
+    let Picked { queue, partition, task, .. } = picked
+    m.queues[queue].partitions[partition].forget(task.id)
     if m.queues[queue].partitions[partition].delete_at.is_none() { m.queues[queue].partitions[partition].delete_at = .Some(temporal.later(now, TASK_DELETE_INTERVAL)) }
-    m.queues[queue].forward(now)
+    let .Some(views) = m.views(queue) else { return }
+    for p in 0..m.queues[queue].partitions.len() { m.queues[queue].partitions[p].sort(views, p) }
+    m.queues[queue].forward(views, now)
 }
 
 /// What a poll gets after history was asked to start the task it had picked.
@@ -170,7 +277,7 @@ priv fn Matching.finish(mut m: Matching, picked: Picked, now: std.time.Timestamp
 /// couldn't be asked, or its answer got lost, the task stays for another
 /// poll. It can also stay after it has started, but only the worker that
 /// started it could do it.
-fn Matching.start_went<T>(mut m: Matching, picked: Picked, move started: Result<Option<T>, temporal.Error>, now: std.time.Timestamp) -> Option<T> needs { Bugs } fails { temporal.Error } {
+fn Matching.start_went<T>(mut m: Matching, picked: Picked, move started: Result<Option<T>, temporal.Error>, now: std.time.Timestamp) -> Option<T> needs { temporal.server.persistence.tasks.Tasks, Bugs } fails { temporal.Error } {
     match move started {
         .Ok(task) => { m.finish(picked, now); task },
         .Err(e) => {
@@ -184,55 +291,124 @@ fn Matching.start_went<T>(mut m: Matching, picked: Picked, move started: Result<
     }
 }
 
-/// Where partition `p`'s oldest task is in `waiting`, leaving out the one that
-/// a child has at the root.
-priv fn TaskQueue.oldest(q: TaskQueue, p: u64) -> Option<u64> {
-    let .Some(f) = q.partitions[p].forwarded else { return if q.partitions[p].waiting.is_empty() { .None } else { .Some(0) } }
-    q.partitions[p].waiting.find_index { w => w.id != f.id }
+/// Where the partition has its lane for `version`. It gets one if it has none.
+priv fn Partition.lane(mut p: Partition, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> u64 {
+    if version.is_none() { return 0 }
+    if p.lanes.find_index({ l => l.version == version }) is .Some(i) { return i }
+    p.lanes.push(Lane { version: version.clone() })
+    p.lanes.len() - 1
 }
 
-/// Whether partition `p` has no backlog, or its oldest task arrived less than
-/// 5s ago.
-priv fn TaskQueue.negligible(q: TaskQueue, p: u64, now: std.time.Timestamp) -> bool {
-    let .Some(i) = q.oldest(p) else { return true }
-    now < temporal.later(q.partitions[p].waiting[i].created_at, NEGLIGIBLE_AGE)
+/// Puts the tasks that have come since the last time into their lanes, or all
+/// of them if the routing may have changed. This is partition `number`.
+priv fn Partition.sort(mut p: Partition, views: Views, number: u64) {
+    let by = if views.parts.is_empty() { 0 } else { views.parts[number].version }
+    if p.sorted_owner != views.owner_version || p.sorted_by != by {
+        for l in 0..p.lanes.len() { p.lanes[l].pinned.clear(); p.lanes[l].routed.clear() }
+        p.sorted_to = 0
+        p.sorted_owner = views.owner_version
+        p.sorted_by = by
+    }
+    if p.read_to <= p.sorted_to { return }
+    let found: Vec<(u64, bool, Option<temporal.api.deployment.v1.WorkerDeploymentVersion>)> = []
+    p.waiting.for_each_range(.Excluded(p.sorted_to), .Unbounded, { id, w => found.push((id, w.version is .Pinned { .. }, views.route(number, w).to)) })
+    for (id, is_pinned, to) in found {
+        let l = p.lane(to)
+        if is_pinned { p.lanes[l].pinned.push(id) } else { p.lanes[l].routed.push(id) }
+    }
+    p.sorted_to = p.read_to
+}
+
+/// The task is finished.
+priv fn Partition.forget(mut p: Partition, id: u64) {
+    let _ = p.waiting.remove(id)
+    for l in 0..p.lanes.len() { take_out(mut p.lanes[l].pinned, id); take_out(mut p.lanes[l].routed, id) }
+}
+
+priv fn take_out(mut ids: Vec<u64>, id: u64) {
+    let .Ok(i) = try ids.binary_search(id) else { return }
+    ids.copy_within(i, i + 1, ids.len() - i - 1)
+    ids.truncate(ids.len() - 1)
+}
+
+/// The oldest tasks that partition `p` has for `version`, leaving out those that
+/// are at the root: of the ones that must have this version, and of the ones that
+/// are routed to it. Nothing orders the two. Workers without versioning get the
+/// older one.
+priv fn TaskQueue.oldest(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> Vec<u64> {
+    let part = q.partitions[p]
+    let .Some(l) = part.lanes.find_index({ l => l.version == version }) else { return [] }
+    let out: Vec<u64> = []
+    for ids in [part.lanes[l].pinned.view_of(), part.lanes[l].routed.view_of()] {
+        for id in ids {
+            if part.lanes.any({ l => l.forwarded is .Some(f) && f.id == id }) { continue }
+            out.push(id)
+            break
+        }
+    }
+    out.sort()
+    if version.is_none() { out.truncate(1) }
+    out
+}
+
+/// Whether partition `p` has no backlog for `version`, or its oldest task there
+/// arrived less than 5s ago.
+priv fn TaskQueue.negligible(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, now: std.time.Timestamp) -> bool {
+    q.oldest(p, version).all { id => q.partitions[p].waiting.get_view(id) is .Some(w) && now < temporal.later(w.created_at, NEGLIGIBLE_AGE) }
 }
 
 /// What the forwarders have done by `now`: a forward ends when its task
 /// leaves matching or the root hands it back, and a child with nothing at
 /// the root forwards its oldest task if it may and the root takes it.
-priv fn TaskQueue.forward(mut q: TaskQueue, now: std.time.Timestamp) needs { Bugs } {
+priv fn TaskQueue.forward(mut q: TaskQueue, views: Views, now: std.time.Timestamp) needs { Bugs } {
     if q.partitions.len() == 1 { return }
-    let root_takes = q.negligible(0, now)
     for c in 1..q.partitions.len() {
-        if q.partitions[c].forwarded is .Some(f) {
-            let ended = !(q.partitions[c].waiting.any { w => w.id == f.id })
-                || (temporal.later(f.since, FORWARD_TIMEOUT) <= now && !Bugs.planted(.ForwardedTaskLost))
-            if !ended { continue }
-            q.partitions[c].forwarded = .None
+        for l in 0..q.partitions[c].lanes.len() {
+            let (version, last_poll, forwarded) = (q.partitions[c].lanes[l].version.clone(), q.partitions[c].lanes[l].last_poll, q.partitions[c].lanes[l].forwarded)
+            if forwarded is .Some(f) {
+                let ended = !q.partitions[c].waiting.contains(f.id)
+                    || (temporal.later(f.since, FORWARD_TIMEOUT) <= now && !Bugs.planted(.ForwardedTaskLost))
+                if !ended { continue }
+                q.partitions[c].lanes[l].forwarded = .None
+            }
+            let heads = q.oldest(c, version)
+            if heads.is_empty() { continue }
+            let .Some(head) = q.partitions[c].waiting.get_cloned(heads[0]) else { continue }
+            let idle = if last_poll is .Some(at) { temporal.later(at, MAX_WAIT_FOR_POLLER) <= now } else { true }
+            if !idle && !q.negligible(c, version, now) { continue }
+            let at_root = views.route(0, head).to
+            if q.negligible(0, at_root, now) { q.partitions[c].lanes[l].forwarded = .Some(Forward { id: head.id, since: now }) }
         }
-        let .Some(head) = q.oldest(c) else { continue }
-        let idle = if q.partitions[c].last_poll is .Some(at) { temporal.later(at, MAX_WAIT_FOR_POLLER) <= now } else { true }
-        if root_takes && (idle || q.negligible(c, now)) { q.partitions[c].forwarded = .Some(Forward { id: q.partitions[c].waiting[head].id, since: now }) }
     }
 }
 
-/// The tasks a poll sent to partition `r` can get: each with its partition,
-/// and its place there.
-priv fn TaskQueue.reachable(q: TaskQueue, r: u64) -> Vec<(u64, u64)> needs { Bugs } {
-    if r > 0 && q.oldest(r) is .Some(i) { return [(r, i)] }
+/// The tasks a poll of `version` sent to partition `r` can get: each with its
+/// partition.
+priv fn TaskQueue.reachable(q: TaskQueue, views: Views, r: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> Vec<(u64, u64)> needs { Bugs } {
+    if r > 0 {
+        let own = q.oldest(r, version)
+        if !own.is_empty() { return [(r, id) for id in own] }
+    }
     // At the root, forwarded tasks sort ahead of the root's own backlog,
     // and nothing orders them among themselves.
     let forwarded: Vec<(u64, u64)> = []
     for c in 1..q.partitions.len() {
-        if q.partitions[c].forwarded is .Some(f) && q.partitions[c].waiting.find_index({ w => w.id == f.id }) is .Some(i) && !Bugs.planted(.ForwardedTaskLost) { forwarded.push((c, i)) }
+        for l in q.partitions[c].lanes {
+            if l.forwarded is .Some(f) && q.partitions[c].waiting.get_view(f.id) is .Some(w) && !Bugs.planted(.ForwardedTaskLost) && views.route(0, w).to == version { forwarded.push((c, f.id)) }
+        }
     }
     if !forwarded.is_empty() { return forwarded }
-    if q.partitions[0].waiting.is_empty() { [] } else { [(0, 0)] }
+    [(0, id) for id in q.oldest(0, version)]
 }
 
 /// Reads what an earlier try couldn't.
-fn Matching.catch_up(mut m: Matching) needs { temporal.server.persistence.tasks.Tasks, Bugs } { for i in 0..m.queues.len() { m.queues[i].read_all() } }
+fn Matching.catch_up(mut m: Matching) needs { temporal.server.persistence.tasks.Tasks, Bugs } {
+    for i in 0..m.queues.len() {
+        m.queues[i].read_all()
+        let d = m.queues[i].data
+        if !m.data[d].is_known() { let _ = try m.data[d].at(.Workflow, 0) }
+    }
+}
 
 /// Deletes the finished tasks whose time has come: in each partition, those
 /// before the first that isn't finished. If that fails, the next time tries
@@ -243,7 +419,7 @@ fn Matching.delete_finished(mut m: Matching, now: std.time.Timestamp) needs { te
         for p in 0..m.queues[i].partitions.len() {
             let part = m.queues[i].partitions[p]
             if !(careless && !part.waiting.is_empty()) && !(part.delete_at is .Some(at) && at <= now) { continue }
-            let last = if part.waiting.is_empty() || careless { part.read_to } else { part.waiting[0].id - 1 }
+            let last = if part.waiting.is_empty() || careless { part.read_to } else { (part.waiting.first_key_value_cloned() ?? return).0 - 1 }
             if (try temporal.server.persistence.tasks.Tasks.complete_tasks(m.queues[i].key(p), last)).is_ok() { m.queues[i].partitions[p].delete_at = .None }
         }
     }
@@ -252,8 +428,53 @@ fn Matching.delete_finished(mut m: Matching, now: std.time.Timestamp) needs { te
 /// Whether a task of this kind waits for a poll.
 fn Matching.has_task(m: Matching, kind: temporal.server.api.TaskKind) -> bool { m.queues.any { q => q.kind == kind && q.partitions.any { p => !p.waiting.is_empty() } } }
 
+/// What the queue knows, wherever that is in memory.
+priv fn Matching.data_index(mut m: Matching, queue: str) -> u64 {
+    if m.data.find_index({ d => d.queue == queue }) is .Some(i) { return i }
+    m.data.push(KnownUserData { queue: queue.clone() })
+    m.data.len() - 1
+}
+
+/// Has the queue's owner store what a worker deployment says, as Temporal's
+/// `SyncDeploymentUserData` does. Doing so twice changes nothing. Fails while
+/// some partitions haven't heard of it.
+fn Matching.tell(mut m: Matching, news: QueueNews) needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } fails { temporal.Error } {
+    Dispatch.before_call()?
+    let i = m.data_index(news.queue)
+    m.data[i].tell(news)?
+    if !m.data[i].spread() && !Bugs.planted(.OldCopyUnnoticed) { fail error(.Unavailable, "not all of task queue ${news.queue} has heard of the new routing") }
+    Dispatch.after_call()?
+}
+
+/// Whether the queue has had workers of `version`, as its owner knows.
+fn Matching.knows_version(mut m: Matching, queue: str, kind: temporal.server.api.TaskKind, version: temporal.api.deployment.v1.WorkerDeploymentVersion) -> bool needs { temporal.server.persistence.tasks.Tasks } fails { temporal.Error } {
+    let d = m.data_index(queue)
+    let data = m.data[d].at(.Workflow, 0) catch { e => fail error_from_tasks(e) }
+    has_version(deployments_for(kind, data), version)
+}
+
+/// Where the queue sends a workflow's tasks now, as its owner knows.
+fn Matching.workflow_route(mut m: Matching, queue: str, workflow_id: str, version: temporal.server.api.TaskVersion) -> Route needs { temporal.server.persistence.tasks.Tasks } fails { temporal.Error } {
+    let d = m.data_index(queue)
+    let data = m.data[d].at(.Workflow, 0) catch { e => fail error_from_tasks(e) }
+    let deployments = deployments_for(.Workflow, data)
+    route(.Workflow, version, deployments, queue_routing(deployments), workflow_id)
+}
+
+/// Whether the queue sends its tasks to `version`, and has some or had one
+/// lately.
+fn Matching.serves_version(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, version: temporal.api.deployment.v1.WorkerDeploymentVersion, now: std.time.Timestamp) -> bool needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } fails { temporal.Error } {
+    let d = m.data_index(queue)
+    // What the owner knows, as the others may be behind.
+    let data = m.data[d].at(.Workflow, 0) catch { e => fail error_from_tasks(e) }
+    if queue_routing(deployments_for(kind, data)).current.to != .Some(version.clone()) { return false }
+    let i = m.queue_index(kind, queue)
+    m.queues[i].read_all()
+    m.queues[i].partitions.any({ p => p.unread || !p.waiting.is_empty() }) || (m.queues[i].added_at is .Some(at) && now < temporal.later(at, RATE_WINDOW))
+}
+
 /// Whether there are tasks it couldn't read.
-fn Matching.is_behind(m: Matching) -> bool { m.queues.any { q => q.partitions.any { p => p.unread } } }
+fn Matching.is_behind(m: Matching) -> bool { m.queues.any { q => q.partitions.any({ p => p.unread }) || !m.data[q.data].is_known() } }
 
 /// Whether a restart would offer any task again.
 fn Matching.has_finished(m: Matching) -> bool { m.queues.any { q => q.partitions.any { p => p.delete_at.is_some() } } }

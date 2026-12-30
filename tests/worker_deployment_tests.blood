@@ -1,0 +1,734 @@
+/// Worker deployments: which version of a worker gets which workflows, with
+/// real workers.
+namespace temporal.tests
+
+priv fn versioned(name: str, build_id: str) -> Option<temporal.api.deployment.v1.WorkerDeploymentOptions> {
+    .Some(temporal.api.deployment.v1.WorkerDeploymentOptions { deployment_name: name.clone(), build_id: build_id.clone(), worker_versioning_mode: .Versioned })
+}
+
+/// A deployment that no earlier run used. Its name can't have a dot or a colon.
+priv fn fresh_deployment() -> str needs { std.sys.Clock } { "deployment-${fresh_suffix().replace(".", "-").replace(":", "-")}" }
+
+/// The deployment as the server has it, once it has `build_id`.
+priv fn deployment_with(name: str, build_id: str) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    loop (tries: u64 = 1) {
+        let found = try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })
+        if found is .Ok(r) && r.worker_deployment_info is .Some(d) && d.version_summaries.any({ v => build(v.deployment_version) == build_id }) { break r.clone() }
+        if tries == 100 { fail temporal.Error { kind: .NotFound, message: "deployment $name has no version $build_id" } }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+        continue(tries + 1)
+    }
+}
+
+/// Makes `build_id` the current version, once a worker of it has polled.
+priv fn make_current(name: str, build_id: str) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    let token = deployment_with(name, build_id)?.conflict_token
+    temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: name.clone(), build_id: build_id.clone(), conflict_token: token })?
+}
+
+priv fn build(v: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> str { if v is .Some(x) { x.build_id.clone() } else { "none" } }
+
+/// Makes version 1 current and ramps up version 2, and what the server said.
+priv fn route_two(name: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    let first = make_current(name, "1")?
+    let token = deployment_with(name, "2")?.conflict_token
+    let ramped = temporal.Frontend.set_worker_deployment_ramping_version(temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest { deployment_name: name.clone(), build_id: "2", percentage: 25.0, conflict_token: token })?
+    let stale = try temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: name.clone(), build_id: "2", conflict_token: first.conflict_token.clone() })
+    let info = deployment_with(name, "2")?.worker_deployment_info ?? temporal.api.deployment.v1.WorkerDeploymentInfo {}
+    let r = info.routing_config ?? temporal.api.deployment.v1.RoutingConfig {}
+    [
+        "current was ${build(first.previous_deployment_version)}",
+        "ramping was ${build(ramped.previous_deployment_version)}",
+        "an old token: ${if stale is .Err(e) { "${e.kind}" } else { "accepted" }}",
+        "current ${build(r.current_deployment_version)}, ${r.ramping_version_percentage.to_i64()}% to ${build(r.ramping_deployment_version)}",
+    ]
+}
+
+@tag("live")
+test "a client says which version of a worker deployment gets new workflows" {
+    provide { std.Log.Null, temporal.Metrics.None, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let name = fresh_deployment()
+        // Nothing in these is for a codec, so they arrive as they are.
+        provide { temporal.Client.Live(at), temporal.PayloadCodec.Stamp("k"), temporal.Frontend.Encoded } {
+            let early = try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })
+            std.test.assert_eq("before a worker polls", if early is .Err(e) { "${e.kind}" } else { "found" }, "Kind.NotFound")
+            scope {
+                let polls = [fork { try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(name), deployment_options: versioned(name, b) }) } for b in ["1", "2"]]
+                let said = try route_two(name)
+                for p in move polls { p.cancel() }
+                same_story(said?, [
+                    "current was none",
+                    "ramping was none",
+                    "an old token: Kind.FailedPrecondition",
+                    "current 1, 25% to 2",
+                ])
+            }
+        }
+    }
+}
+
+test "a frontend without worker deployments says so" {
+    provide { temporal.testing.Recorder.Memory, temporal.testing.Frontend.Simulated } {
+        assert (try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: "shop" })) is .Err(e) && e.message == "this frontend has no worker deployments"
+    }
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Till { fn ring(item: str) -> str; }
+/// Says which version of the worker rang.
+priv layer Till.Of(build_id: str): Till { fn ring(item: str) -> str { "$item on $build_id" } }
+/// Rings, waits to be told, and rings again.
+@derive(temporal.WorkflowFunction)
+pub fn shopping(item: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let options = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(30)) }
+    let first = Till.execute_ring(item, options)?
+    let more = temporal.Workflow.recv(shopping.more)?
+    "$first, ${Till.execute_ring(more, options)?}"
+}
+pub const shopping.more: temporal.Signal<shopping.Workflow, str> = temporal.Signal { name: "more" }
+
+priv fn bought(h: temporal.WorkflowHandle<str, shopping.Workflow>) -> str needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    h.result() catch { temporal.Failure { message, .. } => "failed: $message", temporal.Canceled { .. } => "canceled", _ => ? }
+}
+
+/// Whether the workflow's first task was taken.
+priv fn is_taken(id: str) -> bool needs { temporal.Frontend } fails { temporal.Error } { temporal.tests.final_history(id)?.len() > 2 }
+
+/// The behaviors and versions in the answers to the workflow tasks of `id`.
+priv fn answered_by(id: str) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let out: Vec<str> = []
+    for e in temporal.tests.final_history(id)? {
+        if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) {
+            let by = "${a.versioning_behavior} on ${build(a.deployment_version)}"
+            if !out.contains(by) { out.push(by) }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Waits until the first of the two rings is done.
+priv fn first_rung(id: str) needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for _ in 0..200u64 {
+        if temporal.tests.final_history(id)?.any({ e => e.event_type is .ActivityTaskCompleted }) { return }
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+    }
+    fail temporal.Error { kind: .Internal, message: "$id has rung nothing" }
+}
+
+/// Two versions of a worker, whose workflows do as `behavior` says, and what
+/// becomes of workflows as the first version gives way to the second.
+priv fn give_way(behavior: temporal.VersioningBehavior) -> Vec<str>
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let name = fresh_deployment()
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let one = fork { try serve_version(name, "1", behavior, stop) }
+        let two = fork { try serve_version(name, "2", behavior, stop) }
+        let said = try shop_through_it(name)
+        stop.cancel()
+        let _ = one.join_ok()
+        let _ = two.join_ok()
+        said
+    }
+    said?
+}
+
+priv fn serve_version(name: str, build_id: str, behavior: temporal.VersioningBehavior, stop: std.tasks.CancelToken) -> temporal.WorkerReport
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let version = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() }
+    let options = temporal.WorkerOptions { deployment_options: .Some(temporal.WorkerDeploymentOptions { version, use_worker_versioning: true, default_versioning_behavior: .Some(behavior) }) }
+    provide { Till.Of(build_id), Till.Worker } {
+        temporal.Worker.new(name).register_workflow(shopping_workflow).register_workflow(built_by_workflow).register_workflow(offspring_workflow).register_workflow(moving_workflow).register_activities(Till.activities()).run_until(stop, options)?
+    }
+}
+
+priv fn shop_through_it(name: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let early = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-early", task_queue: name.clone())?
+    let _ = deployment_with(name, "2")?
+    let _ = deployment_with(name, "1")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    out.push("before a version is current: ${if is_taken("$name-early")? { "taken" } else { "waits" }}")
+    let _ = make_current(name, "1")?
+    first_rung("$name-early")?
+    let token = deployment_with(name, "2")?.conflict_token
+    let _ = temporal.Frontend.set_worker_deployment_ramping_version(temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest { deployment_name: name.clone(), build_id: "2", percentage: 100.0, conflict_token: token })?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    let ramped = temporal.Client.start_workflow(shopping_workflow, "jam", id: "$name-ramped", task_queue: name.clone())?
+    first_rung("$name-ramped")?
+    let _ = make_current(name, "2")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    early.signal(shopping.more, "milk")?
+    ramped.signal(shopping.more, "bread")?
+    out.push("early: ${bought(early)?}; ${answered_by("$name-early")?}")
+    out.push("ramped: ${bought(ramped)?}; ${answered_by("$name-ramped")?}")
+    out
+}
+
+/// What a real server made of it.
+priv fn given_way(behavior: temporal.VersioningBehavior) -> Vec<str> {
+    if behavior is .Pinned { return [
+        "before a version is current: waits",
+        "early: tea on 1, milk on 1; VersioningBehavior.Pinned on 1",
+        "ramped: jam on 2, bread on 2; VersioningBehavior.Pinned on 2",
+    ] }
+    [
+        "before a version is current: waits",
+        "early: tea on 1, milk on 2; VersioningBehavior.AutoUpgrade on 1, VersioningBehavior.AutoUpgrade on 2",
+        "ramped: jam on 2, bread on 2; VersioningBehavior.AutoUpgrade on 2",
+    ]
+}
+
+@tag("live")
+test "a pinned workflow stays with its version on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Client.Live(at) } {
+            same_story(give_way(.Pinned)?, given_way(.Pinned))
+        }
+    }
+}
+
+@tag("live")
+test "a workflow that upgrades moves to the current version on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Client.Live(at) } {
+            same_story(give_way(.AutoUpgrade)?, given_way(.AutoUpgrade))
+        }
+    }
+}
+
+priv fn give_way_twice(at: temporal.ClientOptions) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { (give_way(.Pinned)?, give_way(.AutoUpgrade)?) }
+}
+
+test "workflows stay with their version or move on our server too" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try give_way_twice(at)
+            stop.cancel()
+            server.join()?
+            let (pinned, auto) = got?
+            same_story(pinned, given_way(.Pinned))
+            same_story(auto, given_way(.AutoUpgrade))
+        }
+    }
+}
+
+priv layer SomeServer: temporal.Connection { fn options() -> temporal.ClientOptions { temporal.ClientOptions {} } }
+
+test "a worker with deployment options that don't fit together doesn't start" {
+    provide { temporal.registry_tests.OwnServer, SomeServer, std.Log.Null, temporal.Worker.Live, Till.Of("1"), Till.Worker } {
+        let version = temporal.WorkerDeploymentVersion { deployment_name: "shop", build_id: "1" }
+        let versioned = temporal.WorkerDeploymentOptions { version, use_worker_versioning: true, default_versioning_behavior: .Some(.Pinned) }
+        for (options, want) in [
+            (temporal.WorkerDeploymentOptions { use_worker_versioning: false, ..versioned.clone() }, "default_versioning_behavior needs use_worker_versioning"),
+            (temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: "", build_id: "1" }, ..versioned.clone() }, "use_worker_versioning needs a deployment_name and a build_id"),
+            (temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: "shop", build_id: "" }, ..versioned.clone() }, "use_worker_versioning needs a deployment_name and a build_id"),
+        ] {
+            let with = temporal.WorkerOptions { deployment_options: .Some(options.clone()) }
+            let (a, b) = scope {
+                let stop = std.tasks.scope_token()
+                let a = try { temporal.Worker.new("q").register_workflow(shopping_workflow).run_until(stop, with)? }
+                (a, try { temporal.Worker.new("q").register_activities(Till.activities()).run_until(stop, with)? })
+            }
+            std.test.assert_eq("with a workflow", if a is .Err(e) { e.message.clone() } else { "" }, want)
+            std.test.assert_eq("with activities", if b is .Err(e) { e.message.clone() } else { "" }, want)
+        }
+    }
+}
+
+/// The version that a worker's calls name.
+priv service Signatures { fn note(call: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>, build_id: str); fn all() -> Vec<str>; }
+priv fn no_signatures() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Signatures.Kept: Signatures {
+    let calls: std.sync.Mutex<Vec<str>> = no_signatures()
+    fn note(call: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>, build_id: str) {
+        let who = if by is .Some(d) { "${d.deployment_name} ${d.build_id} ${d.worker_versioning_mode}" } else { "nobody" }
+        let line = "$call by $who, build '$build_id'"
+        calls.with { mut all => if !all.contains(line) { all.push(line) } }
+    }
+    fn all() -> Vec<str> { calls.with { all => let sorted = all.clone(); sorted.sort(); sorted } }
+}
+priv fn stamped(v: Option<temporal.api.common.v1.WorkerVersionStamp>) -> str { if v is .Some(s) { s.build_id.clone() } else { "" } }
+priv fn capable(v: Option<temporal.api.common.v1.WorkerVersionCapabilities>) -> str { if v is .Some(c) { c.build_id.clone() } else { "" } }
+
+/// Notes who calls, and lets a poll without a task take a second.
+priv layer temporal.Frontend.Signed: temporal.Frontend needs { temporal.Frontend, Signatures, std.tasks.Tasks } {
+    fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { temporal.Error } {
+        if req.request_eager_execution { Signatures.note("eager start", req.eager_worker_deployment_options, "") }
+        temporal.Frontend.start_workflow_execution(req)?
+    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        Signatures.note("workflow poll", req.deployment_options, capable(req.worker_version_capabilities))
+        let task = temporal.Frontend.poll_workflow_task_queue(req)?
+        if task.is_none() { std.tasks.sleep(std.time.seconds(1)) ?? () }
+        task
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        Signatures.note("activity poll", req.deployment_options, capable(req.worker_version_capabilities))
+        let task = temporal.Frontend.poll_activity_task_queue(req)?
+        if task.is_none() { std.tasks.sleep(std.time.seconds(1)) ?? () }
+        task
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
+        Signatures.note("workflow task completed", req.deployment_options, stamped(req.worker_version_stamp))
+        temporal.Frontend.respond_workflow_task_completed(req)?
+    }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } {
+        Signatures.note("workflow task failed", req.deployment_options, stamped(req.worker_version))
+        temporal.Frontend.respond_workflow_task_failed(req)?
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } {
+        Signatures.note("activity completed", req.deployment_options, stamped(req.worker_version))
+        temporal.Frontend.respond_activity_task_completed(req)?
+    }
+    fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { temporal.Error } {
+        Signatures.note("activity canceled", req.deployment_options, stamped(req.worker_version))
+        temporal.Frontend.respond_activity_task_canceled(req)?
+    }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { temporal.Error } {
+        Signatures.note("activity failed", req.deployment_options, stamped(req.worker_version))
+        temporal.Frontend.respond_activity_task_failed(req)?
+    }
+    ..
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Oven {
+    /// Works, fails or stops, as it is told.
+    fn bake(how: str) -> str fails { temporal.Failure, temporal.Canceled };
+}
+priv layer Oven.Live: Oven {
+    fn bake(how: str) -> str fails { temporal.Failure, temporal.Canceled } {
+        if how == "burn" { fail temporal.Failure { message: "burnt" } }
+        if how == "stop" { fail temporal.Canceled {} }
+        "$how is done"
+    }
+}
+
+/// Each activity in turn, and whatever becomes of it.
+@derive(temporal.WorkflowFunction)
+pub fn baking(what: Vec<str>) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let options = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), retry: temporal.RetryPolicy { maximum_attempts: .Some(1) } }
+    let done: u64 = 0
+    for w in what {
+        let became = Oven.execute_bake(w, options) catch { temporal.Failure { message, .. } => "failed: $message", _ => ? }
+        if became == "$w is done" { done += 1 }
+    }
+    done
+}
+
+/// What a worker with these options says of itself, on a server that gives any
+/// worker any task.
+priv fn signatures(deployment: Option<temporal.WorkerDeploymentOptions>) -> Vec<str>
+    needs { temporal.Frontend, Signatures, temporal.Activity, temporal.Activities, temporal.Metrics, std.Log, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.tasks.Tasks, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let _ = temporal.Client.start_workflow(baking_workflow, ["bread", "burn"], id: "bake", task_queue: "q")?
+    let _ = temporal.Client.start_workflow_untyped("nothing here", [], id: "unknown", task_queue: "q")?
+    let stop = std.tasks.CancelSource.new()
+    scope {
+        let worker = fork { temporal.poll_tasks(baking_workflow, "q", "w", stop.token(), temporal.WorkerOptions { deployment_options: deployment.clone() }) }
+        for _ in 0..20u64 {
+            let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok()
+            if (try temporal.server.describe_run("bake")) is .Ok(r) && r.status == .Completed { break }
+            std.tasks.sleep(std.time.seconds(1)) ?? ()
+        }
+        stop.cancel()
+        let _ = worker.join_ok()
+    }
+    stop.close()
+    Signatures.all()
+}
+
+test "a worker says its version with its polls and answers" {
+    let version = temporal.WorkerDeploymentVersion { deployment_name: "shop", build_id: "7" }
+    for (deployment, by, build_id) in [
+        (Option<temporal.WorkerDeploymentOptions>.None, "nobody", ""),
+        (.Some(temporal.WorkerDeploymentOptions { version }), "shop 7 WorkerVersioningMode.Unversioned", "7"),
+        (.Some(temporal.WorkerDeploymentOptions.from_build_id("7")), " 7 WorkerVersioningMode.Unversioned", "7"),
+    ] {
+        provide { std.Log.Null, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.SeededRandom, temporal.Worker.Live, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Signatures.Kept, temporal.Frontend.Signed, Oven.Live, Oven.Worker } {
+            same_story(signatures(deployment)?, ["$call by $by, build '$build_id'" for call in ["activity completed", "activity failed", "activity poll", "workflow poll", "workflow task completed", "workflow task failed"]])
+        }
+    }
+}
+
+/// Starts a workflow on a worker with `options`, which is there to take its first
+/// task without a poll, and gives the result.
+priv fn bakes_without_a_poll(name: str, options: temporal.WorkerOptions) -> Option<u64>
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { try temporal.Worker.new(name).register_workflow(baking_workflow).register_activities(Oven.activities()).run_until(stop, options) }
+        // A worker takes a moment to start.
+        std.tasks.sleep(std.time.millis(500)) ?? ()
+        let baked: Option<u64> = try temporal.Client.execute_workflow(baking_workflow, ["bread"], id: name.clone(), task_queue: name.clone(), enable_eager_workflow_start: true)
+        stop.cancel()
+        let _ = worker.join_ok()
+        baked
+    }
+}
+
+@tag("live")
+test "a worker that only names its version gets any task on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, Oven.Live, Oven.Worker } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Client.Live(at), Signatures.Kept, temporal.Frontend.Signed } {
+            let name = fresh_deployment()
+            let version = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: "7" }
+            let options = temporal.WorkerOptions { deployment_options: .Some(temporal.WorkerDeploymentOptions { version }) }
+            std.test.assert_eq("done", bakes_without_a_poll(name, options), .Some(1u64))
+            let said: Vec<str> = []
+            for e in temporal.tests.final_history(name)? {
+                if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) { said.push("${a.versioning_behavior}, ${if a.worker_deployment_name == name { "named" } else { "not named" }}, ${build(a.deployment_version)}, build '${stamped(a.worker_version)}'") }
+            }
+            for line in Signatures.all() { if std.text.starts_with(line, "eager") { said.push(line.replace(name, "it")) } }
+            same_story(said, [
+                "VersioningBehavior.Unspecified, named, none, build '7'",
+                "VersioningBehavior.Unspecified, named, none, build '7'",
+                "eager start by it 7 WorkerVersioningMode.Unversioned, build ''",
+            ])
+        }
+    }
+}
+
+pub struct Ripening { pub ripe: bool = false, pub heard: str = "" }
+/// Notes its worker's version when it starts, in a signal's handler, and at
+/// the end.
+@derive(temporal.WorkflowDefinition)
+pub service Cheese {
+    @temporal.run    fn run(state: temporal.State<Ripening>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn turn(mut s: Ripening);
+    @temporal.signal fn ripe(mut s: Ripening);
+    @temporal.query  fn version(s: Ripening) -> str;
+}
+priv fn version_now() -> str needs { temporal.Workflow } { if temporal.Workflow.current_deployment_version() is .Some(v) { "${v.deployment_name} ${v.build_id}" } else { "none" } }
+pub layer Cheese.Live: Cheese needs { temporal.Workflow } {
+    fn run(state: temporal.State<Ripening>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        let first = version_now()
+        state.wait_until { s => s.ripe }?
+        "began on $first, turned on ${state.read { s => s.heard.clone() }}, ended on ${version_now()}"
+    }
+    fn turn(mut s: Ripening) { s.heard = version_now() }
+    fn ripe(mut s: Ripening) { s.ripe = true }
+    fn version(s: Ripening) -> str { version_now() }
+}
+@derive(temporal.WorkflowWorker)
+pub fn cheese(state: temporal.State<Ripening>) -> temporal.Served<Cheese.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Cheese.Live } { Cheese.serve(state)? } }
+
+/// Turns the cheese, or in the end waits for it, and asks for the version before.
+priv fn look_after(id: str, is_last: bool) -> str needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.get_workflow_handle(Cheese.definition(), id)
+    if !is_last { h.turn()? }
+    let said = h.version() catch { temporal.QueryError.Failed { message } => "no answer: $message", temporal.QueryError.Rejected { .. } => "closed", _ => ? }
+    if is_last {
+        h.ripe()?
+        let _ = temporal.workflow_info_tests.result_of(h.handle)?
+    }
+    said
+}
+
+/// `look_after` with a worker of this version.
+priv fn with_version(id: str, deployment: temporal.WorkerDeploymentOptions, is_last: bool) -> str
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { try temporal.Worker.new(id).register_workflow(cheese_workflow).run_until(stop, temporal.WorkerOptions { deployment_options: .Some(deployment.clone()) }) }
+        let said = try look_after(id, is_last)
+        stop.cancel()
+        let _ = worker.join_ok()
+        said
+    }
+    said?
+}
+
+/// One worker begins the workflow and is asked, and stops. Another, with the
+/// next version, is asked too and ends it.
+priv fn ripen(id: str, first: temporal.WorkerDeploymentOptions, second: temporal.WorkerDeploymentOptions) -> str
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.start_workflow(Cheese.definition(), temporal.NoValue {}, id: id.clone(), task_queue: id.clone())?
+    let asked: Vec<str> = [with_version(id, first, false)?, with_version(id, second, true)?]
+    "${temporal.workflow_info_tests.result_of(h.handle)?}; asked: $asked".replace(id, "it")
+}
+
+/// A worker's version, which it only names.
+priv fn only_named(name: str, build_id: str) -> temporal.WorkerDeploymentOptions { temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() } } }
+
+@tag("live")
+test "a workflow knows which version of its worker began it on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            let id = fresh_deployment()
+            std.test.assert_eq("named", ripen(id, only_named(id, "1"), only_named(id, "2"))?, "began on it 1, turned on it 1, ended on it 2; asked: [it 1, it 1]")
+            let id = fresh_deployment()
+            std.test.assert_eq("a build", ripen(id, temporal.WorkerDeploymentOptions.from_build_id("1"), temporal.WorkerDeploymentOptions.from_build_id("2"))?, "began on  1, turned on  1, ended on  2; asked: [ 1,  1]")
+        }
+    }
+}
+
+/// The same as on a real server: with a deployment, and with a build ID only.
+priv fn ripen_both(at: temporal.ClientOptions) -> Vec<str>
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { 
+        [ripen("cheese", only_named("cheese", "1"), only_named("cheese", "2"))?, ripen("milk", temporal.WorkerDeploymentOptions.from_build_id("1"), temporal.WorkerDeploymentOptions.from_build_id("2"))?]
+    }
+}
+
+test "a workflow knows which version of its worker began it on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try ripen_both(at)
+            stop.cancel()
+            server.join()?
+            same_story(got?, ["began on it 1, turned on it 1, ended on it 2; asked: [it 1, it 1]", "began on  1, turned on  1, ended on  2; asked: [ 1,  1]"])
+        }
+    }
+}
+
+/// The version its first task ran on.
+@derive(temporal.WorkflowFunction)
+pub fn built_by(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { if temporal.Workflow.current_deployment_version() is .Some(v) { v.build_id.clone() } else { "none" } }
+
+/// What the children of a workflow start on, once it is told to start them.
+@derive(temporal.WorkflowFunction)
+pub fn offspring(deployment: str) -> Vec<str> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let _ = temporal.Workflow.recv(offspring.go)?
+    let second = temporal.WorkerDeploymentVersion { deployment_name: deployment.clone(), build_id: "2" }
+    let out: Vec<str> = []
+    for (what, versioning_override) in [
+        ("no override", Option<temporal.VersioningOverride>.None), ("Pinned", .Some(.Pinned(second.clone()))), ("AutoUpgrade", .Some(.AutoUpgrade)), ("OneTime", .Some(.OneTime(second.clone()))),
+        ("no version", .Some(.Pinned(temporal.WorkerDeploymentVersion { deployment_name: "", build_id: "" }))),
+    ] {
+        let on = temporal.Workflow.execute_child_workflow(built_by_workflow, temporal.NoValue {}, versioning_override: versioning_override.clone()) catch {
+            temporal.ChildWorkflowStartError.Failed { cause, .. } => "$cause",
+            temporal.ChildWorkflowStartError.AlreadyStarted { .. } => "runs already",
+            temporal.Failure { message, .. } => "failed: $message",
+            _ => ?,
+        }
+        out.push("$what: $on")
+    }
+    out
+}
+pub const offspring.go: temporal.Signal<offspring.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+
+/// Two versions of a worker, pinned and not, with the first current.
+priv fn override_routes(name: str) -> Vec<str>
+    needs { temporal.Frontend, temporal.Schedules, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let one = fork { try serve_version(name, "1", .Pinned, stop) }
+        let two = fork { try serve_version(name, "2", .AutoUpgrade, stop) }
+        let said = try shop_with_overrides(name)
+        stop.cancel()
+        let _ = one.join_ok()
+        let _ = two.join_ok()
+        said
+    }
+    said?
+}
+
+/// What a schedule's workflow runs on, if the schedule pins it to `version`.
+priv fn scheduled_on(name: str, version: temporal.WorkerDeploymentVersion) -> str needs { temporal.Frontend, temporal.Schedules, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let schedule = temporal.Client.create_schedule("$name-schedule", temporal.CreateScheduleOptions {
+        action: temporal.start_workflow_action(built_by_workflow, temporal.NoValue {}, id: "$name-scheduled", task_queue: name.clone(), versioning_override: .Some(.Pinned(version.clone())))?,
+        spec: temporal.ScheduleSpec.from_interval(std.time.seconds(1_000_000)), trigger_immediately: true,
+    })?
+    let id = loop (tries: u64 = 1) {
+        let found = temporal.Client.list_workflows("WorkflowType = 'built_by' AND TaskQueue = '$name'").collect()?
+        if !found.is_empty() { break found[0].id() }
+        if tries == 100 { fail temporal.Error { kind: .NotFound, message: "the schedule started nothing" } }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+        continue(tries + 1)
+    }
+    schedule.delete()?
+    temporal.workflow_info_tests.result_of(temporal.Client.get_workflow_handle(built_by_workflow, id))?
+}
+
+priv fn shop_with_overrides(name: str) -> Vec<str> needs { temporal.Frontend, temporal.Schedules, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let _ = deployment_with(name, "2")?
+    let _ = make_current(name, "1")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    let second = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: "2" }
+    let pinned = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-pinned", task_queue: name.clone(), versioning_override: .Some(.Pinned(second.clone())))?
+    let once = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-once", task_queue: name.clone(), versioning_override: .Some(.OneTime(second.clone())))?
+    let upgrades = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-upgrades", task_queue: name.clone(), versioning_override: .Some(.AutoUpgrade))?
+    let signaled = temporal.Client.signal_with_start_workflow(shopping_workflow, "tea", shopping.more, "milk", temporal.StartWorkflowOptions { id: "$name-signaled", task_queue: name.clone(), versioning_override: .Some(.Pinned(second.clone())) })?
+    let parent = temporal.Client.start_workflow(offspring_workflow, name, id: "$name-parent", task_queue: name.clone())?
+    for id in ["pinned", "once", "upgrades"] { first_rung("$name-$id")? }
+    pinned.signal(shopping.more, "milk")?
+    once.signal(shopping.more, "milk")?
+    let out = [
+        "pinned: ${bought(pinned)?}; ${answered_by("$name-pinned")?}",
+        "one time: ${bought(once)?}; ${answered_by("$name-once")?}",
+        "signaled: ${bought(signaled)?}; ${answered_by("$name-signaled")?}",
+        "scheduled: ${scheduled_on(name, second)?}",
+    ].to_vec()
+    let _ = make_current(name, "2")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    upgrades.signal(shopping.more, "milk")?
+    out.push("upgrades: ${bought(upgrades)?}; ${answered_by("$name-upgrades")?}")
+    parent.signal(offspring.go, temporal.NoValue {})?
+    for line in temporal.workflow_info_tests.result_of(parent)? { out.push("child with $line") }
+    out
+}
+
+priv const OVERRIDE_ROUTES: [str; 10] = [
+    "pinned: tea on 2, milk on 2; VersioningBehavior.AutoUpgrade on 2",
+    "one time: tea on 2, milk on 1; VersioningBehavior.AutoUpgrade on 2, VersioningBehavior.Pinned on 1",
+    "signaled: tea on 2, milk on 2; VersioningBehavior.AutoUpgrade on 2",
+    "scheduled: 2",
+    "upgrades: tea on 1, milk on 2; VersioningBehavior.Pinned on 1, VersioningBehavior.AutoUpgrade on 2",
+    "child with no override: 1",
+    "child with Pinned: 2",
+    "child with AutoUpgrade: 2",
+    "child with OneTime: 2",
+    "child with no version: StartChildWorkflowExecutionFailedCause.InvalidVersioningOverride",
+]
+
+priv fn routes_on(at: temporal.ClientOptions) -> Vec<str>
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { override_routes(fresh_deployment())? }
+}
+
+@tag("live")
+test "an override says which version gets a workflow on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            same_story(override_routes(fresh_deployment())?, OVERRIDE_ROUTES)
+        }
+    }
+}
+
+test "an override says which version gets a workflow on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try routes_on(at)
+            stop.cancel()
+            server.join()?
+            same_story(got?, OVERRIDE_ROUTES)
+        }
+    }
+}
+
+/// Continues as new when it is told to, and says what the next run started on.
+@derive(temporal.WorkflowFunction)
+pub fn moving(how: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    if how == "moved" { return version_now() }
+    let _ = temporal.Workflow.recv(moving.go)?
+    fail temporal.Workflow.continue_as_new(moving_workflow, "moved", initial_versioning_behavior: match how { "upgrade" => .Some(.AutoUpgrade), "ramp" => .Some(.UseRampingVersion), _ => .None })
+}
+pub const moving.go: temporal.Signal<moving.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+
+/// Two versions of a pinned worker. The second is ramped up to no share at all,
+/// and then made current.
+priv fn move_on(name: str) -> Vec<str>
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let one = fork { try serve_version(name, "1", .Pinned, stop) }
+        let two = fork { try serve_version(name, "2", .Pinned, stop) }
+        let said = try continue_each(name)
+        stop.cancel()
+        let _ = one.join_ok()
+        let _ = two.join_ok()
+        said
+    }
+    said?
+}
+
+priv fn continue_each(name: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let _ = deployment_with(name, "2")?
+    let _ = make_current(name, "1")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    let out: Vec<str> = []
+    for how in ["stay", "upgrade", "ramp", "stay later", "upgrade"] {
+        let id = "$name-${out.len()}"
+        // The last two begin on the first version too.
+        let _ = temporal.Client.start_workflow(moving_workflow, how, id: id.clone(), task_queue: name.clone())?
+        out.push(id)
+    }
+    for id in out { answered_once(id)? }
+    let token = deployment_with(name, "2")?.conflict_token
+    let _ = temporal.Frontend.set_worker_deployment_ramping_version(temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest { deployment_name: name.clone(), build_id: "2", percentage: 0.0, conflict_token: token })?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    let said = ["ramping: ${moved(out[0])?}, ${moved(out[1])?}, ${moved(out[2])?}"].to_vec()
+    let _ = make_current(name, "2")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    said.push("current: ${moved(out[3])?}, ${moved(out[4])?}")
+    [line.replace(name, "it") for line in said]
+}
+
+/// Waits until a worker has answered the first task of `id`.
+priv fn answered_once(id: str) needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for _ in 0..200u64 {
+        if !answered_by(id)?.is_empty() { return }
+        std.tasks.sleep(std.time.millis(50)) ?? ()
+    }
+    fail temporal.Error { kind: .Internal, message: "nobody took $id" }
+}
+
+priv fn moved(id: str) -> str needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.get_workflow_handle(moving_workflow, id)
+    h.signal(moving.go, temporal.NoValue {})?
+    temporal.workflow_info_tests.result_of(h)?
+}
+
+priv const MOVES_ON: [str; 2] = ["ramping: it 1, it 1, it 2", "current: it 1, it 2"]
+
+priv fn moves_on(at: temporal.ClientOptions) -> Vec<str>
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { move_on(fresh_deployment())? }
+}
+
+@tag("live")
+test "a pinned workflow moves to another version as it continues as new on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            same_story(move_on(fresh_deployment())?, MOVES_ON)
+        }
+    }
+}
+
+test "a pinned workflow moves to another version as it continues as new on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try moves_on(at)
+            stop.cancel()
+            server.join()?
+            same_story(got?, MOVES_ON)
+        }
+    }
+}

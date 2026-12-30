@@ -1,0 +1,332 @@
+/// Payload codecs: with one, nothing that a program sends can be read on the
+/// server, and everything still works.
+namespace temporal.tests
+
+priv const STAMPED: str = "binary/stamped"
+
+priv fn meta(key: str, value: str) -> temporal.api.common.v1.Payload_MetadataEntry { temporal.api.common.v1.Payload_MetadataEntry { key: key.clone(), value: std.bytes.of_str(value) } }
+priv fn meta_of(p: temporal.api.common.v1.Payload, key: str) -> str {
+    for m in p.metadata { if m.key == key { return std.text.from_utf8_lossy(m.value.view_of()) } }
+    ""
+}
+priv fn scrambled(data: [u8]) -> Vec<u8> { [b ^ 0x5a for b in data] }
+
+/// Makes payloads unreadable, and marks each with its context. It refuses to
+/// decode them in any other, or with another `key`, and to encode one word.
+pub layer temporal.PayloadCodec.Stamp(key: str): temporal.PayloadCodec {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        for p in payloads { if std.text.from_utf8_lossy(p.data.view_of()) == "\"$UNSPEAKABLE\"" { fail temporal.PayloadConversionError { message: "it can't be said" } } }
+        [temporal.api.common.v1.Payload {
+            metadata: [meta("encoding", STAMPED), meta("key", key), meta("for", "${context.temporal_namespace}/${context.workflow_id}")],
+            data: scrambled(p.encode().view_of()),
+        } for p in payloads]
+    }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        let out: Vec<temporal.api.common.v1.Payload> = []
+        for p in payloads {
+            if meta_of(p, "encoding") != STAMPED { out.push(p.clone()); continue }
+            if meta_of(p, "key") != key { fail temporal.PayloadConversionError { message: "no key ${meta_of(p, "key")}" } }
+            let mine = "${context.temporal_namespace}/${context.workflow_id}"
+            if meta_of(p, "for") != mine { fail temporal.PayloadConversionError { message: "for ${meta_of(p, "for")}, not $mine" } }
+            out.push(temporal.api.common.v1.Payload.decode(scrambled(p.data.view_of()).view_of(), proto.Options {}) catch { _ => fail temporal.PayloadConversionError { message: "broken" } })
+        }
+        out
+    }
+    fn encode_common_attributes() -> bool { true }
+}
+
+/// What can be read in `e` of what a program sent. The SDK's own part of a
+/// marker isn't that.
+priv fn readable_in(e: temporal.api.history.v1.HistoryEvent, words: [str]) -> Vec<str> {
+    let bare = e.clone()
+    if e.attributes is .Some(.MarkerRecordedEventAttributes(a)) {
+        let m = a.clone()
+        m.details.retain { d => d.key != "data" }
+        bare.attributes = .Some(.MarkerRecordedEventAttributes(m))
+    }
+    let text = std.text.from_utf8_lossy(bare.encode().view_of())
+    [w.clone() for w in words if text.contains(w)]
+}
+
+/// The same in every run of workflow `id`, from the current one back, and in
+/// its children. `from` counts the events that were looked at.
+priv fn readable_of(id: str, run_id: str, words: [str], mut from: u64) -> Vec<str> needs { temporal.Frontend } fails { temporal.Error } {
+    let found: Vec<str> = []
+    let earlier = ""
+    let events = (temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run_id.clone() }),
+    })?.history ?? temporal.api.history.v1.History {}).events
+    for e in events {
+        from += 1
+        for w in readable_in(e, words) { found.push("$w in ${temporal.describe_event(e)} of $id") }
+        match e.attributes {
+            .Some(.WorkflowExecutionStartedEventAttributes(a)) => { earlier = a.continued_execution_run_id.clone() },
+            .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => { for w in readable_of(a.workflow_id, "", words, mut from)? { found.push(w.clone()) } },
+            _ => {},
+        }
+    }
+    if !earlier.is_empty() { for w in readable_of(id, earlier, words, mut from)? { found.push(w.clone()) } }
+    found
+}
+
+/// The encodings of payloads that no codec has seen, and what a mailbox and
+/// those it talks to say.
+priv const PLAIN: [str; 6] = ["json/plain", "from s", "from n", "not yet", "nobody", "update from u"]
+
+/// What everyone in a mailbox's life heard, on the server at `at`, when it is
+/// encoded, and what could be read there.
+priv fn heard_in_secret(at: temporal.ClientOptions, id: str) -> (Vec<str>, Vec<str>, u64) needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let w = temporal.Worker.new(id).register_workflow(mailbox_workflow).register_workflow(heard_child_workflow).register_activities(Heard.activities())
+    provide { temporal.Client.Live(at) } {
+        let heard = provide { temporal.PayloadCodec.Stamp("k1"), temporal.Client.Encoded, Heard.Live, Heard.Worker } { scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { w.run_until(stop)? }
+            let got = try heard_by(id)
+            stop.cancel()
+            let _ = worker.join().is_ok()
+            got?
+        } }
+        let from: u64 = 0
+        let found = readable_of(id, "", PLAIN, mut from)?
+        // It is all there for those who have the key.
+        let hidden = provide { temporal.PayloadCodec.Stamp("k1"), temporal.Client.Encoded } { let all: u64 = 0; readable_of(id, "", PLAIN, mut all)? }
+        for w in PLAIN { if !hidden.any({ h => h.starts_with(w) }) { found.push("nothing says \"$w\"") } }
+        (heard, found, from)
+    }
+}
+
+priv fn check_heard(got: (Vec<str>, Vec<str>, u64)) needs { std.test.Asserts } {
+    if got.0 != HEARD { std.test.fail_msg(std.text.join(got.0, "\n")) }
+    if !got.1.is_empty() { std.test.fail_msg("readable: ${std.text.join(got.1, "; ")}") }
+    if got.2 < 40 { std.test.fail_msg("only ${got.2} events were looked at") }
+}
+
+@tag("live")
+test "with a codec nothing can be read on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check_heard(heard_in_secret(at, "codec-${fresh_suffix()}")?)
+    }
+}
+
+test "with a codec nothing can be read on our server, and everything arrives" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try heard_in_secret(at, "codec")
+            stop.cancel()
+            server.join()?
+            check_heard(got?)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runs from before there was a codec, workers without the key, and codecs
+// that fail
+
+/// What `Stamp` refuses to encode.
+const UNSPEAKABLE: str = "unspeakable"
+
+@derive(temporal.ActivityDefinitions)
+pub service Vault {
+    fn hide(what: str) -> str fails { temporal.Failure };
+    /// Fails its first attempt, and tells what that left behind.
+    fn whisper(what: str) -> str fails { temporal.Failure };
+}
+priv layer Vault.Live: Vault needs { temporal.Activity } {
+    fn hide(what: str) -> str fails { temporal.Failure } { if what == "shout" { UNSPEAKABLE } else { "hid $what" } }
+    fn whisper(what: str) -> str fails { temporal.Failure } {
+        if temporal.heartbeat_details<str>()? is .Some(d) { return d }
+        temporal.heartbeat("$what, half way")
+        fail temporal.Failure { message: "$what, not yet", details: [temporal.text(what)] }
+    }
+}
+
+/// Everything else that carries a value: the memo and its changes, summaries,
+/// a heartbeat, a failure's details, and a signal from a workflow.
+@derive(temporal.WorkflowFunction)
+pub fn whispers(what: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let id = temporal.Workflow.info().workflow_id
+    let memo = temporal.Memo.new()
+    memo.insert("child", what)
+    let child = temporal.Workflow.start_child_workflow(hides_workflow, what, id: "$id-child", memo: memo, static_summary: .Some("$what, child"))?
+    let _ = child.signal(temporal.Signal<hides.Workflow, str> { name: "go" }, what)?
+    temporal.Workflow.upsert_memo([("later", .Some(temporal.text("$what, later")))])
+    temporal.Workflow.sleep_with(temporal.TimerOptions { duration: std.time.millis(1), summary: .Some("$what, a timer") })?
+    let heard = Vault.execute_whisper(what, temporal.ActivityOptions { summary: .Some("$what, an activity"), ..SOON.clone() })?
+    let first = temporal.Workflow.memo().get<str>("first")? ?? "no memo"
+    let later = temporal.Workflow.memo().get<str>("later")? ?? "no memo"
+    "$first; $later; $heard; ${child.result()?}"
+}
+
+/// Hides `what` twice, the second time only when told to. Says why it can't.
+@derive(temporal.WorkflowFunction)
+pub fn hides(what: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    if what == "mumble" { return UNSPEAKABLE }
+    let options = temporal.ActivityOptions { retry: temporal.RetryPolicy { maximum_attempts: .Some(1) }, ..SOON.clone() }
+    let first = Vault.execute_hide(what, options) catch { temporal.Failure { message, .. } => return "failed: $message", _ => ? }
+    let _ = temporal.Workflow.recv_signal("go")?
+    Vault.execute_hide(first, options) catch { temporal.Failure { message, .. } => return "failed: $message", _ => ? }
+}
+priv const GO: temporal.Signal<hides.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+
+priv fn vault_worker(queue: str, stop: std.tasks.CancelToken) needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let _ = provide { Vault.Live, Vault.Worker } { temporal.Worker.new(queue).register_workflow(hides_workflow).register_workflow(whispers_workflow).register_activities(Vault.activities()).run_until(stop)? }
+}
+
+/// Does the work of queue `queue`, with `key` unless that is empty, until
+/// workflow `id` has a `wanted` event. Gives that event as the server has it.
+priv fn works_until(key: str, queue: str, id: str, wanted: temporal.api.enums.v1.EventType) -> temporal.api.history.v1.HistoryEvent
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork {
+            if key.is_empty() { vault_worker(queue, stop)? } else { provide { temporal.PayloadCodec.Stamp(key), temporal.Frontend.Encoded } { vault_worker(queue, stop)? } }
+        }
+        let got = try { loop (tries: u64 = 0) {
+            let seen = temporal.tests.final_history(id)?
+            if seen.find_index({ e => e.event_type == wanted }) is .Some(i) { break seen[i].clone() }
+            if tries > 1000 { fail temporal.Error { kind: .Internal, message: "$id never got to $wanted" } }
+            std.tasks.sleep(std.time.millis(10)) ?? ()
+            continue(tries + 1)
+        } }
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        got?
+    }
+}
+/// Why the workflow task failed that `e`, of workflow `id`, is about, for
+/// those who have `key`.
+priv fn why_failed(e: temporal.api.history.v1.HistoryEvent, key: str, id: str) -> str {
+    let events = provide { temporal.PayloadCodec.Stamp(key) } { temporal.decode_history([e.clone()], temporal.SerializationContext { temporal_namespace: "default", workflow_id: id.clone() }) ?? [] }
+    match events[0].attributes { .Some(.WorkflowTaskFailedEventAttributes(a)) => temporal.Failure.from_wire(a.failure).message, _ => "it didn't" }
+}
+
+priv const LIVES: [str; 10] = [
+    "from before: hid hid old",
+    "replayed: yes",
+    "read without the key: Encoded failure",
+    "read with it: Failed decoding activation: no key k1",
+    "with the right key: hid hid new",
+    "an activity's result: failed: Failed encoding activity result: can't encode the payloads: it can't be said",
+    "a workflow's result: Failed encoding completion: can't encode the payloads: it can't be said",
+    "a client's argument: Kind.PayloadConversion: can't encode the payloads: it can't be said",
+    "whispered: hush, first; hush, later; hush, half way; hid hid hush",
+    "overheard: ",
+]
+
+priv fn lives_at(at: temporal.ClientOptions, id: str) -> Vec<str> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let out: Vec<str> = []
+    let old = "$id-old"
+    let new = "$id-new"
+    provide { temporal.Client.Live(at) } {
+        let _ = temporal.Client.start_workflow(hides_workflow, "old", id: old.clone(), task_queue: id.clone())?
+        let _ = works_until("", id, old, .ActivityTaskCompleted)?
+        provide { temporal.PayloadCodec.Stamp("k1"), temporal.Client.Encoded } {
+            temporal.Client.get_workflow_handle(hides_workflow, old).signal(GO, temporal.NoValue {})?
+            temporal.Client.start_workflow(hides_workflow, "new", id: new.clone(), task_queue: "$id-2")?.signal(GO, temporal.NoValue {})?
+            let _ = temporal.Client.start_workflow(hides_workflow, "shout", id: "$id-shout", task_queue: "$id-3")?
+            let memo = temporal.Memo.new()
+            memo.insert("first", "hush, first")
+            let _ = temporal.Client.start_workflow(whispers_workflow, "hush", id: "$id-hush", task_queue: "$id-5", memo: memo, static_summary: .Some("hush, a workflow"))?
+            let _ = temporal.Client.start_workflow(hides_workflow, "mumble", id: "$id-mumble", task_queue: "$id-4")?
+        }
+        let _ = works_until("k1", id, old, .WorkflowExecutionCompleted)?
+        let failed = works_until("k2", "$id-2", new, .WorkflowTaskFailed)?
+        let _ = works_until("k1", "$id-2", new, .WorkflowExecutionCompleted)?
+        let _ = works_until("k1", "$id-3", "$id-shout", .WorkflowExecutionCompleted)?
+        let _ = works_until("k1", "$id-5", "$id-hush", .WorkflowExecutionCompleted)?
+        let mumbled = works_until("k1", "$id-4", "$id-mumble", .WorkflowTaskFailed)?
+        temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "$id-mumble" }), reason: "enough" })?
+        provide { temporal.PayloadCodec.Stamp("k1"), temporal.Client.Encoded } {
+            out.push("from before: ${temporal.Client.get_workflow_handle(hides_workflow, old).result()?}")
+            let events = temporal.tests.final_history(old)?
+            out.push("replayed: ${temporal.replay(hides_workflow, events.view_of()) ?? "yes"}")
+            out.push("read without the key: ${why_failed(failed, "k1", new)}")
+            out.push("read with it: ${why_failed(failed, "k2", new)}")
+            out.push("with the right key: ${temporal.Client.get_workflow_handle(hides_workflow, new).result()?}")
+            out.push("an activity's result: ${temporal.Client.get_workflow_handle(hides_workflow, "$id-shout").result()?}")
+            out.push("a workflow's result: ${why_failed(mumbled, "k1", "$id-mumble")}")
+            match try temporal.Client.start_workflow(hides_workflow, UNSPEAKABLE, id: "$id-no", task_queue: id.clone()) {
+                .Ok(_) => out.push("a client's argument: sent"),
+                .Err(e) => out.push("a client's argument: ${e.kind}: ${e.message}"),
+            }
+            out.push("whispered: ${temporal.Client.get_workflow_handle(whispers_workflow, "$id-hush").result()?}")
+        }
+        let from: u64 = 0
+        out.push("overheard: ${std.text.join(readable_of("$id-hush", "", ["hush, ", "\"hush\"", "json/plain"], mut from)?, "; ")}")
+    }
+    out
+}
+priv fn check_lived(got: Vec<str>) needs { std.test.Asserts } { if got != LIVES { std.test.fail_msg(std.text.join(got, "\n")) } }
+priv fn lived(at: temporal.ClientOptions, id: str) -> Vec<str> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    lives_at(at, id) catch { temporal.Error { message, .. } => ["error: $message"].to_vec(), temporal.Failure { message, .. } => ["failed: $message"].to_vec(), temporal.Canceled { reason, .. } => ["canceled: $reason"].to_vec() }
+}
+
+@tag("live")
+test "keys change and codecs fail on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check_lived(lived(at, "codec-${fresh_suffix()}"))
+    }
+}
+
+test "keys change and codecs fail on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = lived(at, "codec")
+            stop.cancel()
+            server.join()?
+            check_lived(got)
+        }
+    }
+}
+
+test "a failure whose message another SDK moved into its attributes reads as it was" {
+    let hidden = temporal.api.failure.v1.Failure {
+        message: "Encoded failure", encoded_attributes: .Some(temporal.api.common.v1.Payload { metadata: [meta("encoding", "json/plain")], data: std.bytes.of_str("{\"message\": \"declined\", \"stack_trace\": \"here\"}") }),
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { type: "CardError" })),
+    }
+    let f = temporal.Failure.from_wire(.Some(hidden.clone()))
+    assert f.message == "declined" && f.kind == "CardError"
+    // One that is encrypted keeps what everyone can read.
+    assert temporal.Failure.from_wire(.Some(temporal.api.failure.v1.Failure { encoded_attributes: .Some(temporal.api.common.v1.Payload { metadata: [meta("encoding", STAMPED)], data: [1] }), ..hidden.clone() })).message == "Encoded failure"
+}
+
+/// A server that lists two runs, each with a memo that is encoded for it.
+priv layer temporal.Frontend.Listing: temporal.Frontend needs { temporal.Frontend, temporal.PayloadCodec } {
+    fn list_workflow_executions(req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse fails { temporal.Error } {
+        let page = temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse {}
+        for id in ["a", "b"] {
+            let sent = temporal.PayloadCodec.encode([temporal.text("for $id").to_wire()], temporal.SerializationContext { temporal_namespace: "default", workflow_id: id.clone() }) catch { e => fail temporal.Error { kind: .Internal, message: e.message.clone() } }
+            page.executions.push(temporal.api.workflow.v1.WorkflowExecutionInfo {
+                execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+                memo: .Some(temporal.api.common.v1.Memo { fields: [temporal.api.common.v1.Memo_FieldsEntry { key: "note", value: .Some(sent[0].clone()) }] }),
+            })
+        }
+        page
+    }
+    ..
+}
+
+test "the memos of a list are decoded, each for its own workflow" {
+    provide { std.Log.Null, std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.PayloadCodec.Stamp("k1"), temporal.Frontend.Listing, temporal.Frontend.Encoded } {
+        let notes: Vec<str> = []
+        for r in temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest {})?.executions {
+            if r.memo is .Some(m) { for f in m.fields { if f.value is .Some(p) { notes.push(std.text.from_utf8_lossy(p.data.view_of())) } } }
+        }
+        std.test.assert_eq("notes", notes, ["\"for a\"", "\"for b\""])
+    }
+}

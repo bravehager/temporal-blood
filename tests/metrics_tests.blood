@@ -43,7 +43,7 @@ priv fn has_line(text: str, line: str) -> bool { std.text.split(text, "\n").cont
 
 @timeout(ms: 10_000)
 test "a worker counts and measures what it does" {
-    provide { std.Log.Null, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.Worker.Live, temporal.Metrics.Memory, Till.Live, Till.Worker, temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.Frontend.InProcess } {
+    provide { std.Log.Null, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.Worker.Live, temporal.Metrics.Memory, Till.Live, Till.Worker, temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } {
         for id in ["a", "b", "broken"] { let _ = temporal.Client.start_workflow(sale_workflow, id.clone(), id: id.clone(), task_queue: "q")? }
         scope {
             let stop = std.tasks.scope_token()
@@ -64,7 +64,8 @@ test "a worker counts and measures what it does" {
             "temporal_workflow_task_execution_latency_count{workflow_type=\"sale\"} 6",
             "temporal_workflow_task_schedule_to_start_latency_count{workflow_type=\"sale\"} 6",
             "temporal_workflow_endtoend_latency_count{workflow_type=\"sale\"} 3",
-            "temporal_activity_task_received 3",
+            "temporal_activity_task_received{activity_type=\"ring\",workflow_type=\"sale\",eager=\"false\"} 2",
+            "temporal_activity_task_received{activity_type=\"jam\",workflow_type=\"sale\",eager=\"false\"} 1",
             "# TYPE temporal_activity_execution_latency histogram",
             "temporal_activity_execution_latency_bucket{activity_type=\"ring\",workflow_type=\"sale\",le=\"500\"} 0",
             "temporal_activity_execution_latency_bucket{activity_type=\"ring\",workflow_type=\"sale\",le=\"1000\"} 2",
@@ -110,17 +111,64 @@ test "a worker's metrics say its namespace and task queue, and are gone once it 
                 if !has_line(busy, line) { std.test.fail_msg("no $line in:\n$busy") }
             }
             let after = temporal.Metrics.prometheus()
-            for line in ["temporal_workflow_completed{$of,workflow_type=\"sale\"} 1", "temporal_worker_task_slots_available{$of,worker_type=\"ActivityWorker\"} 0", "temporal_worker_task_slots_available{$of,worker_type=\"WorkflowWorker\"} 0", "temporal_num_pollers{$of,poller_type=\"workflow_task\"} 0"] {
+            // The poll that was waiting when the worker stopped was cut short.
+            for call in ["PollWorkflowTaskQueue", "PollActivityTaskQueue"] {
+                let polls = "temporal_long_request{operation=\"$call\",namespace=\"default\",task_queue=\"q\"}"
+                if !after.contains(polls) { std.test.fail_msg("no $polls in:\n$after") }
+            }
+            for line in ["temporal_request{operation=\"RespondActivityTaskCompleted\",namespace=\"default\"} 1", "temporal_activity_task_received{$of,activity_type=\"ring\",workflow_type=\"sale\",eager=\"true\"} 1", "temporal_workflow_completed{$of,workflow_type=\"sale\"} 1", "temporal_worker_task_slots_available{$of,worker_type=\"ActivityWorker\"} 0", "temporal_worker_task_slots_available{$of,worker_type=\"WorkflowWorker\"} 0", "temporal_num_pollers{$of,poller_type=\"workflow_task\"} 0"] {
                 if !has_line(after, line) { std.test.fail_msg("no $line in:\n$after") }
             }
         }
     }
 }
 
+/// Starts a workflow, asks for one that isn't there, and once more when the
+/// server has stopped.
+priv fn calls_and_failures() -> str needs { temporal.Metrics, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+    let ask = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "nobody" }) }
+    provide { temporal.Client.Live(at) } {
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop) ?? () }
+            let sent = try temporal.Client.start_workflow(sale_workflow, "a", id: "a", task_queue: "q")
+            let _ = (try temporal.Frontend.get_workflow_execution_history(ask)).is_ok()
+            stop.cancel()
+            server.join_ok()
+            let _ = sent?
+        }
+        let _ = (try temporal.Frontend.get_workflow_execution_history(ask)).is_ok()
+    }
+    temporal.Metrics.prometheus()
+}
+
+@timeout(ms: 20_000)
+test "a client counts and measures its calls to the server" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks, temporal.Metrics.None, temporal.Metrics.Memory } {
+        let text = calls_and_failures()?
+        let asked = "operation=\"GetWorkflowExecutionHistory\",namespace=\"default\""
+        let started = "operation=\"StartWorkflowExecution\",namespace=\"default\",task_queue=\"q\""
+        for line in [
+            "# TYPE temporal_request counter",
+            "temporal_request{$started} 1",
+            "temporal_request{$asked} 2",
+            "# TYPE temporal_request_latency histogram",
+            "temporal_request_latency_count{$started} 1",
+            "temporal_request_latency_count{$asked} 2",
+            "temporal_request_failure{$asked,status_code=\"NOT_FOUND\"} 1",
+            "temporal_request_failure{$asked,status_code=\"TRANSPORT_ERROR\"} 1",
+        ] { if !has_line(text, line) { std.test.fail_msg("no $line in:\n$text") } }
+        assert !text.contains("temporal_long_request") && !text.contains("temporal_request_failure{$started")
+    }
+}
+
 test "nothing is measured unless a layer takes it" {
     provide { temporal.Metrics.None } {
         temporal.Metrics.count("coins", [], 1)
-        assert temporal.Metrics.now().is_none()
+        assert temporal.Metrics.clock().is_none()
         assert temporal.Metrics.prometheus().is_empty()
     }
 }

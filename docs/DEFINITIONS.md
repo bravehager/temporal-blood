@@ -21,6 +21,7 @@ The model is ahead of the code.
 |---|---|
 | Activities, typed failures, heartbeats | built |
 | Local activities | built |
+| Finishing an activity later, from elsewhere | built |
 | Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
@@ -32,11 +33,16 @@ The model is ahead of the code.
 | Cancellation in workflow code | built |
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
+| Headers | built |
+| Interceptors | built, as layers |
+| Payload codecs, for encryption and compression | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
+| Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
-| Child workflows | built. Our own server can't pass on a cancel yet, and doesn't apply `parent_close_policy` |
-| Signals and cancels from one workflow to another | not built |
+| Listing and counting workflows from a client | built |
+| Child workflows | built |
+| Signals and cancels from one workflow to another | built |
 | Dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -139,6 +145,25 @@ pub service Orders { fn store(order: temporal.Protobuf<acme.v1.Order>); }
 
 `acme.v1.Order` needs an `impl` of `temporal.ProtoMessage`, whose comment has
 an example. It must be in the package of the message or of a type that wraps it.
+
+A type can also say itself how it goes on the wire, for an encoding that a
+program in another language made up. It implements `temporal.PayloadConverter`,
+and goes in a `temporal.Converted`:
+
+```blood
+impl temporal.PayloadConverter for Money {
+    fn to_payload(m: Money) -> temporal.api.common.v1.Payload { temporal.Payload.with_encoding("text/money", std.bytes.of_str("${m.cents}")) }
+    fn from_payload(p: temporal.api.common.v1.Payload) -> Money fails { temporal.PayloadConversionError } { .. }
+}
+
+pub service Till { fn charge(amount: temporal.Converted<Money>) -> str; }
+```
+
+This is Rust's `TemporalSerializable`. The other SDKs have one converter for
+all of a client's values, which tries each encoding in turn. There is none here:
+each type says how it is sent, so a value is never sent in another way because of
+a client's options. To change JSON alone, write the type's `std.Json` by hand. To
+encrypt or compress everything, use a [codec](#payload-codecs).
 
 Workflows call activities explicitly, as in Rust:
 
@@ -248,6 +273,46 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 - Raised when nobody asked, `temporal.Canceled` is an application failure of
   type `UnrequestedCancellation`, retried like any other. The server would
   refuse to record it as canceled.
+
+### Finishing later
+
+An activity can return while its work goes on elsewhere: a person decides, or
+another system calls back. It passes on what stands for it, and raises
+`temporal.WillCompleteAsync`, which the operation lists in its `fails` row:
+
+```blood
+fn approve(order: str) -> str fails { ApprovalError, temporal.WillCompleteAsync } {
+    Inbox.ask(order, temporal.Activity.info().task_token)
+    fail temporal.WillCompleteAsync {}
+}
+```
+
+The worker has a free slot again, and the workflow goes on waiting. Any program
+with a client can then finish the activity:
+
+```blood
+let h = temporal.Client.get_async_activity_handle(.TaskToken(token))
+if h.heartbeat("asked twice")?.cancel_requested { h.report_cancellation("asked twice")? }
+else { h.complete("yes")? }
+```
+
+- `h.fail_with(ApprovalError.Refused.to_failure())?` fails the attempt. The
+  retry policy says whether there is another, which runs the function again.
+- A token stands for one attempt. `.ById { workflow_id, activity_id }` stands for
+  the one that runs when the call arrives, and needs nothing but the
+  `activity_id` in the activity's info.
+- The timeouts still count, so set a `StartToClose` that is long enough. With a
+  `heartbeat_timeout`, whoever finishes the activity has to send the heartbeats
+  too. They are sent as they come.
+- Heartbeats that the function recorded and the worker hadn't sent when it
+  returned are dropped.
+- Once the activity is over, calls fail with `NotFound`. They do between two
+  attempts too, except `complete` by ID, which then ends the activity.
+- `report_cancellation` fails with `InvalidArgument` if the workflow didn't ask it
+  to stop.
+- The type of the result isn't checked against the activity's.
+- A [local activity](#local-activities) can't be finished later. It fails for
+  good.
 
 ### Local activities
 
@@ -500,7 +565,8 @@ A signal whose value isn't a `Receipt` is skipped, as Go and Python do.
 `bill.Workflow` is the marker type the derive writes for `bill`, so sending
 `bill.paid` to a shipping workflow is a compile error. For a workflow with
 handlers it is `ApprovalWorkflow.Workflow`.
-`Workflow.recv_signal("paid")` is the untyped form, returning payloads.
+`Workflow.recv_signal("paid")` is the untyped form. It returns the payloads, and
+the signal's [headers](#headers).
 
 ### Queries without a handler
 
@@ -542,6 +608,45 @@ the memo larger than that, terminates the workflow.
 A replay checks that the memo changed at this point, and not to what. A query
 handler can read it but not change it, and a branch of `temporal.all` can
 change it but not read it.
+
+### Headers
+
+Headers are named values that go with a call beside its input, such as a trace
+ID or who is asking. The options of every call have them:
+
+```blood
+let headers = temporal.Headers.new()
+headers.insert("user", "Ann")
+let order = temporal.Client.start_workflow(OrderWorkflow.definition(), 7, id: "order-7", task_queue: "orders", headers: headers.clone())?
+order.handle.signal(OrderWorkflow.signals().pay, 100, headers: headers.clone())?
+```
+
+They are read where the call arrives:
+
+```blood
+let user = temporal.Workflow.headers().get<str>("user")? ?? "nobody"   // in a workflow or a handler
+let user = temporal.Activity.headers().get<str>("user")? ?? "nobody"   // in an activity
+```
+
+| Sent with | In the options of | Read with |
+|---|---|---|
+| a start, also of a schedule's workflows | `StartWorkflowOptions` | `Workflow.headers` in the main function and in `@temporal.init` |
+| a signal, from a client or a workflow | `SignalOptions` | `Workflow.headers` in its handler, or what `Workflow.recv_signal` returns |
+| signal-with-start | `StartWorkflowOptions` | both of these |
+| an update or a query | `UpdateOptions`, `QueryOptions` | `Workflow.headers` in its handler or validator |
+| an activity | `ActivityOptions`, `LocalActivityOptions` | `Activity.headers` |
+| a child workflow | `ChildWorkflowOptions` | `Workflow.headers` in the child |
+| the next run | `ContinueAsNewOptions` | `Workflow.headers` in that run |
+
+A handler that waits still has the headers of its own call when it goes on.
+Every attempt of an activity gets the same ones, and so does every run of a
+workflow that is retried or reset. Nothing is passed on by itself: what a
+workflow starts, and the run it continues as, get only the headers that they
+are given.
+
+A replay doesn't compare headers, so what is sent can change at any time. They
+are in history as they are. A local activity's aren't, as no server has a part
+in it.
 
 ### Summaries
 
@@ -654,6 +759,88 @@ such as a sleep between tries.
 **`dbg` prints from code that doesn't count**, so a line can appear several
 times, or with a default in it. [`std.Log`](#logs) doesn't.
 
+## Random numbers and IDs
+
+Workflow code runs again from its start, and has to do the same each time. So
+it draws random numbers and UUIDs from the run, with the names the Rust SDK
+has:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn raffle(entrants: Vec<str>) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let winner = entrants[temporal.Workflow.random<u64>() % entrants.len()].clone()
+    let ticket = temporal.Workflow.uuid4()
+    Prizes.execute_send(winner, ticket, quick())?
+    "$winner won with $ticket"
+}
+```
+
+`random` gives an integer of 8 to 64 bits, or an `f32` or `f64` from 0 up to 1,
+without 1. `uuid4` gives a UUID in lower case. Neither is fit for a password or
+a key: whoever knows the run's ID and the code can work them out.
+
+An added or removed draw changes those after it, which is a change to the
+workflow like any other ([Changing a workflow](#changing-a-workflow)). A library
+can keep its draws apart from the workflow's with a name of its own:
+
+```blood
+let jitter = temporal.Workflow.random_stream("example.com/retries")
+let share = jitter.random<f64>()
+```
+
+The same name goes on where it was. Each handler and each branch of
+`temporal.all` draws numbers of its own too, for `random` and for every name.
+
+A new run draws other numbers, and so does a run that was reset, from that
+point on. A query handler, a validator, a wait's condition and `@temporal.init`
+can't draw. In a query that fails the query alone.
+
+There are no side effects as in Go. The Rust SDK has none either: a local
+activity does the same.
+
+## What a workflow knows of itself
+
+`temporal.Workflow.info()` says which run this is and how it was started:
+
+```blood
+let info = temporal.Workflow.info()
+let key = "${info.workflow_id}/${info.original_execution_run_id}"
+let caller = if info.parent is .Some(p) { p.workflow_id.clone() } else { "nobody" }
+```
+
+| | |
+|---|---|
+| `workflow_id`, `run_id`, `workflow_type`, `task_queue`, `temporal_namespace` | |
+| `attempt` | 1 for the first try, by the workflow's own `retry_policy` |
+| `first_execution_run_id`, `continued_from_run_id` | the first of the runs that continue each other, and the one before this |
+| `original_execution_run_id` | the run this history began with |
+| `start_time`, `execution_timeout`, `run_timeout`, `task_timeout`, `retry_policy`, `cron_schedule`, `priority` | |
+| `parent`, `root` | for a child, the workflow that started it and the one at the top. `.None` otherwise |
+
+After a reset, `run_id` is the new run's, also for the code before that point,
+which runs again. So take `original_execution_run_id` for what goes to history,
+like an ID or an activity's input.
+
+What changes while the run goes on has functions of its own. They say what was
+so when the current workflow task started, and say it again when the code runs
+again:
+
+- `history_length()` is how many events the history had, and `history_size()`
+  how many bytes. The server counts the bytes. The Rust SDK doesn't have the
+  second.
+- `current_deployment_version()` is the [version](#versions) of the worker that
+  ran this point of the code first, or `.None` if it didn't say one. In a query
+  it is the one that answered the last workflow task. The Rust SDK differs in a
+  replay: for a task whose worker said none, it gives the last one before that.
+- `continue_as_new_suggested()` is under
+  [Continuing as new](#continuing-as-new).
+
+`is_replaying()` differs between those times. It is true while the code runs
+again for a task that was answered before, in a query handler and in a
+validator. `is_replaying_history_events()` leaves the last two out. They are for
+what happens outside the workflow, such as a metric that should count once. A
+workflow that acts on them breaks its replay. `std.log` needs neither.
+
 ## Changing a workflow
 
 A run that is open when you deploy new code continues on it, against the history
@@ -703,8 +890,8 @@ needs the old code.
 Neither can be called in a query handler, which must not add to history. Ask in
 the workflow, and keep the answer in the state.
 
-Every patch of a run is also in its search attribute `TemporalChangeVersion`. On a
-server with visibility, this finds the open runs without any:
+Every patch of a run is also in its search attribute `TemporalChangeVersion`. This
+query [finds](#finding-workflows) the open runs without any:
 
 ```
 WorkflowType = "checkout" AND ExecutionStatus = "Running" AND TemporalChangeVersion IS NULL
@@ -769,6 +956,9 @@ The options are those of the other SDKs:
 - `id_reuse_policy`, `execution_timeout`, `run_timeout`, `task_timeout`,
   `retry_policy`, `memo`, `static_summary` and `static_details`, as for a client.
   A child isn't retried unless it has a retry policy.
+- `cron_schedule`, as for a client. This workflow hears of the child's end only
+  once no other run follows. So don't wait for the result, also not in
+  `temporal.testing.simulate`, where such a wait fails with `WorkflowStuck`.
 
 A child that doesn't start raises `temporal.ChildWorkflowStartError`:
 `AlreadyStarted` if a workflow with its ID is running, and otherwise `Failed` with
@@ -778,6 +968,34 @@ which child it was. That goes for one that somebody else canceled, too.
 
 A start is compared with history by the child's ID and workflow type. An ID that
 the engine made can't differ.
+
+## Other workflows
+
+A workflow can signal its child through the child's handle, and any other
+workflow through a handle that it gets by ID:
+
+```blood
+child.signal(ApprovalWorkflow.signals().approve, "Bob")?
+
+let stock = temporal.Workflow.get_external_workflow_handle(StockWorkflow.definition(), "stock")
+stock.signal(StockWorkflow.signals().reserve, order)?
+stock.cancel("sold out")?
+```
+
+A handle is for whichever run is current, or for one run if it has a run ID. It
+doesn't ask whether the workflow exists. `get_external_workflow_handle_untyped("stock")`
+needs no definition, and its signals are `temporal.Signal<temporal.Untyped, T>`.
+
+`signal` returns once the other workflow has the signal in its history, and
+`cancel` once it has been asked to stop, not once it has stopped. If there is no
+such workflow, both raise a `temporal.Failure` whose `kind` is
+`ExternalWorkflowExecutionNotFound`. A signal to one that has closed raises that
+too, and a cancel doesn't.
+
+What has been sent can't be taken back, so a wait for it goes on when this
+workflow is canceled. `cancel` works in cleanup, without
+`temporal.Workflow.Detached`. `child.cancel(reason)` returns at once, and the
+child's [cancellation type](#cancellation) says what a wait for the child does then.
 
 ## Continuing as new
 
@@ -820,6 +1038,7 @@ delay the next run:
 | `task_queue`, `run_timeout`, `task_timeout`, `retry_policy` | as for this run |
 | `memo` | what this run started with, without its own changes |
 | `backoff_start_interval` | the next run starts at once, or a second after this one did |
+| `initial_versioning_behavior` | on a [versioned worker](#versions), a pinned workflow stays on its version. `.AutoUpgrade` starts the next run on the current one, and `.UseRampingVersion` on the one that is being ramped up |
 
 What happens to everything else is Temporal's doing:
 
@@ -838,6 +1057,8 @@ What happens to everything else is Temporal's doing:
   its next heartbeat.
 - The execution timeout counts all runs together, and the run timeout each of
   them.
+- A [cron schedule](#clients) isn't passed on, so the next run is the last. The
+  Rust SDK does the same.
 - `defer` and `errdefer` both run.
 
 ## Failures
@@ -1135,19 +1356,22 @@ local activity` before the code starts, so the last of those point at the
 culprit.
 
 The worker's own lines have the target `temporal.worker`: when it starts and
-stops, when the server can't be reached, and why a workflow task or an activity
-failed. A program that provides no logger logs nothing.
+stops, when the server can't be reached, why a workflow task or an activity
+failed, and why a heartbeat can't be encoded. A program that provides no logger logs nothing.
 
 ### Metrics
 
-The worker counts and measures what it does for the layer of
+The worker and the client count and measure what they do for the layer of
 `temporal.Metrics` that is provided. `temporal.Host` brings one that takes
 nothing, and `temporal.Metrics.Memory`, inside it, keeps everything in memory:
 
 ```blood
 provide { temporal.Host } {
-    provide { temporal.Metrics.Memory, Shop.Live, Shop.Worker } {
+    provide { temporal.Metrics.Memory, temporal.Client.Live(options), Shop.Live, Shop.Worker } {
 ```
+
+The client measures for the layer that it is provided after, so
+`temporal.Metrics.Memory` comes before it.
 
 `temporal.Metrics.prometheus()` gives it as the text that Prometheus reads. A
 program serves that itself:
@@ -1157,9 +1381,10 @@ program serves that itself:
 temporal_workflow_completed{namespace="default",task_queue="orders",workflow_type="order"} 2
 ```
 
-To send them elsewhere, write a layer of `temporal.Metrics`. The names, labels
-and buckets are the Rust SDK's, with durations in milliseconds. The labels
-`namespace` and `task_queue` are on all of them:
+To send them elsewhere, write a layer of `temporal.Metrics`. Many threads may
+call it at once. The names, labels and buckets are the Rust SDK's, with
+durations in milliseconds. The labels `namespace` and `task_queue` are on all
+that the worker measures:
 
 | Metric, after `temporal_` | Kind | Labels |
 |---|---|---|
@@ -1173,13 +1398,110 @@ and buckets are the Rust SDK's, with durations in milliseconds. The labels
 | `local_activity_total`, `local_activity_execution_cancelled` | counter | `activity_type`, `workflow_type` |
 | `local_activity_execution_latency`, `local_activity_succeed_endtoend_latency` | histogram | `activity_type`, `workflow_type` |
 | `local_activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
-| `activity_task_received`, `activity_poll_no_task` | counter | |
+| `activity_task_received` | counter | `activity_type`, `workflow_type`, `eager` |
+| `activity_poll_no_task` | counter | |
 | `worker_start` | counter | |
 | `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
 | `num_pollers` | gauge | `poller_type` |
 
-The layer of an activity can use `temporal.Metrics` for metrics of its own.
-Workflow code can't, and there are none for the calls to the server.
+The client's have the labels `operation`, which is the name of the call, such as
+`StartWorkflowExecution`, and `namespace`. Polls and starts also have
+`task_queue`:
+
+| Metric, after `temporal_` | Kind | Labels |
+|---|---|---|
+| `request`, `long_request` | counter | |
+| `request_latency`, `long_request_latency` | histogram | |
+| `request_failure`, `long_request_failure` | counter | `status_code` |
+
+The long requests are those that the Rust SDK counts as such: a worker's polls,
+`UpdateWorkflowExecution`, and the wait for a workflow's result.
+`PollWorkflowExecutionUpdate`, which waits for an update's result, is a plain
+`request` there and here. A call is counted again when it is sent again.
+`status_code` is gRPC's, such as `NOT_FOUND`, or `TRANSPORT_ERROR` if the
+connection failed.
+
+Workflows and the layers of activities can use `temporal.Metrics` for metrics
+of their own:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn order(id: str) -> str needs { temporal.Workflow, temporal.Metrics } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Metrics.count("orders", [("size", "large")], 1)
+    let from = temporal.Metrics.clock() ?? 0u64
+    let got = Shop.execute_charge(id, options())?
+    temporal.Metrics.record("charging", [], std.time.nanos((temporal.Metrics.clock() ?? 0u64) - from))
+    got
+}
+```
+
+To those of a workflow the worker adds the labels `namespace`, `task_queue` and
+`workflow_type`. A workflow's code runs again and again, but each change
+counts once, as each line is [logged once](#logs), with the same exceptions: a
+workflow task that is done again counts again, and so does a query each time it
+is asked.
+
+In a workflow, `temporal.Metrics.clock()` is the workflow's own time, so it says
+the same in a replay and can measure across a wait. It is there whether or not
+anything takes metrics, and `temporal.Metrics.prometheus()` is always empty. So
+metrics never change what a workflow does. `temporal.testing.simulate` drops
+them.
+
+### Versions
+
+A worker can say which version of the program it is. The server then sends each
+workflow to a version that may run it, so that new code doesn't meet runs it
+wasn't made for:
+
+```blood
+temporal.Worker.new("checkout").register_workflow(order_workflow).run(temporal.WorkerOptions {
+    deployment_options: .Some(temporal.WorkerDeploymentOptions {
+        version: temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2024-06-01" },
+        use_worker_versioning: true,
+        default_versioning_behavior: .Some(.Pinned),
+    }),
+})?
+```
+
+Such a worker gets nothing until its version is made the current one, or is
+ramped up ([Worker deployments](#worker-deployments)). When another version
+takes over, the behavior says what the open runs do:
+
+- **`Pinned`**: a run stays with the version that it started on. Keep workers of
+  that version until its runs have closed. One that never closes can move when
+  it [continues as new](#continuing-as-new), and then needs no patches.
+- **`AutoUpgrade`**: a run moves to the new version with its next workflow task.
+  The code still needs patches ([Changing a workflow](#changing-a-workflow)).
+
+The behavior is for all of the worker's workflows. A versioned worker that has
+workflows and no `default_versioning_behavior` doesn't start. The Rust SDK lets
+it start, and Go's doesn't.
+
+Without `use_worker_versioning`, the worker gets any task, and the version is only
+written to history, for people to see. `WorkerDeploymentOptions.from_build_id(..)`
+is that with nothing but a build ID.
+
+One workflow can go elsewhere, if its start says so. That is for trying a new
+version on one run, or for moving a kind of workflow off a bad one:
+
+```blood
+let version = temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2024-06-08" }
+let trial = temporal.Client.start_workflow(order_workflow, order, id: "trial", task_queue: "checkout",
+    versioning_override: .Some(.Pinned(version)))?
+```
+
+`.Pinned(version)` keeps it on that version and `.AutoUpgrade` on the current one,
+whatever the behavior of the worker. `.OneTime(version)` is for its first task
+only. The start of a child and of a schedule's workflow take the same option.
+Without it, the child of a pinned workflow starts on its parent's version, and
+any other goes where the deployment sends new workflows.
+
+`.Pinned` also holds for the workflow's children and for every run that follows
+it, by a continue-as-new, a retry or a cron schedule. A child or a run on another
+task queue only keeps the version if a worker of that version polls the queue. A
+start fails if its override names a version that no worker of the task queue has
+had. A workflow keeps the override that it started with: a client can't change it
+later, and our server has no `UpdateWorkflowExecutionOptions`.
 
 ### Names
 
@@ -1216,6 +1538,95 @@ This also separates two services that have an operation of the same name, and
 two implementations of one workflow. It doesn't change what a workflow
 calls.
 
+## Interceptors
+
+Code that has to be around every call, such as tracing or checking who asks,
+is a layer around a service. There is no other kind of interceptor. A layer
+has the operations it changes, passes on the rest with `..`, and calls the
+service under it to go on:
+
+```blood
+/// Hands on the trace ID that this code got to every activity it starts.
+pub layer temporal.Workflow.Traced: temporal.Workflow needs { temporal.Workflow } {
+    fn start_activity(activity_type: str, args: Vec<temporal.Payload>, options: temporal.ActivityOptions) -> temporal.Handle fails { temporal.Suspend, temporal.Canceled } {
+        let headers = options.headers.clone()
+        if temporal.Workflow.headers().payload("trace-id") is .Some(id) { headers.insert_payload("trace-id", id) }
+        temporal.Workflow.start_activity(activity_type, args, temporal.ActivityOptions { headers, ..options.clone() })?
+    }
+    ..
+}
+```
+
+| To be around | The service | Provided |
+|---|---|---|
+| a client's calls | `temporal.Frontend` | after `temporal.Client.Live` |
+| what a workflow asks for: activities, children, timers, the next run | `temporal.Workflow` | in the workflow |
+| what a workflow with handlers is given and gives | `temporal.Workflow`: `call` has the input, and `call_done` takes the result | in the workflow |
+| activities, local ones included | `temporal.Activities` | after the activities' `Worker` layers |
+
+In a `provide`, a layer is around those before it. With
+`{ temporal.Client.Live(options), A, B }` a call goes to `B`, then `A`, then the
+server, and its answer comes back the other way.
+
+[samples/trace_id](../samples/trace_id/) carries a trace ID from a client
+through a workflow into its activities and children, with a layer of each kind.
+A layer for a client names the requests of Temporal's API, so its package
+lists `temporal.api` in `deps`.
+
+### A workflow names its own
+
+In other SDKs a worker has a list of interceptors for all of its workflows.
+Here each workflow says which ones it has, in
+[the function that picks the layer](#the-function-that-picks-the-layer), or in
+its own code if it has no handlers:
+
+```blood
+@derive(temporal.WorkflowWorker)
+pub fn order(state: temporal.State<Order>) -> temporal.Served<OrderWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Traced, OrderWorkflow.Live } { OrderWorkflow.serve(state)? }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn ship(item: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { temporal.Workflow.Traced } { Shop.execute_pack(item, soon())? }
+}
+```
+
+An interceptor in a workflow is workflow code. It has to do the same on a
+replay, and one that starts a timer or an activity changes what is in history.
+Named here, the compiler holds it to the same rule: one that reads the clock
+is refused. It also means that a workflow does the same in a test, in a replay
+and on each worker, and that changing its interceptors is a change of the
+workflow, which open runs may need [a patch](#changing-a-workflow) for.
+
+To share a set, give it a name. Then each workflow lists that one name, and
+adding to the set changes them all:
+
+```blood
+pub layer Ours = { temporal.Workflow.Traced, temporal.Workflow.Audited }
+
+provide { Ours, OrderWorkflow.Live } { OrderWorkflow.serve(state)? }
+```
+
+### Around a whole call
+
+Code before and after `serve` is around the call. `temporal.Workflow.call().key`
+says which one: `run`, `init`, `signal:gift`, `update:pay`, `validator:pay` or
+`query:status`, with the names on the wire. It can wait, as the handler could,
+and it sees how a call failed:
+
+```blood
+let key = temporal.Workflow.call().key
+OrderWorkflow.serve(state) catch { temporal.Failure { message, .. } => fail temporal.Failure.application("$key: $message"), _ => ? }
+```
+
+A handler that waits runs again from its start, and so does what is around it.
+A layer's own fields start anew with each run of the code, so it can count
+what its workflow does and get the same count on a replay.
+
+In a workflow without handlers the layer is around what the function does, and
+not around its own input and result, which the function has at hand.
+
 ## Clients
 
 `temporal.Client` is how a program reaches Temporal. A function that starts,
@@ -1250,6 +1661,41 @@ process's ID and the computer's name, `pid@computer`, as in the other SDKs.
 One client is enough for a program, and for its worker too: calls made at once
 each have a connection of their own.
 
+A call that fails in a way that may pass is sent again, by the rules of the Rust
+SDK's client: when the connection is lost, the server is away or has too much to
+do, or it answers `Aborted`, `OutOfRange`, `Internal`, `Unknown` or `DataLoss`.
+`retry_options` says how often:
+
+```blood
+provide { temporal.Client.Live(target: "temporal:7233", retry_options: temporal.RetryOptions { max_elapsed_time: .Some(std.time.seconds(30)), max_retries: 0 }), .. } {
+```
+
+| Option | Default | |
+|---|---|---|
+| `initial_interval` | 100 ms | The wait before the second attempt |
+| `multiplier` | 1.7 | How much longer each wait is than the last |
+| `max_interval` | 5 s | The longest wait |
+| `randomization_factor` | 0.2 | Up to how much of a wait is added or taken away at random |
+| `max_elapsed_time` | 10 s | No attempt begins later than this after the first. `.None` for no limit |
+| `max_retries` | 10 | How many attempts there are, with the first. 0 for no limit |
+
+- After `ResourceExhausted` the waits are longer: 1 s, 2 s and so on up to 10 s.
+  The limit of time doesn't count what they add, so such a call can take longer
+  than 10 s. A message that is too large isn't sent again.
+- The last error is what the call fails with. So with the defaults, a call to a
+  server that is away takes up to 10 s to fail.
+- The server knows a request that it gets twice by its ID. A start whose answer
+  was lost gives the run that it started. Two calls have no ID: a workflow that
+  was already terminated, or a schedule that was already deleted, can be
+  `NotFound`.
+- Canceling the scope ends the wait.
+- `temporal.RetryOptions.no_retries()` turns it off. A request that the server
+  never took, because it was closing the connection, is still sent again.
+- Connecting isn't tried again: `Client.Live` fails at once if there is no
+  server.
+- `result()`, updates and workers have retries of their own, which these options
+  don't change. A worker keeps sending an answer for about a minute.
+
 `Client.start_workflow` takes the workflow, its input, and an ID and task
 queue, as in Rust and Python:
 
@@ -1280,6 +1726,46 @@ out, the server starts it over in a new run with the same ID, after the
 backoff. `result()` waits for the last run, and `cancel()` is for whichever
 run is current. `execution_timeout` covers all the runs, `run_timeout` each
 one. A workflow isn't retried unless this is set, unlike an activity.
+
+`start_delay: .Some(std.time.seconds(60))` has the server hold the first
+workflow task back for that long. The workflow is open meanwhile, so its ID is
+taken. A signal waits with it, and a cancel request or
+`Client.signal_with_start_workflow` ends the wait. `run_timeout` counts from the
+end of the delay, `execution_timeout` from the start. Only the first run waits.
+Rust's client has no such option; the name is Python's.
+
+`cron_schedule: .Some("0 3 * * *")` runs the workflow again and again, each time
+in a new run with the same ID and input. It is a cron line of five fields, a
+name like `@hourly`, or `@every 90s`, in UTC unless it begins with
+`CRON_TZ=Europe/London` or the like. The first run waits for its time too, and a
+signal doesn't end that wait. A run that takes longer than the time between two
+skips what it missed. A failed one is retried first if there is a
+`retry_policy`, and then the schedule goes on. It ends when the workflow is
+canceled or terminated, or its `execution_timeout` is over, and until then
+`result()` doesn't return. The server refuses a line that it can't read, and a
+`start_delay` besides. [Schedules](#schedules) are the newer way, and Temporal
+advises to use them instead: you can change or pause them, and say what happens
+if the last run still goes on. Our server only has this one.
+
+With `enable_eager_workflow_start: true`, a worker in the same program can get
+the first workflow task with the answer to the start, which saves a poll. The
+worker must use the same client, and have the workflow's task queue and a free
+slot. Otherwise, or with a `start_delay` or a `cron_schedule`, it is an ordinary
+start:
+
+```blood
+provide { temporal.Client.Live(temporal.ClientOptions {}) } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new("approvals").register_workflow(hello_world_workflow).run_until(stop)? }
+        let said = temporal.Client.execute_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", enable_eager_workflow_start: true)?
+        ..
+```
+
+Activities do the same without being asked: a worker takes up to three of those
+that a workflow task schedules along with the answer to it, if it has slots.
+`max_eager_activity_reservations_per_workflow_task` changes that number, and 0
+turns it off.
 
 `id_reuse_policy` says whether to start a workflow whose ID a closed run has
 had, and `id_conflict_policy` what to do if a run with the ID is open. A
@@ -1366,8 +1852,10 @@ As in Rust, it takes the workflow and its input, the signal and its value, and
 the options of a start. If the workflow is running, it gets the signal and the
 input is ignored. If not, it is started, and has the signal in its first
 workflow task. `id_conflict_policy` is `.UseExisting` unless you say
-`.TerminateExisting`; the server refuses `.Fail`. A signal that another
-workflow declares is a compile error.
+`.TerminateExisting`; the server refuses `.Fail`. It fails with
+`InvalidArgument` if the options have `enable_eager_workflow_start`, which works
+for a plain start only. A signal that another workflow declares is a compile
+error.
 
 `h.query(.., reject: .NotOpen)` refuses to ask a workflow that has closed, and
 `.NotCompletedCleanly` one that closed other than by completing. A query
@@ -1400,17 +1888,65 @@ sends one payload per element. `temporal.Client.start_workflow` refuses a tuple.
 `temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 
+### Finding workflows
+
+`list_workflows` gives the workflows that a query finds, and `count_workflows`
+how many there are. The query is in Temporal's
+[list filter](https://docs.temporal.io/list-filter) language, and an empty one
+finds all:
+
+```blood
+let overdue = temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")
+while overdue.next()? is .Some(w) {
+    let owner = w.memo().get<str>("owner")?
+    temporal.Client.get_workflow_handle(order_workflow, w.id()).cancel("taking too long")?
+}
+let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20)).collect()?
+```
+
+The list fetches a page from the server when `next` needs one. If that fails,
+`next` can be called again, and goes on from there. Open workflows come first,
+and then the last to close.
+
+What it gives of each is a copy, which can be a moment old. A workflow
+that was just started may not be there yet. To act on one, get its handle.
+Each `WorkflowExecution` is one run, and has Rust's functions: `id()`,
+`run_id()`, `workflow_type()`, `status()`, `task_queue()`, `start_time()`,
+`execution_time()`, `close_time()`, `history_length()`, `memo()`,
+`parent_id()`, `parent_run_id()` and `search_attributes()`. `raw` is all that the
+server said.
+
+A search attribute is read with a key that knows its type:
+
+```blood
+const CHANGES: temporal.SearchAttributeKey<Vec<str>> = temporal.SearchAttributeKey.keyword_list("TemporalChangeVersion")
+
+let changes = w.search_attributes().get(CHANGES)?
+```
+
+`keys()` has the names. A value that isn't of the key's type fails with
+`temporal.Failure`, and so does a memo's. This is what Rust's `try_get` does.
+Setting search attributes isn't possible yet.
+
+A count can be split up:
+
+```blood
+let c = temporal.Client.count_workflows("WorkflowType = 'order' GROUP BY ExecutionStatus")?
+for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
+```
+
+In `temporal.testing.simulate`, a test can't list or count workflows.
+
 ### Schedules
 
-A schedule starts a workflow at set times. It needs a Temporal server, as ours
-doesn't run schedules ([SUPPORT.md](SUPPORT.md#schedules)), so its calls are in
-a service of their own, `temporal.Schedules`. `temporal.Client.Live` provides
-it too:
+A schedule starts a workflow at set times. Our server keeps and runs schedules
+too ([SUPPORT.md](SUPPORT.md#schedules)). The calls are in a service of
+their own, `temporal.Schedules`, which `temporal.Client.Live` provides:
 
 ```blood
 fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error } {
     let nightly = temporal.Client.create_schedule("nightly-report", temporal.CreateScheduleOptions {
-        action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports"),
+        action: temporal.start_workflow_action(report_workflow, "sales", id: "report", task_queue: "reports")?,
         spec: temporal.ScheduleSpec { cron_strings: ["0 3 * * *"], timezone_name: "Europe/London" },
         overlap_policy: .BufferOne,
     })?
@@ -1426,11 +1962,102 @@ fetches a page when `next` needs one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
-The workflows start with the `memo`, `static_summary` and `static_details`
-given to `start_workflow_action`.
+`start_workflow_action` takes the options of `start_workflow`. It fails with
+`InvalidArgument` if they have a `start_delay`, a `cron_schedule`, an
+`id_conflict_policy` or `enable_eager_workflow_start`, which a schedule can't
+pass on. Temporal's server refuses a schedule with an `id_reuse_policy` other
+than `AllowDuplicate`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
+
+### Worker deployments
+
+A worker that uses worker versioning gets tasks once somebody has made its
+version the current one of its deployment, or has begun to ramp it up. Usually
+that is an operator, with `temporal worker deployment set-current-version`. A
+program can do it too, with Temporal's own requests, as in the Rust SDK:
+
+```blood
+let found = temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: "checkout" })?
+let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest {
+    deployment_name: "checkout", build_id: "2024-06-01", conflict_token: found.conflict_token,
+})?
+```
+
+`set_worker_deployment_ramping_version` sends a `percentage` of the workflows
+to a version instead. The other calls about deployments aren't there.
+
+## Payload codecs
+
+A payload codec changes every value that a program sends, and changes it back
+when it comes in, so that the server only has what the codec made of it. It is
+how values are encrypted or compressed. A codec is a layer of
+`temporal.PayloadCodec`:
+
+```blood
+pub layer temporal.PayloadCodec.Encryption: temporal.PayloadCodec needs { Keys, std.sys.Random } {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { .. }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { .. }
+    fn encode_common_attributes() -> bool { true }
+}
+
+pub layer Encrypted = { temporal.PayloadCodec.Encryption, temporal.Client.Encoded }
+```
+
+`temporal.Client.Encoded` is what calls the codec. **Without it the codec does
+nothing, and every value goes out as it is. Nothing reports that.** So give the
+two one name, as above, and write only that name in each program, after the
+client:
+
+```blood
+provide { temporal.Client.Live(options), Encrypted } { .. }
+```
+
+A test on our server in its own process has no `temporal.Schedules` unless it
+provides `temporal.server.Schedules.Served`. Without that it is
+`temporal.Frontend.Encoded`.
+
+[samples/encryption](../samples/encryption/) is a whole one, with AES-GCM and keys
+that can change.
+
+Workers and clients need the same codec. It never runs in workflow code, which
+sees decoded values. So it may use the clock, the network and random numbers,
+and a workflow replays even if it gives other bytes each time.
+
+| | |
+|---|---|
+| Encoded | arguments, results, signals, queries, updates, memos, summaries, heartbeats, the details of failures, cancellations and terminations, and what a [local activity](#local-activities) gave |
+| Headers | encoded too, as in Rust. Python and TypeScript leave them as they are unless told otherwise, so a worker of theirs needs that option to read ours |
+| A failure's message and stack trace | only if `encode_common_attributes` says so. Those who can't decode them read "Encoded failure", also as the reason why a query failed |
+| Never encoded | names and types, a failure's type, IDs, task queues, search attributes, a schedule's note, the reason of a termination or a cancellation, and what the SDK itself notes about a local activity: its name, its ID and when it ended |
+
+- `decode` also gets values that were never encoded: those of runs from before
+  there was a codec, and those that the server makes. It has to leave them as
+  they are. Encryption can then be turned on while workflows run, once every
+  worker and client can decode.
+- `context` has the namespace and the workflow's ID, to choose a key by or to
+  tie a value to its workflow. A child's input and result have the child's ID,
+  and a signal to another workflow has that one's. The ID is empty for a
+  schedule, and for an activity that is finished by its task token. The
+  other SDKs' context also describes the activity; ours doesn't.
+- A layer that needs a `temporal.PayloadCodec` and is one makes a chain. With
+  `{ Encryption, Compression, temporal.Client.Encoded }`, values are compressed
+  and then encrypted, if `Compression` calls the codec under it.
+- To read a history that was fetched without the codec, or saved, use
+  `temporal.decode_history`. `temporal.replay` can then run it.
+
+When a codec fails, nothing is lost, and what failed is tried again:
+
+| What failed | What happens |
+|---|---|
+| Decoding a workflow task, or encoding its answer | the task fails, and the workflow waits until a worker can do it |
+| Decoding an activity task, or encoding its result | the attempt fails, and the retry policy decides |
+| Encoding a heartbeat | it isn't sent, and the worker logs a warning, once for each attempt. With a `heartbeat_timeout` the attempt then times out |
+| A client's call | it fails with `PayloadConversion` |
+
+The message of `temporal.PayloadConversionError` becomes part of the failure, so
+don't put secrets in it.
 
 ## Compared with the other SDKs
 

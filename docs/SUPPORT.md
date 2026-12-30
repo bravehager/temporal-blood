@@ -22,18 +22,21 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
-| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `cron_schedule` is refused | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
+| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). The next run has the cron schedule that the command sets, or none | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
 | Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all runs of a workflow together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
-| Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
+| Cron | yes | `cron_schedule`, `cron_backoff`: after a run completes, times out or fails without a retry left, the next one waits for the next time of the schedule. Nothing follows one that was canceled or terminated. `Cron` (`pkg/server/scheduler/cron.blood`) finds the same times as Temporal, also when clocks change. The SDK's `cron_schedule` sets it for a start, a signal with start or a child, and `Workflow.info()` tells it. A workflow can't read the last run's result or failure | `WorkflowExecutionInfo.cron_schedule`, `common/backoff/cron.go` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded, also those of runs that this one continued as. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of the run that follows | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo | yes | set by the start or the workflow, within Temporal's size limits. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
-| Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
-| Start delay, completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
+| Memo | yes | set by the start or the workflow, within Temporal's size limits. Lists show it. There is no describe | `WorkflowExecutionInfo.memo` |
+| Search attributes at start | server only | those that Temporal predefines, with the same checks as when a workflow upserts them. Ours has no way to define more | `WorkflowExecutionInfo.search_attributes` |
+| Start delay | yes | the first workflow task waits as for a retry's backoff (`backing_off`): a signal waits too, and a cancel request or signal-with-start ends it | `first_workflow_task_backoff`, `WorkflowExecutionInfo.execution_time` |
+| Completion callbacks, time skipping, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
-| Eager start, links | no | accepted and ignored: the first task comes from a poll | same request |
+| Eager start of a workflow and its activities | yes | the start's answer has the first workflow task, unless that is delayed, and the answer to a workflow task has the activities it asks for (`pkg/server/eager.blood`). A start sent again gets the task again until it is answered. A signal-with-start and a child don't start eagerly, as with Temporal | `eager_workflow_task`, `RespondWorkflowTaskCompletedResponse.activity_tasks` |
+| Links | no | accepted and ignored | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
-| Child workflows | partial | `pkg/server/children.blood`, `children`, `parent`, which also names the root. A child reports how its last run ended, also after it was retried, continued as new or reset, and also to a run that a reset made of its parent. A run may wait for 2000 at once. Every child is left alone when its parent closes: the parent close policy is kept in the event and not applied yet | `ChildExecutionInfo`, `WorkflowExecutionInfo.parent_*`, `root_*` |
+| Child workflows | partial | `pkg/server/children.blood`, `children`, `parent`, which also names the root. A child reports how its last run ended, also after it was retried, continued as new or reset, and also to a run that a reset made of its parent. A run may wait for 2000 at once. When a run closes, also to continue as new or be retried, its open children are terminated, asked to cancel or left alone, by their parent close policy, whichever run they are in by then. From 10 children on, Temporal has a workflow of its own do that a little later. We do it at once and copy the name it leaves in the history, `temporal-sys-parent-close-policy-workflow`, but there is no such workflow to see. After a reset, a child that the new run took over isn't stopped when that closes: as on Temporal's server, it is still the child of the old run | `ChildExecutionInfo`, `WorkflowExecutionInfo.parent_*`, `root_*` |
+| Signals and requests to cancel from a workflow | yes | `pkg/server/external.blood`, `requests`. A run may wait for the answers to 2000 of each. A run that a reset makes passes on again what was answered after the reset point, as Temporal's does. The request ID of such a signal is made from the run and the event, not a UUID, and the workflow that got it keeps the ID, which Temporal removes later | `RequestCancelInfo`, `SignalInfo` |
 | One current run per workflow ID | yes | `Executions.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
@@ -48,7 +51,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
+| Sticky task queues | no | a worker may poll one, and never gets anything from it. All of a workflow's tasks go through its own queue, so they go to the right version | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
@@ -56,6 +59,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Counts of local activity retries (`metering_metadata`) | no | the SDK doesn't send them, and the server ignores them | `RespondWorkflowTaskCompletedRequest.metering_metadata` |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
+| Random numbers, UUIDs and workflow info in workflow code | yes | `pkg/temporal/workflow_random.blood`, `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)). | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 
@@ -64,13 +68,17 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks. Our SDK sends the Rust SDK's flag 2 with a run's first patch | same |
-| Worker versioning (tasks sent to a build ID) | no | every worker gets any task; a start with a versioning override is refused | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning by deployments | yes | tasks go to the version that the deployment says, and workflows are pinned or move ([DESIGN.md](DESIGN.md#matching)). An override can say which version a workflow gets, and the children and later runs of a pinned one stay with it (`pkg/server/overrides.blood`). `UpdateWorkflowExecutionOptions`, which changes the override of a running workflow, isn't there. A query for a workflow pinned to a version without workers waits until the client gives up | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning by build ID alone | no | Temporal's older form. A worker that asks for it is refused. One that only names its version gets any task that is for no version | `WorkflowExecutionInfo.assigned_build_id` |
+| A worker's version and versioning behavior | yes | `WorkerOptions.deployment_options`, with one behavior for all of a worker's workflows, `versioning_override` for one workflow, `initial_versioning_behavior` for the run after a continue-as-new, and `Workflow.current_deployment_version()` ([DEFINITIONS.md](DEFINITIONS.md#versions)). From a worker that names a version without asking for versioning, our server writes the deployment name and the build ID to history, as Temporal's does | `WorkflowTaskCompletedEventAttributes.deployment_version` |
+| Describing a worker deployment, setting its current and ramping version | Yes | `temporal.Frontend.describe_worker_deployment` and the two beside it ([DEFINITIONS.md](DEFINITIONS.md#worker-deployments)). On our server a version that is no longer used says that it is draining, and never that it is drained. There is no limit on how many versions or task queues a deployment has | `service/worker/workerdeployment` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
+| Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
 | Graceful shutdown | partial | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
-| Metrics | partial | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)); of the worker and activities, but not from workflow code or of the calls to the server | in the SDKs |
+| Metrics | yes | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)): of the worker, activities and the calls to the server, and a workflow's own, silent on replay | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands
@@ -83,9 +91,9 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace, `cron_schedule` or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
-| `RequestCancelExternalWorkflowExecution` | SDK only | our server refuses it. The SDK sends it for its own children only |
-| `SignalExternalWorkflowExecution` | no | |
+| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace. The SDK can't set a child's search attributes or priority |
+| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
+| `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
@@ -106,6 +114,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Why retries stopped (`retry_state`) | yes | `RetryStop`, or cancellation was requested | `RetryState` |
 | Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
+| Finishing an activity later | yes | `temporal.WillCompleteAsync` and `Client.get_async_activity_handle` ([DEFINITIONS.md](DEFINITIONS.md#finishing-later)). By ID, a client can also complete an activity that no worker has, as on Temporal | `RespondActivityTaskCompletedById` and the like |
 | Last failure on retries | yes | `last_failure`, in the started event and as the cause of a timeout | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | yes | in the SDK ([DEFINITIONS.md](DEFINITIONS.md#local-activities)), with the Rust SDK's markers and rules. The schedule-to-close timeout ends one when it falls due; Rust's core can run past it while one waits for a slot or a retry. Go and Java write other markers, which aren't read | markers (`RecordMarker`) |
@@ -124,16 +133,23 @@ A start option that asks for something not modeled is refused the same way (`uns
 
 ## Schedules
 
-Our server doesn't answer the schedule RPCs. The parts that decide what a schedule does are there, in `pkg/server/scheduler`, and the client works with a Temporal server.
+Our server keeps schedules, runs them and answers for them. In a test, `temporal.server.Schedules.Served` answers for the server in the same process.
+
+A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` and its ID. On ours a client can only terminate it. On Temporal's, a signal, a query, a reset or a request to cancel also reaches the server's code for schedules, which isn't made for that ([more](TEMPORAL_BUGS.md#a-request-to-cancel-breaks-a-schedule)). Ours also refuses to start a workflow whose ID begins with `temporal-sys-`.
 
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
-| Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.Client.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
-| Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
-| Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
-| Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
-| Memo, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `user_metadata` |
-| The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |
+| Creating, describing, updating, deleting, triggering, backfilling and pausing | yes | `temporal.Client.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)), `pkg/server/schedule_requests.blood` | a workflow in the worker service, `service/worker/scheduler` |
+| Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | yes | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
+| Time zones | yes | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
+| Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | yes | `Scheduler`, which decides, and `pkg/server/schedules.blood`, which has history do it (`MutableState.machine`, `owner`) | `workflow.go`, `buffer.go` |
+| Memo, headers, summary and details for the workflows it starts | yes | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `header`, `user_metadata` |
+| Listing schedules | yes | `temporal.Client.list_schedules`. As on Temporal's server, a query can only ask for `ScheduleId` and `TemporalSchedulePaused`. `ScheduleNextActionTime` and the three others of Temporal's newer kind of schedule can be named, and have no value | visibility, `prepareSchedulerQuery` |
+| Counting schedules, `CountSchedules` | server only | `count_schedules`. The client doesn't ask | `CountSchedules` |
+| The times to come, `ListScheduleMatchingTimes` | server only | `list_schedule_matching_times`. The client doesn't ask | a query to the schedule's workflow |
+| The schedule's own memo and search attributes | server only | in its run. The client doesn't set them. An update that leaves out a search attribute doesn't take it away: Temporal does so with those that the namespace defines, and ours defines none | `CreateScheduleRequest`, `UpdateScheduleRequest` |
+| Keeping a workflow's ID | no | v1.33.0 ignores it too | `SchedulePolicies.keep_original_workflow_id` |
+| Time skipping | no | Temporal refuses it as well, unless it is configured to allow it | `SchedulePatch.time_skipping_config` |
 
 ## Arguments and payloads
 
@@ -144,10 +160,13 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | `binary/null` | yes | JSON `null`, and the result of a function that returns nothing. No payload at all also reads as nothing |
 | `binary/plain` | yes | `Vec<u8>` and `Option<Vec<u8>>`. They also read from a JSON array of numbers |
 | `binary/protobuf`, `json/protobuf` | yes | for a message in `temporal.Protobuf` or `temporal.ProtobufJson`. The message's JSON form is written by hand (`temporal.ProtoJson`). We name the message in `messageType`, which Rust leaves out, because Python and TypeScript need it to read one |
-| Other encodings | no | reading one is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
-| Custom payload converters | no | [how other SDKs do it](survey/payload-conversion.md) |
-| Payload codecs (encryption, compression) | no | [how other SDKs do it](survey/payload-conversion.md) |
-| Encoded failure attributes, serialization context | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Other encodings | partly | with a payload converter. Reading one without is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
+| Custom payload converters | yes | for a type, in `temporal.Converted` ([DEFINITIONS.md](DEFINITIONS.md#activities)), as Rust's `TemporalSerializable`. None that replaces the converter of all values |
+| Payload codecs (encryption, compression) | yes | a layer around the client ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)). They encode headers too, as in Rust |
+| Encoded failure attributes | yes | if the codec asks for them. Those of other SDKs are read with or without a codec |
+| Serialization context | partly | the namespace and the workflow's ID. Nothing about the activity |
+| Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
+| Interceptors | yes | layers around `temporal.Frontend`, `temporal.Workflow` and `temporal.Activities` ([DEFINITIONS.md](DEFINITIONS.md#interceptors)). A workflow names its own; a worker has no list of them |
 | Workflow type names | yes | the name as written; no case changes |
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
@@ -159,24 +178,39 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
+| Retries of client calls | yes | `ClientOptions.retry_options`, with Rust's rules and defaults ([DEFINITIONS.md](DEFINITIONS.md#clients)). A worker's calls, `result()` and updates have their own instead, which these options don't change. Retries aren't logged |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
 
+## Visibility
+
+| Feature | Status | Notes |
+|---|---|---|
+| Listing workflows | yes | `temporal.Client.list_workflows` ([DEFINITIONS.md](DEFINITIONS.md#finding-workflows)), and `temporal workflow list` works |
+| Counting workflows | yes | `temporal.Client.count_workflows`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
+| The query language | yes | as on Temporal's SQLite and other SQL stores: no `ORDER BY`. Search attributes that a namespace defines are unknown, since ours defines none |
+| Speed with many runs | differs | The server reads the records one after another, and Temporal's database has an index for each attribute. A list stops when its page is full, and a count reads them all |
+| `ScanWorkflowExecutions`, `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions` | no | Older calls. Temporal answers them with the same lists |
+| Batch operations | no | `temporal workflow terminate --query` and its like |
+
 ## Persistence layout
 
 | Feature | Status | Notes |
 |---|---|---|
 | A run's state in Temporal's records and tables | yes | The records are Temporal's own definitions, unchanged. We don't set the fields of features we don't have, and store IDs as text |
-| History in batches, on branches | yes | `history_node` and `history_tree`. A reset's new run shares the events before that point. Temporal numbers writes per shard, ours count along a branch |
+| History in batches, on branches | yes | `history_node` and `history_tree`. A reset's new run shares the events before that point. Temporal numbers writes with the shard's task IDs, ours count along a branch |
 | Paged history reads | yes | 256 events a page; Temporal's limit is 256 batches |
 | Per-item tables | yes | activities, timers, signal request IDs and buffered events |
 | Matching's tasks | yes | `tasks`, one queue for each partition. The database numbers them. How far a partition has been read isn't stored in `task_queues`: finished tasks are deleted, and a restart begins with the first one left |
 | An activity's attempt in its tasks | differs | A task for an earlier attempt never starts a later one. In Temporal it can, before the retry is due, unless `system.enableActivityRetryStampIncrement` is on, which it isn't by default. We put the attempt in the `stamp` field, as if it were |
 | CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
-| Timer and transfer queues | yes | `timer_tasks` and `transfer_tasks`. The transfer queue only has workflow and activity tasks. The database numbers the tasks, as there are no shards. How far the queue has got isn't stored: finished tasks are deleted, and a restart begins with the first one left |
-| Shards, range IDs | no | there is one history service |
+| Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
+| Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
+| Shards, range IDs | yes | `shards`. A workflow is in the shard that Temporal would put it in. There is one shard unless a program that embeds the server asks for more |
+| Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
+| Number of shards | yes | in `cluster_metadata_info`, decided when the database is new |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |

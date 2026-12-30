@@ -1,12 +1,13 @@
-/// Child workflows on a real server, with a worker beside the client. Our own
-/// server can't cancel them yet. Each history is then replayed.
+/// Child workflows on a real server and on ours, over gRPC, with a worker
+/// beside the client. Each history is then replayed.
 namespace temporal.tests
 
 @derive(Copy, Eq, Show, std.Json) pub enum ChildCase {
     Result, Declared, Undeclared, Handlers, ByName, AlreadyRunning, Retried, RunTimeout, Terminated, Side
     ByScope, Requested, TryCancel, Abandon, BeforeStart, Stubborn, Continued, FromClient, Closed
+    Signaled, External, Missing, Late
 }
-priv const CHILD_CASES: [ChildCase; 19] = [.Result, .Declared, .Undeclared, .Handlers, .ByName, .AlreadyRunning, .Retried, .RunTimeout, .Terminated, .Side, .ByScope, .Requested, .TryCancel, .Abandon, .BeforeStart, .Stubborn, .Continued, .FromClient, .Closed]
+priv const CHILD_CASES: [ChildCase; 23] = [.Result, .Declared, .Undeclared, .Handlers, .ByName, .AlreadyRunning, .Retried, .RunTimeout, .Terminated, .Side, .ByScope, .Requested, .TryCancel, .Abandon, .BeforeStart, .Stubborn, .Continued, .FromClient, .Closed, .Signaled, .External, .Missing, .Late]
 @derive(Eq, Show, std.Json) pub struct Family { case: ChildCase, id: str }
 
 priv fn ms(n: i64) -> std.time.Duration { std.time.millis(n) }
@@ -51,6 +52,24 @@ pub layer Greeter.Live: Greeter needs { temporal.Workflow } {
 }
 @derive(temporal.WorkflowWorker)
 pub fn greeter(state: temporal.State<temporal.NoValue>) -> temporal.Served<Greeter.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Greeter.Live } { Greeter.serve(state)? } }
+
+/// Waits for a guest, and says who came.
+@derive(temporal.WorkflowDefinition)
+pub service Door {
+    @temporal.run fn run(state: temporal.State<Guest>, _: temporal.NoValue) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal(name: "ring-bell") fn ring(mut s: Guest, name: str);
+}
+/// The guest, and with whom.
+pub struct Guest { pub name: str = "" }
+pub layer Door.Live: Door needs { temporal.Workflow } {
+    fn run(state: temporal.State<Guest>, _: temporal.NoValue) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => !s.name.is_empty() }?
+        state.read { s => s.name.clone() }
+    }
+    fn ring(mut s: Guest, name: str) { s.name = "$name came with ${(temporal.Workflow.headers().get<str>("with") ?? .None) ?? "nobody"}" }
+}
+@derive(temporal.WorkflowWorker)
+pub fn door(state: temporal.State<Guest>) -> temporal.Served<Door.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Door.Live } { Door.serve(state)? } }
 
 /// Runs a child the way the case says, and tells how it ended.
 @derive(temporal.WorkflowFunction)
@@ -119,6 +138,34 @@ priv fn in_family(f: Family) -> str needs { temporal.Workflow } fails { temporal
             child.cancel("too late")
             child.result()?
         },
+        .Signaled => {
+            let child = temporal.Workflow.start_child_workflow(Door.definition(), none, id: id)?
+            let headers = temporal.Headers.new()
+            headers.insert("with", "Ann")
+            child.signal(Door.signals().ring, "Cy", headers: headers)?
+            child.result()?
+        },
+        // Two workflows that are children of this one too, which nothing about
+        // the requests says.
+        .External => {
+            let (rung, left) = (temporal.Workflow.start_child_workflow(Door.definition(), none, id: "$id-1")?, temporal.Workflow.start_child_workflow(Door.definition(), none, id: "$id-2")?)
+            temporal.Workflow.get_external_workflow_handle(Door.definition(), rung.workflow_id, rung.run_id).signal(Door.signals().ring, "Di")?
+            temporal.Workflow.get_external_workflow_handle_untyped(left.workflow_id).cancel("nobody comes")?
+            let end = left.result() catch { temporal.Failure { kind, .. } => kind.clone(), _ => ? }
+            "${rung.result()?}, $end"
+        },
+        .Missing => {
+            let other = temporal.Workflow.get_external_workflow_handle(Door.definition(), "$id-missing")
+            let said = try { other.signal(Door.signals().ring, "Ed")?; "sent" } catch { temporal.Failure { kind, .. } => kind.clone(), _ => ? }
+            other.cancel("not there")?
+            said
+        },
+        .Late => {
+            let child = temporal.Workflow.start_child_workflow(temporal.children_tests.charge_workflow, "tea", id: id)?
+            let _ = child.result()?
+            child.signal(temporal.Signal<temporal.children_tests.charge.Workflow, str> { name: "anything" }, "hello")?
+            "sent"
+        },
     }
 }
 
@@ -128,7 +175,7 @@ priv fn families(at: temporal.ClientOptions, suffix: str) -> Vec<str> needs { st
     provide { temporal.Client.Live(at) } { scope {
         let stop = std.tasks.scope_token()
         let w = temporal.Worker.new(queue).register_workflow(parent_workflow).register_workflow(sleeper_workflow).register_workflow(stubborn_workflow)
-            .register_workflow(renewed_workflow).register_workflow(burns_workflow).register_workflow(greeter_workflow).register_workflow(temporal.children_tests.charge_workflow)
+            .register_workflow(renewed_workflow).register_workflow(burns_workflow).register_workflow(greeter_workflow).register_workflow(door_workflow).register_workflow(temporal.children_tests.charge_workflow)
         let worker = fork { w.run_until(stop)? }
         let got = try {
             let handles = [(case, temporal.Client.start_workflow(parent_workflow, Family { case, id: "$case-$suffix" }, id: "$case-$suffix", task_queue: queue.clone())?) for case in CHILD_CASES]
@@ -158,33 +205,58 @@ priv fn await_child(id: str) needs { temporal.Frontend, std.tasks.Tasks } fails 
     }
 }
 
+/// How the cases end.
+priv const FAMILY_ENDS: [str; 23] = [
+    "Result: charged tea",
+    "Declared: declined no",
+    "Undeclared: Fire: the shop burns, burns RetryPolicyNotSet",
+    "Handlers: hello Ann",
+    "ByName: \"hello Bob\"",
+    "AlreadyRunning: sleeper -child is running",
+    "Retried: Fire: the shop burns, burns MaximumAttemptsReached",
+    "RunTimeout: TimeoutFailure: Timed out, sleeper RetryPolicyNotSet",
+    "Terminated: TerminatedFailure: Terminated, sleeper NonRetryableFailure",
+    "Side: charged a, charged b, charged c",
+    "ByScope: canceled: enough \"tidied\"",
+    "Requested: canceled: enough",
+    "TryCancel: canceled: enough",
+    "Abandon: canceled: enough",
+    "BeforeStart: canceled: at once \"tidied\"",
+    "Stubborn: done anyway",
+    "Continued: canceled: both runs",
+    "FromClient: canceled: changed my mind \"tidied\"",
+    "Closed: charged tea",
+    "Signaled: Cy came with Ann",
+    "External: Di came with nobody, CanceledFailure",
+    "Missing: ExternalWorkflowExecutionNotFound: Unable to cancel external workflow because it was not found",
+    "Late: ExternalWorkflowExecutionNotFound: Unable to signal external workflow because it was not found",
+]
+
 @tag("live")
 test "children start, end and are canceled on a real server" {
     provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let at = temporal.ClientOptions {}
         if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
-        let want: Vec<str> = [
-            "Result: charged tea",
-            "Declared: declined no",
-            "Undeclared: Fire: the shop burns, burns RetryPolicyNotSet",
-            "Handlers: hello Ann",
-            "ByName: \"hello Bob\"",
-            "AlreadyRunning: sleeper -child is running",
-            "Retried: Fire: the shop burns, burns MaximumAttemptsReached",
-            "RunTimeout: TimeoutFailure: Timed out, sleeper RetryPolicyNotSet",
-            "Terminated: TerminatedFailure: Terminated, sleeper NonRetryableFailure",
-            "Side: charged a, charged b, charged c",
-            "ByScope: canceled: enough \"tidied\"",
-            "Requested: canceled: enough",
-            "TryCancel: canceled: enough",
-            "Abandon: canceled: enough",
-            "BeforeStart: canceled: at once \"tidied\"",
-            "Stubborn: done anyway",
-            "Continued: canceled: both runs",
-            "FromClient: canceled: changed my mind \"tidied\"",
-            "Closed: charged tea",
-        ]
         let got = families(at, fresh_suffix())?
-        if got != want { std.test.fail_msg(std.text.join(got, "\n")) }
+        if got != FAMILY_ENDS { std.test.fail_msg(std.text.join(got, "\n")) }
+    }
+}
+
+/// They wait on the real clock: for a retry, a run timeout and the cancels.
+@tag("slow")
+test "children start, end and are canceled on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try families(at, "ours")
+            stop.cancel()
+            server.join()?
+            let got = got?
+            if got != FAMILY_ENDS { std.test.fail_msg(std.text.join(got, "\n")) }
+        }
     }
 }

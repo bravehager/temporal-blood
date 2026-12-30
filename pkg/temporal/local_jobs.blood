@@ -14,6 +14,7 @@ pub struct LocalAttempt {
     pub id: u64
     pub info: ActivityInfo
     pub args: Vec<Payload>
+    pub headers: Headers
 }
 
 @derive(Copy) priv enum JobState {
@@ -83,6 +84,7 @@ priv fn LocalJob.tally_of(j: LocalJob, end: AttemptEnd, now: std.time.Timestamp)
         .Completed(_) => .Completed { since_scheduled: std.time.between(j.scheduled_at, now) },
         .Failed(_) => .Failed,
         .Canceled(_) => .Canceled,
+        .WillCompleteAsync => .Failed,
     }
 }
 /// The attempts that began or ended since the last call.
@@ -195,7 +197,7 @@ pub fn LocalJobs.begin(mut l: LocalJobs, now: std.time.Timestamp, task: temporal
     l.tallies.push(LocalTally { activity_type: l.jobs[i].start.activity_type.clone() })
     let j = l.jobs[i].clone()
     let timeouts = j.start.options.close_timeouts
-    .Some(LocalAttempt { id: l.attempts, args: j.start.args.clone(), info: ActivityInfo {
+    .Some(LocalAttempt { id: l.attempts, args: j.start.args.clone(), headers: j.start.options.headers.clone(), info: ActivityInfo {
         workflow_id: if task.workflow_execution is .Some(e) { e.workflow_id.clone() } else { "" }, run_id: run_of(task), workflow_type: type_of(task),
         activity_id: "${j.start.seq}", activity_type: j.start.activity_type.clone(), task_queue: queue.clone(), attempt: j.attempt, is_local: true,
         scheduled_at: j.scheduled_at, attempt_scheduled_at: j.attempt_scheduled_at, started_at: now,
@@ -222,6 +224,8 @@ pub fn LocalJobs.attempt_ended(mut l: LocalJobs, id: u64, end: AttemptEnd, now: 
         .Failed(f) => l.failed(j, now, f.kind, f.non_retryable, f.to_wire()),
         .Canceled(details) => if j.start.canceled { l.end(j, now, .Failed(local_cancellation(details.view_of()))) }
             else { let f = unrequested(Canceled { details: details.clone() }); l.failed(j, now, f.kind, false, f.to_wire()) },
+        // `run_attempt` made a failure of it.
+        .WillCompleteAsync => {},
     }
 }
 
@@ -240,6 +244,7 @@ priv const HOLD_PERCENT: i64 = 80
 pub struct HeldTask {
     pub task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse
     priv identity: str
+    priv by: TaskWorker
     /// The results the code has been given in this task, for each time it
     /// went on with some.
     priv settled: Vec<Vec<LocalEnd>> = []
@@ -253,17 +258,20 @@ pub struct HeldTask {
     priv log_from: Option<std.log.Level> = .None
     priv logs: Vec<WorkflowLog> = []
     priv logged: u64 = 0
+    /// The same for what it measured, and `take_metrics`.
+    priv metrics: Vec<WorkflowMetric> = []
+    priv measured: u64 = 0
 }
 
 /// Runs the code for `task`, which came at `now`, or `came`. `jobs` has the local
 /// activities that this worker still has of the run, if its last task was
 /// answered while they ran. What the code logs from `log_from` up is kept for
 /// `take_logs`.
-pub fn HeldTask.take<W: WorkflowSet>(w: W, move task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, mut jobs: LocalJobs, now: std.time.Timestamp, move listener: Option<Listener> = .None, came: Option<std.time.Timestamp> = .None, log_from: Option<std.log.Level> = .None) -> HeldTask {
-    let (reply, wanted, logs) = handle_settled(w, task, identity, [], move listener, log_from)
+pub fn HeldTask.take<W: WorkflowSet>(w: W, move task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, mut jobs: LocalJobs, now: std.time.Timestamp, move listener: Option<Listener> = .None, came: Option<std.time.Timestamp> = .None, log_from: Option<std.log.Level> = .None, by: TaskWorker = TaskWorker {}) -> HeldTask {
+    let (reply, wanted, logs, metrics) = handle_settled(w, task, identity, [], move listener, log_from, by)
     // Queries don't wait for local activities.
     let answer_by = if task.queries.is_empty() { later(came ?? now, hold_time(task)) } else { now }
-    let held = HeldTask { task, identity: identity.clone(), waits: !wanted.is_empty(), answer_by, reply, log_from, logs }
+    let held = HeldTask { task, identity: identity.clone(), by: by.clone(), waits: !wanted.is_empty(), answer_by, reply, log_from, logs, metrics }
     held.settle(wanted, mut jobs, now)
     held
 }
@@ -297,14 +305,28 @@ pub fn HeldTask.go_on<W: WorkflowSet>(mut h: HeldTask, w: W, mut jobs: LocalJobs
     jobs.tick(now)
     if !h.has_news(jobs) { release(move listener); return }
     h.settled.push(std.mem.take(mut jobs.ended))
-    let (reply, wanted, logs) = handle_settled(w, h.task, h.identity, h.settled.view_of(), move listener, h.log_from)
+    let (reply, wanted, logs, metrics) = handle_settled(w, h.task, h.identity, h.settled.view_of(), move listener, h.log_from, h.by)
     h.reply = reply
-    // It logs the same as before, and then goes on.
-    let same: u64 = 0
-    while same < std.num.min(logs.len(), h.logged) && logs[same] == h.logs[same] { same += 1 }
+    // It logs and measures the same as before, and then goes on.
+    h.logged = same_start(logs, h.logs, h.logged)
     h.logs = logs
-    h.logged = same
+    h.measured = same_start(metrics, h.metrics, h.measured)
+    h.metrics = metrics
     h.settle(wanted, mut jobs, now)
+}
+
+/// How many of the first `most` are the same in both.
+priv fn same_start<T: Eq>(a: [T], b: [T], most: u64) -> u64 {
+    let same: u64 = 0
+    while same < std.num.min(a.len(), most) && a[same] == b[same] { same += 1 }
+    same
+}
+
+/// What the code has measured since the last call.
+fn HeldTask.take_metrics(mut h: HeldTask) -> Vec<WorkflowMetric> {
+    let new = [h.metrics[i].clone() for i in h.measured..h.metrics.len()]
+    h.measured = h.metrics.len()
+    new
 }
 
 /// What the code has logged since the last call.

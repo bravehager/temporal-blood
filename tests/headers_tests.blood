@@ -1,0 +1,212 @@
+/// Headers: what is sent with a call reaches the code it is for.
+namespace temporal.tests
+
+/// The headers of a call from a user with this trace ID.
+priv fn traced(id: str) -> Option<temporal.api.common.v1.Header> {
+    .Some(temporal.api.common.v1.Header { fields: [temporal.api.common.v1.Header_FieldsEntry { key: "trace", value: .Some(temporal.text(id).to_wire()) }] })
+}
+
+test "each attempt of an activity gets the headers it was scheduled with" {
+    provide { ServerFamily } {
+        start_live("w", "greet", "q", [])?
+        let s = Script { id: "w", queue: "q" }
+        let command = limited("q", "a", Limits { start_to_close: secs(10) })
+        if command.attributes is .Some(.ScheduleActivityTaskCommandAttributes(a)) {
+            command.attributes = .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { header: traced("t"), ..a.clone() }))
+        }
+        s.step([command, limited("q", "b", Limits { start_to_close: secs(1000) })])?
+        for attempt in 1i32..=3 {
+            for expected in ["a", "b"] {
+                if expected == "b" && attempt > 1 { continue }
+                let task = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.task_queue("q") })?
+                assert task is .Some(t) && t.activity_id == expected && t.attempt == attempt && t.header == (if expected == "a" { traced("t") } else { .None })
+                // The first attempt fails, and the second times out.
+                if task is .Some(t) && expected == "a" && attempt == 1 { s.report_failed(t.task_token)? }
+            }
+            if attempt == 1 { temporal.server.restart() }
+            if attempt == 2 { Idle.pass(std.time.seconds(10))? }
+            // Until the next attempt.
+            Idle.pass(std.time.seconds(2))?
+        }
+    }
+}
+
+test "headers hold values of any type, and those that aren't JSON as they came" {
+    let h = temporal.Headers.new()
+    assert h.is_empty() && h.to_wire() == .None
+    h.insert("user", "Ann")
+    h.insert("depth", 3u64)
+    h.insert_payload("raw", temporal.Payload.from_wire(temporal.api.common.v1.Payload { data: [1, 2] }))
+    assert h.keys() == ["depth", "raw", "user"] && h.contains("raw")
+    assert h.get<u64>("depth")? == .Some(3) && h.get<str>("nobody")? == .None && (try h.get<u64>("user")).is_err()
+    assert temporal.Headers.from_wire(h.to_wire()) == h
+    h.remove("depth")
+    assert h.payload("depth") == .None && !h.contains("depth")
+}
+
+// ---------------------------------------------------------------------------
+// From every call to the code it is for
+
+priv fn from(who: str) -> temporal.Headers { let h = temporal.Headers.new(); h.insert("from", who); h }
+priv fn sender(h: temporal.Headers) -> str { (h.get<str>("from") ?? .Some("unreadable")) ?? "nobody" }
+priv const SOON: temporal.ActivityOptions = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), retry: temporal.RetryPolicy { initial_interval: std.time.millis(10) } }
+
+@derive(temporal.ActivityDefinitions)
+pub service Heard { fn hear(what: str) -> str fails { temporal.Failure }; }
+/// Fails its first attempt.
+pub layer Heard.Live: Heard needs { temporal.Activity } {
+    fn hear(what: str) -> str fails { temporal.Failure } {
+        let attempt = temporal.Activity.info().attempt
+        if attempt == 1 { fail temporal.Failure.application("not yet") }
+        "$what $attempt from ${sender(temporal.Activity.headers())}"
+    }
+}
+
+/// Fails its first run.
+@derive(temporal.WorkflowFunction)
+pub fn heard_child(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    let attempt = temporal.Workflow.info().attempt
+    if attempt == 1 { fail temporal.Failure.application("not yet") }
+    "child $attempt from ${sender(temporal.Workflow.headers())}"
+}
+
+pub struct Mail { pub opened: bool = false, pub lines: Vec<str> = [] }
+
+@derive(temporal.WorkflowDefinition)
+pub service Mailbox {
+    /// `earlier` is what the runs before this one heard.
+    @temporal.run    fn run(state: temporal.State<Mail>, earlier: Vec<str>) -> Vec<str> fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled };
+    /// Asks whom it is from only once the box is open.
+    @temporal.signal fn put(state: temporal.State<Mail>, what: str) fails { temporal.Suspend };
+    @temporal.signal fn open(mut m: Mail);
+    @temporal.update fn tell(mut m: Mail, what: str) -> str;
+    /// Takes only what says whom it is from.
+    @temporal.validator(of: "tell") fn check(m: Mail, what: str) fails { temporal.Failure };
+    @temporal.query  fn whose(m: Mail) -> str;
+}
+
+pub layer Mailbox.Live: Mailbox needs { temporal.Workflow } {
+    fn run(state: temporal.State<Mail>, earlier: Vec<str>) -> Vec<str> fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let mine = "run from ${sender(temporal.Workflow.headers())}"
+        if !earlier.is_empty() { let all = earlier.clone(); all.push(mine); return all }
+        let remote = Heard.start_hear("activity", temporal.ActivityOptions { headers: from("a"), ..SOON.clone() })?
+        let local = Heard.execute_local_hear("local", temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), retry: temporal.RetryPolicy { initial_interval: std.time.millis(10) }, headers: from("l") })?
+        let child = temporal.Workflow.execute_child_workflow(heard_child_workflow, temporal.NoValue {}, headers: from("c"), retry_policy: .Some(temporal.RetryPolicy { initial_interval: std.time.millis(10) }))?
+        let remote = Heard.wait_hear(remote)?
+        state.wait_until { m => m.opened && m.lines.len() == 4 }?
+        let lines = state.read { m => m.lines.clone() }
+        lines.sort()
+        fail temporal.Workflow.continue_as_new(Mailbox.definition(), [mine, remote, local, child, std.text.join(lines, ", "), "still from ${sender(temporal.Workflow.headers())}"].to_vec(), headers: from("n"))
+    }
+    fn put(state: temporal.State<Mail>, what: str) fails { temporal.Suspend } {
+        state.wait_until { m => m.opened } catch { temporal.Canceled { .. } => return, _ => ? }
+        let line = "$what from ${sender(temporal.Workflow.headers())}"
+        state.update { mut m => m.lines.push(line.clone()) }
+    }
+    fn open(mut m: Mail) { m.opened = true }
+    fn tell(mut m: Mail, what: str) -> str {
+        let line = "$what from ${sender(temporal.Workflow.headers())}"
+        m.lines.push(line.clone())
+        line
+    }
+    fn check(m: Mail, what: str) fails { temporal.Failure } { if temporal.Workflow.headers().is_empty() { fail temporal.Failure.application("$what is from nobody") } }
+    fn whose(m: Mail) -> str { sender(temporal.Workflow.headers()) }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn mailbox(state: temporal.State<Mail>) -> temporal.Served<Mailbox.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Mailbox.Live } { Mailbox.serve(state)? } }
+
+const HEARD: [str; 11] = [
+    "query from q", "nobody is refused: letter is from nobody", "update from u",
+    "run from s", "activity 2 from a", "local 2 from l", "child 2 from c",
+    "one from s, three from x, two from nobody, update from u", "still from s", "run from n",
+    "after a reset the same",
+]
+
+/// What everyone in a mailbox's life heard, on the server at `at`.
+priv fn heard_at(at: temporal.ClientOptions, id: str) -> Vec<str> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let w = temporal.Worker.new(id).register_workflow(mailbox_workflow).register_workflow(heard_child_workflow).register_activities(Heard.activities())
+    provide { temporal.Client.Live(at), Heard.Live, Heard.Worker } { scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { w.run_until(stop)? }
+        let got = try heard_by(id)
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        got?
+    } }
+}
+
+fn heard_by(id: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    calls_from_all(id) catch {
+        temporal.Failure { message, .. } => ["failed: $message"].to_vec(), temporal.Canceled { reason, .. } => ["canceled: $reason"].to_vec(),
+        temporal.QueryError.Failed { message } => ["query failed: $message"].to_vec(), temporal.QueryError.Rejected { .. } => ["query rejected"].to_vec(), _ => ?,
+    }
+}
+
+priv fn calls_from_all(id: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error, temporal.Failure, temporal.Canceled, temporal.QueryError } {
+    let h = temporal.Client.signal_with_start_workflow(Mailbox.definition(), [], Mailbox.signals().put, "one", id: id.clone(), task_queue: id.clone(), headers: from("s"))?
+    h.put("two")?
+    h.handle.signal(Mailbox.signals().put, "three", headers: from("x"))?
+    let whose: temporal.Query<Mailbox.Workflow, temporal.NoValue, str> = temporal.Query { name: "whose" }
+    let out: Vec<str> = ["query from ${h.handle.query(whose, temporal.NoValue {}, headers: from("q"))?}"]
+    out.push("nobody is refused: ${h.handle.execute_update(Mailbox.updates().tell, "letter") catch { temporal.Failure { message, .. } => message.clone(), _ => ? }}")
+    out.push(h.handle.execute_update(Mailbox.updates().tell, "update", headers: from("u"))?)
+    h.open()?
+    let heard = h.result()?
+    // Again, from the end of the first run's first workflow task.
+    let first = if h.handle.run is .Some(r) { r.run_id.clone() } else { "" }
+    let execution = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: first })
+    let events = (temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution.clone() })?.history ?? temporal.api.history.v1.History {}).events
+    let differs = temporal.replay(mailbox_workflow, events)
+    let done = events.find_index { e => e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(_)) } ?? 0
+    let _ = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: execution, reason: "again", request_id: "again-$id", workflow_task_finish_event_id: events[done].event_id })?
+    let again = temporal.Client.get_workflow_handle(Mailbox.definition(), id).result()?
+    for line in heard { out.push(line.clone()) }
+    out.push("after a reset ${if again == heard { "the same" } else { "$again" }}${if differs is .Some(why) { ", but $why" } else { "" }}")
+    out
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn reader(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let a = temporal.Workflow.recv_signal("letter")?
+    let b = temporal.Workflow.recv_signal("letter")?
+    "${a.args[0].json} from ${sender(a.headers)}, ${b.args[0].json} from ${sender(b.headers)}, run from ${sender(temporal.Workflow.headers())}"
+}
+
+test "a signal that code receives has its headers" {
+    provide { temporal.registry_tests.OwnServer, temporal.Worker.Live } {
+        let h = temporal.Client.start_workflow(reader_workflow, temporal.NoValue {}, id: "r", task_queue: "q", headers: from("s"))?
+        let letter: temporal.Signal<reader.Workflow, u64> = temporal.Signal { name: "letter" }
+        h.signal(letter, 1, headers: from("Ann"))?
+        h.signal(letter, 2)?
+        temporal.registry_tests.work(temporal.Worker.new("q").register_workflow(reader_workflow))?
+        std.test.assert_eq("result", h.result()?, "1 from Ann, 2 from nobody, run from s")
+    }
+}
+
+@tag("live")
+test "headers reach the code they are for on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let got = heard_at(at, "headers-${fresh_suffix()}")?
+        if got != HEARD { std.test.fail_msg(std.text.join(got, "\n")) }
+    }
+}
+
+test "headers reach the code they are for on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try heard_at(at, "headers")
+            stop.cancel()
+            server.join()?
+            let got = got?
+            if got != HEARD { std.test.fail_msg(std.text.join(got, "\n")) }
+        }
+    }
+}

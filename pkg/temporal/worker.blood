@@ -9,8 +9,9 @@ namespace temporal
 /// HTTP client), and swap in test layers the same way.
 pub service Activities {
     /// `args` are the activity's arguments, one payload each; `attempt`
-    /// counts from 1. `Canceled` says that it stopped because it was asked to.
-    fn execute(activity_type: str, args: Vec<Payload>, attempt: u64) -> Payload fails { Failure, Canceled };
+    /// counts from 1. `Canceled` says that it stopped because it was asked to,
+    /// and `WillCompleteAsync` that something else finishes it.
+    fn execute(activity_type: str, args: Vec<Payload>, attempt: u64) -> Payload fails { Failure, Canceled, WillCompleteAsync };
     /// Whether `execute` knows `activity`, for finding mistakes early. A
     /// layer that can't tell says yes.
     fn has(activity: str) -> bool { true }
@@ -53,15 +54,15 @@ pub enum WorkflowReply {
 }
 
 priv fn asked_query(id: str, q: temporal.api.query.v1.WorkflowQuery) -> AskedQuery {
-    AskedQuery { id: id.clone(), name: q.query_type.clone(), args: from_wire_args(q.query_args) }
+    AskedQuery { id: id.clone(), name: q.query_type.clone(), args: from_wire_args(q.query_args), headers: Headers.from_wire(q.header) }
 }
 
 /// A failed answer as other SDKs send it. The server ignores an answer
 /// that fails without a message.
 priv fn query_failure(message: str) -> Failure { Failure.application(if message.is_empty() { "query failed" } else { message }) }
 
-priv fn answer_query_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, q: temporal.api.query.v1.WorkflowQuery, events: [temporal.api.history.v1.HistoryEvent], move listener: Option<Listener>, log_from: Option<std.log.Level>) -> (temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest, Vec<WorkflowLog>) {
-    let Activation { answers, logs, .. } = activate_heard(w, events, [], [asked_query("", q)], move listener, log_from)
+priv fn answer_query_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, q: temporal.api.query.v1.WorkflowQuery, events: [temporal.api.history.v1.HistoryEvent], move listener: Option<Listener>, log_from: Option<std.log.Level>, by: TaskWorker) -> (temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest, Vec<WorkflowLog>, Vec<WorkflowMetric>) {
+    let Activation { answers, logs, metrics, .. } = activate_settled(w, events, [], [asked_query("", q)], [], move listener, log_from, TaskRun.of(task, by))
     let request = match answers[0] {
         .Answered(p) => temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered, query_result: to_wire_args([p.clone()]) },
         .Failed { message } => {
@@ -69,7 +70,7 @@ priv fn answer_query_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservi
             temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Failed, error_message: f.message.clone(), failure: .Some(f.to_wire()) }
         },
     }
-    (request, logs)
+    (request, logs, metrics)
 }
 
 priv fn query_result(a: QueryAnswer) -> temporal.api.query.v1.WorkflowQueryResult {
@@ -95,22 +96,23 @@ pub fn handle_heard<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.
 /// `handle_heard`, also giving what the workflow logged at level `log_from`
 /// or above. `run_workflow_task` passes that on.
 pub fn handle_logged<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, move listener: Option<Listener>, log_from: Option<std.log.Level>) -> (WorkflowReply, Vec<WorkflowLog>) {
-    let done = handle_settled(w, task, identity, [], move listener, log_from)
+    let done = handle_settled(w, task, identity, [], move listener, log_from, TaskWorker {})
     (done.0, done.2)
 }
 
 /// `handle_logged`, with the results of local activities as for
 /// `activate_settled`. Also gives the local activities that the code waits
 /// for or hasn't let go: the task needn't be answered while there are any.
-fn handle_settled<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>) -> (WorkflowReply, Vec<LocalStart>, Vec<WorkflowLog>) {
+/// Then come its logs and its metrics.
+fn handle_settled<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str, settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>, by: TaskWorker) -> (WorkflowReply, Vec<LocalStart>, Vec<WorkflowLog>, Vec<WorkflowMetric>) {
     let events: [temporal.api.history.v1.HistoryEvent] = if task.history is .Some(h) { h.events.view_of() } else { [] }
-    if task.query is .Some(q) { let (request, logs) = answer_query_task(w, task, q, events, move listener, log_from); return (.Query(request), [], logs) }
+    if task.query is .Some(q) { let (request, logs, metrics) = answer_query_task(w, task, q, events, move listener, log_from, by); return (.Query(request), [], logs, metrics) }
     let asked: Vec<AskedQuery> = [asked_query(e.key, e.value ?? temporal.api.query.v1.WorkflowQuery {}) for e in task.queries]
-    let Activation { completion, messages, answers, locals, logs } = activate_settled(w, events, task.messages.view_of(), asked.view_of(), settled, move listener, log_from)
+    let Activation { completion, messages, answers, locals, logs, metrics } = activate_settled(w, events, task.messages.view_of(), asked.view_of(), settled, move listener, log_from, TaskRun.of(task, by))
     let reply: WorkflowReply = match move completion {
         .Commands(cmds) => .Completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
             sdk_metadata: sdk_metadata_for(new_flags(events, cmds.view_of())),
-            task_token: task.task_token.clone(), commands: cmds, messages, identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), commands: cmds, messages, identity: identity.clone(),
             // This worker reads the whole history with every task, so it
             // doesn't matter if the server drops one that only rejects updates.
             capabilities: .Some(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_Capabilities { discard_speculative_workflow_task_with_events: true }),
@@ -118,7 +120,7 @@ fn handle_settled<W: WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.Po
         }),
         .Failed { cause, message } => failed_task(task, cause, message, identity),
     }
-    (reply, locals, logs)
+    (reply, locals, logs, metrics)
 }
 
 priv fn sdk_metadata_for(move flags: Vec<u32>) -> Option<temporal.api.sdk.v1.WorkflowTaskCompletedMetadata> {
@@ -127,14 +129,18 @@ priv fn sdk_metadata_for(move flags: Vec<u32>) -> Option<temporal.api.sdk.v1.Wor
 
 priv fn failed_task(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, cause: temporal.api.enums.v1.WorkflowTaskFailedCause, message: str, identity: str) -> WorkflowReply {
     .Failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest {
-        task_token: task.task_token.clone(), cause, identity: identity.clone(),
+        task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), cause, identity: identity.clone(),
         failure: .Some(Failure.from_kind("WorkflowTaskFailure", message).to_wire()),
     })
 }
 
 /// The answer to a task whose workflow never ends.
 pub fn endless_reply(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, identity: str) -> WorkflowReply {
-    let message = endless_message((task.workflow_type ?? temporal.api.common.v1.WorkflowType {}).name)
+    failed_reply(task, endless_message((task.workflow_type ?? temporal.api.common.v1.WorkflowType {}).name), identity)
+}
+
+/// Fails `task`, also if it only asks a question, because of `message`.
+fn failed_reply(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, message: str, identity: str) -> WorkflowReply {
     if task.query.is_none() { return failed_task(task, .WorkflowWorkerUnhandledFailure, message, identity) }
     let f = query_failure(message)
     .Query(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Failed, error_message: f.message.clone(), failure: .Some(f.to_wire()) })

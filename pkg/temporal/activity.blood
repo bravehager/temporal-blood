@@ -15,6 +15,9 @@ namespace temporal
     pub activity_id: str
     pub activity_type: str
     pub task_queue: str
+    /// Stands for this attempt when something else finishes the activity: see
+    /// `WillCompleteAsync`. Empty for a local activity.
+    pub task_token: Vec<u8> = []
     /// Counts from 1.
     pub attempt: u64
     /// The worker runs it for a workflow task that it holds. Its heartbeats go
@@ -39,6 +42,8 @@ pub shareable service Activity default Activity.Live {
     fn info() -> ActivityInfo;
     /// `info`, or `.None` outside of an activity.
     fn current() -> Option<ActivityInfo> { .None }
+    /// The headers that the workflow sent with the activity.
+    fn headers() -> Headers { Headers {} }
     /// Tells the server this attempt is still alive, and how far it has
     /// got. The worker sends the latest details, no more often than 0.8 of
     /// the heartbeat timeout. See `heartbeat` for a typed value.
@@ -52,7 +57,7 @@ pub shareable service Activity default Activity.Live {
     /// and raise `Canceled`. Going on is fine too.
     fn is_canceled() -> bool { false }
     /// Gives job `job` a slot, for the task it is about to run.
-    priv fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {}
+    priv fn open(job: u64, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {}
     /// Heartbeat details job `job` has recorded and nothing has sent.
     priv fn take_heartbeat(job: u64) -> Option<Vec<Payload>> { .None }
     /// Tells job `job` to stop.
@@ -74,6 +79,7 @@ pub fn heartbeat_details<T: std.Json>() -> Option<T> needs { Activity } fails { 
 priv struct Slot {
     job: u64
     info: ActivityInfo
+    headers: Headers
     /// What an earlier attempt sent.
     details: Vec<Payload>
     /// What this attempt recorded and nothing has sent.
@@ -103,8 +109,9 @@ pub layer Activity.Live: Activity {
     fn heartbeat_details() -> Vec<Payload> { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].details.clone() } }
     fn is_canceled() -> bool { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].canceled } }
     fn cancel(job: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].canceled = true } } }
-    fn open(job: u64, info: ActivityInfo, details: Vec<Payload>) {
-        slots.with { mut all => all.push(Slot { job, info: info.clone(), details: details.clone(), recorded: .None }) }
+    fn headers() -> Headers { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].headers.clone() } }
+    fn open(job: u64, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {
+        slots.with { mut all => all.push(Slot { job, info: info.clone(), headers: headers.clone(), details: details.clone(), recorded: .None }) }
     }
     fn take_heartbeat(job: u64) -> Option<Vec<Payload>> {
         slots.with { mut all =>
@@ -121,6 +128,8 @@ pub enum ActivityReply {
     Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
     Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
     Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
+    /// Nothing to send: something else finishes the activity.
+    WillCompleteAsync
 }
 
 priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> ActivityInfo {
@@ -134,6 +143,7 @@ priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueRespo
         activity_id: task.activity_id.clone(),
         activity_type: if task.activity_type is .Some(t) { t.name.clone() } else { "" },
         task_queue: queue.clone(),
+        task_token: task.task_token.clone(),
         attempt: task.attempt.to_u64(),
         scheduled_at,
         attempt_scheduled_at: from_wire_timestamp(task.current_attempt_scheduled_time) ?? scheduled_at,
@@ -161,15 +171,18 @@ pub enum AttemptEnd {
     Failed(Failure)
     /// It stopped because it was asked to.
     Canceled(Vec<Payload>)
+    /// It returned, and something else finishes the activity.
+    WillCompleteAsync
 }
 
 /// Runs one attempt, on this Blood task. Also gives the heartbeat details that
 /// nothing has sent. Calls `begun` once it can be told to stop.
-fn run_attempt(info: ActivityInfo, args: Vec<Payload>, details: Vec<Payload>, begun: () -> () from {}) -> (AttemptEnd, Option<Vec<Payload>>) needs { Activities, Activity } {
+fn run_attempt(info: ActivityInfo, args: Vec<Payload>, headers: Headers, details: Vec<Payload>, begun: () -> () from {}) -> (AttemptEnd, Option<Vec<Payload>>) needs { Activities, Activity } {
     let job = std.tasks.job_id()
-    Activity.open(job, info, details)
+    Activity.open(job, info, headers, details)
     begun()
     let stopped: Option<Canceled> = .None
+    let is_open = false
     let r: Result<Payload, Failure> = try {
         Activities.execute(info.activity_type, args, info.attempt) catch {
             Canceled { reason, details } => {
@@ -177,35 +190,49 @@ fn run_attempt(info: ActivityInfo, args: Vec<Payload>, details: Vec<Payload>, be
                 stopped = .Some(c.clone())
                 fail unrequested(c)
             },
+            WillCompleteAsync {} => {
+                is_open = !info.is_local
+                fail Failure { message: "a local activity can't be completed later", kind: "WillCompleteAsync", non_retryable: true }
+            },
             _ => ?,
         }
     }
     let asked = Activity.is_canceled()
     let unsent = Activity.take_heartbeat(job)
     Activity.close(job)
+    if is_open { return (.WillCompleteAsync, unsent) }
     if asked && stopped is .Some(c) { return (.Canceled(c.details.clone()), unsent) }
     (match r { .Ok(p) => .Completed(p), .Err(f) => .Failed(f) }, unsent)
 }
 
 /// Makes `a`, an attempt of a local activity, on this Blood task.
-pub fn run_local_attempt(a: LocalAttempt) -> AttemptEnd needs { Activities, Activity } { run_attempt(a.info, a.args, []) {}.0 }
+pub fn run_local_attempt(a: LocalAttempt) -> AttemptEnd needs { Activities, Activity } { run_attempt(a.info, a.args, a.headers, []) {}.0 }
 
 /// Runs a polled task from `queue` and returns the answer to send. A failed
 /// attempt's answer carries any heartbeat details not sent yet, so the next
-/// attempt gets them; a completed one's are dropped.
+/// attempt gets them; any other's are dropped.
 pub fn handle_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> ActivityReply needs { Activities, Activity } {
-    let (end, unsent) = run_attempt(info_of(task, queue), from_wire_args(task.input), from_wire_args(task.heartbeat_details)) {}
+    let (end, unsent) = run_attempt(info_of(task, queue), from_wire_args(task.input), Headers.from_wire(task.header), from_wire_args(task.heartbeat_details)) {}
     match end {
+        .WillCompleteAsync => .WillCompleteAsync,
         .Canceled(details) => .Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
-            task_token: task.task_token.clone(), details: to_wire_args(details), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: to_wire_args(details), identity: identity.clone(),
         }),
         .Completed(p) => .Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
-            task_token: task.task_token.clone(), result: p.to_wire_result(), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), result: p.to_wire_result(), identity: identity.clone(),
         }),
         .Failed(f) => .Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
-            task_token: task.task_token.clone(), failure: .Some(f.to_wire()), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(f.to_wire()), identity: identity.clone(),
             last_heartbeat_details: if unsent is .Some(d) { to_wire_args(d) } else { .None },
         }),
+    }
+}
+
+/// Fails `task` because its values, or those of its answer, can't be decoded or
+/// encoded. It is tried again, as after any failure.
+fn unreadable_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, message: str, identity: str) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+    temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+        task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(Failure.from_kind("PayloadConversionError", message).to_wire()), identity: identity.clone(),
     }
 }
 
@@ -230,17 +257,19 @@ pub fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Durati
 /// closed, or this attempt has timed out. The job is told to stop then, or
 /// when a reply asks for that. After such a reply heartbeats go on, since the
 /// job may take a while to clean up. A heartbeat the server was too busy for
-/// is sent again, unless there is a newer one.
-priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, identity: str, done: std.sync.Latch) needs { Frontend, Activity } {
+/// is sent again, unless there is a newer one. One that can't be encoded is
+/// dropped, and the first of them is logged.
+priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, queue: str, identity: str, done: std.sync.Latch) needs { Frontend, Activity, std.Log } {
     let throttle = heartbeat_throttle(set_duration(task.heartbeat_timeout))
     let look = std.num.min(throttle, std.time.millis(LOOK_MS.to_i64()))
     let held: Option<Vec<Payload>> = .None
+    let warned = false
     while !done.try_wait() {
         if Activity.take_heartbeat(job) is .Some(newer) { held = .Some(newer.clone()) }
         let wait = look
         if held is .Some(details) {
             match try Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
-                task_token: task.task_token.clone(), details: to_wire_args(details), identity: identity.clone(),
+                task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: to_wire_args(details), identity: identity.clone(),
             }) {
                 .Ok(r) => {
                     if r.cancel_requested { Activity.cancel(job) }
@@ -251,6 +280,10 @@ priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQu
                     if e.kind == .NotFound {
                         Activity.cancel(job)
                         return
+                    }
+                    if e.kind == .PayloadConversion && !warned {
+                        warned = true
+                        log_lost_heartbeat(e.message, task, queue)
                     }
                     if !e.is_transient() { held = .None; wait = throttle }
                 },
@@ -267,7 +300,7 @@ pub fn run_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQ
     let job = std.tasks.job_id()
     let done = std.sync.Latch.new(1)
     scope {
-        let sender = fork { send_heartbeats(task, job, identity, done) }
+        let sender = fork { send_heartbeats(task, job, queue, identity, done) }
         let reply = handle_activity_task(task, queue, identity)
         done.count_down()
         sender.join_ok()

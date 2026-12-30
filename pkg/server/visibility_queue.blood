@@ -1,0 +1,105 @@
+/// History's visibility queue: the runs whose records visibility has to bring
+/// up to date, as in Temporal's service/history
+/// (visibility_queue_task_executor.go).
+///
+/// A task is written together with the run's state when the run starts, when
+/// its memo or search attributes change, and when it closes. Each `tick` does
+/// those that wait. A task says which run to look at, not what to record, so
+/// doing one late or twice does no harm. A record has the number of the task
+/// that made it, and the store keeps the one with the highest.
+///
+/// No client waits for a record, so nobody hears of a task that fails. The next
+/// `tick` tries it again.
+namespace temporal.server
+
+/// How far history is with the visibility queue. As `TransferQueue`.
+@derive(Eq, Show) struct VisibilityQueue {
+    read_to: u64 = 0
+    unread: bool = true
+    unfinished: Vec<temporal.server.persistence.executions.VisibilityTask> = []
+    delete_at: Option<std.time.Timestamp> = .None
+}
+
+/// What visibility has of the run is out of date. A run that starts or closes
+/// in the same write has it all recorded with that.
+fn Transaction.record_change(mut t: Transaction) needs { Bugs } {
+    if t.record.is_none() && !Bugs.planted(.ChangeUnrecorded) { t.record = .Some(.Change) }
+}
+
+/// Does shard `s`'s visibility tasks, and deletes those that are done if it is
+/// time.
+fn Queries.record_runs(mut qs: Queries, s: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } {
+    if !qs.shards[s].open || !qs.serves(s) { return }
+    let again: Vec<temporal.server.persistence.executions.VisibilityTask> = []
+    loop {
+        if qs.shards[s].visibility.unfinished.is_empty() {
+            if !qs.shards[s].visibility.unread { break }
+            let .Ok(tasks) = try temporal.server.persistence.executions.Executions.visibility_tasks(qs.shards[s].info.id, qs.shards[s].visibility.read_to, TASK_PAGE) else { break }
+            if tasks.len() < TASK_PAGE { qs.shards[s].visibility.unread = false }
+            if tasks.is_empty() { break }
+            qs.shards[s].visibility.read_to = tasks[tasks.len() - 1].id
+            qs.shards[s].visibility.unfinished = tasks
+        }
+        let .Some(i) = Dispatch.next_visibility(qs.shards[s].visibility.unfinished.len()) else { break }
+        let .Some(t) = qs.shards[s].visibility.unfinished.try_remove(i) else { break }
+        if (try record_run(t)).is_err() && !Bugs.planted(.FailedRecordForgotten) { again.push(move t); continue }
+        qs.shards[s].done += 1
+        if qs.shards[s].visibility.delete_at.is_none() { qs.shards[s].visibility.delete_at = .Some(temporal.later(now, DELETE_INTERVAL)) }
+    }
+    for t in move again { qs.shards[s].visibility.unfinished.push(move t) }
+    let early = Bugs.planted(.UnfinishedRecordDeleted) && !qs.shards[s].visibility.unfinished.is_empty()
+    if qs.shards[s].visibility.delete_at is .Some(at) && (at <= now || early) { qs.delete_visibility_tasks(s, now) }
+}
+
+/// Deletes the tasks before the first that isn't done. If that fails, the next
+/// `tick` tries again.
+priv fn Queries.delete_visibility_tasks(mut qs: Queries, s: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } {
+    let last = qs.shards[s].visibility.read_to
+    if !Bugs.planted(.UnfinishedRecordDeleted) { for t in qs.shards[s].visibility.unfinished { last = std.num.min(last, t.id - 1) } }
+    if (try temporal.server.persistence.executions.Executions.complete_visibility_tasks(qs.shards[s].info.id, last)).is_err() { return }
+    qs.shards[s].visibility.delete_at = .None
+    qs.shards[s].info.visibility_done = last
+    qs.tasks_deleted(s, now)
+}
+
+/// Whether a run may have changed since its record was made. That isn't known
+/// of a shard while nobody has it, after a restart say. A host that has lost it
+/// and hasn't noticed doesn't count.
+fn Queries.has_unrecorded(mut qs: Queries) -> bool needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let count = qs.places()?
+    let done: u64 = 0
+    for s in 0..count {
+        if !qs.shards[s].open { continue }
+        let stored = temporal.server.persistence.executions.Executions.shard(qs.shards[s].info.id) catch { e => fail error_from_executions(e) }
+        if stored.range_id != qs.shards[s].info.range_id { continue }
+        if qs.shards[s].visibility.unread || !qs.shards[s].visibility.unfinished.is_empty() { return true }
+        done += 1
+    }
+    done < qs.hosts.owners.len()
+}
+
+/// Has visibility record the run of `t` as it is now. A start or a change of a
+/// run that has closed since is left to the task for the close.
+priv fn record_run(t: temporal.server.persistence.executions.VisibilityTask) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility } fails { temporal.Error } {
+    let state = temporal.server.persistence.executions.Executions.load(t.run_id) catch { e => fail error_from_executions(e) }
+    if (t.kind == .Close) == (state.status == .Running) { return }
+    let record = record_of(state, t.id)
+    let went = if t.kind == .Start { try temporal.server.persistence.visibility.Visibility.insert(move record) } else { try temporal.server.persistence.visibility.Visibility.replace(move record) }
+    if went is .Err(.Unavailable { message }) { fail error(.Unavailable, message) }
+}
+
+/// What visibility keeps of a run. Temporal counts a run's state transitions.
+/// Ours are the writes.
+fn record_of(state: temporal.server.persistence.executions.MutableState, version: u64) -> temporal.server.persistence.visibility.Record {
+    let itself = temporal.server.persistence.visibility.RunRef { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone() }
+    let closed: Option<temporal.server.persistence.visibility.Closed> = if state.close_time is .Some(time) {
+        .Some(temporal.server.persistence.visibility.Closed { time, duration: std.time.between(state.execution_time, time), history_length: state.next_event_id - 1, history_size: state.history_size, state_transitions: state.db_version })
+    } else { .None }
+    temporal.server.persistence.visibility.Record {
+        version, workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), workflow_type: state.workflow_type.clone(), task_queue: state.task_queue.clone(),
+        status: state.status.to_wire(), start_time: state.start_time, execution_time: state.execution_time, closed, memo: state.memo.clone(),
+        search_attributes: recorded_attributes(state.search_attributes.view_of()),
+        parent: if state.parent is .Some(p) { .Some(temporal.server.persistence.visibility.RunRef { workflow_id: p.workflow_id.clone(), run_id: p.run_id.clone() }) } else { .None },
+        root: if state.parent is .Some(p) { temporal.server.persistence.visibility.RunRef { workflow_id: p.root_workflow_id.clone(), run_id: p.root_run_id.clone() } } else { itself },
+    }
+}

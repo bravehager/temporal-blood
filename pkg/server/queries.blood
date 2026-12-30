@@ -53,6 +53,8 @@ priv struct HeldQuery {
     /// When the client stops waiting.
     until: std.time.Timestamp
     state: QueryState
+    /// Which workers may get it once it is `Ready`.
+    version: temporal.server.api.TaskVersion
 }
 
 /// What the server has in memory only: the queries clients are waiting on,
@@ -61,11 +63,10 @@ priv struct HeldQuery {
 pub struct Queries {
     priv held: Vec<HeldQuery> = []
     priv updates: Vec<UpdateWait> = []
-    priv runs: Vec<RunMemory> = []
-    /// How far history is with its timer tasks (timer_queue.blood).
-    timers: TimerQueue = TimerQueue {}
-    /// And with those for matching (transfer_queue.blood).
-    transfers: TransferQueue = TransferQueue {}
+    /// What history has of each shard (shards.blood). Empty until it is first
+    /// used.
+    shards: Vec<Shard> = []
+    hosts: Hosts = Hosts {}
     matching: Matching = Matching {}
     priv next: u64 = 1
     /// What had an ID below this was lost in a restart.
@@ -116,10 +117,11 @@ pub fn query_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.Quer
     let query = req.query ?? fail error(.InvalidArgument, "WorkflowQuery is not set on request.")
     if query.query_type.is_empty() { fail error(.InvalidArgument, "QueryType is not set on request.") }
     let state = load_named(req.execution)?
+    if state.machine.is_some() { fail not_for_clients(state) }
     let run_id = state.run_id.clone()
     let held = HeldQuery {
         id: "query-${qs.next}", run_id: run_id.clone(), workflow_id: state.workflow_id.clone(), temporal_namespace: req.r#namespace.clone(),
-        task_queue: state.task_queue.clone(), query: query.clone(), until: temporal.later(now, limit), state: .Buffered,
+        task_queue: state.task_queue.clone(), query: query.clone(), until: temporal.later(now, limit), state: .Buffered, version: task_version(state),
     }
     let open = state.status == .Running
     let rejects = match req.query_reject_condition {
@@ -137,8 +139,9 @@ pub fn query_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.Quer
     let attempt = match state.workflow_task { .Idle => 1, .Scheduled { attempt, .. } => attempt, .Started { attempt, .. } => attempt }
     if attempt >= FAILING_ATTEMPT { fail error(.FailedPrecondition, "Unable to query workflow due to Workflow Task in failed state.") }
     if Bugs.planted(.QueryWritesState) {
+        let s = qs.shard_with(state.workflow_id)?
         let written = temporal.server.persistence.executions.MutableState { db_version: state.db_version + 1, ..state.clone() }
-        temporal.server.persistence.executions.Executions.update(temporal.server.persistence.executions.RunWrite { state: written, events: [] }) catch { e => fail error_from_executions(e) }
+        temporal.server.persistence.executions.Executions.update(qs.shards[s].info.at(), temporal.server.persistence.executions.RunWrite { state: written, events: [] }) catch { e => fail error_from_executions(e) }
     }
     let settled = !open || state.workflow_task == .Idle || Bugs.planted(.QuerySkipsPendingTask)
     if has_run && settled { held.state = .Ready } else {
@@ -182,15 +185,17 @@ pub fn forget_query(mut qs: Queries, query_id: str) { qs.held.retain { q => q.id
 
 /// `poll_workflow_task_queue`, which may also hand out a query task, and
 /// attaches the run's buffered queries to its workflow task.
-pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
-    let ready = qs.held.find_index { q => q.state is .Ready && q.task_queue == queue && q.until > now }
-    if ready is .Some(i) {
+    let version = qs.polling_version(req.deployment_options, req.worker_version_capabilities, req.task_queue.clone(), .Workflow, now)?
+    for i in 0..qs.held.len() {
+        let q = qs.held[i].clone()
+        if !(q.state is .Ready) || q.task_queue != queue || q.until <= now || qs.matching.workflow_route(queue, q.workflow_id, q.version)?.to != version { continue }
         let task = query_task(qs.held[i])?
         qs.held[i].state = .Dispatched
         return .Some(task)
     }
-    let .Some(task) = qs.poll_workflow_task_queue(req, now)? else { return .None }
+    let .Some(task) = qs.poll_workflow_tasks(req, version, now)? else { return .None }
     .Some(qs.with_queries(task))
 }
 
@@ -240,7 +245,7 @@ pub fn respond_query_task_completed(mut qs: Queries, req: temporal.api.workflows
 /// `respond_workflow_task_completed`, which also takes the answers to the
 /// queries that went out with the task, and tells the clients of the updates
 /// it rejected.
-pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let run_id = TaskToken.decode(req.task_token.view_of())?.run_id
     let (resp, rejected) = qs.complete_task(req, now) catch { e => {
         // A stale completion changes nothing. Any other failure makes the
@@ -263,7 +268,7 @@ pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice
     // With no other workflow task to wait for, the rest can go out directly.
     if state.workflow_task == .Idle {
         for i in 0..qs.held.len() {
-            if qs.held[i].run_id == run_id && qs.held[i].state is .Buffered { qs.held[i].state = .Ready }
+            if qs.held[i].run_id == run_id && qs.held[i].state is .Buffered { qs.held[i].state = .Ready; qs.held[i].version = task_version(state) }
         }
     }
     if resp.workflow_task is .Some(task) { resp.workflow_task = .Some(qs.with_queries(task.clone())) }
@@ -275,6 +280,12 @@ pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice
 fn Queries.lose_direct_queries(mut qs: Queries) {
     qs.held.retain { q => q.state is .Buffered | .Ended(_) }
     qs.lost_below = qs.next
+}
+
+/// The same for all runs of shard `id`, which a host has lost.
+fn Queries.clear_buffered(mut qs: Queries, id: u64) {
+    let total = qs.shard_total()
+    for run_id in [q.run_id.clone() for q in qs.held if q.state is .Buffered && temporal.server.persistence.executions.shard_of(q.workflow_id, total) == id] { drop_buffered(mut qs, run_id) }
 }
 
 priv fn drop_buffered(mut qs: Queries, run_id: str) {

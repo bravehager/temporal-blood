@@ -95,6 +95,18 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     .Some(temporal.later(a.first_scheduled_at, a.schedule_to_close))
 }
 
+@derive(Copy, Eq, Show) pub enum RequestKind { Cancel, Signal }
+
+/// A signal to another workflow, or a request to cancel it. The event that
+/// asked for it says the rest. Temporal's `SignalInfo` and `RequestCancelInfo`.
+@derive(Eq, Show) pub struct PendingRequest {
+    pub kind: RequestKind
+    pub initiated_id: u64
+    /// The first event of the batch with that event.
+    pub initiated_batch_id: u64
+    pub request_id: str
+}
+
 @derive(Eq, Show) pub struct PendingTimer {
     pub timer_id: str
     pub started_id: u64
@@ -168,6 +180,37 @@ impl std.Show for BufferedEvent {
     pub root_run_id: str
 }
 
+/// What a machine has decided to do and hasn't done. `what` and `data` mean
+/// what its kind of machine says.
+@derive(Eq, Show) pub struct MachineAction {
+    /// The machine's actions are counted from 1.
+    pub number: u64
+    pub what: u32
+    pub data: Vec<u8>
+    /// How long to go on trying if it fails.
+    pub until: std.time.Timestamp
+}
+
+/// A run whose workflow is part of the server has this instead of workflow
+/// tasks (pkg/server/machines.blood).
+@derive(Eq, Show) pub struct StoredMachine {
+    pub kind: u32
+    /// Its own state, as its kind encodes it.
+    pub state: Vec<u8> = []
+    pub actions: Vec<MachineAction> = []
+    /// How many actions it has decided on so far.
+    pub action_count: u64 = 0
+    /// When to go on, if nothing happens before.
+    pub wake: Option<std.time.Timestamp> = .None
+}
+
+/// The machine that started a run, and by which of its actions.
+@derive(Eq, Show) pub struct Owner {
+    pub workflow_id: str
+    pub run_id: str
+    pub action: u64
+}
+
 @derive(Eq, Show) pub struct MutableState {
     pub workflow_id: str
     pub run_id: str
@@ -184,6 +227,8 @@ impl std.Show for BufferedEvent {
     pub timers: Vec<PendingTimer> = []
     /// Kept when the run closes: what becomes of them is decided after that.
     pub children: Vec<PendingChild> = []
+    /// What it asked of other workflows, and waits to hear about.
+    pub requests: Vec<PendingRequest> = []
     /// `.None`: no workflow started this one.
     pub parent: Option<Parent> = .None
     pub buffered: Vec<BufferedEvent> = []
@@ -224,6 +269,8 @@ impl std.Show for BufferedEvent {
     pub new_execution_run_id: str = ""
     /// With its defaults filled in. `.None`: a run that fails isn't retried.
     pub retry_policy: Option<temporal.api.common.v1.RetryPolicy> = .None
+    /// When the workflow runs again after it completed or failed. Empty: never.
+    pub cron_schedule: str = ""
     /// Where each build of the workers first completed a workflow task, in
     /// this run or one it continues.
     pub auto_reset_points: Vec<temporal.api.workflow.v1.ResetPointInfo> = []
@@ -241,6 +288,14 @@ impl std.Show for BufferedEvent {
     pub workflow_task_request_id: str = ""
     /// Why the started workflow task suggests to continue as new.
     pub suggest_reasons: Vec<temporal.api.enums.v1.SuggestContinueAsNewReason> = []
+    /// Which version of the workers runs it, and to which it is moving
+    /// (pkg/server/worker_versioning.blood). `.None`: no versioned worker has
+    /// had a workflow task of it. It is large, and most runs have none.
+    pub versioning: Option<std.Box<temporal.api.workflow.v1.WorkflowExecutionVersioningInfo>> = .None
+    /// `.None`: a workflow of a client, which workers run.
+    pub machine: Option<StoredMachine> = .None
+    /// `.None`: no machine started this run or the one it continues.
+    pub owner: Option<Owner> = .None
 }
 
 /// How long attempt `attempt` of a workflow task may run. From the fourth
@@ -289,6 +344,8 @@ pub fn MutableState.waits_for_first_task(m: MutableState) -> bool {
     NotFound { run_id: str }
     /// Another writer got there first: `db_version` or `next_event_id` didn't match.
     ConditionFailed { message: str }
+    /// Someone else has taken the shard since.
+    ShardOwnershipLost { shard_id: u64, message: str }
     AlreadyExists { workflow_id: str, run_id: str }
     /// The backend failed. The write may or may not have applied.
     Unavailable { message: str }
@@ -308,6 +365,8 @@ pub fn MutableState.waits_for_first_task(m: MutableState) -> bool {
     /// The run's first workflow task is due.
     BackoffEnd
     RunTimeout
+    /// The run's machine is to go on.
+    Machine
 }
 
 /// Something history has to do to a run once it is `due`.
@@ -316,7 +375,8 @@ pub fn MutableState.waits_for_first_task(m: MutableState) -> bool {
     pub workflow_id: str
     pub due: std.time.Timestamp
     pub work: TimerWork
-    /// The store numbers the tasks it is given, and never uses a number again.
+    /// Unlike that of any other task of the shard. The shard's owner numbers
+    /// the tasks as it writes them, so later ones have higher numbers.
     pub id: u64 = 0
 }
 
@@ -337,8 +397,14 @@ pub fn TimerKey.before(a: TimerKey, b: TimerKey) -> bool { a.due < b.due || (a.d
     Activity
     /// Start the child workflow that event `scheduled_id` asked for.
     StartChild
-    /// The run has closed: tell its parent.
+    /// Ask another workflow to cancel, as event `scheduled_id` says.
+    Cancel
+    /// Signal another workflow, as event `scheduled_id` says.
+    Signal
+    /// The run has closed: tell its parent, and see to its children.
     Close
+    /// Do action `scheduled_id` of the run's machine.
+    Machine
 }
 
 /// Something history has to tell matching or another run. `queue` is the
@@ -347,7 +413,25 @@ pub fn TimerKey.before(a: TimerKey, b: TimerKey) -> bool { a.due < b.due || (a.d
     pub kind: TransferKind
     pub queue: str
     pub task: temporal.server.api.TaskRef
-    /// The store numbers these too.
+    /// From the same numbers as the timer tasks'.
+    pub id: u64 = 0
+}
+
+/// What a visibility task is for.
+@derive(Copy, Eq, Show) pub enum VisibilityKind {
+    /// The run has started.
+    Start
+    /// Its memo or its search attributes have changed.
+    Change
+    Close
+}
+
+/// A run whose record visibility has to bring up to date.
+@derive(Eq, Show) pub struct VisibilityTask {
+    pub kind: VisibilityKind
+    pub workflow_id: str
+    pub run_id: str
+    /// From the same numbers as the timer tasks'.
     pub id: u64 = 0
 }
 
@@ -357,16 +441,28 @@ pub struct RunWrite {
     pub events: Vec<temporal.api.history.v1.HistoryEvent>
     pub tasks: Vec<TimerTask> = []
     pub transfers: Vec<TransferTask> = []
+    pub visibility: Option<VisibilityTask> = .None
 }
 
 pub service Executions {
-    /// Creates a run and makes it the workflow ID's current run. Fails
+    /// How many shards the runs are in. It is 1 unless `set_shard_count` says
+    /// otherwise first.
+    fn shard_count() -> u64 fails { Executions.Error };
+    /// Decides how many shards there are. That can't change later, so this does
+    /// nothing if it is decided. Temporal keeps it in its cluster metadata.
+    fn set_shard_count(count: u64) fails { Executions.Error };
+    /// What is stored of a shard. Temporal's `GetOrCreateShard`.
+    fn shard(id: u64) -> ShardInfo fails { Executions.Error };
+    /// Replaces what is stored of a shard, if `range_id` still is its range
+    /// ID. Temporal's `UpdateShard`.
+    fn update_shard(info: ShardInfo, range_id: u64) fails { Executions.Error };
+    /// Creates a run, whose workflow ID belongs to `shard`, and makes it the workflow ID's current run. Fails
     /// `AlreadyExists` while the current run is still running.
-    fn create(move run: RunWrite) fails { Executions.Error };
+    fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error };
     /// Replaces the run's mutable state, and adds the events and tasks. The
     /// state's `db_version` must be the stored version + 1, and the events must
     /// start at the stored `next_event_id`.
-    fn update(move run: RunWrite) fails { Executions.Error };
+    fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error };
     /// Writes each of `updates` as `update` does, and creates a run, all in
     /// one transaction. The new run's events start its history, or go on from a
     /// branch that `fork_events` made for it.
@@ -374,7 +470,7 @@ pub service Executions {
     /// is current until then, and must leave it closed. Temporal's
     /// `ConflictResolveWorkflowExecution`, or `UpdateWorkflowExecution` with
     /// a new run when there is one update.
-    fn update_with_new(updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error };
+    fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error };
     /// Starts a history branch for a run that doesn't exist yet, with
     /// `run_id`'s events up to the batch that begins with event `fork_id`.
     /// The new run's state must name it. Temporal's `ForkHistoryBranch`. A
@@ -392,17 +488,20 @@ pub service Executions {
     fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error };
     /// Every run ID, in creation order.
     fn runs() -> Vec<str> fails { Executions.Error };
-    /// The first `limit` tasks of the timer queue after `after` that are due by
+    /// The first `limit` tasks of a shard's timer queue after `after` that are due by
     /// `upto`, in order. Temporal's `GetHistoryTasks`.
-    fn timer_tasks(after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error };
+    fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error };
     /// Deletes the tasks up to and with `last`, which are done. Temporal's
     /// `RangeCompleteHistoryTasks`.
-    fn complete_timer_tasks(last: TimerKey) fails { Executions.Error };
-    /// The first `limit` tasks of the transfer queue after number `after`, in
+    fn complete_timer_tasks(shard_id: u64, last: TimerKey) fails { Executions.Error };
+    /// The first `limit` tasks of a shard's transfer queue after number `after`, in
     /// the order they were written.
-    fn transfer_tasks(after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error };
+    fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error };
     /// Deletes the tasks up to and with number `last`.
-    fn complete_transfer_tasks(last: u64) fails { Executions.Error };
+    fn complete_transfer_tasks(shard_id: u64, last: u64) fails { Executions.Error };
+    /// `transfer_tasks` for the shard's visibility queue.
+    fn visibility_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<VisibilityTask> fails { Executions.Error };
+    fn complete_visibility_tasks(shard_id: u64, last: u64) fails { Executions.Error };
 }
 
 /// The IDs of the events that begin a batch, among those of one write. As on
