@@ -2,9 +2,20 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
 
+We looked for each in Temporal's issues and pull requests on 2026-12-30.
+
+| Bug | Known to Temporal |
+|---|---|
+| [An update that a reset carried over never ends](#an-update-that-a-reset-carried-over-never-ends) | none found |
+| [A retry of a cron run forgets the last result](#a-retry-of-a-cron-run-forgets-the-last-result) | none found |
+| [A request to cancel breaks a schedule](#a-request-to-cancel-breaks-a-schedule) | none found |
+| [A schedule loses one of two changes that come together](#a-schedule-loses-one-of-two-changes-that-come-together) | [#13538](https://github.com/temporalio/temporal/issues/13538), open; fix in [#13543](https://github.com/temporalio/temporal/pull/13543), open |
+| [A deployment that was terminated isn't heard at first](#a-deployment-that-was-terminated-isnt-heard-at-first) | none found |
+| [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
+
 ## An update that a reset carried over never ends
 
-Seen on v1.33.0. On 2026-12-29, Temporal's main branch had the same code. Not reported yet.
+Seen on v1.33.0. On 2026-12-29, Temporal's main branch had the same code. We found no report of it. [#6614](https://github.com/temporalio/temporal/issues/6614), closed, was about updates that a worker had accepted when their workflow timed out.
 
 If a run closes before a worker takes such an update, and the server then restarts, a client that asks for the update waits 20 seconds and is told `Admitted`, with no outcome, every time. A client that waits for the result keeps asking until its own timeout, if it has one. Before the restart the answer was right: `NotFound`, "workflow update was aborted by closing workflow".
 
@@ -27,7 +38,7 @@ again:              Admitted, no outcome, after 20.0 s
 
 ## A retry of a cron run forgets the last result
 
-Seen on v1.33.0. Not reported yet.
+Seen on v1.33.0. We found no report of it.
 
 A run with a cron schedule is told the result of the last run that completed (`last_completion_result`). If a run fails and its retry policy gives it another attempt, that attempt isn't told, and neither are the runs after it, until one completes again. If a run times out and is retried, or fails without a retry, the result is kept.
 
@@ -47,7 +58,7 @@ run  initiator     last result  ends
 
 ## A request to cancel breaks a schedule
 
-Seen on v1.33.0. Not reported yet.
+Seen on v1.33.0. We found no report of it.
 
 A schedule is a workflow, `temporal-sys-scheduler:` and the schedule's ID, in the client's own namespace. If a client asks to cancel that workflow, its next workflow task fails, and so does each attempt after it. The schedule starts nothing more, and describing it waits until the client's deadline.
 
@@ -59,7 +70,7 @@ A client can also start an ordinary workflow with such an ID while there is no s
 
 ## A schedule loses one of two changes that come together
 
-Seen on v1.33.0. v1.34.0-170.0 has the same code. Not reported yet. Our server keeps both changes.
+Seen on v1.33.0. v1.34.0-170.0 has the same code. Reported in [#13538](https://github.com/temporalio/temporal/issues/13538), which also shows an update and a patch that are applied in the wrong order. [#13543](https://github.com/temporalio/temporal/pull/13543) would fix both, behind a new version of the scheduler's workflow that is off by default. Our server keeps both changes.
 
 If a client patches a schedule twice, and the second patch comes before the schedule has taken in the first, the first never happens. Both calls succeed. A patch is what triggers, backfills, pauses and resumes a schedule, so a trigger or a backfill can be lost.
 
@@ -77,7 +88,7 @@ our server   100           0
 
 ## A deployment that was terminated isn't heard at first
 
-Seen on v1.33.0. Not reported yet.
+Seen on v1.33.0. We found no report of it.
 
 A worker deployment is a workflow too, `temporal-sys-worker-deployment:` and the deployment's name, and a client can terminate it. When a worker polls again, or a client chooses a version, there is a new deployment, whose routing starts again at revision 0. The task queues still have the old routing with its revision, and take only what is newer. So they ignore the new deployment's choices until it has made more of them than the old one had, while describing it says that they count.
 
@@ -95,7 +106,7 @@ choice                  revision  new workflows go to
 
 ## A workflow that moves cuts its activities' backoff short
 
-Seen on v1.33.0. Not reported yet.
+Seen on v1.33.0. [#14126](https://github.com/temporalio/temporal/pull/14126) describes it and would fix it.
 
 If an activity waits to be tried again and its workflow moves to another version, the activity is tried at once, whatever its retry policy or the failure's own delay says.
 
