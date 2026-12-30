@@ -184,6 +184,21 @@ These are the timeouts, without the backoff and the restart.
 
 Workflow threads that sleep between tasks change little here. They are lost in a crash, and the next worker replays. With sticky task queues the parent should send `ShutdownWorker` for the dead worker, or tasks wait for one that is gone.
 
+### Releasing a run that was set aside
+
+The list is only in the parent's memory. Both ways out were tried against v1.33.0, with a workflow that traps in its first task, and one that traps after an activity:
+
+| Way | What happens |
+|---|---|
+| Restarting the program with fixed code | both closed within 4 seconds |
+| `temporal workflow reset`, with the code still wrong | the new run has another ID, so it is tried again. The first workflow's was set aside after two crashes more |
+| Reset with `--type LastWorkflowTask` | goes back to the last workflow task that was **completed**. The activity after it runs again |
+| Reset with `--event-id` of the last `WorkflowTaskFailed` | keeps what the activity did |
+
+- A reset works even if no workflow task was ever completed.
+- So whoever releases a single run should use the event ID. The log can't name it, as the worker doesn't know it, but `temporal workflow show` does.
+- A run that is reset too early costs more than two crashes: the parent's wait before the next worker goes on doubling, and all other work waits with it. In the trial it had reached 64 seconds.
+
 ### Testing it
 
 [`crash_notes_tests.blood`](../../tests/crash_notes_tests.blood) runs workers on our server in memory and crashes them at random moments: between tasks, before or after an activity's work, and between the server's reply and the note of it. It uses the prototype's own notes and reports. Sixty seeds break no rule, and each planted mistake is found:
@@ -203,7 +218,7 @@ It also found that our server didn't send an activity's retry policy with its ta
 
 ## Still open
 
-1. How a run that was set aside gets another try, and how people see that it was.
-2. macOS. The worker finds out that its parent is gone by way of `/proc`.
+1. How an innocent run that was set aside is told from a culprit, other than by a person.
+2. macOS. The worker sees that its parent is gone with `std.sys.Poll`, which says when its stdin has hung up. Blood has that for Linux and macOS alike, but it was only tried on Linux.
 3. Where the notes go if a container's files can't be written.
 4. The restart in `simulate`.
