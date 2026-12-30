@@ -29,7 +29,7 @@ Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, w
 
 A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
-The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. They are declared with their whole name, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
+The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. That includes what stands in the bounds and types of public functions, so that a user can wrap any of them in a function of their own. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. They are declared with their whole name, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
@@ -150,7 +150,7 @@ A worker that serves several workflows can declare their inputs as one enum and 
 enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
 ```
 
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field.
+Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
 
 ## The worker
 
@@ -209,7 +209,7 @@ Beyond that, a task that was taken waits for a thread while its timeout runs. No
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable or answers `Internal`, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
-A connection of `Client.Live` carries one call at a time, because a call has it to itself in Blood's gRPC library. So calls made at once each have their own, which is kept for later calls. A call that the server may hold, such as a poll or the wait for a result, gets one whenever it needs it. The others share ten, and wait if all are busy.
+A connection of `Client.Live` carries one call at a time, because a call has it to itself in Blood's gRPC library. So calls made at once each have their own, which is kept for later calls. A call that the server may hold, such as a poll, a query or the wait for a result, gets one whenever it needs it. The others share ten, and wait if all are busy.
 
 A connection that is lost, as when the server restarts, is closed with those that are idle, and the next call opens another. For the call that lost it, that is `Unavailable`. A call that only runs out of time leaves the connection in use. The client sends most calls again itself ([DEFINITIONS.md](DEFINITIONS.md#clients)). While one waits for that, it has neither a connection nor one of the ten places. The calls of a worker, `result()` and updates are sent once, because the code above the client tries them again, with any `temporal.Frontend`. Otherwise each of its tries would be ten. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `Client.start_workflow` or `signal` a second time is a new request, with a new ID.
 
