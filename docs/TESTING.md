@@ -377,6 +377,18 @@ It has the same two tests of the checks, with the planted bugs in `child_bugs`, 
 
 It has the same two tests of the checks, with the planted bugs in `machine_bugs`.
 
+### Worker deployments
+
+`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The faults are those of schedules. Every run is checked for these:
+
+- Once the deployment says that all queues have heard, each queue knows whether a version that polls it is the current or the ramping one.
+- In the end each queue knows all versions that poll it.
+- What a queue knows never gets older.
+- A choice made from an older state doesn't count.
+- At most one version is current, and at most one other is ramping.
+
+It has the same two tests of the checks, with the planted bugs in `deployment_bugs`.
+
 ### The worker's loops
 
 The simulations above call the server for their workers, one step at a time. So they never enter the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.

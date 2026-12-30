@@ -1,0 +1,472 @@
+/// The machine that is a worker deployment (machines.blood): the versions of a
+/// worker, the task queues each has polled, and which version new workflows go
+/// to. It is modeled on Temporal v1.33.0's service/worker/workerdeployment.
+///
+/// A task is routed by what its task queue knows (routing.blood), not by the
+/// deployment. So a change is an action for each queue it concerns, which tells
+/// the queue's owner. They take effect one after the other, and until the last
+/// is done some queues route by the change before.
+///
+/// Temporal has one workflow for the deployment and one for each version. Here
+/// a machine has them all, so that a change of both is one write.
+namespace temporal.server
+
+/// What the actions are. Both have the queue as data, and tell it all that the
+/// deployment knows when they are done, so an older one does no harm.
+priv const TELL_OF_VERSION: u32 = 1
+priv const TELL_OF_ROUTING: u32 = 2
+
+/// The workers without versioning, where Temporal names a version.
+priv const UNVERSIONED: str = "__unversioned__"
+
+/// How long a deployment's name or a build ID can be: together they have to
+/// fit into a workflow ID (`limit.maxIDLength`).
+priv const MAX_VERSION_PART: u64 = 480
+
+/// A worker deployment, as it is stored: what Temporal's workflows carry from
+/// run to run.
+@derive(Eq, Show) struct Deployment {
+    name: str
+    /// `versions` in it stays empty.
+    state: temporal.server.api.deployment.v1.WorkerDeploymentLocalState
+    /// The oldest first.
+    versions: Vec<temporal.server.api.deployment.v1.VersionLocalState> = []
+}
+
+/// What a client chooses.
+struct Choice {
+    /// `.None`: the workers without versioning.
+    version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = .None
+    identity: str = ""
+    /// If there is one, it has to be the deployment's.
+    conflict_token: Vec<u8> = []
+    /// The version may be one that no worker has polled for.
+    may_be_new: bool = false
+}
+
+/// How new workflows ramp up to a version.
+struct Ramp { to: Choice, percentage: f32, ends: bool = false }
+
+/// What a deployment is asked.
+enum DeploymentRequest {
+    /// Workers of this version poll the queue.
+    Polled { build_id: str, queue: str, kind: temporal.server.api.TaskKind }
+    SetCurrent(Choice)
+    SetRamping(Ramp)
+}
+
+/// What a deployment tells the owner of a task queue.
+struct QueueNews {
+    queue: str
+    /// The versions whose workers poll the queue, for each kind of task.
+    workflow: Option<temporal.server.persistence.tasks.QueueDeployment> = .None
+    activity: Option<temporal.server.persistence.tasks.QueueDeployment> = .None
+}
+
+/// The workflow that keeps a deployment, as Temporal calls it.
+priv fn deployment_workflow_id(name: str) -> str { "temporal-sys-worker-deployment:$name" }
+
+// ---------------------------------------------------------------------------
+// The state
+
+priv fn Deployment.new(name: str, now: std.time.Timestamp) -> Deployment {
+    Deployment { name: name.clone(), state: temporal.server.api.deployment.v1.WorkerDeploymentLocalState {
+        create_time: .Some(temporal.to_wire_timestamp(now)), routing_config: .Some(temporal.api.deployment.v1.RoutingConfig { current_version: UNVERSIONED }), conflict_token: std.bytes.of_str("0"),
+    } }
+}
+
+fn Deployment.encode(d: Deployment) -> Vec<u8> {
+    let args = [temporal.server.api.deployment.v1.WorkerDeploymentWorkflowArgs { namespace_name: "default", namespace_id: NAMESPACE_ID, deployment_name: d.name.clone(), state: .Some(d.state.clone()) }.encode()]
+    let versions = [temporal.server.api.deployment.v1.WorkerDeploymentVersionWorkflowArgs { namespace_name: "default", namespace_id: NAMESPACE_ID, version_state: .Some(v.clone()) }.encode() for v in d.versions]
+    let all: Vec<Vec<u8>> = args.to_vec()
+    all.append_move(versions)
+    temporal.api.common.v1.Payloads { payloads: [temporal.api.common.v1.Payload { data } for data in move all] }.encode()
+}
+
+/// `.None` if `data` isn't from `encode`.
+fn Deployment.decode(data: Vec<u8>) -> Option<Deployment> {
+    try {
+        let all = temporal.api.common.v1.Payloads.decode(data.view_of(), proto.Options {})?.payloads
+        if all.is_empty() { return .None }
+        let args = temporal.server.api.deployment.v1.WorkerDeploymentWorkflowArgs.decode(all[0].data.view_of(), proto.Options {})?
+        let .Some(state) = args.state else { return .None }
+        let d = Deployment { name: args.deployment_name.clone(), state: state.clone() }
+        for i in 1..all.len() {
+            let v = temporal.server.api.deployment.v1.WorkerDeploymentVersionWorkflowArgs.decode(all[i].data.view_of(), proto.Options {})?
+            let .Some(state) = v.version_state else { return .None }
+            d.versions.push(state.clone())
+        }
+        .Some(d)
+    } catch { proto.Error { .. } => .None }
+}
+
+priv fn Deployment.routing(d: Deployment) -> temporal.api.deployment.v1.RoutingConfig { d.state.routing_config.clone() ?? temporal.api.deployment.v1.RoutingConfig {} }
+
+priv fn build_of(v: temporal.server.api.deployment.v1.VersionLocalState) -> str { if v.version is .Some(x) { x.build_id.clone() } else { "" } }
+
+priv fn Deployment.find(d: Deployment, build_id: str) -> Option<u64> { d.versions.find_index { v => build_of(v) == build_id } }
+
+priv fn text_of(b: Vec<u8>) -> str { (try std.text.from_utf8(b.clone())).ok() ?? "" }
+
+/// How Temporal's older fields name a version.
+priv fn version_text(v: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> str { if v is .Some(x) { "${x.deployment_name}.${x.build_id}" } else { UNVERSIONED } }
+
+priv fn kind_number(kind: temporal.server.api.TaskKind) -> i32 {
+    let t: temporal.api.enums.v1.TaskQueueType = match kind { .Workflow => .Workflow, .Activity => .Activity }
+    t.to_i32()
+}
+
+/// The queues that workers of `v` have polled, each with a kind of task.
+priv fn queues_of(v: temporal.server.api.deployment.v1.VersionLocalState) -> Vec<(str, temporal.server.api.TaskKind)> {
+    let out: Vec<(str, temporal.server.api.TaskKind)> = []
+    for f in v.task_queue_families {
+        for q in (f.value.clone() ?? temporal.server.api.deployment.v1.VersionLocalState_TaskQueueFamilyData {}).task_queues {
+            out.push((f.key.clone(), if q.key == kind_number(.Activity) { .Activity } else { .Workflow }))
+        }
+    }
+    out
+}
+
+priv fn polls(v: temporal.server.api.deployment.v1.VersionLocalState, queue: str, kind: temporal.server.api.TaskKind) -> bool { queues_of(v).any { q => q.0 == queue && q.1 == kind } }
+
+priv fn add_queue(mut v: temporal.server.api.deployment.v1.VersionLocalState, queue: str, kind: temporal.server.api.TaskKind) {
+    let i = v.task_queue_families.find_index({ f => f.key == queue }) ?? {
+        v.task_queue_families.push(temporal.server.api.deployment.v1.VersionLocalState_TaskQueueFamiliesEntry { key: queue.clone() })
+        v.task_queue_families.len() - 1
+    }
+    let family = v.task_queue_families[i].value.clone() ?? temporal.server.api.deployment.v1.VersionLocalState_TaskQueueFamilyData {}
+    family.task_queues.push(temporal.server.api.deployment.v1.VersionLocalState_TaskQueueFamilyData_TaskQueuesEntry { key: kind_number(kind), value: .Some(temporal.server.api.deployment.v1.TaskQueueVersionData {}) })
+    v.task_queue_families[i].value = .Some(family)
+}
+
+/// The place of the version, which is made if it isn't there.
+priv fn Deployment.find_or_add(mut d: Deployment, build_id: str, now: std.time.Timestamp) -> u64 {
+    if d.find(build_id) is .Some(i) { return i }
+    d.versions.push(temporal.server.api.deployment.v1.VersionLocalState {
+        version: .Some(temporal.server.api.deployment.v1.WorkerDeploymentVersion { deployment_name: d.name.clone(), build_id: build_id.clone() }), create_time: .Some(temporal.to_wire_timestamp(now)), status: .Inactive,
+    })
+    d.versions.len() - 1
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+
+fn step_deployment(mut d: Deployment, input: MachineInput, now: std.time.Timestamp) -> Step needs { Bugs } {
+    match input {
+        .Asked(.Deployment(r)) => match r {
+            .Polled { build_id, queue, kind } => d.note_poll(build_id, queue, kind, now),
+            .SetCurrent(c) => d.set_current(c, now),
+            .SetRamping(r) => d.set_ramping(r, now),
+        },
+        // The queue has to know in the end, so this goes on until it does.
+        .Did { action, went: .Err(_) } => Step { actions: [Action { what: action.what, data: action.data.clone() }] },
+        _ => Step {},
+    }
+}
+
+priv fn Deployment.note_poll(mut d: Deployment, build_id: str, queue: str, kind: temporal.server.api.TaskKind, now: std.time.Timestamp) -> Step needs { Bugs } {
+    let i = d.find_or_add(build_id, now)
+    if polls(d.versions[i], queue, kind) { return Step {} }
+    add_queue(mut d.versions[i], queue, kind)
+    if Bugs.planted(.RegistrationUntold) { return Step {} }
+    Step { actions: [Action { what: TELL_OF_VERSION, data: std.bytes.of_str(queue) }] }
+}
+
+/// Notes who made a change, and that it did.
+priv fn Deployment.changed_by(mut d: Deployment, identity: str) {
+    d.state.last_modifier_identity = identity.clone()
+    d.state.conflict_token = std.bytes.of_str("${d.changes() + 1}")
+}
+
+/// How many changes there have been, which is what the token says.
+priv fn Deployment.changes(d: Deployment) -> u64 { (try std.num.parse_u64(text_of(d.state.conflict_token))).ok() ?? 0 }
+
+priv fn Deployment.set_current(mut d: Deployment, c: Choice, now: std.time.Timestamp) -> Step needs { Bugs } {
+    let before = d.routing()
+    let r = before.clone()
+    d.changed_by(c.identity)
+    if before.current_deployment_version == c.version { return Step {} }
+    let at = Option.Some(temporal.to_wire_timestamp(now))
+    r.current_deployment_version = c.version.clone()
+    r.current_version = version_text(c.version)
+    r.current_version_changed_time = at.clone()
+    r.revision_number += 1
+    if r.current_version == r.ramping_version {
+        r.ramping_deployment_version = .None
+        r.ramping_version = ""
+        r.ramping_version_percentage = 0.0
+        r.ramping_version_changed_time = at.clone()
+        r.ramping_version_percentage_changed_time = at
+    }
+    d.route(r, [c.version.clone(), before.current_deployment_version], now)
+}
+
+priv fn Deployment.set_ramping(mut d: Deployment, ramp: Ramp, now: std.time.Timestamp) -> Step needs { Bugs } {
+    let before = d.routing()
+    let r = before.clone()
+    d.changed_by(ramp.to.identity)
+    let to = ramping_text(ramp)
+    if before.ramping_version == to && before.ramping_version_percentage == ramp.percentage { return Step {} }
+    let at = Option.Some(temporal.to_wire_timestamp(now))
+    r.ramping_deployment_version = ramp.to.version.clone()
+    r.ramping_version_percentage = ramp.percentage
+    r.ramping_version_percentage_changed_time = at.clone()
+    r.revision_number += 1
+    if ramp.ends || before.ramping_version != to { r.ramping_version_changed_time = at }
+    r.ramping_version = to
+    // The workers without versioning have no queues to tell. Those of the
+    // current version are the ones that some workflows leave or come back to.
+    d.route(r, [if ramp.to.version.is_some() { ramp.to.version.clone() } else { before.current_deployment_version.clone() }, before.ramping_deployment_version], now)
+}
+
+priv fn ramping_text(r: Ramp) -> str { if r.ends { "" } else { version_text(r.to.version) } }
+
+/// Routes by `r` from now on, and has the queues of the versions `concerned` told.
+priv fn Deployment.route(mut d: Deployment, r: temporal.api.deployment.v1.RoutingConfig, concerned: [Option<temporal.api.deployment.v1.WorkerDeploymentVersion>; 2], now: std.time.Timestamp) -> Step needs { Bugs } {
+    d.state.routing_config = .Some(r.clone())
+    let queues: Vec<str> = []
+    for n in 0..concerned.len() {
+        let .Some(v) = concerned[n] else { continue }
+        let i = d.find_or_add(v.build_id, now)
+        reroute(mut d.versions[i], r, now)
+        if n == 1 && Bugs.planted(.PreviousVersionUntold) { continue }
+        for (queue, _) in queues_of(d.versions[i]) { if !queues.contains(queue) { queues.push(queue.clone()) } }
+    }
+    Step { actions: [Action { what: TELL_OF_ROUTING, data: std.bytes.of_str(q) } for q in queues] }
+}
+
+priv fn is_build(v: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, build_id: str) -> bool { v is .Some(x) && x.build_id == build_id }
+
+/// What a version is once new workflows are routed by `r`.
+priv fn reroute(mut v: temporal.server.api.deployment.v1.VersionLocalState, r: temporal.api.deployment.v1.RoutingConfig, now: std.time.Timestamp) {
+    let build_id = build_of(v)
+    let was = v.status
+    let was_active = v.current_since_time.is_some() || v.ramping_since_time.is_some()
+    let at = Option.Some(temporal.to_wire_timestamp(now))
+    v.current_since_time = .None
+    v.ramping_since_time = .None
+    v.ramp_percentage = 0.0
+    if is_build(r.current_deployment_version, build_id) {
+        v.status = .Current
+        v.current_since_time = r.current_version_changed_time.clone()
+        v.last_current_time = r.current_version_changed_time.clone()
+        v.routing_update_time = r.current_version_changed_time.clone()
+    } else if is_build(r.ramping_deployment_version, build_id) {
+        v.status = .Ramping
+        v.ramping_since_time = r.ramping_version_changed_time.clone()
+        v.ramp_percentage = r.ramping_version_percentage
+        v.routing_update_time = r.ramping_version_percentage_changed_time.clone()
+    } else if was_active {
+        // Nothing here notices when its last workflow has closed.
+        v.status = .Draining
+        v.routing_update_time = at.clone()
+        v.last_deactivation_time = at.clone()
+        v.drainage_info = .Some(temporal.api.deployment.v1.VersionDrainageInfo { status: .Draining, last_changed_time: at.clone(), last_checked_time: at.clone() })
+    }
+    if v.status is .Current | .Ramping {
+        if v.first_activation_time.is_none() { v.first_activation_time = at }
+        v.last_deactivation_time = .None
+        v.drainage_info = .None
+    }
+    if v.status != was { v.revision_number += 1 }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+fn deployment_call(d: Deployment, a: temporal.server.persistence.executions.MachineAction) -> Option<MachineCall> {
+    let queue = text_of(a.data)
+    .Some(.TellQueue(QueueNews { queue: queue.clone(), workflow: d.known_to(queue, .Workflow), activity: d.known_to(queue, .Activity) }))
+}
+
+/// What the queue has to know for tasks of this kind.
+priv fn Deployment.known_to(d: Deployment, queue: str, kind: temporal.server.api.TaskKind) -> Option<temporal.server.persistence.tasks.QueueDeployment> {
+    let versions = [temporal.server.persistence.tasks.QueueVersion { build_id: build_of(v), status: v.status, revision: v.revision_number.to_u64(), updated_at: temporal.from_wire_timestamp(if v.routing_update_time.is_some() { v.routing_update_time.clone() } else { v.create_time.clone() }) } for v in d.versions if polls(v, queue, kind)]
+    if versions.is_empty() { return .None }
+    .Some(temporal.server.persistence.tasks.QueueDeployment { name: d.name.clone(), routing: d.routing(), versions })
+}
+
+// ---------------------------------------------------------------------------
+// From outside
+
+priv fn invalid_argument(message: str) -> temporal.Error { error(.InvalidArgument, message) }
+
+/// Refuses a deployment's name or a build ID that Temporal's workflow IDs have
+/// no room for.
+priv fn check_version_part(field: str, value: str) fails { temporal.Error } {
+    if value.is_empty() { fail invalid_argument("$field cannot be empty") }
+    if value.len() > MAX_VERSION_PART { fail invalid_argument("size of $field larger than the maximum allowed") }
+    if value.starts_with("__") { fail invalid_argument("$field cannot start with '__'") }
+}
+
+priv fn check_deployment_name(name: str) fails { temporal.Error } {
+    if !name.is_empty() && name.len() <= MAX_VERSION_PART {
+        for c in [".", ":"] { if name.contains(c) { fail invalid_argument("worker deployment name cannot contain '$c'") } }
+    }
+    check_version_part("WorkerDeploymentName", name)?
+}
+
+/// The version of deployment `name` that `text` names: a deployment and a
+/// build ID with a dot between them.
+priv fn read_version(name: str, text: str) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion> fails { temporal.Error } {
+    if text == UNVERSIONED { return .None }
+    let dot = (try text.find(".")).ok()
+    let colon = (try text.find(":")).ok()
+    if dot.is_none() && colon.is_none() { fail invalid_argument("invalid version string: expected delimiter ':' or '.' not found in version string $text") }
+    // As in Temporal, a colon only counts if there is a dot after it.
+    let at = if dot is .Some(d) && colon is .Some(c) && c < d { c } else { dot ?? text.len() }
+    if at == 0 { fail invalid_argument("invalid version string: deployment name is empty in version string $text") }
+    if at + 1 >= text.len() { fail invalid_argument("invalid version string: build id is empty in version string $text") }
+    let v = temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: text[0..at].clone(), build_id: text[at + 1..text.len()].clone() }
+    if v.deployment_name != name { fail invalid_argument("invalid version string '$text' does not match deployment name '$name'") }
+    .Some(v)
+}
+
+priv fn deployment_named(name: str) -> (Deployment, temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let (m, state) = machine_of(deployment_workflow_id(name)) catch { e => fail if e.kind is .NotFound { error(.NotFound, "no Worker Deployment found with name '$name'; does your Worker Deployment have pollers?") } else { e } }
+    match move m {
+        .Deployment(d) => (d, state),
+        _ => fail error(.Internal, "corrupt record: $name is not a worker deployment"),
+    }
+}
+
+/// Makes the deployment if it isn't there.
+priv fn Queries.ensure_deployment(mut qs: Queries, name: str, identity: str, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    match try deployment_named(name) {
+        .Ok(_) => return,
+        .Err(e) => if !(e.kind is .NotFound) { fail e },
+    }
+    let start = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: deployment_workflow_id(name), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "temporal-sys-worker-deployment-workflow" }), task_queue: temporal.task_queue("temporal-sys-per-ns-tq"), identity: identity.clone(),
+        // Keeps it out of lists of workflows.
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "TemporalNamespaceDivision", value: .Some(temporal.text("TemporalWorkerDeployment").to_wire()) }] }),
+    }
+    let _ = qs.start_machine(.Deployment(Deployment.new(name, now)), start, now)?
+}
+
+/// Has the deployment do what it is asked, and gives what it is then.
+priv fn Queries.change_deployment(mut qs: Queries, move d: Deployment, move state: temporal.server.persistence.executions.MutableState, move request: DeploymentRequest, now: std.time.Timestamp) -> Deployment needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let t = qs.take(move state, now)?
+    t.step(.Deployment(d), .Asked(.Deployment(request)))
+    let after: Option<Deployment> = if t.state.machine is .Some(m) { Deployment.decode(m.state) } else { .None }
+    qs.commit(move t)?
+    after ?? fail error(.Internal, "corrupt record: a worker deployment")
+}
+
+/// Notes that workers of this version poll the queue, if that is news. Once the
+/// deployment has told the queue, it can route tasks to them.
+fn Queries.note_version(mut qs: Queries, version: temporal.api.deployment.v1.WorkerDeploymentVersion, queue: str, kind: temporal.server.api.TaskKind, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_version_part("BuildID", version.build_id)?
+    check_deployment_name(version.deployment_name)?
+    qs.ensure_deployment(version.deployment_name, "matching service", now)?
+    let (d, state) = deployment_named(version.deployment_name)?
+    if d.find(version.build_id) is .Some(i) && polls(d.versions[i], queue, kind) { return }
+    let _ = qs.change_deployment(d, state, .Polled { build_id: version.build_id.clone(), queue: queue.clone(), kind }, now)?
+}
+
+/// Refuses a choice that was made from an older state of the deployment, or for
+/// a version it doesn't have.
+priv fn Deployment.check_token(d: Deployment, c: Choice) needs { Bugs } fails { temporal.Error } {
+    if !c.conflict_token.is_empty() && c.conflict_token != d.state.conflict_token && !Bugs.planted(.ConflictTokenIgnored) { fail error(.FailedPrecondition, "conflict token mismatch") }
+}
+
+priv fn Deployment.check_known(d: Deployment, c: Choice) fails { temporal.Error } {
+    if c.version is .Some(v) && !c.may_be_new && d.find(v.build_id).is_none() { fail error(.NotFound, "build ID '${v.build_id}' not found in Worker Deployment '${d.name}'") }
+}
+
+/// Whether the current version's workers poll a queue, with tasks for them,
+/// that those of `next` don't. Its tasks would have nowhere to go.
+priv fn Queries.leaves_queue(mut qs: Queries, d: Deployment, next: temporal.api.deployment.v1.WorkerDeploymentVersion, now: std.time.Timestamp) -> bool needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } fails { temporal.Error } {
+    let current = d.routing().current_deployment_version ?? return false
+    let .Some(i) = d.find(current.build_id) else { return false }
+    let j = d.find(next.build_id)
+    for (queue, kind) in queues_of(d.versions[i]) {
+        if j is .Some(n) && polls(d.versions[n], queue, kind) { continue }
+        if qs.matching.serves_version(kind, queue, current, now)? { return true }
+    }
+    false
+}
+
+/// `SetWorkerDeploymentCurrentVersion`. A refused one can leave a new
+/// deployment without versions, as in Temporal.
+fn Queries.set_worker_deployment_current_version(mut qs: Queries, req: temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse
+    needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Dispatch, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if req.deployment_name.is_empty() { fail invalid_argument("deployment name cannot be empty") }
+    let c = read_choice(req.deployment_name, req.version, req.build_id, req.allow_no_pollers)?
+    c.identity = req.identity.clone()
+    c.conflict_token = req.conflict_token.clone()
+    if c.may_be_new { qs.ensure_deployment(req.deployment_name, req.identity, now)? }
+    let (d, state) = deployment_named(req.deployment_name)?
+    let was = d.routing()
+    let same = was.current_deployment_version == c.version && d.state.last_modifier_identity == c.identity
+    if !same {
+        d.check_token(c)?
+        d.check_known(c)?
+        if c.version is .Some(v) && was.current_deployment_version != c.version && !req.ignore_missing_task_queues && qs.leaves_queue(d, v, now)? {
+            fail error(.FailedPrecondition, "proposed current version '${v.deployment_name}:${v.build_id}' is missing active task queues from the current version; these would become unversioned if it is set as the current version")
+        }
+        d = qs.change_deployment(d, state, .SetCurrent(c), now)?
+    }
+    temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse { conflict_token: d.state.conflict_token.clone(), previous_version: was.current_version.clone(), previous_deployment_version: was.current_deployment_version.clone() }
+}
+
+/// The version a client means, by its build ID or in the older way.
+priv fn read_choice(name: str, version: str, build_id: str, may_be_new: bool) -> Choice fails { temporal.Error } {
+    let text = if !version.is_empty() { version.clone() } else if build_id.is_empty() { UNVERSIONED } else { "$name.$build_id" }
+    let c = Choice { version: read_version(name, text)?, may_be_new }
+    check_deployment_name(name)?
+    if may_be_new && c.version is .Some(v) { check_version_part("BuildID", v.build_id)? }
+    c
+}
+
+/// `SetWorkerDeploymentRampingVersion`. Without a version, and at 0%, it ends a ramp.
+fn Queries.set_worker_deployment_ramping_version(mut qs: Queries, req: temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse
+    needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Dispatch, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if !(req.percentage >= 0.0 && req.percentage <= 100.0) { fail invalid_argument("Percentage must be between 0 and 100 (inclusive)") }
+    let c = read_choice(req.deployment_name, req.version, req.build_id, req.allow_no_pollers)?
+    c.identity = req.identity.clone()
+    c.conflict_token = req.conflict_token.clone()
+    if c.may_be_new { qs.ensure_deployment(req.deployment_name, req.identity, now)? }
+    let (d, state) = deployment_named(req.deployment_name)?
+    let was = d.routing()
+    let ramp = Ramp { ends: c.version.is_none() && req.percentage == 0.0, percentage: req.percentage, to: c }
+    let same = was.ramping_version == ramping_text(ramp) && was.ramping_version_percentage == req.percentage && d.state.last_modifier_identity == req.identity
+    if !same {
+        d.check_token(ramp.to)?
+        if !ramp.ends && was.current_deployment_version == ramp.to.version { fail error(.FailedPrecondition, "requested ramping version ${version_text(ramp.to.version)} is already current") }
+        d.check_known(ramp.to)?
+        if ramp.to.version is .Some(v) && was.ramping_deployment_version != ramp.to.version && !req.ignore_missing_task_queues && qs.leaves_queue(d, v, now)? {
+            fail error(.FailedPrecondition, "proposed ramping version '${v.deployment_name}:${v.build_id}' is missing active task queues from the current version; these would become unversioned if it is set as the ramping version")
+        }
+        d = qs.change_deployment(d, state, .SetRamping(ramp), now)?
+    }
+    temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse {
+        conflict_token: d.state.conflict_token.clone(), previous_version: was.ramping_version.clone(), previous_deployment_version: was.ramping_deployment_version.clone(), previous_percentage: was.ramping_version_percentage,
+    }
+}
+
+/// `DescribeWorkerDeployment`.
+fn describe_worker_deployment(req: temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_deployment_name(req.deployment_name)?
+    let (d, state) = deployment_named(req.deployment_name)?
+    let on_the_way = state.machine is .Some(m) && m.actions.any({ a => a.what == TELL_OF_ROUTING })
+    let versions = [summary_of(v) for v in d.versions]
+    versions.reverse()
+    temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse {
+        conflict_token: d.state.conflict_token.clone(),
+        worker_deployment_info: .Some(temporal.api.deployment.v1.WorkerDeploymentInfo {
+            name: d.name.clone(), create_time: d.state.create_time.clone(), routing_config: .Some(d.routing()), last_modifier_identity: d.state.last_modifier_identity.clone(),
+            routing_config_update_state: if on_the_way { .InProgress } else { .Completed }, version_summaries: versions,
+        }),
+    }
+}
+
+priv fn summary_of(v: temporal.server.api.deployment.v1.VersionLocalState) -> temporal.api.deployment.v1.WorkerDeploymentInfo_WorkerDeploymentVersionSummary {
+    let version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = if v.version is .Some(x) { .Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: x.deployment_name.clone(), build_id: x.build_id.clone() }) } else { .None }
+    temporal.api.deployment.v1.WorkerDeploymentInfo_WorkerDeploymentVersionSummary {
+        version: version_text(version), deployment_version: version, status: v.status, create_time: v.create_time.clone(),
+        drainage_status: if v.drainage_info is .Some(i) { i.status } else { .Unspecified }, drainage_info: v.drainage_info.clone(),
+        current_since_time: v.current_since_time.clone(), ramping_since_time: v.ramping_since_time.clone(), routing_update_time: v.routing_update_time.clone(),
+        first_activation_time: v.first_activation_time.clone(), last_current_time: v.last_current_time.clone(), last_deactivation_time: v.last_deactivation_time.clone(),
+    }
+}

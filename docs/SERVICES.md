@@ -167,6 +167,8 @@ A request ID is only known by the current run of a workflow ID. If the child has
 | The machine didn't hear how a workflow ended | The workflow's task is done again. If the machine doesn't know yet that it started, it is told both at once |
 | The machine is gone | Nobody has to know |
 
+A worker deployment is one of these. It tells the owner of a task queue which versions poll the queue and which version gets new workflows. What it says is always the newest it knows, with a revision, and a queue takes in only what is newer than what it has. So it does no harm to say it twice, and a deployment goes on until each queue has heard.
+
 **Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. The server in one process first does the visibility tasks that wait, so there it does, unless the store failed. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
 
 **Retries and continue-as-new.** Closing a run and creating the next is one `update`, so a workflow ID is never without a current run.

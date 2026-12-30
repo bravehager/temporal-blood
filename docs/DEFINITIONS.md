@@ -1950,7 +1950,8 @@ let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.wor
 
 `set_worker_deployment_ramping_version` sends a `percentage` of the workflows
 to a version instead. The other calls about deployments aren't there. Our
-server has none of them yet.
+server answers these three, but doesn't give tasks to workers with versioning
+yet. So a version is only there once a request with `allow_no_pollers` names it.
 
 ## Payload codecs
 
