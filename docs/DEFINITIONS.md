@@ -193,6 +193,28 @@ Greetings.execute_greet("Ann",
 )?
 ```
 
+Two more options say where it runs and what it is called:
+
+- `task_queue`: the queue whose workers run it, this workflow's by default. Those
+  workers have to have the activity registered.
+- `activity_id`: what history and `get_async_activity_handle` call it. By default
+  that is its number among the activities that the run has started. The task fails
+  if another activity with the same ID is still open. A replay compares the ID, so
+  changing it needs [a patch](#changing-a-workflow) while runs are open.
+
+The retry policy, `retry`, can list failure types that aren't retried.
+`TemporalTimeout:StartToClose` and `TemporalTimeout:Heartbeat` stand for these two
+timeouts, which are retried otherwise:
+
+```blood
+Printing.execute_print(page,
+    close_timeouts: .StartToClose(std.time.seconds(60)),
+    task_queue: .Some("printers"),
+    activity_id: .Some("page-$number"),
+    retry: temporal.RetryPolicy { non_retryable_error_types: ["TemporalTimeout:StartToClose"] },
+)?
+```
+
 Calls that share their options take them as a value, which a function can make:
 
 ```blood
@@ -341,7 +363,8 @@ registered as usual, on every worker that runs the workflow.
 |---|---|
 | `close_timeouts` | As above, and required |
 | `schedule_to_start_timeout` | The longest wait for a free slot on the worker. Not retried |
-| `retry` | The retry policy. The worker itself waits and tries again |
+| `activity_id` | As above |
+| `retry` | The retry policy. The worker itself waits and tries again. It can also stop at `TemporalTimeout:StartToClose`, which the Rust SDK ignores here |
 | `local_retry_threshold` | A longer wait than this, a minute by default, becomes a timer of the workflow |
 | `cancellation` | As for other activities ([below](#cancellation)), but `Abandon` leaves the attempt running and `TryCancel` tells it to stop |
 | `include_arguments_in_marker` | Whether history keeps the arguments, which it doesn't by default |
