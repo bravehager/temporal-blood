@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 65 | 0 | 69 | 7 |
+| Features | 141 | 72 | 0 | 62 | 7 |
 | Python hello samples | 22 | 18 | 0 | 3 | 1 |
 | Rust tests, in groups | 128 | 71 | 10 | 45 | 2 |
 | Rust tests, one by one | 285 | 184 | 28 | 71 | 2 |
@@ -34,22 +34,22 @@ What is missing, by how many features and samples need it. "Only" counts those t
 
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
-| Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 11 | 7 | 5 |
+| Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 9 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 2 | 2 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 1 | 4 | 2 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
+| payload conversion | SDK | Custom converters, values that can't be converted, storing large payloads elsewhere, and the activity in the serialization context | 6 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
-| failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 0 | 1 | 1 |
+| failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics from workflow code, and of the calls to the server | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
-| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 15 |
+| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
@@ -99,9 +99,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | continue_as_new/updates_do_not_block_continue_as_new | works | "an update sent while the workflow continues as new is handled in the next run" |
 | data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
 | data_converter/binary_protobuf | works | "binary_protobuf: a message is the same binary/protobuf payload in the argument and the result" |
-| data_converter/codec | blocked | payload conversion |
+| data_converter/codec | works | "with a codec nothing can be read on our server, and everything arrives" |
 | data_converter/empty | works | "empty: an activity's null argument is a binary/null payload" |
-| data_converter/failure | blocked | payload conversion, failure details |
+| data_converter/failure | blocked | failure details |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
 | data_converter/transfer_types | blocked | payload conversion, describe and list |
@@ -149,10 +149,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | nexus/sync_handler_error_non_retryable | blocked | Nexus |
 | nexus/sync_operation_canceled | blocked | Nexus |
 | nexus/sync_operation_error | blocked | Nexus |
-| nexus/sync_operation_error_codec | blocked | Nexus, payload conversion |
+| nexus/sync_operation_error_codec | blocked | Nexus |
 | nexus/sync_success | blocked | Nexus |
-| nexus/sync_success_codec | blocked | Nexus, payload conversion |
-| nexus/sync_success_codec_retry | blocked | Nexus, payload conversion |
+| nexus/sync_success_codec | blocked | Nexus |
+| nexus/sync_success_codec_retry | blocked | Nexus |
 | nexus/sync_unexpected_handler_error | blocked | Nexus |
 | query/successful_query | works | "successful_query: a query between signals sees each count" |
 | query/timeout_due_to_no_active_workers | works | "timeout_due_to_no_active_workers: a query ends at the caller's deadline" (the deadline is `with_timeout` around the query) |
@@ -170,13 +170,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | search_attributes/upsert (specification only) | blocked | search attributes, describe and list |
 | serialization_context/activity_payloads | blocked | payload conversion |
 | serialization_context/async_activity_completion | blocked | payload conversion |
-| serialization_context/child_workflow_payloads | blocked | payload conversion |
-| serialization_context/child_workflow_payloads_default_id | blocked | payload conversion |
-| serialization_context/continue_as_new | blocked | payload conversion |
-| serialization_context/external_signal | blocked | payload conversion |
+| serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
+| serialization_context/child_workflow_payloads_default_id | works | "with a codec nothing can be read on our server, and everything arrives" |
+| serialization_context/continue_as_new | works | "with a codec nothing can be read on our server, and everything arrives" |
+| serialization_context/external_signal | works | "keys change and codecs fail on our server" |
 | serialization_context/failure | blocked | payload conversion, failure details, activity options |
 | serialization_context/local_activity_payloads | blocked | payload conversion |
-| serialization_context/workflow_payloads | blocked | payload conversion |
+| serialization_context/workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
 | signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
 | signal/child_workflow | works | "children start, end and are canceled on our server" |
@@ -187,7 +187,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | system_nexus/signal_with_start | blocked | Nexus, start options |
 | telemetry/metrics | blocked | metrics |
 | timer (specification only) | works | demo `timer`; "canceling a scope stops what is in it, and what is in scopes inside it" |
-| tracing/encoded_headers | blocked | payload conversion |
+| tracing/encoded_headers | works | "with a codec nothing can be read on our server, and everything arrives". Its interceptors carry the trace, as those of `samples/trace_id` do |
 | update/activities | works | "update_activities: an update handler runs five activities at once" |
 | update/async_accepted | works | "async_accepted, deduplication: a slow update is accepted first, and asked for by ID"; "updates reach our server over gRPC" returns once it is accepted |
 | update/basic | works | "hello_update: an update ends the workflow's wait" |
@@ -301,7 +301,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
 | event_groups.rs: Event group markers on Nexus cancellation | blocked | event group markers, Nexus | `event_groups_nexus_operation_cancel` |
 | event_groups.rs: Event group markers across continue-as-new | blocked | event group markers | `event_groups_continue_as_new` |
-| event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers, payload conversion | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
+| event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
 | event_groups.rs: Event group markers on activities and timers | blocked | event group markers | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_timer_commands` |
 | interceptors.rs: Interceptors that go on after a signal or update handler | blocked | unfinished handlers | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `rejected_update_does_not_leave_a_handler_in_progress` |
 | interceptors.rs: Interceptors of a branch or a handler | works | "a layer in a branch is around that branch alone"; "layers around a workflow with handlers are around each of its calls" | `workflow_context_is_branch_and_handler_local_during_replay` |

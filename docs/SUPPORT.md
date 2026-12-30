@@ -150,8 +150,9 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | `binary/protobuf`, `json/protobuf` | yes | for a message in `temporal.Protobuf` or `temporal.ProtobufJson`. The message's JSON form is written by hand (`temporal.ProtoJson`). We name the message in `messageType`, which Rust leaves out, because Python and TypeScript need it to read one |
 | Other encodings | no | reading one is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
 | Custom payload converters | no | [how other SDKs do it](survey/payload-conversion.md) |
-| Payload codecs (encryption, compression) | no | [how other SDKs do it](survey/payload-conversion.md) |
-| Encoded failure attributes, serialization context | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Payload codecs (encryption, compression) | yes | a layer around the client ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)). They encode headers too, as in Rust |
+| Encoded failure attributes | yes | if the codec asks for them. Those of other SDKs are read with or without a codec |
+| Serialization context | partly | the namespace and the workflow's ID. Nothing about the activity |
 | Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
 | Interceptors | yes | layers around `temporal.Frontend`, `temporal.Workflow` and `temporal.Activities` ([DEFINITIONS.md](DEFINITIONS.md#interceptors)). A workflow names its own; a worker has no list of them |
 | Workflow type names | yes | the name as written; no case changes |

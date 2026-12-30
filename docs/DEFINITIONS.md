@@ -35,6 +35,7 @@ The model is ahead of the code.
 | A workflow's memo | built |
 | Headers | built |
 | Interceptors | built, as layers |
+| Payload codecs, for encryption and compression | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
@@ -1325,8 +1326,8 @@ local activity` before the code starts, so the last of those point at the
 culprit.
 
 The worker's own lines have the target `temporal.worker`: when it starts and
-stops, when the server can't be reached, and why a workflow task or an activity
-failed. A program that provides no logger logs nothing.
+stops, when the server can't be reached, why a workflow task or an activity
+failed, and why a heartbeat can't be encoded. A program that provides no logger logs nothing.
 
 ### Metrics
 
@@ -1719,6 +1720,73 @@ schedule can't pass on. Temporal's server refuses a schedule with an
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
+
+## Payload codecs
+
+A payload codec changes every value that a program sends, and changes it back
+when it comes in, so that the server only has what the codec made of it. It is
+how values are encrypted or compressed. A codec is a layer of
+`temporal.PayloadCodec`:
+
+```blood
+pub layer temporal.PayloadCodec.Encryption: temporal.PayloadCodec needs { Keys, std.sys.Random } {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { .. }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { .. }
+    fn encode_common_attributes() -> bool { true }
+}
+
+pub layer Encrypted = { temporal.PayloadCodec.Encryption, temporal.Client.Encoded }
+```
+
+`temporal.Client.Encoded` is what calls the codec. **Without it the codec does
+nothing, and every value goes out as it is. Nothing reports that.** So give the
+two one name, as above, and write only that name in each program, after the
+client:
+
+```blood
+provide { temporal.Client.Live(options), Encrypted } { .. }
+```
+
+A test on our server in its own process has no schedules, so there it is
+`temporal.Frontend.Encoded`.
+
+Workers and clients need the same codec. It never runs in workflow code, which
+sees decoded values. So it may use the clock, the network and random numbers,
+and a workflow replays even if it gives other bytes each time.
+
+| | |
+|---|---|
+| Encoded | arguments, results, signals, queries, updates, memos, summaries, heartbeats, the details of failures, cancellations and terminations, and what a [local activity](#local-activities) gave |
+| Headers | encoded too, as in Rust. Python and TypeScript leave them as they are unless told otherwise, so a worker of theirs needs that option to read ours |
+| A failure's message and stack trace | only if `encode_common_attributes` says so. Those who can't decode them read "Encoded failure", also as the reason why a query failed |
+| Never encoded | names and types, a failure's type, IDs, task queues, search attributes, a schedule's note, the reason of a termination or a cancellation, and what the SDK itself notes about a local activity: its name, its ID and when it ended |
+
+- `decode` also gets values that were never encoded: those of runs from before
+  there was a codec, and those that the server makes. It has to leave them as
+  they are. Encryption can then be turned on while workflows run, once every
+  worker and client can decode.
+- `context` has the namespace and the workflow's ID, to choose a key by or to
+  tie a value to its workflow. A child's input and result have the child's ID,
+  and a signal to another workflow has that one's. The ID is empty for a
+  schedule, and for an activity that is finished by its task token. The
+  other SDKs' context also describes the activity; ours doesn't.
+- A layer that needs a `temporal.PayloadCodec` and is one makes a chain. With
+  `{ Encryption, Compression, temporal.Client.Encoded }`, values are compressed
+  and then encrypted, if `Compression` calls the codec under it.
+- To read a history that was fetched without the codec, or saved, use
+  `temporal.decode_history`. `temporal.replay` can then run it.
+
+When a codec fails, nothing is lost, and what failed is tried again:
+
+| What failed | What happens |
+|---|---|
+| Decoding a workflow task, or encoding its answer | the task fails, and the workflow waits until a worker can do it |
+| Decoding an activity task, or encoding its result | the attempt fails, and the retry policy decides |
+| Encoding a heartbeat | it isn't sent, and the worker logs a warning, once for each attempt. With a `heartbeat_timeout` the attempt then times out |
+| A client's call | it fails with `PayloadConversion` |
+
+The message of `temporal.PayloadConversionError` becomes part of the failure, so
+don't put secrets in it.
 
 ## Compared with the other SDKs
 
