@@ -458,6 +458,25 @@ The story of a failed run names the child in each line that is about one:
 
 [children_tests.blood](../pkg/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
 
+## With search attributes
+
+A test's namespace defines no search attributes of its own. If the workflow sets some, say which there are, with the struct that the program uses:
+
+```blood
+temporal.testing.simulate(mut tape, order_workflow.with_search_attributes(OrderFields.definitions()), "tea")?
+```
+
+Without it, the test fails with a message that names the attribute. It works in every function on this page that takes a workflow, and in `temporal.testing.execute_locally`. Call it once for each struct. A workflow's children are in the same namespace.
+
+A test with [`each_order`](#try-every-order-of-signals-and-updates) has a client of its own, and defines them as a program does:
+
+```blood
+provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+    temporal.Client.add_search_attributes<OrderFields>()?
+    ..
+}
+```
+
 ## Try every order of signals and updates
 
 A workflow with handlers can fail because of when a signal arrives. `each_order` runs a test once for every order in which the client's calls, workflow tasks and activities can fall:

@@ -7,7 +7,7 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
-| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | Reading a history takes six times as long as it could: 5 µs per event |
+| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes four to ten times as long |
 
 ## 1. Values in a `Mutex` are never freed
 

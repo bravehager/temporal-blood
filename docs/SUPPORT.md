@@ -28,7 +28,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Cron | yes | `cron_schedule`, `cron_backoff`: after a run completes, times out or fails without a retry left, the next one waits for the next time of the schedule. Nothing follows one that was canceled or terminated. `Cron` (`pkg/server/scheduler/cron.blood`) finds the same times as Temporal, also when clocks change. The SDK's `cron_schedule` sets it for a start, a signal with start or a child, and `Workflow.info()` tells it. A workflow can't read the last run's result or failure | `WorkflowExecutionInfo.cron_schedule`, `common/backoff/cron.go` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded, also those of runs that this one continued as. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of the run that follows | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. Lists and `describe` show it | `WorkflowExecutionInfo.memo` |
-| Search attributes at start | server only | those that Temporal predefines, with the same checks as when a workflow upserts them. Ours has no way to define more | `WorkflowExecutionInfo.search_attributes` |
+| Search attributes at start | yes | those that every namespace has and those that this one defines, with the same checks as when a workflow upserts them | `WorkflowExecutionInfo.search_attributes` |
+| Search attributes that the namespace defines | yes | `pkg/server/custom_attributes.blood`: added, listed and removed as on Temporal's SQL stores, where each is a name for one of a fixed number of columns: 10 for `Keyword` and 3 for each other type. A new one gets the first free column, where Temporal takes any. A new definition counts at once, also on Temporal's development server; a larger one can take some seconds. In a test, `temporal.server.Operator.Served` answers for the server in the same process | `NamespaceConfig.custom_search_attribute_aliases`, `service/frontend/operator_handler.go` |
 | Start delay | yes | the first workflow task waits as for a retry's backoff (`backing_off`): a signal waits too, and a cancel request or signal-with-start ends it | `first_workflow_task_backoff`, `WorkflowExecutionInfo.execution_time` |
 | Completion callbacks, time skipping, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
@@ -91,12 +92,12 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace. The SDK can't set a child's search attributes |
+| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace |
 | `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
 | `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
-| `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no option for the next run's search attributes, which are those that this run ends with |
+| `ContinueAsNewWorkflowExecution` | yes | must be the last command. The next run gets the search attributes that this one ends with, unless the command has some |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |
-| `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |
+| `UpsertWorkflowSearchAttributes` | yes | kept with the run, as `search_attributes`, within Temporal's size limits. The SDK sends it for `Workflow.upsert_search_attributes` and for patches |
 | `ModifyWorkflowProperties` | yes | changes the memo, the only property it has. The SDK sends it for `Workflow.upsert_memo` |
 | `ProtocolMessage` (updates) | yes | names a message that accepts or completes an update |
 
@@ -148,7 +149,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Listing schedules | yes | `temporal.Client.list_schedules`. As on Temporal's server, a query can only ask for `ScheduleId` and `TemporalSchedulePaused`. `ScheduleNextActionTime` and the three others of Temporal's newer kind of schedule can be named, and have no value | visibility, `prepareSchedulerQuery` |
 | Counting schedules, `CountSchedules` | server only | `count_schedules`. The client doesn't ask | `CountSchedules` |
 | The times to come, `ListScheduleMatchingTimes` | server only | `list_schedule_matching_times`. The client doesn't ask | a query to the schedule's workflow |
-| The schedule's own memo and search attributes | server only | in its run. The client doesn't set them. An update that leaves out a search attribute doesn't take it away: Temporal does so with those that the namespace defines, and ours defines none | `CreateScheduleRequest`, `UpdateScheduleRequest` |
+| The schedule's own memo and search attributes | server only | in its run. The client doesn't set them. An update that has search attributes takes away those that the namespace defines and that it leaves out |
 | Keeping a workflow's ID | no | v1.33.0 ignores it too | `SchedulePolicies.keep_original_workflow_id` |
 | Time skipping | no | Temporal refuses it as well, unless it is configured to allow it | `SchedulePatch.time_skipping_config` |
 
@@ -196,7 +197,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Describing a workflow | partial | `WorkflowHandle.describe` ([DEFINITIONS.md](DEFINITIONS.md#describing-a-workflow)), `pkg/server/describe.blood`, and `temporal workflow describe` works. Four things differ. Temporal still lists the activities that a run had when it closed, and we don't keep them. The time a workflow task was first scheduled is that of the last one if a worker asked for more time. State transitions are counted by writes. A run that isn't there is named by its run ID only. Callbacks, Nexus operations and a pause are never there, as nothing makes them |
 | Listing workflows | yes | `temporal.Client.list_workflows` ([DEFINITIONS.md](DEFINITIONS.md#finding-workflows)), and `temporal workflow list` works |
 | Counting workflows | yes | `temporal.Client.count_workflows`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
-| The query language | yes | as on Temporal's SQLite and other SQL stores: no `ORDER BY`. Search attributes that a namespace defines are unknown, since ours defines none |
+| The query language | yes | as on Temporal's SQLite: no `ORDER BY`, and `GROUP BY` only for `ExecutionStatus`. In a `Text` attribute, accents are ignored on Latin letters up to U+017F, where SQLite knows more |
 | Speed with many runs | differs | The server reads the records one after another, and Temporal's database has an index for each attribute. A list stops when its page is full, and a count reads them all |
 | `ScanWorkflowExecutions`, `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions` | no | Older calls. Temporal answers them with the same lists |
 | Batch operations | no | `temporal workflow terminate --query` and its like |
@@ -215,6 +216,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
 | Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
+| What the namespace defines | yes | `namespaces`, with the API's `NamespaceConfig` in the row, where Temporal has its own `NamespaceDetail` |
 | Shards, range IDs | yes | `shards`. A workflow is in the shard that Temporal would put it in. There is one shard unless a program that embeds the server asks for more |
 | Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
 | Number of shards | yes | in `cluster_metadata_info`, decided when the database is new |
