@@ -19,6 +19,8 @@ The worker reads the whole history for each task, decodes it, builds the engine'
 
 Decoding is most of it. The time to fetch the history comes on top.
 
+Nearly all of the decoding is waste. By instruction count, 96% of it is `memset`: for each event, one function clears 62 places of 2,936 bytes. That fits `HistoryEvent.merge_reader`, which is generated and has a place for each kind of event, of which it uses one. If that is fixed, all of the times without a cache fall by a lot, and what keeping the history saves is less. `harness/sticky/decode.blood` shows it.
+
 ## What can be kept
 
 **The history (A).** The worker keeps the decoded events, and adds the new ones. That leaves the last two columns: 4 ms for a task after 1,000 steps, and 170 ms after 10,000. It takes no threads, and works for every workflow. Keeping the engine's state too would leave the third column, 2 ms and 42 ms. That was not built, only measured as the difference.
@@ -115,6 +117,8 @@ So the property holds that every run is tested by a replay, in the tests. In pro
 - **`temporal.testing.simulate`** doesn't keep runs yet. A user's test still replays each task.
 - **Metrics** for the cache.
 - **`ResetStickyTaskQueue`** on our server.
+- **A run that loses its thread** loses all, and its next task reads the whole history again. Keeping the history beside the thread would avoid that, for the memory of both.
+- **The simulation of every test workflow.** The comparison covers the demo workflows and one with handlers. The other workflows in the tests, which go through `simulate`, aren't compared.
 - **Threads.** The limit of 100 is fixed, whatever the worker's other limits are. A worker with 100 long activities, which take two threads each, and 100 kept runs would run out.
 - **Conformance.** The server's rules have tests here, but no recording from a real server.
 

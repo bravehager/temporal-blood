@@ -73,6 +73,7 @@ pub fn order(o: Order) -> str needs { temporal.Workflow } fails { temporal.Suspe
 ### What it means for the rest of the language
 
 - **Signatures.** Nothing changes. A function that forks says `needs { Tasks }` already. One that waits for a channel doesn't say so today, and wouldn't then. There is no second kind of function.
+- **Services.** A task keeps what it was given when it was forked, through each wait, because its scope lies inside the `provide`. That is so for a task of `PoolTasks` today: one that waits for a channel and then calls a service of its own works. The interpreter's bare `std.tasks.fiber_spawn` refuses a callback that uses services, as such a fiber may outlive the `provide`. So the layer should be for `fork` in a scope, and not make `fiber_spawn` native. A workflow needs one service, `temporal.Workflow`, and provides it inside the task.
 - **Borrows held over a wait.** They stay valid. The stack doesn't move, and the scope that lends outlives the task, as now. What a task may take from outside, `Portable` and `Shareable`, is what it is for threads, since a task may go on on another thread.
 - **`defer`, `errdefer` and linear values.** A task still runs to its end, by returning or by a failure. So each `defer` runs and each linear value is consumed, by the rules there are. Nothing can drop a stack that is waiting.
 - **Cancellation.** As now: a canceled scope wakes the wait, and the code leaves.
@@ -166,5 +167,6 @@ A task that is blocked on a channel, whose sink is linear, already is such a val
 
 - **Nothing at all.** For up to about 100 workflows in memory it is, and the rest keep their history, which already takes away about nine tenths of the time of a task after 1,000 steps. This is a fair answer if Blood's maintainers want nothing new.
 - **Only the setting.** For workers of the usual size it is.
+- **Threads outside the pool.** There is a layer for them in `std`, `OffPoolTasks`, which is only for Blood's own packages: a program can't name it. A layer of our own for `Tasks` needs foreign code and `std.Unsafe`. So does calling `pthread_create`, and the C entry point can't be generic, while the workflow's code is. We didn't build on either.
 - **Only stacks from C, in our package.** No. The runtime would not know of them, and every program that uses the SDK would have to allow foreign code.
 - **Parts 1 and 2 without 3.** A workflow that waits in `temporal.all` still runs from its start, from the history that the worker keeps.
