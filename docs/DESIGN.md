@@ -27,7 +27,9 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
-A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+
+The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. That includes what stands in the bounds and types of public functions, so that a user can wrap any of them in a function of their own. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. They are declared with their whole name, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
@@ -81,7 +83,7 @@ Queries run last, on the state as the main function and handlers left it.
 
 ### Logs
 
-`Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+The layer of `temporal.Workflow` that the engine provides is one of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
 
 It is a layer of `temporal.Metrics` in the same way, and the count covers metrics along with lines. What a workflow measures is kept even if nothing takes metrics, and then dropped by the worker.
 
@@ -148,7 +150,7 @@ A worker that serves several workflows can declare their inputs as one enum and 
 enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
 ```
 
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field.
+Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
 
 ## The worker
 
@@ -172,7 +174,7 @@ The defaults are Rust's. The worker takes a slot before it polls, because a task
 
 ### Workflow tasks at once
 
-Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
+Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. The code that a worker runs for a workflow has no `needs`, so nothing the worker's activities use can reach a workflow. Only a set of workflows written by hand, without a derive, can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
 
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
@@ -217,7 +219,7 @@ When its token is canceled, the worker stops polling. It then waits for the task
 
 A poll that is waiting when the worker stops is cut short with `run`, and with `run_until` if its token belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
-`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A `WorkflowSet` written by hand can be registered too, if it says its `names`. The tests do that.
+`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
 
