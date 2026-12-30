@@ -1,0 +1,267 @@
+/// A program that starts its worker again when it crashes (docs/DESIGN.md,
+/// "Restarting a worker").
+///
+/// The program runs twice. The first process is the parent: it starts the
+/// second, which is the worker, and waits. The parent has no client of its
+/// own until there is something to report.
+namespace temporal
+
+/// What a worker knows of the process that watches over it.
+@derive(Eq, Show) pub struct temporal.internal.Watch {
+    /// The file for its notes.
+    notes: str
+    /// The runs that it isn't to touch.
+    set_aside: Vec<str>
+}
+
+/// Say to a process that it is the worker: where its notes go, and which runs
+/// it leaves alone, with commas between them.
+priv const NOTES: str = "TEMPORAL_WORKER_NOTES"
+priv const SET_ASIDE: str = "TEMPORAL_WORKER_SET_ASIDE"
+
+/// How long the parent waits before it starts the next worker: a second after
+/// the first crash, and twice as long after each that follows, up to five
+/// minutes. A worker that ran for a minute was well, so the next wait is the
+/// first again.
+priv const FIRST_WAIT: std.time.Duration = std.time.seconds(1)
+priv const LONGEST_WAIT: std.time.Duration = std.time.seconds(300)
+priv const WELL_AFTER: std.time.Duration = std.time.seconds(60)
+
+/// The wait before the next worker, after `crashes` in a row.
+pub fn temporal.internal.wait_after(crashes: u64) -> std.time.Duration {
+    let ns = FIRST_WAIT.ns
+    for _ in 1..crashes { if ns < LONGEST_WAIT.ns { ns *= 2 } }
+    std.time.nanos(std.num.min(ns, LONGEST_WAIT.ns).to_u64())
+}
+
+/// Runs `body`, which runs a worker, in a process of its own, and starts that
+/// again if it crashes. Gives what `body` does, or the exit code of the
+/// process if the program ended itself.
+///
+/// ```blood
+/// pub fn main() -> u8 {
+///     provide { temporal.Host } {
+///         temporal.with_restarts() {
+///             provide { Greetings.Live, Greetings.Worker } { .. }
+///         }
+///     }
+/// }
+/// ```
+///
+/// **Code before the block runs twice**, once in each process, as the second
+/// runs the program from its start. So put everything into the block. This
+/// process runs none of it.
+///
+/// After a crash this process fails the tasks that the worker had, so that the
+/// server gives them out again at once. A workflow whose task was in progress
+/// in two crashes is set aside: no worker runs it until this program starts
+/// anew, or somebody resets it. The log says so. docs/DEFINITIONS.md, "When a
+/// worker crashes", has the rest, and what this can't save.
+///
+/// The body runs its worker with `Worker.run`.
+pub fn with_restarts(body: () -> u8) -> u8 needs { Activity, Metrics, http.HostLookup, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    if std.sys.Env.var_non_empty(NOTES) is .Some(path) && take_notes(path) {
+        let set_aside: Vec<str> = if std.sys.Env.var_non_empty(SET_ASIDE) is .Some(ids) { std.text.split(ids, ",") } else { [] }
+        // What it writes to stderr goes to the parent. Without this, its first
+        // line after the parent is gone would end it in the middle of its tasks.
+        std.sys.Process.ignore_sigpipe()
+        Activity.watched(internal.Watch { notes: path, set_aside })
+        return body()
+    }
+    try { watch_over_worker()? } catch {
+        std.sys.IoError { path, kind } => {
+            let why = "$path: $kind"
+            std.Log.log(.Error, WORKER_LOG_TARGET, "Can't start the worker in a process of its own", [.Str("error", why)])
+            1
+        },
+        Error { message, .. } => {
+            std.Log.log(.Error, WORKER_LOG_TARGET, "Can't start the worker in a process of its own", [.Str("error", message)])
+            1
+        },
+    }
+}
+
+/// Whether the notes at `path` are for this process: those that no process has
+/// taken yet. A program that an activity starts gets the same environment, but
+/// it isn't the worker.
+priv fn take_notes(path: str) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text else { return false }
+    text.is_empty() && (try append_line(path, TAKEN)).is_ok()
+}
+
+/// How a worker process ended.
+@derive(Eq, Show) pub struct temporal.internal.WorkerEnd {
+    exit: std.sys.Exit
+    /// The line in which Blood says where the program trapped.
+    trap: Option<str> = .None
+    ran: std.time.Duration = std.time.seconds(0)
+    told_to_stop: bool = false
+}
+
+/// A trap, or a signal that nobody asked for. Any other exit code is the
+/// program's own, and a new worker would only end the same way.
+pub fn temporal.internal.WorkerEnd.is_crash(e: internal.WorkerEnd) -> bool {
+    match e.exit { .Code { code } => code == 101, .Signal { .. } => !e.told_to_stop, .Unknown => true }
+}
+
+pub fn temporal.internal.WorkerEnd.code(e: internal.WorkerEnd) -> u8 { match e.exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 } }
+
+pub fn temporal.internal.WorkerEnd.why(e: internal.WorkerEnd) -> str {
+    if e.trap is .Some(t) { return t.clone() }
+    match e.exit { .Signal { number } => "ended by signal $number", .Code { code } => "exit code $code", .Unknown => "unknown" }
+}
+
+/// Runs workers until one ends other than by a crash, or this process is told
+/// to stop. Gives the exit code of the last.
+priv fn watch_over_worker() -> u8 needs { Metrics, http.HostLookup, std.Log, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let name = std.Uuid.v4() catch { e => fail error(.Internal, "no randomness for the name of its notes: $e") }
+    let path = "${std.sys.temp_dir()}/temporal-worker-${name.text()}.notes"
+    if (try write_notes(path, "")) is .Err(e) {
+        let why = "$e"
+        fail error(.FailedPrecondition, "with_restarts keeps notes in a file, and can't write $path: $why. Set TMPDIR to a directory that it can write to")
+    }
+    defer { std.sys.Fs.remove(path) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_watcher(move signals)
+    if any_thread_unprotected() { fail error(.FailedPrecondition, "the program started tasks before with_restarts, so Ctrl-C and SIGTERM would end it without its worker: call with_restarts first") }
+    let suspects = internal.Suspects {}
+    loop (crashes: u64 = 1) {
+        write_notes(path, "")?
+        let end = run_worker_process(path, suspects.set_aside, signals)?
+        if !end.is_crash() && !end.told_to_stop { return end.code() }
+        let is_new = end.ran >= WELL_AFTER
+        let crashes = if is_new { 1 } else { crashes }
+        let why = end.why()
+        let left = internal.LeftBehind.read(std.sys.Fs.read_text(path) ?? "")
+        if end.is_crash() {
+            std.Log.log(.Error, WORKER_LOG_TARGET, "The worker crashed", [.Str("error", why), .Int("ran_for_s", end.ran.ns / 1_000_000_000), .Uint("tasks", left.open.len())])
+            if left.server.is_none() { std.Log.log(.Error, WORKER_LOG_TARGET, "It had not come to Worker.run, so there is nothing to report", []) }
+            let set_aside = suspects.crashed(left.open, is_new)
+            for t in set_aside { log_set_aside(t, set_aside.len(), why) }
+        }
+        if left.unreadable > 0 { std.Log.log(.Warn, WORKER_LOG_TARGET, "Some notes of the worker can't be read, so their tasks have to time out", [.Uint("lines", left.unreadable)]) }
+        report_lost(left, why, signals)
+        if end.told_to_stop { return end.code() }
+        let wait = internal.wait_after(crashes)
+        std.Log.log(.Info, WORKER_LOG_TARGET, "Starting the next worker after a wait", [.Int("wait_s", wait.ns / 1_000_000_000)])
+        if (std.sys.Signals.wait(signals, .Some(wait.ns.to_u64())) ?? .None) is .Some(_) { return 0 }
+        continue(crashes + 1)
+    }
+}
+
+/// Starts this program again as the worker, and waits for it. Passes on what
+/// it writes to stderr, and Ctrl-C and SIGTERM. The second ends it at once.
+priv fn run_worker_process(path: str, set_aside: Vec<str>, signals: std.sys.SignalWatcher) -> internal.WorkerEnd needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in std.os.args() { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = ["$NOTES=$path", "$SET_ASIDE=${std.text.join(set_aside, ",")}"]
+    for (k, v) in std.sys.Env.vars() { if k != NOTES && k != SET_ASIDE { env.push("$k=$v") } }
+    cmd.env = .Some(env)
+    let started = std.sys.Clock.now()
+    // It has a group of its own: a terminal sends Ctrl-C to the whole group, and
+    // it would take that and ours for two. Its stdin hangs up when this process
+    // ends, however that happens.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let told: u64 = 0
+    let lines = internal.TrapLine {}
+    let exit = loop {
+        let n = pass_on_stderr(mut child, mut lines)
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+            told += 1
+            (try std.sys.Process.kill(pid, if told == 1 { 15 } else { 9 })).ok() ?? ()
+        }
+        if n > 0 { continue }
+        match try child.try_wait() { .Ok(.Some(e)) => break e, .Ok(.None) => {}, .Err(_) => break .Unknown }
+    }
+    // What it wrote last, unless a process that it has left goes on writing.
+    for _ in 0..1_000u64 { if pass_on_stderr(mut child, mut lines) == 0 { break } }
+    let _ = try child.close_exit()
+    internal.WorkerEnd { exit, trap: lines.found.clone(), ran: std.time.nanos(std.sys.Clock.now() - started), told_to_stop: told > 0 }
+}
+
+/// Writes what `child` has written to stderr within a moment, and gives how
+/// many bytes that was.
+priv fn pass_on_stderr(mut child: std.sys.IoChild, mut lines: internal.TrapLine) -> u64 needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let n = child.read_stderr_within(mut chunk, 50_000_000) catch { std.sys.IoError { .. } => 0 }
+    if n > 0 {
+        std.sys.Stdio.write_err_bytes_no_sigpipe(chunk.view_of()) ?? ()
+        lines.hear(std.sys.decode_utf8_lossy(chunk.view_of().to_vec()))
+    }
+    n
+}
+
+/// Finds the line in which Blood says where a program trapped, in text that
+/// comes in pieces.
+@derive(Eq, Show) pub struct temporal.internal.TrapLine {
+    /// The last line, which may go on in the next piece.
+    begun: str = ""
+    found: Option<str> = .None
+}
+pub fn temporal.internal.TrapLine.hear(mut t: internal.TrapLine, piece: str) {
+    let lines = std.text.split("${t.begun}$piece", "\n")
+    for i in 0..lines.len() - 1 { if lines[i].starts_with("blood trap: ") { t.found = .Some(lines[i].clone()) } }
+    t.begun = lines[lines.len() - 1].clone()
+}
+
+/// Tells the server what the worker left. Tries for a while if it can't be
+/// reached. What isn't reported has to time out.
+priv fn report_lost(left: internal.LeftBehind, why: str, signals: std.sys.SignalWatcher) needs { Metrics, http.HostLookup, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals } {
+    let .Some(server) = left.server else { return }
+    if left.open.is_empty() && left.workers.is_empty() { return }
+    let options = ClientOptions { target: server.target.clone(), temporal_namespace: server.temporal_namespace.clone(), identity: .Some(server.identity.clone()) }
+    loop (tries: u64 = 1) {
+        let r = try { provide { Client.Live(options) } { report_all(left, why, server.identity)? } }
+        let .Err(e) = r else { return }
+        // Reporting one twice does no harm: the server refuses the second.
+        if e.is_transient() && tries < 10 && (std.sys.Signals.wait(signals, .Some(500_000_000)) ?? .None).is_none() { continue(tries + 1) }
+        std.Log.log(.Error, WORKER_LOG_TARGET, "Can't report the tasks that were lost, so they have to time out", [.Str("error", e.message), .Uint("tasks", left.open.len())])
+        return
+    }
+}
+
+/// Reports every task in `left`, and that its workers are gone, so that
+/// nothing waits for them.
+priv fn report_all(left: internal.LeftBehind, why: str, identity: str) needs { Frontend, std.Log } fails { Error } {
+    for w in left.workers {
+        let own: Option<temporal.api.taskqueue.v1.TaskQueue> = if w.own_queue.is_empty() { .None } else { .Some(temporal.api.taskqueue.v1.TaskQueue { name: w.own_queue.clone() }) }
+        say_shutdown(w.key, w.task_queue, own, [])
+    }
+    for t in left.open {
+        let kind = if t.is_activity { "activity" } else { "workflow task" }
+        let r = internal.CrashReport.of(t, why, identity)
+        if r is .Leave { emit_log(.Warn, WORKER_LOG_TARGET, "A task was lost, and has to time out", [.Str("kind", kind)], t.fields()); continue }
+        let taken = match try internal.CrashReport.send(r) {
+            .Ok(taken) => taken,
+            .Err(e) => {
+                if e.is_transient() { fail e }
+                emit_log(.Error, WORKER_LOG_TARGET, "Can't report a task that was lost, so it has to time out", [.Str("kind", kind), .Str("error", e.message)], t.fields())
+                continue
+            },
+        }
+        if taken { emit_log(.Warn, WORKER_LOG_TARGET, "A task was lost, and is reported as failed", [.Str("kind", kind)], t.fields()) }
+    }
+}
+
+/// Says that a run is set aside, one of `count` at once, and how to have it
+/// run again.
+priv fn log_set_aside(t: internal.NotedTask, count: u64, why: str) needs { std.Log } {
+    let text = if count == 1 { "A workflow was in progress in two crashes, so it is set aside and no worker of this program runs it. Fix its code first. Then start the program anew, which releases every such run. Or release this one alone: find the last WorkflowTaskFailed or WorkflowTaskTimedOut with `temporal workflow show`, and give its event ID to `temporal workflow reset --event-id`" }
+        else { "One of several workflows that were in progress in two crashes, and only one may be to blame. They are set aside, and no worker of this program runs them. Fix the code first. Then start the program anew, which releases every such run. Or release one alone: find its last WorkflowTaskFailed or WorkflowTaskTimedOut with `temporal workflow show`, and give the event ID to `temporal workflow reset --event-id`" }
+    emit_log(.Error, WORKER_LOG_TARGET, text, [.Str("error", why), .Uint("set_aside_at_once", count)], t.fields())
+}
+
+/// Whether the process that started this one is gone: our stdin, a pipe from
+/// it, has hung up then. This asks without reading, so it never waits.
+priv fn parent_is_gone() -> bool needs { std.sys.Poll } {
+    let .Ok(queue) = try std.sys.Poll.open() else { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let asked = try {
+        std.sys.Poll.register(mut queue, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut queue, mut events, .Some(0))?
+    }
+    let _ = try std.sys.Poll.close(mut queue)
+    asked.is_ok() && events.any { e => e.hangup }
+}
