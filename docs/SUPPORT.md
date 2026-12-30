@@ -56,7 +56,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Counts of local activity retries (`metering_metadata`) | no | the SDK doesn't send them, and the server ignores them | `RespondWorkflowTaskCompletedRequest.metering_metadata` |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
-| Workflow info in workflow code | yes | `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-knows-of-itself)). A parent and a root come from a Temporal server only, as ours has no children | in the SDKs |
+| Random numbers, UUIDs and workflow info in workflow code | yes | `pkg/temporal/workflow_random.blood`, `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)). A parent and a root come from a Temporal server only, as ours has no children | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 

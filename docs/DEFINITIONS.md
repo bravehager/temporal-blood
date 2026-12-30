@@ -34,7 +34,7 @@ The model is ahead of the code.
 | A workflow's memo | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
-| What a workflow knows of itself | built. Not its search attributes |
+| Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
 | Child workflows | built. Our own server can't pass on a cancel yet |
 | Signals and cancels from one workflow to another | not built |
@@ -654,6 +654,45 @@ such as a sleep between tries.
 
 **`dbg` prints from code that doesn't count**, so a line can appear several
 times, or with a default in it. [`std.Log`](#logs) doesn't.
+
+## Random numbers and IDs
+
+Workflow code runs again from its start, and has to do the same each time. So
+it draws random numbers and UUIDs from the run, with the names the Rust SDK
+has:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn raffle(entrants: Vec<str>) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let winner = entrants[temporal.Workflow.random<u64>() % entrants.len()].clone()
+    let ticket = temporal.Workflow.uuid4()
+    Prizes.execute_send(winner, ticket, quick())?
+    "$winner won with $ticket"
+}
+```
+
+`random` gives an integer of 8 to 64 bits, or an `f32` or `f64` from 0 up to 1,
+without 1. `uuid4` gives a UUID in lower case. Neither is fit for a password or
+a key: whoever knows the run's ID and the code can work them out.
+
+An added or removed draw changes those after it, which is a change to the
+workflow like any other ([Changing a workflow](#changing-a-workflow)). A library
+can keep its draws apart from the workflow's with a name of its own:
+
+```blood
+let jitter = temporal.Workflow.random_stream("example.com/retries")
+let share = jitter.random<f64>()
+```
+
+The same name goes on where it was. Each handler and each branch of
+`temporal.all` draws numbers of its own too, for `random` and for every name.
+
+A new run draws other numbers, and so does a run that was reset, from that
+point on. A query handler, a validator, a wait's condition and `@temporal.init`
+can't draw. In a query that fails the query alone.
+
+There are no side effects as in Go. The Rust SDK has none either: a local
+activity does the same.
 
 ## What a workflow knows of itself
 

@@ -121,6 +121,12 @@ Local and other activities share one sequence of numbers, and a marker names its
 
 If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
 
+### Random numbers
+
+Each draw ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)) is a hash of four things: the run's seed, the place that draws, the name of the stream, and how many times that place has drawn from it. The place is a handler or the main function, and a branch in it. A single sequence for the whole workflow, as in the Rust SDK, wouldn't do: here branches and handlers can take turns in another order when the code runs again. For the same reason the numbers aren't those that Rust would draw.
+
+The seed is the ID of the run that history began with. A reset puts its new run ID in the `WorkflowTaskFailed` event, which is the seed from the next workflow task on. The IDs that children get don't count as draws.
+
 ### Child workflows
 
 A child is one command with two answers: that it started or couldn't, and how it closed. So the engine keeps two entries for it, one after the other. History names both answers by the ID of the event that the command became, so a child has no number of its own, unlike a timer or an activity. That event is compared by the child's workflow ID and type.

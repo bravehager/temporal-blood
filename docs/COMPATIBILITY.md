@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 49 | 0 | 85 | 7 |
 | Python hello samples | 22 | 16 | 0 | 5 | 1 |
-| Rust tests, in groups | 123 | 46 | 9 | 67 | 1 |
-| Rust tests, one by one | 285 | 130 | 27 | 127 | 1 |
+| Rust tests, in groups | 123 | 50 | 8 | 64 | 1 |
+| Rust tests, one by one | 285 | 134 | 26 | 124 | 1 |
 
 ## Blockers
 
@@ -55,7 +55,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 10 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| random numbers | SDK | Deterministic random numbers and UUIDs in workflow code | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
@@ -282,7 +281,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
 | client_interactions.rs: Static summary and details | blocked | describe and list. They are in the started event | `static_summary_and_details_visible_after_start` |
 | client_interactions.rs: Client interceptors | blocked | headers and interceptors | `client_interceptors_respect_registration_order` |
-| continue_as_new.rs: Random streams after continue-as-new | blocked | random numbers | `continue_as_new_reseeds_named_random_streams` |
+| continue_as_new.rs: Random streams after continue-as-new | works | "a workflow draws the same numbers when it runs again, in branches and handlers too" | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | worker versioning. The hint itself works: "a workflow learns that the server suggests to continue as new" | `continue_as_new_suggested_flag_exposed` |
 | continue_as_new.rs: Clearing search attributes | blocked | search attributes | `clear_search_attributes_on_continue_as_new` |
 | continue_as_new.rs: Continue as new and close | works | "continue_as_new: twenty workflows of five runs each on one worker" | `continue_as_new_happy_path`, `continue_as_new_multiple_concurrent`, `wf_completing_with_continue_as_new` |
@@ -292,10 +291,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: The same, at a local activity | blocked | worker execution and options | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
 | determinism.rs: A changed activity ID or type | blocked | activity options. A changed type is caught; an activity ID can't be set | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | blocked | child workflows | `child_wf_id_or_type_change_is_nondeterministic` |
-| determinism.rs: Deterministic random in workflows | blocked | random numbers | `random_workflow_replays` |
+| determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
 | determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
-| determinism.rs: A nondeterministic future in a workflow | untested | Tried: the compiler refuses a workflow that needs `std.sys.Clock`. Test that | `nondeterministic_future_detection_fails_wft` |
+| determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-determinism.sh` | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | blocked | eager execution | `eager_wf_start`, `eager_wf_start_different_clients` |
 | event_groups.rs: Event group markers on child workflow commands | blocked | event group markers, child workflows | `pass_event_group_markers_on_start_child_workflow`, `event_groups_child_workflow_cancel`, `event_groups_child_workflow_signal`, `event_groups_child_workflow_cancel_handle` |
 | event_groups.rs: Event group markers on local activities | blocked | event group markers | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
@@ -347,7 +346,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | replay.rs: A replay worker's shutdown hook | blocked | headers and interceptors | `replay_shutdown_worker` |
 | replay.rs: An older patch marker format | works | "a marker as Core once wrote it" | `replay_old_patch_format` |
 | resets.rs: Reset a workflow | works | "reset_workflow: a reset workflow runs again from its first task" | `reset_workflow` |
-| resets.rs: Random seeds after a reset | blocked | random numbers | `reset_randomseed` |
+| resets.rs: Random seeds after a reset | works | "after a reset, a workflow draws other numbers" | `reset_randomseed` |
 | signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
 | signals.rs: Signal-with-start from a workflow test | blocked | headers and interceptors. Without them it works: "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" | `sends_signal_with_create_wf` |
 | signals.rs: Signal a child | blocked | external workflows, child workflows | `sends_signal_to_child` |
