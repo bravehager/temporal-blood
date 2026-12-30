@@ -1919,17 +1919,20 @@ how many there are. The query is in Temporal's
 finds all:
 
 ```blood
-let overdue = temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")
-while overdue.next()? is .Some(w) {
+for w in temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")? {
     let owner = w.memo().get<str>("owner")?
     temporal.Client.get_workflow_handle(order_workflow, w.id()).cancel("taking too long")?
 }
-let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20)).collect()?
+let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20))?
 ```
 
-The list fetches a page from the server when `next` needs one. If that fails,
-`next` can be called again, and goes on from there. Open workflows come first,
-and then the last to close.
+Open workflows come first, and then the last to close. If there may be very
+many, `scan_workflows` gives them one by one, and holds only a page of them at a
+time. It stops when the closure fails:
+
+```blood
+temporal.Client.scan_workflows("WorkflowType = 'order'") { w => archive(w)? }?
+```
 
 What it gives of each is a copy, which can be a moment old. A workflow
 that was just started may not be there yet. To act on one, get its handle.
@@ -1960,6 +1963,30 @@ for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
 
 In `temporal.testing.simulate`, a test can't list or count workflows.
 
+### Describing a workflow
+
+`describe` asks the server about one workflow, by its handle:
+
+```blood
+let d = temporal.Client.get_workflow_handle(order_workflow, "order-1").describe()?
+if d.status() == .Running { std.Log.info("${d.static_summary()? ?? d.id()}: ${d.history_length()} events", []) }
+for a in d.pending_activities() {
+    let why = if a.last_failure() is .Some(f) { f.message.clone() } else { "" }
+    std.Log.info("waits for ${a.activity_type()}, attempt ${a.attempt()} $why", [])
+}
+```
+
+A handle with a run describes that run, and one without a run the workflow's
+current one. Unlike a list, the answer is never out of date.
+
+A `WorkflowExecutionDescription` has the functions of a listed
+[`WorkflowExecution`](#finding-workflows), and `static_summary()`,
+`static_details()` and `pending_activities()`. As in Rust, the rest is in `raw`:
+the timeouts, and the children and workflow task that are pending. A workflow with
+handlers has a handle of its own, whose `handle` field has `describe`.
+
+In `temporal.testing.simulate`, a test can't describe a workflow.
+
 ### Schedules
 
 A schedule starts a workflow at set times. Our server keeps and runs schedules
@@ -1980,8 +2007,8 @@ fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error }
 ```
 
 The names are the Rust SDK's. `temporal.Client.get_schedule_handle(id)` gives the
-handle of a schedule that exists, and `temporal.Client.list_schedules()` a list that
-fetches a page when `next` needs one. The server adds the time to each
+handle of a schedule that exists, and `temporal.Client.list_schedules()?` all of them,
+or those of a query. `scan_schedules` gives them one by one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
@@ -2010,6 +2037,11 @@ let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.wor
 
 `set_worker_deployment_ramping_version` sends a `percentage` of the workflows
 to a version instead. The other calls about deployments aren't there.
+
+A version that no longer gets new workflows is `Draining`, and `Drained` once no
+open workflow is pinned to it. Stop its workers only then. `drainage_info` in
+`version_summaries` says how far it is. A test can check that this happens in
+time ([TESTING.md](TESTING.md#rainbow-deploys)).
 
 ## Payload codecs
 

@@ -8,7 +8,8 @@ versions of the code in one worker and lets each run remember which it uses.
 server send each run to the right one.
 
 Both are built here ([Changing a workflow](../DEFINITIONS.md#changing-a-workflow),
-[Versions](../DEFINITIONS.md#versions)), and so is a way to test a change
+[Versions](../DEFINITIONS.md#versions)), and so is testing a change with each of
+the usual ways to deploy it
 ([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
 
 Checked against source at the releases below on 2026-12-29. "Seen" marks what
@@ -369,7 +370,7 @@ times. [DESIGN.md](../DESIGN.md#matching) says how it works.
 | No activity attempts during a transition | history | It refuses to record the start (`service/history/api/recordactivitytaskstarted/api.go#L203-L250`) | `worker_versioning.blood` |
 | Current and ramping version of each queue, and routing by them | matching | The queue's user data (`common/persistence/data_interfaces.go#L550-L570`), which each partition has a copy of | `user_data.blood`, `routing.blood` |
 | Deployments and versions, and changing them | worker | A system workflow for each, whose activities tell matching (`service/worker/workerdeployment/activities.go#L82-L88`) | `deployments.blood`, one state machine for a deployment and its versions |
-| Drainage | worker, from visibility | A count of open pinned runs, which can be behind (`service/worker/workerdeployment/client.go#L1857-L1900`) | not built: a version stays draining |
+| Drainage | worker, from visibility | A count of open pinned runs, which can be behind (`service/worker/workerdeployment/client.go#L1857-L1900`) | `deployments.blood` counts them every three minutes |
 
 [SUPPORT.md](../SUPPORT.md) lists what else is missing. In the SDK the behavior
 is for all of a worker's workflows. Rust's default build ID, a checksum of the
@@ -435,7 +436,7 @@ Its limits:
   activity the old code scheduled isn't covered.
 - **One switch in each run, for all workers.** In a rolling deployment tasks go
   back and forth, and an old worker that meets a new marker fails its task.
-  Temporal expects that and retries. `temporal.testing.simulate` has rolling
-  deployments, and several one after another
-  ([TESTING.md](../TESTING.md#how-it-is-deployed)).
+  Temporal expects that and retries. In a rainbow deployment a pinned run doesn't
+  switch at all. `temporal.testing.simulate` has both, and several deployments one
+  after another ([TESTING.md](../TESTING.md#how-it-is-deployed)).
 - **Nothing else goes wrong**, as in `each_termination`.
