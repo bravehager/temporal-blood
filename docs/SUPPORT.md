@@ -34,6 +34,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Eager start, links | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
 | Child workflows | partial | `pkg/server/children.blood`, `children`, `parent`, which also names the root. A child reports how its last run ended, also after it was retried, continued as new or reset, and also to a run that a reset made of its parent. A run may wait for 2000 at once. When a run closes, also to continue as new or be retried, its open children are terminated, asked to cancel or left alone, by their parent close policy, whichever run they are in by then. From 10 children on, Temporal has a workflow of its own do that a little later. We do it at once and copy the name it leaves in the history, `temporal-sys-parent-close-policy-workflow`, but there is no such workflow to see. After a reset, a child that the new run took over isn't stopped when that closes: as on Temporal's server, it is still the child of the old run | `ChildExecutionInfo`, `WorkflowExecutionInfo.parent_*`, `root_*` |
+| Signals and requests to cancel from a workflow | yes | `pkg/server/external.blood`, `requests`. A run may wait for the answers to 2000 of each. A run that a reset makes passes on again what was answered after the reset point, as Temporal's does. The request ID of such a signal is made from the run and the event, not a UUID, and the workflow that got it keeps the ID, which Temporal removes later | `RequestCancelInfo`, `SignalInfo` |
 | One current run per workflow ID | yes | `Executions.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
@@ -85,8 +86,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace, `cron_schedule` or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
-| `RequestCancelExternalWorkflowExecution` | SDK only | our server refuses it. The SDK sends it for its own children only |
-| `SignalExternalWorkflowExecution` | no | |
+| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for its own children only |
+| `SignalExternalWorkflowExecution` | server only | refused for another namespace, too |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |

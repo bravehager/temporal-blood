@@ -1,0 +1,182 @@
+/// What a workflow asks of another, its own child or any: a signal, or to
+/// cancel. As with children (children.blood), the two runs are written on their
+/// own:
+///
+/// 1. The command writes the `...Initiated` event and a `PendingRequest`, with a
+///    `Cancel` or `Signal` transfer task.
+/// 2. That task passes the request on.
+/// 3. It writes to the run that asked how that went.
+///
+/// If 3 fails, the task does both again. The other run knows a signal by its
+/// request ID, and a second request to cancel changes nothing. A run that has
+/// closed asks nothing more, not even what its last workflow task asked for.
+namespace temporal.server
+
+/// How many requests of a kind a workflow may wait for at once
+/// (`limit.numPendingSignals.error`, `limit.numPendingCancelRequests.error`).
+priv const MAX_REQUESTS: u64 = 2000
+
+priv fn request_index(state: temporal.server.persistence.executions.MutableState, initiated_id: u64) -> Option<u64> { state.requests.find_index { r => r.initiated_id == initiated_id } }
+
+/// What event `id` of run `run_id` asks of another workflow. The request ID is
+/// made from the two, so every try has the same.
+fn pending_request(run_id: str, kind: temporal.server.persistence.executions.RequestKind, id: u64, batch_id: u64) -> temporal.server.persistence.executions.PendingRequest {
+    temporal.server.persistence.executions.PendingRequest { kind, initiated_id: id, initiated_batch_id: batch_id, request_id: "$run_id:$id" }
+}
+
+/// The transfer task that passes on a request.
+fn Transaction.pass_on(mut t: Transaction, r: temporal.server.persistence.executions.PendingRequest) { t.transfer(match r.kind { .Cancel => .Cancel, .Signal => .Signal }, "", r.initiated_id, 0) }
+
+/// Asks for something, unless too many requests of the kind wait.
+priv fn Transaction.ask(mut t: Transaction, kind: temporal.server.persistence.executions.RequestKind, event_type: temporal.api.enums.v1.EventType, attributes: temporal.api.history.v1.HistoryEvent_Attributes) -> Option<BadCommands> {
+    let pending: u64 = 0
+    for r in t.state.requests { if r.kind == kind { pending += 1 } }
+    if pending >= MAX_REQUESTS {
+        let (cause, what) = match kind {
+            .Cancel => (temporal.api.enums.v1.WorkflowTaskFailedCause.PendingRequestCancelLimitExceeded, "requests to cancel"),
+            .Signal => (temporal.api.enums.v1.WorkflowTaskFailedCause.PendingSignalsLimitExceeded, "signals to"),
+        }
+        return bad(cause, "the number of pending $what external workflows, $pending, has reached the per-workflow limit of $MAX_REQUESTS")
+    }
+    let id = t.add(event_type, attributes.clone())
+    let r = pending_request(t.state.run_id, kind, id, t.batch_id())
+    t.state.requests.push(r.clone())
+    t.pass_on(r)
+    .None
+}
+
+/// Checks that a request is for our namespace, as we have no other.
+priv fn check_namespace(asked: str, ours: str, what: str) fails { temporal.Error } {
+    if !asked.is_empty() && asked != (if ours.is_empty() { "default" } else { ours }) { fail error(.InvalidArgument, "$what for another namespace is something the temporal-blood server does not do") }
+}
+
+/// Whether it can be a run's ID, or names none.
+priv fn is_run_id(id: str) -> bool { id.is_empty() || (try std.Uuid.parse(id)).is_ok() }
+
+/// Asks another workflow to cancel. Returns what is wrong with the command, if
+/// anything. `completed` is the `WorkflowTaskCompleted` event, and
+/// `temporal_namespace` the one the worker says it works in.
+fn Transaction.cancel_other(mut t: Transaction, a: temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes, completed: u64, temporal_namespace: str) -> Option<BadCommands> fails { temporal.Error } {
+    check_namespace(a.r#namespace, temporal_namespace, "a request to cancel a workflow")?
+    let cause = temporal.api.enums.v1.WorkflowTaskFailedCause.BadRequestCancelExternalWorkflowExecutionAttributes
+    let what = "RequestCancelExternalWorkflowExecutionCommand"
+    let ns = a.r#namespace.clone()
+    let id = a.workflow_id.clone()
+    let run_id = a.run_id.clone()
+    if id.is_empty() { return bad(cause, "WorkflowId is not set on $what. Namespace=$ns RunId=$run_id") }
+    if ns.len() > MAX_ID_LENGTH { return bad(cause, "Namespace on $what exceeds length limit. WorkflowId=$id RunId=$run_id Namespace=$ns Length=${ns.len()} Limit=$MAX_ID_LENGTH") }
+    if id.len() > MAX_ID_LENGTH { return bad(cause, "WorkflowId on $what exceeds length limit. WorkflowId=$id Length=${id.len()} Limit=$MAX_ID_LENGTH RunId=$run_id Namespace=$ns") }
+    if !is_run_id(run_id) { return bad(cause, "Invalid RunId set on $what. WorkflowId=$id RunId=$run_id Namespace=$ns") }
+    if t.state.children.any({ c => c.initiated_id > completed && c.workflow_id == id }) {
+        return bad(cause, "Start and RequestCancel for child workflow is not allowed in same workflow task. WorkflowId=$id RunId=$run_id Namespace=$ns")
+    }
+    t.ask(.Cancel, .RequestCancelExternalWorkflowExecutionInitiated, .RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+        workflow_task_completed_event_id: completed.to_i64(), r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution: run_ref(id, run_id),
+        control: a.control.clone(), child_workflow_only: a.child_workflow_only, reason: a.reason.clone(),
+    }))
+}
+
+/// Signals another workflow, as `cancel_other` cancels one.
+fn Transaction.signal_other(mut t: Transaction, a: temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes, completed: u64, temporal_namespace: str) -> Option<BadCommands> fails { temporal.Error } {
+    check_namespace(a.r#namespace, temporal_namespace, "a signal to a workflow")?
+    let cause = temporal.api.enums.v1.WorkflowTaskFailedCause.BadSignalWorkflowExecutionAttributes
+    let what = "SignalExternalWorkflowExecutionCommand"
+    let .Some(to) = a.execution else { return bad(cause, "Execution is not set on $what.") }
+    let ns = a.r#namespace.clone()
+    let id = to.workflow_id.clone()
+    let run_id = to.run_id.clone()
+    let name = a.signal_name.clone()
+    if id.is_empty() { return bad(cause, "WorkflowId is not set on $what. Namespace=$ns RunId=$run_id SignalName=$name") }
+    if ns.len() > MAX_ID_LENGTH { return bad(cause, "Namespace on $what exceeds length limit. WorkflowId=$id Namespace=$ns Length=${ns.len()} Limit=$MAX_ID_LENGTH RunId=$run_id SignalName=$name") }
+    if id.len() > MAX_ID_LENGTH { return bad(cause, "WorkflowId on $what exceeds length limit. WorkflowId=$id Length=${id.len()} Limit=$MAX_ID_LENGTH Namespace=$ns RunId=$run_id SignalName=$name") }
+    if !is_run_id(run_id) { return bad(cause, "Invalid RunId set on $what. WorkflowId=$id Namespace=$ns RunId=$run_id SignalName=$name") }
+    if name.is_empty() { return bad(cause, "SignalName is not set on $what. WorkflowId=$id Namespace=$ns RunId=$run_id") }
+    if a.input is .Some(input) && input.encoded_len() > MAX_BLOB_SIZE { return fatal(cause, "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit.") }
+    t.ask(.Signal, .SignalExternalWorkflowExecutionInitiated, .SignalExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.SignalExternalWorkflowExecutionInitiatedEventAttributes {
+        workflow_task_completed_event_id: completed.to_i64(), r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution: run_ref(id, run_id),
+        signal_name: name, input: a.input.clone(), control: a.control.clone(), child_workflow_only: a.child_workflow_only, header: a.header.clone(),
+    }))
+}
+
+/// Passes on what event `initiated_id` of `state`'s run asked for, and tells
+/// that run how it went. Temporal's `processCancelExecution` and
+/// `processSignalExecution`.
+fn Queries.pass_on_request(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, initiated_id: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+    if state.status != .Running { return }
+    let .Some(i) = request_index(state, initiated_id) else { return }
+    let r = state.requests[i].clone()
+    let asked = event_at(state, r.initiated_batch_id, initiated_id)?
+    let request_id = if Bugs.planted(.RequestNotDeduped) { new_id()? } else { r.request_id.clone() }
+    let by = Caller { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), initiated_id, child_only: false }
+    let went: Result<(), temporal.Error> = match asked.attributes {
+        .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+            by.child_only = a.child_workflow_only
+            let req = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: a.workflow_execution.clone(), identity: HISTORY_SERVICE, request_id, reason: a.reason.clone() }
+            if is_self(state, a.workflow_execution) { .Err(error(.NotFound, "a workflow can't cancel itself")) } else { try qs.between_runs { mut qs => qs.request_cancel(req, .Some(by.clone()), now)? } }
+        },
+        .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+            by.child_only = a.child_workflow_only
+            let req = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: a.workflow_execution.clone(), identity: HISTORY_SERVICE, request_id, signal_name: a.signal_name.clone(), input: a.input.clone(), header: a.header.clone() }
+            if is_self(state, a.workflow_execution) { .Err(error(.NotFound, "a workflow can't signal itself")) } else { try qs.between_runs { mut qs => qs.signal_run(req, .Some(by.clone()), now)? } }
+        },
+        _ => fail error(.Internal, "event $initiated_id of run ${state.run_id} asks nothing of another workflow"),
+    }
+    if went is .Err(e) && !(e.kind is .NotFound) {
+        if Bugs.planted(.RequestGivenUp) { return }
+        fail e.clone()
+    }
+    qs.record_request(state.run_id, asked, went.is_ok(), now)?
+}
+
+/// Whichever run it names.
+priv fn is_self(state: temporal.server.persistence.executions.MutableState, to: Option<temporal.api.common.v1.WorkflowExecution>) -> bool { to is .Some(ex) && ex.workflow_id == state.workflow_id }
+
+/// Tells the run that asked, with event `asked`, whether the other workflow
+/// was there.
+priv fn Queries.record_request(mut qs: Queries, run_id: str, asked: temporal.api.history.v1.HistoryEvent, there: bool, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.begin(run_id, now)?
+    let initiated_event_id = asked.event_id
+    if !Bugs.planted(.RequestAnsweredTwice) { t.state.requests.retain { r => r.initiated_id != initiated_event_id.to_u64() } }
+    match asked.attributes {
+        .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+            let (ns, workflow_execution) = (known_namespace(a.r#namespace), a.workflow_execution.clone())
+            if there {
+                t.external(.ExternalWorkflowExecutionCancelRequested, .ExternalWorkflowExecutionCancelRequestedEventAttributes(temporal.api.history.v1.ExternalWorkflowExecutionCancelRequestedEventAttributes { initiated_event_id, r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution }))
+            } else {
+                t.external(.RequestCancelExternalWorkflowExecutionFailed, .RequestCancelExternalWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.RequestCancelExternalWorkflowExecutionFailedEventAttributes {
+                    initiated_event_id, r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution, cause: .ExternalWorkflowExecutionNotFound,
+                }))
+            }
+        },
+        .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) => {
+            let (ns, workflow_execution, control) = (known_namespace(a.r#namespace), a.workflow_execution.clone(), a.control.clone())
+            if there {
+                t.external(.ExternalWorkflowExecutionSignaled, .ExternalWorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.ExternalWorkflowExecutionSignaledEventAttributes { initiated_event_id, r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution, control }))
+            } else {
+                t.external(.SignalExternalWorkflowExecutionFailed, .SignalExternalWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.SignalExternalWorkflowExecutionFailedEventAttributes {
+                    initiated_event_id, r#namespace: ns, namespace_id: NAMESPACE_ID, workflow_execution, control, cause: .ExternalWorkflowExecutionNotFound,
+                }))
+            }
+        },
+        _ => {},
+    }
+    qs.commit(move t)?
+}
+
+/// The namespace by its name, also if the command left it out.
+priv fn known_namespace(named: str) -> str { if named.is_empty() { "default" } else { named.clone() } }
+
+/// Puts into `state` what event `e` of the history says of requests to others.
+fn replay_request(mut state: temporal.server.persistence.executions.MutableState, e: temporal.api.history.v1.HistoryEvent, batch_id: u64) {
+    let id = e.event_id.to_u64()
+    let answered = match e.attributes {
+        .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)) => { state.requests.push(pending_request(state.run_id, .Cancel, id, batch_id)); return },
+        .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(_)) => { state.requests.push(pending_request(state.run_id, .Signal, id, batch_id)); return },
+        .Some(.ExternalWorkflowExecutionCancelRequestedEventAttributes(a)) => a.initiated_event_id,
+        .Some(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(a)) => a.initiated_event_id,
+        .Some(.ExternalWorkflowExecutionSignaledEventAttributes(a)) => a.initiated_event_id,
+        .Some(.SignalExternalWorkflowExecutionFailedEventAttributes(a)) => a.initiated_event_id,
+        _ => return,
+    }
+    state.requests.retain { r => r.initiated_id != answered.to_u64() }
+}

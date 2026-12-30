@@ -36,7 +36,7 @@ The model is ahead of the code.
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
-| Child workflows | built. Our own server can't pass on a cancel yet |
+| Child workflows | built |
 | Signals and cancels from one workflow to another | not built |
 | Dynamic handlers | not part of the model yet |
 

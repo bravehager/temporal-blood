@@ -342,7 +342,7 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 ### Parents and children
 
-`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be stopped, and two may want the same workflow ID. Some parents close or continue as new before their children end. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
+`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be stopped, and two may want the same workflow ID. Some parents close or continue as new before their children end, and some signal or cancel a child, or the other parent. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
 
 - Every workflow closes once the faults stop, so no parent waits for an end it never hears of, and no child that its parent's close should stop goes on. The few that Temporal's server also leaves waiting are excepted (`is_stranded` and `waits_in_vain`).
 - A run is told once that a child started or couldn't, and once how it ended.
@@ -351,6 +351,7 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 - No child starts after its parent has closed.
 - A child's first workflow task waits until its parent knows of it.
 - Every run of a child names its parent and the root of the family.
+- A run hears once how each of its requests to other workflows went, a signal arrives once if it is told so, and one for its own child reaches no other workflow.
 - A child is stopped for its parent only after that has closed, and as its parent close policy says.
 
 It has the same two tests of the checks, with the planted bugs in `child_bugs`.
