@@ -237,7 +237,7 @@ With a server that speaks S3, such as MinIO:
 
 ```sh
 go install github.com/minio/minio@latest
-MINIO_ROOT_USER=test MINIO_ROOT_PASSWORD=testtest minio server /tmp/minio --address 127.0.0.1:9100
+MINIO_ROOT_USER=test MINIO_ROOT_PASSWORD=testtest minio server build/minio --address 127.0.0.1:9100
 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testtest blood run --release temporal.server.object_store.main -- 127.0.0.1:9100
 ```
 
