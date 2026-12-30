@@ -67,7 +67,7 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return every task is also a replay test. A worker can keep the history between tasks ([Kept histories](#kept-histories)), but not the code.
 
 ### Handlers
 
@@ -179,6 +179,7 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
+| `max_cached_workflows` | 0, where Rust has 1,000 | Rust's core |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
@@ -189,6 +190,19 @@ Each workflow task runs on a thread of its own, so the code of different runs ru
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
 A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
+
+### Kept histories
+
+With `max_cached_workflows`, a worker keeps the histories of that many runs between their tasks, decoded (`pkg/temporal/kept_histories.blood`). It asks for each run's next task on a [sticky queue](#matching) of its own, and gets only the new events. The code still runs from its start, on the same history as without the cache, so the cache can't change what a workflow does as long as the events are the right ones.
+
+- A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
+- If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
+- A query uses what is there, and changes nothing.
+- The history that has waited longest leaves first. There is no limit by size, so the option has to fit the memory: an event takes about 3 KB once decoded, so a history of 1,000 events takes 3 MB.
+- One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
+- As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
+
+It is off by default.
 
 ### Tasks without a poll
 
