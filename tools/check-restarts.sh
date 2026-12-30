@@ -6,6 +6,8 @@
 # - An activity crashes the worker twice. It and another beside it go on at once.
 # - A workflow crashes the worker twice and is set aside. One beside it goes on.
 # - The program starts anew with that workflow's code put right, and it closes.
+# - An activity starts a program that uses `with_restarts` too, and its notes
+#   aren't mixed up with the worker's. Only their owner can read them.
 # - A signal stops worker and parent. If the parent is killed the worker
 #   finishes what it has, and stops.
 # - Without a place for its notes the program doesn't start, nor does a worker
@@ -76,6 +78,12 @@ finish
 echo "== The program starts anew, with the workflow put right"
 begin mend "$queue"
 ends "$queue" doomed 9
+echo "== An activity starts a program that has with_restarts too"
+notes=$(find "$work" -name '*.notes')
+"$work/restarts" start "$queue" nesting
+ends "$queue" nesting "temporal-worker-.*notes"
+! grep -q "$notes" "$work/end" || fail "it took the notes of the worker, $notes"
+[ "$(find "$work" -name '*.notes' -perm 600)" = "$notes" ] || fail "others can read the notes"
 finish
 [ -z "$(ls "$work" | grep notes || true)" ] || fail "notes were left"
 
@@ -90,15 +98,9 @@ for _ in $(seq 100); do running "$worker" || break; sleep 0.1; done
 ! running "$worker" || fail "worker $worker still runs"
 worker=
 # It had answered its activity, so the next has only the workflow to finish.
-# This one is started like a program that an activity of a worker starts, with
-# notes in its environment that aren't its own.
-echo @ > "$work/taken"
-export TEMPORAL_WORKER_NOTES="$work/taken"
 begin work "$queue-orphan"
-unset TEMPORAL_WORKER_NOTES
 ends "$queue-orphan" steadily '"attempt 1"'
 finish
-[ "$(cat "$work/taken")" = @ ] || fail "it wrote into the notes of another worker"
 
 echo "== There is no place for the notes"
 status=0; TMPDIR="$work/nowhere" timeout 20 "$work/restarts" work "$queue" 2> "$log" || status=$?

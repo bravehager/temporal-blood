@@ -1588,7 +1588,10 @@ After a crash, the parent:
 
 - **Fails the tasks that were lost,** so that the server gives them out again
   without waiting for a timeout. The failure has the type `WorkerCrashed`, and
-  says where the code trapped.
+  says where the code trapped. The parent has no [payload codec](#payload-codecs),
+  so this is in plain text: the kind of trap, the function, the file and the line,
+  and the type of the activity. Numbers that Blood adds, such as an index, are only
+  in the program's own log.
 - **Starts the next worker** after a second. The wait doubles with each crash, up to
   five minutes, until a worker has run for a minute.
 - **Sets a workflow aside** whose task was in progress in two crashes. No worker of
@@ -1627,11 +1630,15 @@ the trap is in the code of another workflow. Only a person can tell.
   after its first attempt.
 - If the parent is killed, nothing is reported or started again. The worker notices,
   finishes its tasks and stops.
+- A program with several workers can't use this yet. The block needs `run`, which
+  runs one, and `run_until` fails there with an error that says so.
 - Each program has its own list. With ten copies of it, a workflow can crash each
   of them twice.
 
 The parent needs a directory to write to, `/tmp` or what `TMPDIR` says, and doesn't
-start without one. Its file has the IDs of workflows, but no arguments. The worker
+start without one. Its file has the server's address and the IDs of workflows, but no arguments and no
+secrets. Only the user that runs the program can read it, and it is removed when the
+program ends, unless that is killed. The worker
 reads nothing from stdin, and takes no first tasks with
 `enable_eager_workflow_start`. This was tried on Linux. It should work on macOS, but
 nobody has tested it there.
