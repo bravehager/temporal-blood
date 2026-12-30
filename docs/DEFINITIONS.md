@@ -1180,8 +1180,7 @@ let g = temporal.Client.start_workflow(hello_world_workflow, "Ann", id: "hello-1
 ```
 
 `Client.execute_workflow` also waits for the result, as in Python and
-TypeScript. It is for workflow functions. For a workflow with handlers, ask the
-handle for its `result()`:
+TypeScript:
 
 ```blood
 let said = temporal.Client.execute_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
@@ -1305,12 +1304,12 @@ and that no workflow task showed it, aren't in its answers.
 
 For a workflow written in another SDK, declare its service and leave out the
 layer. Or give it a definition with a marker of your own, so that it too has
-its own signals. The definition's type says what the workflow takes, the
-handle clients get, and who runs it:
+its own signals. The definition's type says what the workflow takes and returns,
+the handle clients get, and who runs it:
 
 ```blood
 pub struct Shipping {}
-pub const ship: temporal.WorkflowDef<Order, temporal.WorkflowHandle<str, temporal.External<Shipping>>, temporal.External<Shipping>> =
+pub const ship: temporal.WorkflowDef<Order, str, temporal.WorkflowHandle<str, temporal.External<Shipping>>, temporal.External<Shipping>> =
     temporal.WorkflowDef { name: "Ship", worker: temporal.External {} }
 pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.Signal { name: "packed" }
 ```
