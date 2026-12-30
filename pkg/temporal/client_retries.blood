@@ -1,0 +1,125 @@
+/// When the client sends a failed call again: the rules of the Rust SDK's
+/// client (crates/client/src/retry.rs in sdk-core).
+namespace temporal
+
+/// How the client tries calls again. The names and defaults are the Rust
+/// SDK's. `RetryOptions.no_retries()` turns it off.
+@derive(Copy, Eq, Show) pub struct RetryOptions {
+    /// The wait before the second attempt.
+    pub initial_interval: std.time.Duration = std.time.millis(100)
+    /// Each wait is up to this share of it longer or shorter, at random.
+    pub randomization_factor: f64 = 0.2
+    /// Each wait is this many times the last one, at least 1.
+    pub multiplier: f64 = 1.7
+    /// No wait is longer, before the random part.
+    pub max_interval: std.time.Duration = std.time.seconds(5)
+    /// How long after the start of the first attempt another may begin.
+    /// `.None` sets no limit.
+    pub max_elapsed_time: Option<std.time.Duration> = .Some(std.time.seconds(10))
+    /// How many attempts there are, with the first. 0 sets no limit.
+    pub max_retries: u64 = 10
+}
+
+/// One attempt for each call.
+pub fn RetryOptions.no_retries() -> RetryOptions {
+    RetryOptions { initial_interval: std.time.nanos(0), randomization_factor: 0.0, multiplier: 1.0, max_interval: std.time.nanos(0), max_elapsed_time: .None, max_retries: 1 }
+}
+
+/// The waits after `ResourceExhausted`, unless the usual one is longer.
+fn RetryOptions.throttled() -> RetryOptions {
+    RetryOptions { initial_interval: std.time.seconds(1), randomization_factor: 0.2, multiplier: 2.0, max_interval: std.time.seconds(10), max_elapsed_time: .None, max_retries: 0 }
+}
+
+/// What is wrong with the options, if anything.
+fn RetryOptions.mistake(o: RetryOptions) -> Option<str> {
+    if o.initial_interval.ns < 0 || o.max_interval.ns < 0 { return .Some("the intervals of retry_options can't be negative") }
+    if !(o.multiplier >= 1.0) { return .Some("the multiplier of retry_options must be at least 1") }
+    if !(o.randomization_factor >= 0.0 && o.randomization_factor <= 1.0) { return .Some("the randomization_factor of retry_options must be from 0 to 1") }
+    .None
+}
+
+/// How often a request that the server never took is sent again. More than
+/// once, because the next connection may be closing too.
+priv const MAX_UNSENT: u64 = 3
+
+/// Waits that grow, without their random part.
+priv struct Growing {
+    options: RetryOptions
+    ns: f64
+}
+
+priv fn Growing.of(o: RetryOptions) -> Growing { Growing { options: o, ns: std.num.min(o.initial_interval.ns, o.max_interval.ns).to_f64() } }
+
+/// The next wait, in nanoseconds.
+priv fn Growing.next(mut g: Growing) -> u64 needs { std.sys.Random } {
+    let ns = g.ns
+    let longest = g.options.max_interval.ns.to_f64()
+    let grown = ns * g.options.multiplier
+    g.ns = if grown < longest { grown } else { longest }
+    let spread = g.options.randomization_factor * ns
+    let jittered = ns + spread * (2.0 * a_share() - 1.0)
+    if jittered > 0.0 { jittered.to_u64() } else { 0 }
+}
+
+/// At random from 0 to 1. Without randomness it is the middle.
+priv fn a_share() -> f64 needs { std.sys.Random } {
+    let .Ok(bytes) = try std.sys.Random.bytes(8) else { return 0.5 }
+    if bytes.len() < 8 { return 0.5 }
+    (std.bytes.load_u64_be(bytes.view_of(), 0) >> 11).to_f64() / 9_007_199_254_740_992.0
+}
+
+/// The attempts of one call.
+struct Attempts {
+    priv options: RetryOptions
+    priv started: u64
+    priv usual: Growing
+    priv throttled: Growing
+    priv failed: u64 = 0
+    priv unsent: u64 = 0
+}
+
+/// Before the first, at `now` on the monotonic clock.
+fn Attempts.new(options: RetryOptions, now: u64) -> Attempts {
+    Attempts { options, started: now, usual: Growing.of(options), throttled: Growing.of(RetryOptions.throttled()) }
+}
+
+/// How long to wait before the next attempt, in nanoseconds, after one that
+/// failed at `now` with `s`. `.None` if there is to be no other. `unsent` says
+/// that the server never took the request: that is tried again at once, also
+/// without retries, and doesn't count.
+fn Attempts.next(mut a: Attempts, s: grpc.Status, unsent: bool, now: u64) -> Option<u64> needs { std.sys.Random } {
+    if unsent && a.unsent < MAX_UNSENT {
+        a.unsent += 1
+        return .Some(0)
+    }
+    a.failed += 1
+    if a.options.max_retries > 0 && a.failed >= a.options.max_retries { return .None }
+    if !is_worth_another(s) { return .None }
+    let wait = a.usual.next()
+    if a.options.max_elapsed_time is .Some(limit) && now.saturating_sub(a.started).saturating_add(wait).to_i64() > limit.ns { return .None }
+    .Some(if s.code is .ResourceExhausted { std.num.max(wait, a.throttled.next()) } else { wait })
+}
+
+/// Whether the same call may succeed later.
+priv fn is_worth_another(s: grpc.Status) -> bool {
+    match s.code {
+        .ResourceExhausted => !is_too_large(s.message),
+        .DataLoss | .Internal | .Unknown | .Aborted | .OutOfRange | .Unavailable => true,
+        _ => false,
+    }
+}
+
+/// Whether a gRPC server or proxy says this of a message over its limit, which
+/// it answers with `ResourceExhausted`.
+fn is_too_large(message: str) -> bool {
+    ["grpc: received message larger than max", "grpc: message after decompression larger than max", "grpc: received message after decompression larger than max"].any { m => message.starts_with(m) }
+}
+
+/// Waits for `ns`, or until the scope is canceled. False then.
+fn wait_to_retry(ns: u64) -> bool {
+    if ns == 0 { return !std.tasks.scope_cancelled() }
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_cancel(.Some(ns))
+    std.sync.WaitFlag.close(move never)
+    !std.tasks.scope_cancelled()
+}
