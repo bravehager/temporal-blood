@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 80 | 0 | 54 | 7 |
+| Features | 141 | 81 | 0 | 53 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
 | Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
@@ -44,7 +44,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
-| schedules | server | Listing schedules, as the client works with a Temporal server | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -159,7 +158,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
 | reset/reset_and_delete | blocked | deletion, describing workflows |
 | schedule/backfill | works | "the requests about schedules are the same on our server" |
-| schedule/basic | blocked | schedules |
+| schedule/basic | works | "a schedule's whole life on our server" |
 | schedule/cron | works | "the requests about schedules are the same on our server" |
 | schedule/duplicate_error | works | "a schedule's whole life on our server" |
 | schedule/pause | works | "a schedule's whole life on our server" |

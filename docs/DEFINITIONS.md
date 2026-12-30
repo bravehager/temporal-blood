@@ -1902,9 +1902,8 @@ In `temporal.testing.simulate`, a test can't list or count workflows.
 ### Schedules
 
 A schedule starts a workflow at set times. Our server keeps and runs schedules
-too, but doesn't list them ([SUPPORT.md](SUPPORT.md#schedules)). The calls are
-in a service of their own, `temporal.Schedules`, which `temporal.Client.Live`
-provides:
+too ([SUPPORT.md](SUPPORT.md#schedules)). The calls are in a service of
+their own, `temporal.Schedules`, which `temporal.Client.Live` provides:
 
 ```blood
 fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error } {

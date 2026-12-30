@@ -132,7 +132,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 
 ## Schedules
 
-Our server keeps schedules, runs them and answers for them, except that it doesn't list them. In a test, `temporal.server.Schedules.Served` answers for the server in the same process.
+Our server keeps schedules, runs them and answers for them. In a test, `temporal.server.Schedules.Served` answers for the server in the same process.
 
 A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` and its ID. On ours a client can only terminate it. On Temporal's, a signal, a query, a reset or a request to cancel also reaches the server's code for schedules, which isn't made for that ([more](TEMPORAL_BUGS.md#a-request-to-cancel-breaks-a-schedule)). Ours also refuses to start a workflow whose ID begins with `temporal-sys-`.
 
@@ -143,11 +143,12 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Time zones | yes | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | yes | `Scheduler`, which decides, and `pkg/server/schedules.blood`, which has history do it (`MutableState.machine`, `owner`) | `workflow.go`, `buffer.go` |
 | Memo, headers, summary and details for the workflows it starts | yes | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `header`, `user_metadata` |
-| Listing schedules | SDK only | `temporal.Client.list_schedules` | visibility, `scheduler.VisibilityListQueryV1` |
+| Listing schedules | yes | `temporal.Client.list_schedules`. As on Temporal's server, a query can only ask for `ScheduleId` and `TemporalSchedulePaused`. `ScheduleNextActionTime` and the three others of Temporal's newer kind of schedule can be named, and have no value | visibility, `prepareSchedulerQuery` |
+| Counting schedules, `CountSchedules` | server only | `count_schedules`. The client doesn't ask | `CountSchedules` |
 | The times to come, `ListScheduleMatchingTimes` | server only | `list_schedule_matching_times`. The client doesn't ask | a query to the schedule's workflow |
 | The schedule's own memo and search attributes | server only | in its run. The client doesn't set them. An update that leaves out a search attribute doesn't take it away: Temporal does so with those that the namespace defines, and ours defines none | `CreateScheduleRequest`, `UpdateScheduleRequest` |
 | Keeping a workflow's ID | no | v1.33.0 ignores it too | `SchedulePolicies.keep_original_workflow_id` |
-| Counting schedules, time skipping | no | Temporal refuses the second as well, unless it is configured to allow it | `CountSchedules`, `SchedulePatch.time_skipping_config` |
+| Time skipping | no | Temporal refuses it as well, unless it is configured to allow it | `SchedulePatch.time_skipping_config` |
 
 ## Arguments and payloads
 

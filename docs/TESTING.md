@@ -374,6 +374,7 @@ It has the same two tests of the checks, with the planted bugs in `child_bugs`, 
 - What it says of a workflow's end is how that closed, and the next workflow gets the last result.
 - Once the faults stop, it keeps up with the clock, hears of every end, and closes when it has nothing left to do.
 - What is stored of it stays small.
+- A list of schedules shows it as it is.
 
 It has the same two tests of the checks, with the planted bugs in `machine_bugs`.
 

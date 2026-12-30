@@ -167,6 +167,8 @@ A request ID is only known by the current run of a workflow ID. If the child has
 | The machine didn't hear how a workflow ended | The workflow's task is done again. If the machine doesn't know yet that it started, it is told both at once |
 | The machine is gone | Nobody has to know |
 
+What a list shows of a machine is in its run's memo and search attributes, as on Temporal's server. Each step says what they are, and visibility only gets a task if that is a change.
+
 A worker deployment is one of these. It tells the owner of a task queue which versions poll the queue and which version gets new workflows. What it says is always the newest it knows, with a revision, and a queue takes in only what is newer than what it has. So it does no harm to say it twice, and a deployment goes on until each queue has heard.
 
 **Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. The server in one process first does the visibility tasks that wait, so there it does, unless the store failed. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
