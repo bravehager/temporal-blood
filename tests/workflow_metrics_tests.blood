@@ -1,0 +1,132 @@
+/// What workflow code measures.
+namespace temporal.workflow_metrics_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Gate { fn open(car: str) -> str; }
+priv layer Gate.Live: Gate { fn open(car: str) -> str { "$car may pass" } }
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+/// Lets `want` cars pass, each in a handler that waits three times.
+@derive(temporal.WorkflowDefinition)
+pub service TollWorkflow {
+    @temporal.run    fn run(state: temporal.State<Toll>, want: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn arrive(state: temporal.State<Toll>, n: u64) fails { temporal.Suspend };
+    @temporal.query  fn passed(s: Toll) -> u64;
+}
+pub struct Toll { pub passed: u64 = 0 }
+
+pub layer TollWorkflow.Live: TollWorkflow needs { temporal.Workflow, std.Log, temporal.Metrics } {
+    fn run(state: temporal.State<Toll>, want: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        temporal.Metrics.count("tolls", [], 1)
+        let _ = temporal.both({ => rests("long", 30)? }, { => rests("short", 10)? })?
+        state.wait_until { s => s.passed == want }?
+        temporal.Metrics.count("tolls", [], 1)
+        want
+    }
+    fn arrive(state: temporal.State<Toll>, n: u64) fails { temporal.Suspend } {
+        temporal.Metrics.count("cars", [("lane", "$n")], 1)
+        temporal.Metrics.gauge("waiting", [], 1)
+        // Logs and metrics take turns.
+        std.Log.info("$n is here")
+        try {
+            state.wait_until { s => s.passed >= n }?
+            let _ = Gate.execute_open("$n", quick())?
+            temporal.Metrics.count("cents", [("lane", "$n")], 250)
+            temporal.Metrics.count("cents", [("lane", "$n")], 250)
+            let _ = temporal.both({ => rests("car", 9)? }, { => rests("car", 3)? })?
+            temporal.Metrics.gauge("waiting", [], -1)
+            state.update { mut s => s.passed += 1 }
+        } catch { temporal.Failure { .. } | temporal.Canceled { .. } => temporal.Metrics.count("crashes", [], 1), _ => ? }
+    }
+    fn passed(s: Toll) -> u64 { temporal.Metrics.count("looks", [], 1); s.passed }
+}
+priv fn rests(who: str, seconds: i64) -> u64 needs { temporal.Workflow, temporal.Metrics } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(seconds))?
+    temporal.Metrics.count("rests", [("who", who.clone())], 1)
+    1
+}
+@derive(temporal.WorkflowWorker)
+pub fn toll(state: temporal.State<Toll>) -> temporal.Served<TollWorkflow.Workflow> needs { temporal.Workflow, std.Log, temporal.Metrics } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { TollWorkflow.Live } { TollWorkflow.serve(state)? }
+}
+
+priv const passed_query: temporal.Query<TollWorkflow.Workflow, temporal.NoValue, u64> = temporal.Query { name: "passed" }
+
+priv const TOLL: [str; 11] = [
+    "cars{workflow_type=\"TollWorkflow\",lane=\"0\"} 1", "cars{workflow_type=\"TollWorkflow\",lane=\"1\"} 1", "cars{workflow_type=\"TollWorkflow\",lane=\"2\"} 1",
+    "cents{workflow_type=\"TollWorkflow\",lane=\"0\"} 500", "cents{workflow_type=\"TollWorkflow\",lane=\"1\"} 500", "cents{workflow_type=\"TollWorkflow\",lane=\"2\"} 500",
+    "rests{workflow_type=\"TollWorkflow\",who=\"car\"} 6", "rests{workflow_type=\"TollWorkflow\",who=\"long\"} 1", "rests{workflow_type=\"TollWorkflow\",who=\"short\"} 1",
+    "tolls{workflow_type=\"TollWorkflow\"} 2",
+    "waiting{workflow_type=\"TollWorkflow\"} 0",
+]
+
+/// The metrics there are, sorted, without their types.
+priv fn series() -> str needs { temporal.Metrics } {
+    let all = [l.clone() for l in std.text.split(temporal.Metrics.prometheus(), "\n") if !l.is_empty() && !l.starts_with("#")]
+    all.sort()
+    std.text.join(all, "\n")
+}
+
+priv fn series_are(want: [str]) needs { temporal.Metrics, std.test.Asserts } { if series() != std.text.join(want.to_vec(), "\n") { std.test.fail_msg("the metrics are:\n${series()}") } }
+
+/// The worker keeps nothing of a run between its tasks, so the main function,
+/// its branches and the handlers all run again and again.
+test "a workflow's metrics are counted once, whatever runs again" (seed: u64) {
+    provide { temporal.registry_tests.OwnServer, std.Log.Null, temporal.Worker.Live, temporal.Metrics.Memory, Gate.Live, Gate.Worker } {
+        let h = temporal.Client.start_workflow(TollWorkflow.definition(), 3, id: "t", task_queue: "q")?
+        for i in 0..3u64 {
+            if seed / (1u64 << i) % 2 == 1 { temporal.logs_tests.work(toll_workflow)? }
+            h.arrive((i + seed / 8) % 3)?
+        }
+        temporal.logs_tests.finish(toll_workflow, "t")?
+        assert h.result()? == 3
+        series_are(TOLL)
+        // A replay adds nothing.
+        let events = temporal.server.whole_history("t")?
+        assert temporal.replay(toll_workflow, events.view_of()) == .None
+        series_are(TOLL)
+        // Nor does a question, apart from what its own handler counts.
+        for _ in 0..2u64 {
+            let q = h.handle.start_query(passed_query, temporal.NoValue {})?
+            temporal.logs_tests.work(toll_workflow)?
+            assert q.answer()? == .Some(3)
+        }
+        let more = TOLL.to_vec()
+        more.push("looks{workflow_type=\"TollWorkflow\"} 2")
+        more.sort()
+        series_are(more)
+    }
+}
+
+/// Measures a wait, and tells how long it was and whether metrics are taken.
+@derive(temporal.WorkflowFunction)
+pub fn stopwatch(seconds: u64) -> str needs { temporal.Workflow, temporal.Metrics } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let from = temporal.Metrics.clock()
+    temporal.Workflow.sleep(std.time.seconds(seconds.to_i64()))?
+    let _ = Gate.execute_open("one", quick())?
+    let took = (temporal.Metrics.clock() ?? 0u64) - (from ?? 0u64)
+    temporal.Metrics.record("wait", [], std.time.nanos(took))
+    if from.is_some() { temporal.Workflow.sleep(std.time.seconds(1))? }
+    "${took / 1_000_000} ms${temporal.Metrics.prometheus()}"
+}
+
+/// The result, and all that is in the workflow's history.
+priv fn timed() -> (str, Vec<Vec<u8>>)
+    needs { temporal.Frontend, temporal.Metrics, temporal.Activities, temporal.Activity, std.Log, std.tasks.Tasks, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let h = temporal.Client.start_workflow(stopwatch_workflow, 40, id: "s", task_queue: "q")?
+    temporal.logs_tests.finish(stopwatch_workflow, "s")?
+    (h.result()?, [e.encode() for e in temporal.server.whole_history("s")?])
+}
+
+test "a workflow measures its own time, and does the same if nothing takes metrics" {
+    let taken = provide { temporal.registry_tests.OwnServer, std.Log.Null, temporal.Worker.Live, temporal.Metrics.Memory, Gate.Live, Gate.Worker } {
+        let got = timed()?
+        let lines = std.text.split(series(), "\n")
+        for l in ["wait_sum{workflow_type=\"stopwatch\"} 40000", "wait_count{workflow_type=\"stopwatch\"} 1"] { if !lines.contains(l) { std.test.fail_msg("no $l in:\n${series()}") } }
+        got
+    }
+    let not_taken = provide { temporal.registry_tests.OwnServer, std.Log.Null, temporal.Worker.Live, Gate.Live, Gate.Worker } { timed()? }
+    std.test.assert_eq("result", taken.0, "40000 ms")
+    std.test.assert_eq("result without", not_taken.0, "40000 ms")
+    assert taken.1.len() > 15 && taken.1 == not_taken.1
+}

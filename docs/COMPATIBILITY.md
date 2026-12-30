@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 74 | 0 | 60 | 7 |
+| Features | 141 | 75 | 0 | 59 | 7 |
 | Python hello samples | 22 | 18 | 0 | 3 | 1 |
 | Rust tests, in groups | 128 | 72 | 10 | 44 | 2 |
 | Rust tests, one by one | 285 | 186 | 28 | 69 | 2 |
@@ -45,7 +45,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
-| metrics | SDK | Metrics from workflow code | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -184,7 +183,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signal/signal_with_start | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" |
 | signal/workflow_to_workflow (specification only) | works | "children start, end and are canceled on our server" |
 | system_nexus/signal_with_start | blocked | Nexus, start options |
-| telemetry/metrics | blocked | metrics |
+| telemetry/metrics | works | "a workflow's metrics are counted once, whatever runs again"; "a client counts and measures its calls to the server" |
 | timer (specification only) | works | demo `timer`; "canceling a scope stops what is in it, and what is in scopes inside it" |
 | tracing/encoded_headers | works | "with a codec nothing can be read on our server, and everything arrives". Its interceptors carry the trace, as those of `samples/trace_id` do |
 | update/activities | works | "update_activities: an update handler runs five activities at once" |

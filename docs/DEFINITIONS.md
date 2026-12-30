@@ -1409,8 +1409,31 @@ The long requests are those that the Rust SDK counts as such: a worker's polls,
 `status_code` is gRPC's, such as `NOT_FOUND`, or `TRANSPORT_ERROR` if the
 connection failed.
 
-The layer of an activity can use `temporal.Metrics` for metrics of its own.
-Workflow code can't.
+Workflows and the layers of activities can use `temporal.Metrics` for metrics
+of their own:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn order(id: str) -> str needs { temporal.Workflow, temporal.Metrics } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Metrics.count("orders", [("size", "large")], 1)
+    let from = temporal.Metrics.clock() ?? 0u64
+    let got = Shop.execute_charge(id, options())?
+    temporal.Metrics.record("charging", [], std.time.nanos((temporal.Metrics.clock() ?? 0u64) - from))
+    got
+}
+```
+
+To those of a workflow the worker adds the labels `namespace`, `task_queue` and
+`workflow_type`. A workflow's code runs again and again, but each change
+counts once, as each line is [logged once](#logs), with the same exceptions: a
+workflow task that is done again counts again, and so does a query each time it
+is asked.
+
+In a workflow, `temporal.Metrics.clock()` is the workflow's own time, so it says
+the same in a replay and can measure across a wait. It is there whether or not
+anything takes metrics, and `temporal.Metrics.prometheus()` is always empty. So
+metrics never change what a workflow does. `temporal.testing.simulate` drops
+them.
 
 ### Names
 
