@@ -93,15 +93,11 @@ Both start at a different moment for each seed, and in some runs the workflow fi
 
 ### Workers that keep histories
 
-If your workers run with `max_cached_workflows`, pass it to `simulate` too:
+A worker [keeps the histories](DESIGN.md#kept-histories) of its runs between their tasks. In half of the runs of `simulate` the workers do too, each with a task queue of its own. They lose them when they crash, and the tape has them drop some. A task that waits in the queue of a worker that is gone goes to another after ten seconds, as on a real server, so a workflow with a short deadline can miss it.
 
-```blood
-let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1", max_cached_workflows: 10)?
-```
+In the other half they keep none, because kept histories make some mistakes rarer: a run's tasks then stay with one worker, also while a new version is rolled out. Pass `max_cached_workflows: 0` if your workers have that.
 
-The simulated workers then keep the histories of their runs, each with a task queue of its own, and lose them when they crash. The tape also has them drop some. A task that waits in the queue of a worker that is gone goes to another after ten seconds, as on a real server, so a workflow with a short deadline can miss it. A run's tasks mostly stay with one worker, so a rolling deploy shows fewer mistakes: test that without the option too.
-
-Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK. A run takes about half as long again.
+Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK or its test server.
 
 ### When the workers are gone
 
