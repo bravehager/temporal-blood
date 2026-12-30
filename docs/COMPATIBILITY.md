@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 91 | 1 | 42 | 7 |
+| Features | 141 | 91 | 1 | 41 | 8 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 129 | 93 | 0 | 33 | 3 |
 | Rust tests, one by one | 285 | 229 | 0 | 53 | 3 |
@@ -39,7 +39,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 3 | 4 | 3 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
-| external storage | SDK | Storing large payloads elsewhere. Experimental in the other SDKs | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -103,7 +102,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way" |
 | eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
-| external_storage (specification only) | blocked | external storage |
+| external_storage (specification only) | not planned | Storing large payloads elsewhere is experimental in every SDK that has it |
 | local_activity/backoff_with_persistent_timer (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/cancel_abandon (specification only) | works | "canceling a local activity" |
 | local_activity/cancel_failing (specification only) | works | "canceling a local activity", "canceling a local activity that the worker waits to try again" |
