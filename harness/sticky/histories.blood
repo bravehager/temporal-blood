@@ -1,0 +1,183 @@
+/// What a workflow task costs by the length of the history, and what is left
+/// of that when a worker keeps something between tasks. See
+/// docs/proposals/sticky-workflows.md.
+namespace temporal.sticky
+
+@derive(temporal.ActivityDefinitions)
+pub service Steps {
+    fn step(input: str) -> str;
+}
+pub layer Steps.Live: Steps { fn step(input: str) -> str { input.clone() } }
+
+/// `steps` activities, one after another, each with 100 bytes in and out.
+@derive(temporal.WorkflowFunction)
+pub fn chain(steps: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let total: u64 = 0
+    for _ in 0..steps { total += Steps.execute_step(STEP_INPUT, close_timeouts: .StartToClose(std.time.seconds(10)))?.len() }
+    total
+}
+pub const STEP_INPUT: str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+
+priv fn event(id: u64, kind: temporal.api.enums.v1.EventType, move attributes: temporal.api.history.v1.HistoryEvent_Attributes) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent {
+        event_id: id.to_i64(), event_type: kind, task_id: 1_048_576 + id.to_i64(),
+        event_time: .Some(google.protobuf.Timestamp { seconds: 1_700_000_000 + id.to_i64(), nanos: 0 }),
+        attributes: .Some(attributes),
+    }
+}
+
+/// The history of `chain` in the task that follows `done` finished steps.
+pub fn chain_history(steps: u64, done: u64) -> Vec<temporal.api.history.v1.HistoryEvent> {
+    let queue = temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal }
+    let payloads = temporal.internal.to_wire_args([temporal.Payload.encode(STEP_INPUT)])
+    let all: Vec<temporal.api.history.v1.HistoryEvent> = []
+    all.push(event(1, .WorkflowExecutionStarted, .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "chain" }), task_queue: .Some(queue.clone()),
+        input: temporal.internal.to_wire_args([temporal.Payload.encode(steps)]), original_execution_run_id: "run", first_execution_run_id: "run", attempt: 1,
+    })))
+    let id: u64 = 2
+    for i in 0..=done {
+        all.push(event(id, .WorkflowTaskScheduled, .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes { task_queue: .Some(queue.clone()), attempt: 1 })))
+        all.push(event(id + 1, .WorkflowTaskStarted, .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { scheduled_event_id: id.to_i64(), identity: "w", request_id: "r" })))
+        if i == done { break }
+        all.push(event(id + 2, .WorkflowTaskCompleted, .WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes { scheduled_event_id: id.to_i64(), started_event_id: id.to_i64() + 1, identity: "w" })))
+        all.push(event(id + 3, .ActivityTaskScheduled, .ActivityTaskScheduledEventAttributes(temporal.api.history.v1.ActivityTaskScheduledEventAttributes {
+            activity_id: "${i + 1}", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "step" }), task_queue: .Some(queue.clone()), input: payloads.clone(), workflow_task_completed_event_id: id.to_i64() + 2,
+        })))
+        all.push(event(id + 4, .ActivityTaskStarted, .ActivityTaskStartedEventAttributes(temporal.api.history.v1.ActivityTaskStartedEventAttributes { scheduled_event_id: id.to_i64() + 3, identity: "w", attempt: 1 })))
+        all.push(event(id + 5, .ActivityTaskCompleted, .ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes { result: payloads.clone(), scheduled_event_id: id.to_i64() + 3, started_event_id: id.to_i64() + 4, identity: "w" })))
+        id += 6
+    }
+    all
+}
+
+priv fn micros(ns: u64) -> str { "${ns / 1000}.${ns / 100 % 10}" }
+
+/// The least time that `f` took in `n` tries.
+priv fn best(n: u64, f: () -> u64) -> u64 needs { std.sys.Clock } {
+    let least: u64 = 18_446_744_073_709_551_615
+    for _ in 0..n {
+        let t = std.sys.Clock.now()
+        let _ = f().black_box()
+        least = std.num.min(least, std.sys.Clock.now() - t)
+    }
+    least
+}
+
+priv const PAGE: u64 = 1000
+priv fn decoded(pages: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = 0
+    for p in pages { n += (temporal.api.history.v1.History.decode(p.view_of(), proto.Options {}) ?? temporal.api.history.v1.History {}).events.len() }
+    n
+}
+
+pub fn baseline() needs { std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("steps events bytes | decode us | engine state us | whole task us")
+    for steps in [10u64, 100, 1000, 10_000] {
+        let events = chain_history(steps + 1, steps)
+        let n = events.len()
+        // In pages, as a server sends a long history.
+        let pages: Vec<Vec<u8>> = [temporal.api.history.v1.History { events: events[p * PAGE..std.num.min(n, (p + 1) * PAGE)].to_vec() }.encode() for p in 0..(n + PAGE - 1) / PAGE]
+        let bytes: u64 = 0
+        for p in pages { bytes += p.len() }
+        let tries: u64 = if steps >= 10_000 { 2 } else { 20 }
+        let decode = best(tries) { => decoded(pages) }
+        let state = best(tries) { => temporal.internal.Context.from_history(events.view_of()).args.len() }
+        let whole = best(tries) { => match temporal.internal.activate(chain_workflow, events.view_of()) { .Commands(c) => c.len(), .Failed { message, .. } => { std.sys.Stdio.eprintln(message); 0 } } }
+        std.sys.Stdio.eprintln("$steps $n $bytes | ${micros(decode)} | ${micros(state)} | ${micros(whole)}")
+    }
+}
+
+/// Goes through the tasks of `chain` with the run kept, from the first to the
+/// one that follows `steps` steps, and compares each answer with what a run
+/// from the start gives if `check`. Gives the time of the last tasks.
+/// Goes through the tasks of `chain` with the run kept, up to the one after
+/// `steps` steps. Gives the time each took, what memory the run then has, and
+/// the first answer that isn't what a run from the start gives, if `check`.
+priv fn go_through(first: temporal.internal.KeptEnd, move run: Option<temporal.internal.KeptRun>, all: [temporal.api.history.v1.HistoryEvent], steps: u64, check: bool, pause: u64, before: u64) -> (Vec<u64>, u64, Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+    let took: Vec<u64> = []
+    let wrong: Vec<str> = []
+    let done = first.clone()
+    let at = move run
+    for i in 0..steps {
+        if check && wrong.is_empty() && shown(done) != shown(.Done(temporal.internal.Activation { completion: temporal.internal.activate(chain_workflow, all[0..3 + 6 * i]), answers: [] })) { wrong.push("task ${i + 1}: ${shown(done)}") }
+        let events = all[3 + 6 * i..9 + 6 * i].to_vec()
+        let now = std.mem.replace(mut at, .None)
+        let .Some(k) = move now else { wrong.push("not kept after task ${i + 1}: ${shown(done)}"); break }
+        // So that both threads sleep, as they do on a worker with little to do.
+        if pause > 0 { let nobody = std.sync.WaitFlag.new(); let _ = nobody.wait_timeout(pause); std.sync.WaitFlag.close(move nobody) }
+        let t = std.sys.Clock.now()
+        let (next, still) = k.go_on(move events, [])
+        took.push(std.sys.Clock.now() - t)
+        done = next
+        temporal.internal.let_go(std.mem.replace(mut at, move still))
+    }
+    let grew = resident() - before
+    temporal.internal.let_go(move at)
+    (took, grew, wrong)
+}
+
+pub fn kept(steps: u64, check: bool, pause: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let all = chain_history(steps + 1, steps)
+    let before = resident()
+    let (took, grew, wrong) = temporal.internal.with_kept(chain_workflow, all[0..3].to_vec()) { first, move run =>
+        go_through(first, move run, all.view_of(), steps, check, pause, before)
+    }
+    for w in wrong { std.sys.Stdio.eprintln("WRONG $w") }
+    let lasts = took[took.len() - std.num.min(took.len(), 100)..took.len()].to_vec()
+    lasts.sort()
+    std.sys.Stdio.eprintln("$steps | ${micros(lasts[lasts.len() / 2])} us for a task (median of the last ${lasts.len()}) | $grew KiB more")
+}
+priv fn shown(e: temporal.internal.KeptEnd) -> str {
+    let .Done(done) = e else { return "restart" }
+    match done.completion { .Commands(all) => std.text.join([temporal.internal.describe_command(x) for x in all], ", "), .Failed { message, .. } => "failed: $message" }
+}
+/// The program's memory, in KiB.
+priv fn resident() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in std.text.split(text, "\n") { if line.starts_with("VmRSS:") {
+        let n: u64 = 0
+        let b: [u8] = line
+        for x in b { if x >= 48 && x <= 57 { n = n * 10 + (x - 48).to_u64() } }
+        return n
+    } }
+    0
+}
+
+/// What memory `many` runs take, each kept after `steps` steps. Each also has a
+/// thread here that waits with it, which a worker doesn't need: about 18 KiB.
+priv fn keep_many(many: u64, steps: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let history = chain_history(steps + 1, steps)
+    let before = resident()
+    let ready: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let go_on = std.sync.WaitFlag.new()
+    scope {
+        let all = [fork {
+            temporal.internal.with_kept(chain_workflow, history) { _, move run =>
+                let _ = ready.try_send(1)
+                while !go_on.is_set() { let _ = go_on.wait_timeout(1_000_000_000) }
+                temporal.internal.let_go(move run)
+            }
+        } for _ in 0..many]
+        for _ in 0..many { let _ = try ready.recv() }
+        std.sys.Stdio.eprintln("$many runs kept, each after $steps steps: ${(resident() - before) / many} KiB each")
+        go_on.notify_all()
+        for t in move all { t.join_ok() }
+    }
+    std.sync.Channel.release(move ready)
+    std.sync.WaitFlag.close(move go_on)
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    baseline()
+    std.sys.Stdio.eprintln("kept, steps | time | memory")
+    provide { std.tasks.PoolTasks } {
+        kept(300, true, 0)
+        for steps in [10u64, 100, 1000, 10_000] { kept(steps, false, 0) }
+        std.sys.Stdio.eprintln("the same after both threads have slept for 2 ms")
+        for steps in [10u64, 100, 1000] { kept(steps, false, 2_000_000) }
+        keep_many(100, 0)
+        keep_many(100, 10)
+        keep_many(100, 100)
+    }
+}

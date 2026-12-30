@@ -67,7 +67,7 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test. A worker with `max_cached_workflows` keeps runs in memory instead: see [sticky-workflows.md](proposals/sticky-workflows.md).
 
 ### Handlers
 
