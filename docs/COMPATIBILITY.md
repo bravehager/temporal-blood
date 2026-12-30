@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 86 | 0 | 48 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 76 | 10 | 40 | 2 |
-| Rust tests, one by one | 285 | 192 | 28 | 63 | 2 |
+| Rust tests, in groups | 128 | 77 | 10 | 39 | 2 |
+| Rust tests, one by one | 285 | 193 | 28 | 62 | 2 |
 
 ## Blockers
 
@@ -40,14 +40,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 5 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
-| start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
+| start options | both | Attaching to the open run on an ID conflict | 1 | 0 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
-| activity options | both | Priority | 0 | 0 | 1 | 0 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
@@ -331,7 +330,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | patches.rs: Patch markers together with search attributes | works | `tests/patches_tests.blood`, in tests of the same names | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |
 | patches.rs: Patching: markers, replay and deprecation | works | `tests/patches_tests.blood`, in tests of the same names | `writes_change_markers`, `can_add_change_markers`, `replaying_with_patch_marker`, `patched_on_second_workflow_task_is_deterministic`, `can_remove_deprecated_patch_near_other_patch`, `deprecated_patch_removal`, `v1_and_v4_changes`, `v2_and_v3_changes`, `same_change_multiple_spots` |
 | patches.rs: Holding a new patch back during a rollout | blocked | patch activation | `patch_activation_callback_is_memoized_across_replay`, `declined_patch_can_roll_out_to_old_worker`, `activated_patch_replays_without_consulting_declining_callback` |
-| priority.rs: Priority on workflows, children and activities | blocked | start options, activity options. The server copies a start's priority to history; the SDK can't set it | `priority_values_sent_to_server` |
+| priority.rs: Priority on workflows, children and activities | works | "children and activities have their workflow's priority on our server"; "children and activities have their workflow's priority on a real server"; "a task with a lower priority key goes first, and the older one of two with the same" | `priority_values_sent_to_server` |
 | queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
 | queries.rs: Workflow info inside a query | works | "a query can ask what the workflow is" | `query_returns_workflow_context_view_info` |
 | queries.rs: The workflow metadata query | blocked | built-in queries | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |

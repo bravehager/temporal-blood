@@ -193,7 +193,8 @@ Greetings.execute_greet("Ann",
 )?
 ```
 
-Two more options say where it runs and what it is called:
+Two more options say where it runs and what it is called, and `priority` says
+[what goes first](#clients):
 
 - `task_queue`: the queue whose workers run it, this workflow's by default. Those
   workers have to have the activity registered.
@@ -1013,6 +1014,7 @@ The options are those of the other SDKs:
 - `id_reuse_policy`, `execution_timeout`, `run_timeout`, `task_timeout`,
   `retry_policy`, `memo`, `static_summary` and `static_details`, as for a client.
   A child isn't retried unless it has a retry policy.
+- `priority`, as for a client. What isn't set is this workflow's.
 - `cron_schedule`, as for a client. This workflow hears of the child's end only
   once no other run follows. So don't wait for the result, also not in
   `temporal.testing.simulate`, where such a wait fails with `WorkflowStuck`.
@@ -1835,6 +1837,26 @@ canceled or terminated, or its `execution_timeout` is over, and until then
 `start_delay` besides. [Schedules](#schedules) are the newer way, and Temporal
 advises to use them instead: you can change or pause them, and say what happens
 if the last run still goes on. Our server only has this one.
+
+`priority` says which tasks go first when more wait than the workers can take:
+
+```blood
+let h = temporal.Client.start_workflow(order_workflow, 7, id: "order-7", task_queue: "orders",
+    priority: temporal.Priority { priority_key: .Some(1), fairness_key: .Some("tenant-3"), fairness_weight: .Some(2.0) })?
+```
+
+- `priority_key` counts from 1, which goes first, to 5. The default is 3. A task
+  that is with a worker isn't interrupted, and each of a queue's partitions has an
+  order of its own, so this isn't exact.
+- `fairness_key` shares the workers between the tasks of one priority, by key and
+  `fairness_weight`. A Temporal server only does so if `matching.enableFairness` is
+  on, which by default it isn't. Ours keeps both and doesn't go by them.
+- The option is in `ActivityOptions` and `ChildWorkflowOptions` too. What isn't set
+  there is the workflow's own, also in a later run. `Workflow.info().priority` and
+  `Activity.info().priority` tell it. An activity that comes with the answer to a
+  workflow task only knows what it was given itself, as Temporal's server doesn't
+  fill in the rest then.
+- The server refuses a negative number and a `fairness_key` of over 64 bytes.
 
 With `enable_eager_workflow_start: true`, a worker in the same program can get
 the first workflow task with the answer to the start, which saves a poll. The
