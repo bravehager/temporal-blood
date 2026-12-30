@@ -14,9 +14,6 @@
 /// 4. It gives the child its first workflow task.
 /// 5. When the child's last run closes, its `Close` task writes to the parent
 ///    how it ended.
-/// 6. When the parent's run closes, its `Close` task ends the children it still
-///    has, or asks them to cancel, or leaves them, as each one's parent close
-///    policy says.
 ///
 /// A task that fails between two steps is done again from the start. The
 /// parent's record says whether 3 was done, and the child finds in its own
@@ -26,13 +23,6 @@ namespace temporal.server
 /// The most children a run may have that haven't closed
 /// (`limit.numPendingChildExecutions.error`).
 priv const MAX_CHILDREN: u64 = 2000
-
-/// From how many children on, the open ones and those to be abandoned alike,
-/// Temporal has a workflow of its own apply the close policies
-/// (`history.parentClosePolicyThreshold`). All that a history shows of that is
-/// the name of who did it.
-priv const MANY_CHILDREN: u64 = 10
-priv const CLOSE_POLICY_WORKFLOW: str = "temporal-sys-parent-close-policy-workflow"
 
 /// The ID of our only namespace.
 priv const NAMESPACE_ID: str = "default"
@@ -45,10 +35,6 @@ fn Queries.between_runs<T>(mut qs: Queries, f: (mut Queries) -> T fails E) -> T 
     Dispatch.after_call()?
     answer
 }
-
-/// The run that asks for something to be done to another. With `child_only`,
-/// it means only a child that it started itself.
-struct Caller { workflow_id: str, run_id: str, initiated_id: u64 = 0, child_only: bool }
 
 fn child_index(state: temporal.server.persistence.executions.MutableState, initiated_id: u64) -> Option<u64> { state.children.find_index { c => c.initiated_id == initiated_id } }
 
@@ -153,11 +139,7 @@ fn pending_child(run_id: str, id: u64, batch_id: u64, a: temporal.api.history.v1
 fn Queries.start_child_run(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, initiated_id: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
     let .Some(i) = child_index(state, initiated_id) else { return }
     let child = state.children[i].clone()
-    if !child.run_id.is_empty() {
-        // If the parent has closed, its close policy settles this.
-        if state.status != .Running && !(child.close_policy is .Abandon) { return }
-        return qs.let_child_begin(child.workflow_id, child.run_id, now)?
-    }
+    if !child.run_id.is_empty() { return qs.let_child_begin(child.workflow_id, child.run_id, now)? }
     // Nothing could be told that the child has started.
     if state.status != .Running && !Bugs.planted(.ChildStartedAfterClose) { return }
     let (initiated, metadata) = initiated_event(state, child)?
@@ -325,15 +307,12 @@ priv fn Queries.schedule_first_task(mut qs: Queries, run_id: str, now: std.time.
 /// nor one that no longer waits for the child is told.
 fn Queries.report_close(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch } fails { temporal.Error } {
     let .Some(parent) = state.parent else { return }
-    if state.status == .Running || (!state.new_execution_run_id.is_empty() && !Bugs.planted(.ContinuedChildEnds)) { return }
+    if state.status == .Running { return }
     let close = close_event(state)?
-    if was_reset(close) { return }
+    if close.attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(a)) && a.identity == RESETTER { return }
     let went = try qs.between_runs { mut qs => qs.record_child_closed(parent, state, close, now)? }
     if went is .Err(e) && !(e.kind is .NotFound) && !Bugs.planted(.ChildEndLost) { fail e }
 }
-
-/// Whether a run that ends with `close` was closed by a reset.
-priv fn was_reset(close: temporal.api.history.v1.HistoryEvent) -> bool { close.attributes is .Some(.WorkflowExecutionTerminatedEventAttributes(a)) && a.identity == RESETTER }
 
 /// The event that closed the run.
 priv fn close_event(state: temporal.server.persistence.executions.MutableState) -> temporal.api.history.v1.HistoryEvent needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
@@ -421,42 +400,6 @@ fn child_started_by(attrs: temporal.api.history.v1.HistoryEvent_Attributes, star
         .ChildWorkflowExecutionTimedOutEventAttributes(a) => .ChildWorkflowExecutionTimedOutEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionTimedOutEventAttributes { started_event_id: started.get_cloned(a.initiated_event_id) ?? a.started_event_id, ..a.clone() }),
         .ChildWorkflowExecutionTerminatedEventAttributes(a) => .ChildWorkflowExecutionTerminatedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionTerminatedEventAttributes { started_event_id: started.get_cloned(a.initiated_event_id) ?? a.started_event_id, ..a.clone() }),
         _ => attrs.clone(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The parent's end
-
-/// Whether the run has children that its end concerns.
-fn has_dependents(state: temporal.server.persistence.executions.MutableState) -> bool { state.children.any { c => !(c.close_policy is .Abandon) } }
-
-/// Does with each child of a closed run what its parent close policy says, in
-/// whichever run the child is now. A run that continues as new has closed too:
-/// the next one starts without children. But one that a reset closed leaves
-/// them to the run that the reset made. A child whose start failed, or that is
-/// over, is `NotFound`. Temporal's `processParentClosePolicy`.
-fn Queries.apply_close_policies(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch } fails { temporal.Error } {
-    if state.status == .Running || !has_dependents(state) { return }
-    if !state.reset_run_id.is_empty() && was_reset(close_event(state)?) && !Bugs.planted(.ResetStopsChildren) { return }
-    if !state.new_execution_run_id.is_empty() && Bugs.planted(.ContinuedParentLeavesChildren) { return }
-    let identity = if state.children.len() >= MANY_CHILDREN { CLOSE_POLICY_WORKFLOW } else { HISTORY_SERVICE }
-    let by = Caller { workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), child_only: true }
-    for c in state.children {
-        let policy = if c.close_policy is .Abandon && Bugs.planted(.AbandonedChildStopped) { temporal.api.enums.v1.ParentClosePolicy.Terminate } else { c.close_policy }
-        if policy is .Abandon { continue }
-        let first_execution_run_id = if Bugs.planted(.LaterRunsEscape) { "" } else { c.run_id.clone() }
-        let workflow_execution = run_ref(c.workflow_id, if Bugs.planted(.LaterRunsEscape) { c.run_id } else { "" })
-        let went = try qs.between_runs { mut qs =>
-            if policy is .RequestCancel {
-                qs.request_cancel(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: workflow_execution.clone(), identity: identity.clone(), first_execution_run_id: first_execution_run_id.clone() }, .Some(by.clone()), now)?
-            } else {
-                qs.terminate_run(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: workflow_execution.clone(), identity: identity.clone(), first_execution_run_id: first_execution_run_id.clone(), reason: "by parent close policy" }, .Some(by.clone()), now)?
-            }
-        }
-        if went is .Err(e) && !(e.kind is .NotFound) {
-            if Bugs.planted(.ClosePolicyTriedOnce) { return }
-            fail e
-        }
     }
 }
 
