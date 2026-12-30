@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 91 | 1 | 41 | 8 |
+| Features | 141 | 92 | 0 | 41 | 8 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 129 | 93 | 0 | 33 | 3 |
 | Rust tests, one by one | 285 | 229 | 0 | 53 | 3 |
@@ -44,7 +44,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
+| sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
@@ -94,7 +94,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/failure | works | "failures have causes and retry delays, and a codec changes them, on our server"; "failures have causes and retry delays, and a codec changes them, on a real server". The stack traces are empty, as Blood can't tell where a failure is raised |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
-| data_converter/transfer_types | untested | Test a type in `temporal.Converted` as the last failure's details and the heartbeat of an activity that `describe` shows |
+| data_converter/transfer_types | works | "a type of one's own goes out as its converter says, everywhere"; "a client reads a type of one's own in the failure and the heartbeat of an activity"; "a client's call fails if what it sends can't be converted". Standalone activities and Nexus have rows of their own |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | works | "workflows stay with their version or move on our server too"; "a workflow that upgrades moves to the current version on a real server" |
 | deployment_versioning/routing_pinned | works | "workflows stay with their version or move on our server too"; "a pinned workflow stays with its version on a real server" |
