@@ -1,0 +1,243 @@
+/// What a worker does about the activities it runs besides running them: it
+/// tells one to stop whose time is up, and all of them if it is shutting down.
+///
+/// The server times an attempt out by itself, but an activity only hears of
+/// that with a heartbeat, and may send none. So the worker keeps its own
+/// clock, and is late by `TIMEOUT_BUFFER`, so that the server goes first.
+namespace temporal
+
+/// Why an activity is told to stop. The first reason stays.
+@derive(Copy, Eq, Show) pub enum ActivityCancelReason {
+    /// The workflow asked for it, or no longer waits for this attempt.
+    Requested
+    /// The server doesn't know the attempt any more. Its workflow has closed,
+    /// or the attempt has timed out.
+    NotFound
+    /// The worker's own clock says that the attempt has timed out.
+    TimedOut
+    /// The worker is shutting down, and
+    /// `WorkerOptions.graceful_shutdown_period` is over.
+    WorkerShutdown
+    /// Somebody paused the activity.
+    Paused
+    /// Somebody reset the activity, so that it starts over.
+    Reset
+}
+
+/// Whether the server has given up on an attempt that was told to stop for
+/// this reason. An answer would be refused then, so none is sent.
+fn temporal.internal.is_too_late(r: ActivityCancelReason) -> bool { r == .TimedOut || r == .NotFound }
+
+/// How much later than the server a worker gives up on an attempt. The Rust
+/// SDK's `local_timeout_buffer_for_activities`.
+priv const TIMEOUT_BUFFER: std.time.Duration = std.time.seconds(5)
+
+/// Which of an attempt's timeouts has passed.
+@derive(Copy, Eq, Show) enum temporal.internal.PassedTimeout { StartToClose, ScheduleToClose, Heartbeat }
+
+/// How long an attempt may take, counted from when its task came.
+@derive(Copy, Eq, Show) struct temporal.internal.AttemptLimits {
+    /// The earlier of start-to-close and what is left of schedule-to-close.
+    end: Option<(std.time.Duration, internal.PassedTimeout)>
+    /// How long it may go without a heartbeat that the server took.
+    heartbeat: Option<std.time.Duration>
+}
+
+/// The worker's clock and the server's may differ, so nothing here compares
+/// them. How much of schedule-to-close was gone when the attempt started is
+/// the difference between two times that are both the server's.
+fn temporal.internal.AttemptLimits.of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> internal.AttemptLimits {
+    let end: Option<(std.time.Duration, internal.PassedTimeout)> = set_duration(task.start_to_close_timeout).map { move d => (d, internal.PassedTimeout.StartToClose) }
+    let scheduled = internal.from_wire_timestamp(task.scheduled_time)
+    let started = internal.from_wire_timestamp(task.started_time)
+    if set_duration(task.schedule_to_close_timeout) is .Some(all) && scheduled is .Some(from) && started is .Some(to) {
+        let left = std.time.nanos(std.num.max(all.ns - std.num.max(to.ns - from.ns, 0), 0).to_u64())
+        let is_first = if end is .Some((d, _)) { left < d } else { true }
+        if is_first { end = .Some((left, .ScheduleToClose)) }
+    }
+    internal.AttemptLimits { end, heartbeat: set_duration(task.heartbeat_timeout) }
+}
+
+/// An attempt that a worker runs.
+struct temporal.internal.RunningAttempt {
+    /// The job ID of its Blood task.
+    job: u64
+    info: ActivityInfo
+    limits: internal.AttemptLimits
+    /// When its task came, on the worker's clock.
+    came: u64
+    /// It has been told to stop.
+    is_told: bool = false
+}
+
+/// When `a` is told that its time is up, and by which timeout. The server last
+/// took a heartbeat of it at `heard`, or never if that is 0.
+priv fn temporal.internal.RunningAttempt.ends(a: internal.RunningAttempt, heard: u64) -> Option<(u64, internal.PassedTimeout)> {
+    let late = TIMEOUT_BUFFER.ns.to_u64()
+    let end: Option<(u64, internal.PassedTimeout)> = .None
+    if a.limits.end is .Some((d, which)) { end = .Some((a.came + d.ns.to_u64() + late, which)) }
+    if a.limits.heartbeat is .Some(d) {
+        let at = std.num.max(heard, a.came) + d.ns.to_u64() + late
+        if !(end is .Some((t, _)) && t <= at) { end = .Some((at, .Heartbeat)) }
+    }
+    end
+}
+
+/// What the overseer hears.
+enum temporal.internal.AttemptNews {
+    Began(internal.RunningAttempt)
+    Ended(u64)
+    /// The worker takes no more tasks.
+    Stops
+    /// The worker has nothing left to run.
+    Over
+}
+
+/// How often a worker says which activities it still waits for once it is
+/// shutting down: first after ten seconds, then once a minute.
+priv const FIRST_REMINDER: u64 = 10_000_000_000
+priv const NEXT_REMINDER: u64 = 60_000_000_000
+
+/// The attempts that a worker runs, and since when it is shutting down. It
+/// has no clock: whoever calls it says what time it is.
+struct temporal.internal.Oversight {
+    grace: Option<std.time.Duration>
+    running: Vec<internal.RunningAttempt> = []
+    stopping_since: Option<u64> = .None
+    remind_at: u64 = 0
+}
+
+fn temporal.internal.Oversight.hear(mut o: internal.Oversight, news: internal.AttemptNews) {
+    match news {
+        .Began(a) => o.running.push(a.clone()),
+        .Ended(job) => o.running.retain { a => a.job != job },
+        .Stops | .Over => {},
+    }
+}
+
+/// The worker takes no more tasks from `now` on.
+fn temporal.internal.Oversight.shut_down(mut o: internal.Oversight, now: u64) {
+    if o.stopping_since.is_some() { return }
+    o.stopping_since = .Some(now)
+    o.remind_at = now + FIRST_REMINDER
+}
+
+/// When the grace period is over, if the worker is shutting down and has one.
+priv fn temporal.internal.Oversight.grace_ends(o: internal.Oversight) -> Option<u64> {
+    if o.grace is .Some(g) && o.stopping_since is .Some(from) { .Some(from + g.ns.to_u64()) } else { .None }
+}
+
+/// The attempts to tell to stop at `now`, each once, and why. For a timeout
+/// it also says which. `heard` says when the server last took a heartbeat of a
+/// job, or 0.
+fn temporal.internal.Oversight.due(mut o: internal.Oversight, now: u64, heard: u64 -> u64) -> Vec<(internal.RunningAttempt, ActivityCancelReason, Option<internal.PassedTimeout>)> {
+    let grace_over = o.grace_ends() is .Some(at) && now >= at
+    let out: Vec<(internal.RunningAttempt, ActivityCancelReason, Option<internal.PassedTimeout>)> = []
+    for i in 0..o.running.len() {
+        if o.running[i].is_told { continue }
+        let passed: Option<internal.PassedTimeout> = if o.running[i].ends(heard(o.running[i].job)) is .Some((at, which)) && now >= at { .Some(which) } else { .None }
+        if passed.is_none() && !grace_over { continue }
+        o.running[i].is_told = true
+        out.push((o.running[i].clone(), if passed.is_some() { .TimedOut } else { .WorkerShutdown }, passed))
+    }
+    out
+}
+
+/// When there is something to do next if there is no news, or `.None` if
+/// there never is.
+fn temporal.internal.Oversight.next(o: internal.Oversight, heard: u64 -> u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for a in o.running {
+        if a.is_told { continue }
+        if a.ends(heard(a.job)) is .Some((at, _)) { next = .Some(std.num.min(at, next ?? at)) }
+        if o.grace_ends() is .Some(at) { next = .Some(std.num.min(at, next ?? at)) }
+    }
+    if o.stopping_since.is_some() && !o.running.is_empty() { next = .Some(std.num.min(o.remind_at, next ?? o.remind_at)) }
+    next
+}
+
+/// The attempts that keep a worker from stopping, whenever it is time to say
+/// so again.
+fn temporal.internal.Oversight.reminders(mut o: internal.Oversight, now: u64) -> Vec<internal.RunningAttempt> {
+    if o.stopping_since.is_none() || o.running.is_empty() || now < o.remind_at { return [] }
+    o.remind_at = now + NEXT_REMINDER
+    o.running.clone()
+}
+
+/// Passes on that the worker is told to stop, at once. Only its own token can
+/// end a wait for it, so once a second this looks whether the worker has ended
+/// by itself, as when polling fails for good.
+priv fn watch(stop: std.tasks.CancelToken) needs { internal.ActivityWork, std.tasks.Tasks } {
+    while !internal.ActivityWork.is_over() {
+        let _ = stop.wait_timeout(1_000_000_000)
+        if stop.is_cancelled() { internal.ActivityWork.tell(.Stops); return }
+    }
+}
+
+/// Oversees the activities of a worker until it has nothing left to run, and
+/// tells the server when it takes no more tasks. The worker is `key`, or has
+/// none, and polls `queue` for `types`, and `own` if it keeps histories.
+///
+/// The pollers run beside it, and say `.Over` when they are done. It works in
+/// a `defer`, since it still has work to do when the scope it is in is
+/// canceled. It only wakes up for news and for what is due.
+priv fn oversee(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>, stop: std.tasks.CancelToken, options: WorkerOptions) needs { internal.ActivityWork, Frontend, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    defer {
+        scope {
+            let watcher = fork { watch(stop) }
+            let o = internal.Oversight { grace: options.graceful_shutdown_period }
+            let is_over = false
+            let said: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            while !is_over {
+                let news = internal.ActivityWork.next_news(until(o.next { job => Activity.heard(job) }, std.sys.Clock.now()))
+                loop {
+                    let .Some(n) = std.mem.replace(mut news, .None) else { break }
+                    if n is .Over { is_over = true }
+                    // It can also end without having been told to.
+                    if (n is .Stops || n is .Over) && o.stopping_since.is_none() {
+                        o.shut_down(std.sys.Clock.now())
+                        Activity.worker_stops(key, true)
+                        // No poller starts another poll from here on. One that was
+                        // about to is answered at once by a server that knows.
+                        if !key.is_empty() || own.is_some() { said.push(fork { say_shutdown(key, queue, own, types) }) }
+                    }
+                    o.hear(n)
+                    news = internal.ActivityWork.next_news(0)
+                }
+                let now = std.sys.Clock.now()
+                for (a, reason, passed) in o.due(now, { job => Activity.heard(job) }) {
+                    log_told(a, reason, passed)
+                    tell_to_stop(a.job, reason)
+                }
+                if o.stopping_since is .Some(from) { for a in o.reminders(now) { log_waiting(a, std.time.nanos(now - from)) } }
+            }
+            watcher.join_ok()
+            for t in move said { t.join_ok() }
+            Activity.worker_stops(key, false)
+        }
+    }
+}
+
+/// How long it is from `now` until `at`, or an hour if that is never.
+priv fn until(at: Option<u64>, now: u64) -> u64 { if at is .Some(t) { if t > now { t - now } else { 1 } } else { 3_600_000_000_000 } }
+
+/// Tells the server that worker `key` takes no more tasks, so that it ends
+/// the worker's polls, gives none of them a task, and leaves nothing on `own`. As in the Rust SDK this
+/// is tried once, and a server that can't be reached or doesn't know the call
+/// is no trouble.
+priv fn say_shutdown(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>) needs { Frontend, std.Log } {
+    let said = try Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { worker_instance_key: key.clone(), sticky_task_queue: if own is .Some(q) { q.name.clone() } else { "" }, task_queue: queue.clone(), task_queue_types: types.clone(), reason: "graceful shutdown" })
+    if said is .Err(e) && !e.is_transient() { std.Log.log(.Warn, WORKER_LOG_TARGET, "Can't tell the server that the worker is shutting down", [.Str("error", e.message)]) }
+}
+
+/// The polls of the worker `key`, by which the server knows them when the
+/// worker shuts down.
+layer temporal.internal.Frontend.OfWorker(key: str): Frontend needs { Frontend } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
+        Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { worker_instance_key: key.clone(), ..req.clone() })?
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
+        Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { worker_instance_key: key.clone(), ..req.clone() })?
+    }
+    ..
+}

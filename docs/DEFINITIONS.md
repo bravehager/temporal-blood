@@ -285,8 +285,9 @@ attempt fails, its answer carries any details not sent yet.
 
 ### Stopping when asked
 
-The reply to a heartbeat can say that the workflow wants the activity to stop.
-`Activity.is_canceled()` is true from then on. To stop, clean up and raise
+The workflow can want an activity to stop, its time can be up, or its worker can
+be shutting down. `Activity.is_canceled()` is true from then on, and
+`Activity.cancel_reason()` says why. To stop, clean up and raise
 `temporal.Canceled`, which the operation lists in its `fails` row beside any
 failures of its own:
 
@@ -306,18 +307,35 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 
 - The activity decides, as in Rust and Go. If it goes on and completes or
   fails, that is what the workflow gets. A failure isn't retried then.
-- An activity that sends no heartbeats never finds out. The answer comes with
-  the next heartbeat sent, so set a `heartbeat_timeout` that suits how soon it
-  should stop.
+- What the workflow wants comes with the reply to a heartbeat. So an activity that
+  sends none never hears of it, and the `heartbeat_timeout` decides how soon one
+  does that sends them.
 - Heartbeats go on after the request. Cleanup that takes longer than the
   heartbeat timeout has to send some.
-- `is_canceled()` is also true once the server no longer knows the task: the
-  workflow has closed, or the attempt has timed out. Whatever the activity then
-  answers is dropped.
 - `details` reach the workflow. `reason` doesn't: Temporal has no place for it.
 - Raised when nobody asked, `temporal.Canceled` is an application failure of
   type `UnrequestedCancellation`, retried like any other. The server would
   refuse to record it as canceled.
+
+| `cancel_reason()` | When | What raising `temporal.Canceled` does |
+|---|---|---|
+| `.Requested` | The workflow canceled the activity | The activity ends as canceled |
+| `.TimedOut` | The worker's own clock says that the attempt has timed out, without a heartbeat too. That is five seconds later than on the server, which goes first | Nothing. Whatever the activity answers is dropped |
+| `.NotFound` | The server no longer knows the attempt: the workflow has closed, or it has timed out or was reset | Nothing, as above |
+| `.WorkerShutdown` | The worker is shutting down, and its [grace period](#stopping-a-worker) is over | The attempt fails with the type `WorkerShutdown`, and is tried again |
+| `.Paused`, `.Reset` | Somebody paused or reset the activity | The attempt fails with the type `ActivityPaused` or `ActivityReset`, and is tried again when it may |
+
+The first reason stays. An activity that takes long can also ask
+`Activity.is_worker_shutdown()`, which is true as soon as the worker begins to shut
+down, before the grace period is over. It may save how far it got with a heartbeat
+and raise `temporal.Canceled` right then, and the next worker goes on from there:
+
+```blood
+if temporal.Activity.is_worker_shutdown() {
+    temporal.heartbeat(i)
+    fail temporal.Canceled {}
+}
+```
 
 ### Finishing later
 
@@ -1518,6 +1536,40 @@ Tests that run activities without a worker, such as
 `temporal.testing.execute_locally`, provide the same layers and register
 nothing. They fail at once if a workflow calls an activity nobody provides,
 as Go's test environment does, where a worker would retry it.
+
+### Stopping a worker
+
+A worker that is told to stop tells the server, which gives it no more tasks. It
+then waits for those it has. Activities may take long, so give them a limit:
+
+```blood
+worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
+```
+
+- Activities that still run after that are [told to stop](#stopping-when-asked). They
+  fail with the type `WorkerShutdown`, and another worker tries them again.
+- Without the option they are never told, as in Rust, and the worker waits for as
+  long as they take.
+- An activity that doesn't ask keeps the worker from stopping. The worker logs
+  which ones it waits for, after ten seconds and then every minute.
+- Local activities aren't told. The worker finishes them, as in Rust.
+- Whoever stops the program often kills it after a while. Kubernetes does after 30
+  seconds unless told otherwise. Choose a shorter period, so that activities have
+  time to stop and the answers to get out.
+
+### Code that doesn't fit its history
+
+A workflow whose code was changed in a way that
+[its history contradicts](#changing-a-workflow) fails its workflow task. It stays
+open, and goes on once a worker has code that fits. To have such workflows fail
+instead, say so for all or for some:
+
+```blood
+worker.run(workflow_failure_errors: [.Nondeterminism])?
+worker.run(workflow_types_to_failure_errors: [("order", [.Nondeterminism])])?
+```
+
+A failed workflow can't go on, so this suits those that are easily started again.
 
 ### Logs
 
