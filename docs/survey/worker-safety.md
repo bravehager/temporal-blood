@@ -1,8 +1,8 @@
 # Survey: stopping activities, and surviving a crash
 
-How a worker could tell its activities to stop, and what could be done when code in it crashes. This is an exploration, and nothing here is in the SDK yet.
+How a worker could tell its activities to stop, and what could be done when code in it crashes. The first part is built since, as [DEFINITIONS.md](../DEFINITIONS.md#stopping-when-asked) and [DESIGN.md](../DESIGN.md#overseeing-activities) describe. The second is an exploration.
 
-**Status, 2026-12-30.** The parts about crashes have a prototype that runs, with tests: [`crash_notes.blood`](../../tests/crash_notes.blood) and [`restarting.blood`](../../tests/restarting.blood). It isn't part of the SDK. Of stopping activities only the clock has one, [`activity_deadlines.blood`](../../tests/activity_deadlines.blood). The other examples haven't been compiled. Everything was run with Blood 0.0.26 on Linux x86_64, and against Temporal's server v1.33.0 where that is said.
+**Status, 2026-12-30.** The parts about crashes have a prototype that runs, with tests: [`crash_notes.blood`](../../tests/crash_notes.blood) and [`restarting.blood`](../../tests/restarting.blood). It isn't part of the SDK. Everything was run with Blood 0.0.26 on Linux x86_64, and against Temporal's server v1.33.0 where that is said.
 
 ## Summary
 
@@ -12,7 +12,7 @@ How a worker could tell its activities to stop, and what could be done when code
 - **The worst case is a workflow whose own code traps.** It crashes every worker that takes it. In one run, the other workflows on the queue had not closed after 48 seconds, although the parent restarted the worker each time. Once the parent set the culprit aside after two crashes, they closed after 13. Kubernetes or systemd can't do that, as they don't know what ran.
 - **Telling activities to stop is ordinary work.** The Rust SDK's behavior carries over, and we can close one gap in it.
 
-**Recommendation:** build A first. Then build the parent process, off unless asked for, with the rule that sets a workflow aside. The reason is less the time it saves, which a heartbeat timeout mostly saves too, than that one wrong index in one workflow can otherwise stop a whole task queue. Until then, document a supervisor together with `heartbeat_timeout`. I wouldn't build a process for each activity, or ask for a change to the language.
+**Recommendation:** with A built, build the parent process, off unless asked for, with the rule that sets a workflow aside. The reason is less the time it saves, which a heartbeat timeout mostly saves too, than that one wrong index in one workflow can otherwise stop a whole task queue. Until then, document a supervisor together with `heartbeat_timeout`. I wouldn't build a process for each activity, or ask for a change to the language.
 
 ## Sources
 
@@ -67,7 +67,7 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 - `cancel_reason() -> Option<ActivityCancelReason>`, with `.Requested`, `.NotFound`, `.TimedOut`, `.WorkerShutdown`, `.Paused` and `.Reset`. The first reason stays, as in Rust and Python. `is_canceled()` is true for all of them, so code written today keeps working and starts to hear of timeouts.
 - `is_worker_shutdown()`, true from the start of the grace period, for an activity that wants to finish early on its own.
 - **The clock.** Start-to-close and heartbeat run from when the task arrived, plus 5 seconds. The heartbeat's starts again when the server has taken one.
-- **Schedule-to-close can be watched without comparing clocks.** The task has `scheduled_time` and `started_time`, both from the server. What is left is the timeout less the difference between them, counted from when the task arrived. The prototype does this.
+- **Schedule-to-close can be watched without comparing clocks.** The task has `scheduled_time` and `started_time`, both from the server. What is left is the timeout less the difference between them, counted from when the task arrived. The worker does this now.
 - **Local activities** are already told to stop at start-to-close (`local_jobs.blood`). They only lack the reason. Rust finishes them at shutdown, and so do we.
 - **`temporal.Canceled` at a shutdown** has to become a failure of type `WorkerShutdown`. Today it would be `UnrequestedCancellation`. It carries the heartbeat details that weren't sent.
 - **An activity that ignores all this** still keeps the worker from stopping, since a thread can't be stopped. The worker should then log which activities it waits for.
@@ -203,8 +203,7 @@ It also found that our server didn't send an activity's retry policy with its ta
 
 ## Still open
 
-1. `ActivityCancelReason`, the grace period and `ShutdownWorker` in the worker itself, and failing a workflow on nondeterminism.
-2. How a run that was set aside gets another try, and how people see that it was.
-3. macOS. The worker finds out that its parent is gone by way of `/proc`.
-4. Where the notes go if a container's files can't be written.
-5. The restart in `simulate`.
+1. How a run that was set aside gets another try, and how people see that it was.
+2. macOS. The worker finds out that its parent is gone by way of `/proc`.
+3. Where the notes go if a container's files can't be written.
+4. The restart in `simulate`.
