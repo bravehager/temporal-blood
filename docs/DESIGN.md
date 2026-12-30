@@ -203,7 +203,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poller takes one. The worker takes a few more, among them one to answer for workflows that never end and two for tasks that come without a poll.
+- Each poller takes one. The worker takes a few more, among them one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
@@ -215,9 +215,17 @@ A connection that is lost, as when the server restarts, is closed with those tha
 
 `Worker.run` is `Worker.run_until` with a token that it cancels at the first Ctrl-C or SIGTERM. It gives the signals back at once, so the second ends the program. Linux delivers a signal to any thread that doesn't block it, and only threads started later inherit the block, so `run` reads `/proc/self/task` and fails if a thread doesn't block both.
 
-When its token is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
+When its token is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Nothing can stop an activity from outside, so one that never ends keeps the worker from stopping.
 
-A poll that is waiting when the worker stops is cut short with `run`, and with `run_until` if its token belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
+### Overseeing activities
+
+The worker oversees its activities while the pollers run beside it ([`attempts.blood`](../pkg/temporal/attempts.blood)). It sleeps until a deadline or until there is news, and:
+
+- **It tells an activity that its time is up.** The server's timeouts are counted from when the task came, plus five seconds, as in Rust. The heartbeat timeout starts again whenever the server has taken a heartbeat. Rust leaves out schedule-to-close, since the clocks of worker and server may differ. Ours compares no clocks: how much of that timeout was gone when the attempt started is the difference between two times in the task, both the server's.
+- **It tells the server that the worker stops,** with `ShutdownWorker`. Every poll has the worker's key (`worker_instance_key`), so the server ends those that wait. The order matters: first the token is canceled, after which no poller starts another poll, and then the call is made. A poll that was just about to start comes back empty at once.
+- **It tells activities to stop** once the worker's grace period is over, and logs which ones it still waits for.
+
+An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
 
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 

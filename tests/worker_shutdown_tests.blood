@@ -1,0 +1,200 @@
+/// Workers that tell their activities to stop: because their time is up, or
+/// because the worker is shutting down. On the worker's real loops, with
+/// virtual time.
+namespace temporal.worker_shutdown_tests
+
+priv shareable service Diary { fn note(line: str); fn all() -> Vec<str>; }
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Diary.Memory: Diary {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn note(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+
+/// What the worker logs as a warning.
+priv layer std.Log.Warnings: std.Log needs { std.Log, Diary } {
+    fn enabled(level: std.log.Level, target: str) -> bool { level == .Warn }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) { if msg.contains("can't stop") { Diary.note("warned: $msg") } }
+    ..
+}
+
+/// The calls that tell how an activity went, and that the worker stops.
+priv layer temporal.Frontend.Noting: temporal.Frontend needs { temporal.Frontend, Diary, std.tasks.Tasks } {
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        assert req.worker_instance_key == "key"
+        let r = temporal.Frontend.poll_activity_task_queue(req)?
+        if r.is_none() { pause(50) }
+        r
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } { Diary.note("answered: completed"); temporal.Frontend.respond_activity_task_completed(req)? }
+    fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { temporal.Error } { Diary.note("answered: canceled"); temporal.Frontend.respond_activity_task_canceled(req)? }
+    fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { temporal.Error } {
+        let f = temporal.Failure.from_wire(req.failure)
+        let details = temporal.internal.from_wire_args(req.last_heartbeat_details)
+        Diary.note("answered: failed, ${f.kind}${if f.non_retryable { ", for good" } else { "" }}${if details.is_empty() { "" } else { ", got to ${details[0].json}" }}")
+        temporal.Frontend.respond_activity_task_failed(req)?
+    }
+    fn shutdown_worker(req: temporal.api.workflowservice.v1.ShutdownWorkerRequest) fails { temporal.Error } {
+        Diary.note("said that ${req.worker_instance_key} stops polling ${req.task_queue} for ${req.task_queue_types}")
+        temporal.Frontend.shutdown_worker(req)?
+    }
+    ..
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000_000 }
+
+/// Goes on until it is told to stop, up to a hundred seconds. By name:
+/// "obeys" then stops, "leaves" already stops when the worker shuts down, and
+/// "ignores" goes on for forty.
+priv layer temporal.Activities.Long: temporal.Activities needs { temporal.Activity, Diary, std.tasks.Tasks, std.sys.Clock } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled } {
+        let began = seconds()
+        let was_shutdown = false
+        for i in 0u64..400 {
+            pause(250)
+            if temporal.Activity.is_worker_shutdown() && !was_shutdown {
+                was_shutdown = true
+                Diary.note("attempt $attempt sees the shutdown, canceled: ${temporal.Activity.is_canceled()}")
+                if activity_type == "leaves" { temporal.heartbeat(i); fail temporal.Canceled {} }
+            }
+            if activity_type == "ignores" { if seconds() - began >= 40 { return temporal.text("done") }; continue }
+            if temporal.Activity.cancel_reason() is .Some(why) {
+                Diary.note("attempt $attempt is told after ${seconds() - began} s: $why")
+                fail temporal.Canceled {}
+            }
+        }
+        temporal.text("done")
+    }
+}
+
+/// A workflow of one activity, which `ty` names, for the server alone.
+priv fn schedule(ty: str, start_to_close: i64) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: "w", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: naps_workflow.name.clone() }), task_queue: temporal.internal.task_queue("flows"), input: temporal.internal.to_wire_args([temporal.text("x")]), request_id: "start" })?
+    let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("flows"), identity: "t" })? else { return }
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: [temporal.api.command.v1.Command {
+        command_type: .ScheduleActivityTask,
+        attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+            activity_id: "1", activity_type: .Some(temporal.api.common.v1.ActivityType { name: ty.clone() }), task_queue: temporal.internal.task_queue("q"),
+            start_to_close_timeout: .Some(google.protobuf.Duration { seconds: start_to_close }),
+        })),
+    }] })?
+}
+
+/// What happens to activity `ty` on a worker that is told to stop after
+/// `stop_s`.
+priv fn watch(ty: str, start_to_close: i64, stop_s: i64, grace: Option<std.time.Duration>) -> Vec<str>
+    needs { temporal.Frontend, temporal.Activity, Diary, std.tasks.Tasks, std.sys.Clock, std.Log, temporal.Metrics, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    schedule(ty, start_to_close)?
+    let stop = std.tasks.CancelSource.new()
+    let began = seconds()
+    scope {
+        let worker = fork {
+            let _ = provide { temporal.Frontend.Noting, temporal.Activities.Long } { temporal.internal.poll_activity_tasks("q", "w", stop.token(), temporal.WorkerOptions { graceful_shutdown_period: grace }, "key") }
+            Diary.note("returned after ${seconds() - began} s")
+        }
+        for _ in 0..stop_s { pause(1000); let _ = (try temporal.server.tick(std.sys.Clock.wall())).is_ok() }
+        stop.cancel()
+        worker.join_ok()
+    }
+    stop.close()
+    Diary.all()
+}
+
+priv layer Around = { temporal.testing.internal.SeededRandom, std.tasks.SimClock, std.tasks.Tasks.Deterministic, Diary.Memory, std.Log.Null, std.Log.Warnings, temporal.Metrics.None, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.Activity.Live }
+
+priv const STOPS: str = "said that key stops polling q for [TaskQueueType.Activity]"
+
+test "an activity that sends no heartbeats still hears that its time is up, and its answer is dropped" {
+    provide { Around } {
+        // The second attempt begins after the first has timed out.
+        expect(watch("obeys", 10, 14, .None)?, [STOPS, "attempt 1 sees the shutdown, canceled: false", "attempt 2 sees the shutdown, canceled: false", "attempt 1 is told after 15 s: ActivityCancelReason.TimedOut", "warned: Worker can't stop, as an activity still runs", "attempt 2 is told after 15 s: ActivityCancelReason.TimedOut", "returned after 26 s"])
+    }
+}
+
+test "activities have the grace period to finish, and are then told to stop" {
+    provide { Around } {
+        expect(watch("obeys", 600, 5, .Some(std.time.seconds(3)))?, [STOPS, "attempt 1 sees the shutdown, canceled: false", "attempt 1 is told after 8 s: ActivityCancelReason.WorkerShutdown", "answered: failed, WorkerShutdown", "returned after 8 s"])
+    }
+}
+
+test "an activity can stop as soon as the worker shuts down" {
+    provide { Around } {
+        expect(watch("leaves", 600, 5, .Some(std.time.seconds(3)))?, [STOPS, "attempt 1 sees the shutdown, canceled: false", "answered: failed, WorkerShutdown, got to 20", "returned after 5 s"])
+    }
+}
+
+test "without a grace period the worker waits, and says what for" {
+    provide { Around } {
+        expect(watch("ignores", 600, 5, .None)?, [STOPS, "attempt 1 sees the shutdown, canceled: false", "warned: Worker can't stop, as an activity still runs", "answered: completed", "returned after 40 s"])
+    }
+}
+
+test "an activity may go on though it was told to stop" {
+    provide { Around } {
+        expect(watch("ignores", 600, 5, .Some(std.time.seconds(1)))?, [STOPS, "attempt 1 sees the shutdown, canceled: false", "warned: Worker can't stop, as an activity still runs", "answered: completed", "returned after 40 s"])
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn naps(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    name.clone()
+}
+
+/// What `options` make of a workflow whose code no longer fits its history,
+/// which is at attempt `attempt`: the failure of the workflow or of the task.
+priv fn after_change(options: temporal.WorkerOptions, attempt: i32) -> Vec<str> needs { temporal.Frontend, Diary, std.tasks.Tasks, std.sys.Clock, std.sys.Random, temporal.Connection, temporal.Activity, temporal.Activities, temporal.Metrics } fails { temporal.Error } {
+    // The history has another command than the code gives.
+    schedule("obeys", 600)?
+    temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "again", request_id: "again" })?
+    let stop = std.tasks.CancelSource.new()
+    let r = scope {
+        let worker = fork { provide { std.Log.Null, temporal.Frontend.Changed(attempt) } { try temporal.Worker.new("flows").register_workflow(naps_workflow).run_until(stop.token(), options) } }
+        pause(2000)
+        stop.cancel()
+        worker.join_ok()
+    }
+    stop.close()
+    if r is .Err(e) { Diary.note("refused: ${e.message}") }
+    // The server gives a failed task out again, here as the same attempt.
+    let lines: Vec<str> = []
+    for l in Diary.all() { if !lines.contains(l) { lines.push(l.clone()) } }
+    lines
+}
+
+/// Gives the worker each task as its attempt `attempt`, and notes how it
+/// answers.
+priv layer temporal.Frontend.Changed(attempt: i32): temporal.Frontend needs { temporal.Frontend, Diary, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let .Some(t) = temporal.Frontend.poll_workflow_task_queue(req)? else { pause(50); return .None }
+        .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { attempt, ..t })
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { temporal.Error } {
+        for c in req.commands { if c.attributes is .Some(.FailWorkflowExecutionCommandAttributes(a)) { Diary.note("workflow failed: ${temporal.Failure.from_wire(a.failure).kind}") } }
+        temporal.Frontend.respond_workflow_task_completed(req)?
+    }
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } {
+        Diary.note("task failed: ${req.cause}")
+        temporal.Frontend.respond_workflow_task_failed(req)?
+    }
+    ..
+}
+
+priv layer Nowhere: temporal.Connection { fn options() -> temporal.ClientOptions { temporal.ClientOptions {} } }
+
+test "code that doesn't fit its history fails the workflow if the worker is told so, and otherwise the task" {
+    let failed = "workflow failed: WorkflowTaskFailure"
+    let cases: Vec<(temporal.WorkerOptions, i32, Vec<str>)> = [
+        (temporal.WorkerOptions {}, 1, ["task failed: WorkflowTaskFailedCause.NonDeterministicError"]),
+        (temporal.WorkerOptions { workflow_failure_errors: [.Nondeterminism] }, 1, [failed.clone()]),
+        (temporal.WorkerOptions { workflow_types_to_failure_errors: [(naps_workflow.name.clone(), [.Nondeterminism])] }, 1, [failed.clone()]),
+        (temporal.WorkerOptions { workflow_types_to_failure_errors: [(naps_workflow.name.clone(), [])] }, 1, ["task failed: WorkflowTaskFailedCause.NonDeterministicError"]),
+        // Its first answer was lost.
+        (temporal.WorkerOptions { workflow_failure_errors: [.Nondeterminism] }, 2, []),
+        (temporal.WorkerOptions { workflow_types_to_failure_errors: [("nap", [.Nondeterminism])] }, 1, ["refused: workflow_types_to_failure_errors has nap, and this worker has no such workflow"]),
+    ]
+    for (options, attempt, want) in cases { provide { Around } { provide { Nowhere, temporal.Worker.Live } { expect(after_change(options, attempt)?, want) } } }
+}
+
+priv fn expect(got: Vec<str>, want: Vec<str>) needs { std.test.Asserts } { std.test.assert_eq("events, which were:\n${std.text.join(got, "\n")}\n", got, want) }
