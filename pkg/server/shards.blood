@@ -40,40 +40,34 @@ struct Shard {
 /// sees it. Temporal's frontend words it so.
 fn shard_lost() -> temporal.Error { error(.Unavailable, "shard unavailable, please backoff and retry") }
 
-/// How many shards there are. History has a place for each from then on.
-fn Queries.shard_count(mut qs: Queries) -> u64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+/// Whether `e` is that error.
+fn is_shard_lost(e: temporal.Error) -> bool { e.kind is .Unavailable && e.message == shard_lost().message }
+
+/// How many places `shards` has: one for each shard at each host. There are
+/// some from then on.
+fn Queries.places(mut qs: Queries) -> u64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     if qs.shards.is_empty() {
         let count = temporal.server.persistence.executions.Executions.shard_count() catch { e => fail error_from_executions(e) }
-        for id in 1..=count { qs.shards.push(Shard { info: temporal.server.persistence.executions.ShardInfo { id } }) }
+        for _ in 0..qs.hosts.count { for id in 1..=count { qs.shards.push(Shard { info: temporal.server.persistence.executions.ShardInfo { id } }) } }
+        if qs.hosts.owners.is_empty() { qs.hosts = Hosts { owners: Vec.filled(count, 0), ..qs.hosts.clone() }.restarted() }
     }
     qs.shards.len()
 }
 
-/// The place in `shards` of `workflow_id`'s, which history has after this.
-fn Queries.shard_with(mut qs: Queries, workflow_id: str) -> u64 needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
-    let s = temporal.server.persistence.executions.shard_of(workflow_id, qs.shard_count()?) - 1
-    qs.open_shard(s)?
-    s
-}
-
-/// The same, if history has it already.
-fn Queries.open_with(qs: Queries, workflow_id: str) -> Option<u64> {
-    if qs.shards.is_empty() { return .None }
-    let s = temporal.server.persistence.executions.shard_of(workflow_id, qs.shards.len()) - 1
-    if qs.shards[s].open { .Some(s) } else { .None }
-}
-
-/// Takes shard `s`, unless history has it.
+/// Takes the shard at place `s`, unless the host there has it.
 fn Queries.open_shard(mut qs: Queries, s: u64) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     if qs.shards[s].open {
         if qs.shards[s].unsure { qs.renew_range(s)? }
         return
     }
     let info = temporal.server.persistence.executions.Executions.shard(qs.shards[s].info.id) catch { e => fail error_from_executions(e) }
-    info.owner = "history"
+    let owner = "history-${qs.host_at(s)}"
+    let taken = !info.owner.is_empty() && info.owner != owner
+    info.owner = owner
     let (timers_done, transfers_done) = (info.timers_done, info.transfers_done)
+    if transfers_done > 0 { qs.hosts.events.went_on = true }
     qs.shards[s] = Shard { info, timers: TimerQueue { read_to: timers_done }, transfers: TransferQueue { read_to: transfers_done } }
-    qs.renew_range(s)?
+    if taken && Bugs.planted(.RangeIdKept) { qs.shards[s].next_task = qs.shards[s].info.range_id << TASK_ID_BITS } else { qs.renew_range(s)? }
     qs.shards[s].open = true
 }
 
@@ -92,24 +86,56 @@ priv fn Queries.renew_range(mut qs: Queries, s: u64) needs { temporal.server.per
 /// for whoever wanted it.
 fn Queries.write_failed(mut qs: Queries, s: u64, e: temporal.server.persistence.executions.Executions.Error) -> temporal.Error {
     match e {
-        .ShardOwnershipLost { .. } => qs.close_shard(s),
+        .ShardOwnershipLost { .. } => { qs.hosts.events.refused = true; qs.close_shard(s); qs.note_loss(s) },
         .Unavailable { .. } => { qs.shards[s].unsure = true },
         .NotFound { .. } | .ConditionFailed { .. } | .AlreadyExists { .. } => {},
     }
     error_from_executions(e)
 }
 
-/// Someone else has shard `s`: what was in memory of it is gone.
-priv fn Queries.close_shard(mut qs: Queries, s: u64) {
+/// The host at place `s` has the shard no more: what was in memory of it is
+/// gone. Clients that wait for a query are told so.
+fn Queries.close_shard(mut qs: Queries, s: u64) {
+    if !qs.shards[s].open { return }
     let id = qs.shards[s].info.id
     qs.shards[s] = Shard { info: temporal.server.persistence.executions.ShardInfo { id } }
+    qs.clear_buffered(id)
+}
+
+/// What to write to the shard at place `s` under. `wrote` has to be told how
+/// that went.
+fn Queries.to_write(mut qs: Queries, s: u64) -> temporal.server.persistence.executions.ShardRef needs { Bugs } fails { temporal.Error } {
+    if qs.hosts.moves is .Some(.BeforeWrite) { qs.lose_in_write(s)? }
+    qs.shards[s].info.at()
+}
+
+/// A write to the shard at place `s` went so.
+fn Queries.wrote(mut qs: Queries, s: u64, went: Result<(), temporal.server.persistence.executions.Executions.Error>) needs { Bugs } fails { temporal.Error } {
+    if qs.hosts.moves.is_some() {
+        if went.is_ok() { qs.hosts.events.lost_after_write = true }
+        qs.lose_in_write(s)?
+    }
+    if went is .Err(e) { fail qs.write_failed(s, e) }
+}
+
+/// The shard at place `s` moves, and the host there hears of it. Whoever waits
+/// for a write to it can't wait any more.
+priv fn Queries.lose_in_write(mut qs: Queries, s: u64) needs { Bugs } fails { temporal.Error } {
+    qs.hosts.moves = .None
+    let host = qs.host_at(s)
+    qs.move_shard(qs.shards[s].info.id, (host + 1) % qs.hosts.count)
+    qs.tell_host(host)
+    qs.note_loss(s)
+    qs.hosts.events.lost_in_write = true
+    fail if Bugs.planted(.ClosedShardCancels) { error(.Internal, "context canceled") } else { shard_lost() }
 }
 
 /// Gets `write` ready for the store: its tasks have IDs, and the queues of
-/// shard `s` will read them. Timer tasks due before the last one read are put
-/// off, or nobody would read them: a timer that a reset keeps can be long
-/// overdue.
-fn Queries.prepare(mut qs: Queries, s: u64, mut write: temporal.server.persistence.executions.RunWrite) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+/// shard `s` will read them. Timer tasks that are overdue are put off until
+/// now, or nobody would read them: a timer that a reset keeps can be long
+/// overdue, and the queue past it. Not only as far as this host's queue is, as
+/// another that had the shard may still delete what it is done with.
+fn Queries.prepare(mut qs: Queries, s: u64, mut write: temporal.server.persistence.executions.RunWrite, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let count = write.tasks.len() + write.transfers.len()
     if qs.shards[s].next_task + count > (qs.shards[s].info.range_id + 1) << TASK_ID_BITS { qs.renew_range(s)? }
     let id = qs.shards[s].next_task
@@ -118,8 +144,8 @@ fn Queries.prepare(mut qs: Queries, s: u64, mut write: temporal.server.persisten
     for i in 0..write.transfers.len() { write.transfers[i].id = id; id += 1 }
     if !write.transfers.is_empty() { qs.shards[s].transfers.unread = true }
     if Bugs.planted(.OverdueTaskUnread) { return }
-    let read_to = qs.shards[s].timers.read_to.due
-    for i in 0..write.tasks.len() { write.tasks[i].due = std.num.max(write.tasks[i].due, read_to) }
+    let earliest = std.num.max(now, qs.shards[s].timers.read_to.due)
+    for i in 0..write.tasks.len() { write.tasks[i].due = std.num.max(write.tasks[i].due, earliest) }
 }
 
 /// Notes that a range of tasks of shard `s` is deleted, all up to its queues'

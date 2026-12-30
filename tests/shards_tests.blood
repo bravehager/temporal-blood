@@ -95,14 +95,13 @@ test "history learns from a refused write that its shard is taken" {
         start_live("w", "anything", "q", [])?
         answer_task([start_timer("a", std.time.seconds(60))])?
         let before = temporal.server.persistence.executions.Executions.shard(1)?
-        std.test.assert_eq("taken once", (before.range_id, before.owner.clone()), (1, "history"))
+        std.test.assert_eq("taken once", (before.range_id, before.owner.clone()), (1, "history-0"))
         temporal.server.persistence.executions.Executions.update_shard(temporal.server.persistence.executions.ShardInfo { range_id: 2, owner: "another", ..before.clone() }, 1)?
-        let .Err(e) = try signal_it() else { std.test.fail_msg("written by a former owner"); return }
-        std.test.assert_eq("what the client is told", (e.kind is .Unavailable, e.message.clone()), (true, "shard unavailable, please backoff and retry"))
-        std.test.assert_eq("nothing is written", signals_stored()?, 0)
-        // There is no other history, so it takes the shard back.
+        // The write is refused. There is no other history, so it takes the
+        // shard back and writes again.
         signal_it()?
-        std.test.assert_eq("now it is", signals_stored()?, 1)
+        std.test.assert_eq("signals", signals_stored()?, 1)
+        assert temporal.server.host_events().refused
         std.test.assert_eq("range ID", temporal.server.persistence.executions.Executions.shard(1)?.range_id, 3)
         answer_task([])?
         go_to(60)?
@@ -189,5 +188,101 @@ test "every shard's timers fire and its tasks are handed over, also after a rest
         }
         go_to(100)?
         for s in 1..=4u64 { std.test.assert_eq("tasks left in shard $s", task_ids(s)?, ([], [])) }
+    }
+}
+
+/// One shard, which host 0 of two has. Workflow `w` is in it, with a timer
+/// that fires after a minute.
+priv fn start_on_two_hosts() needs { temporal.Frontend, temporal.server.Memory, temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    temporal.server.set_hosts(2)?
+    start_live("w", "anything", "q", [])?
+    answer_task([start_timer("a", std.time.seconds(60))])?
+}
+
+priv fn signal_once(request_id: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "s", request_id: request_id.clone() })?
+}
+
+test "a request to the wrong host is sent on to the owner" {
+    provide { Timed } {
+        start_on_two_hosts()?
+        temporal.server.move_shard(1, 1)
+        temporal.server.tell_host(0)
+        temporal.server.tell_host(1)
+        signal_once("1")?
+        std.test.assert_eq("signals", signals_stored()?, 1)
+        std.test.assert_eq("owner", temporal.server.persistence.executions.Executions.shard(1)?.owner, "history-1")
+        std.test.assert_eq("between hosts", temporal.server.host_events(), temporal.server.HostEvents { redirected: true })
+    }
+}
+
+test "while two hosts take a shard for theirs, only the last to take it can write" {
+    provide { Timed } {
+        start_on_two_hosts()?
+        temporal.server.move_shard(1, 1)
+        temporal.server.tell_host(1)
+        // Host 0 hasn't heard of it, and host 1 hasn't touched the shard yet.
+        signal_once("1")?
+        std.test.assert_eq("owner", temporal.server.persistence.executions.Executions.shard(1)?.owner, "history-0")
+        // Now it does, for its queues.
+        let _ = temporal.server.next_wakeup()?
+        std.test.assert_eq("owner", temporal.server.persistence.executions.Executions.shard(1)?.owner, "history-1")
+        assert !temporal.server.host_events().refused
+        signal_once("2")?
+        std.test.assert_eq("signals", signals_stored()?, 2)
+        assert temporal.server.host_events().refused
+        std.test.assert_eq("range ID", temporal.server.persistence.executions.Executions.shard(1)?.range_id, 2)
+    }
+}
+
+test "hosts that name each other leave the client to try again" {
+    provide { Timed } {
+        start_on_two_hosts()?
+        temporal.server.move_shard(1, 1)
+        temporal.server.tell_host(0)
+        let .Err(e) = try signal_once("1") else { std.test.fail_msg("no host has the shard"); return }
+        std.test.assert_eq("what the client is told", (e.kind is .Unavailable, e.message.clone()), (true, "shard unavailable, please backoff and retry"))
+        temporal.server.tell_host(1)
+        signal_once("1")?
+        std.test.assert_eq("signals", signals_stored()?, 1)
+    }
+}
+
+test "a request goes to the new owner when the shard moves while it is written" {
+    for at in [temporal.server.MoveAt.BeforeWrite, .AfterWrite] {
+        provide { Timed } {
+            start_on_two_hosts()?
+            temporal.server.move_in_write(at)
+            // Host 1 hasn't heard that the shard is its own.
+            assert (try signal_once("1")).is_err()
+            std.test.assert_eq("$at: signals", signals_stored()?, if at == .AfterWrite { 1 } else { 0 })
+            temporal.server.tell_host(1)
+            signal_once("1")?
+            std.test.assert_eq("$at: signals", signals_stored()?, 1)
+            let seen = temporal.server.host_events()
+            std.test.assert_eq("$at: seen", (seen.lost_in_write, seen.lost_after_write), (true, at == .AfterWrite))
+        }
+    }
+}
+
+test "a new owner does the queues' tasks again from the stored place, to no effect" {
+    provide { Timed } {
+        temporal.server.set_hosts(2)?
+        start_live("w", "anything", "q", [])?
+        answer_task([start_timer("${s}s", std.time.seconds(s)) for s in [5i64, 40, 80, 200, 400]])?
+        for i in 0..5u64 {
+            let s = [5i64, 40, 80, 200, 400][i]
+            go_to(s)?
+            std.test.assert_eq("fired after $s s", final_history("w")?.filter({ e => e.event_type == .TimerFired }).len(), i + 1)
+            // By now it has stored where its queues are.
+            if i < 3 { continue }
+            let host = (i + 1) % 2
+            temporal.server.move_shard(1, host)
+            // Now the old owner hears of it first, now the new one.
+            for k in 0..2u64 { temporal.server.tell_host((k + i / 2) % 2); let _ = temporal.server.next_wakeup()? }
+            go_to(s)?
+            std.test.assert_eq("still, on host $host", final_history("w")?.filter({ e => e.event_type == .TimerFired }).len(), i + 1)
+        }
+        assert temporal.server.host_events().went_on
     }
 }

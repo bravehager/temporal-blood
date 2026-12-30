@@ -300,6 +300,8 @@ Local activities that run at once also end in every order, and calls come betwee
 
 A restart is of the whole server, or of its history or matching service alone. History has one to three shards.
 
+In half of the runs, history also has two or three hosts, and shards move between them, sometimes while a request is being written. Each host hears of that at its own time (`tests/shard_moves.blood`). A client that waits to try again gives them time to.
+
 The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
 
 ```blood

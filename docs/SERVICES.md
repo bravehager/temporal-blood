@@ -78,6 +78,16 @@ If a write fails in a way that leaves open whether it was made, the owner takes 
 
 How far the queues are is saved with the shard [every 5 minutes, or after 1000 tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/context_impl.go#L1336), as each save is a write. A new owner starts there. It finds nothing in the part that was deleted since.
 
+Membership says which host has which shard. A host that a request reaches by mistake [names the owner](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/controller_impl.go), and the caller goes there. If that is no help, the caller asks membership and tries once more. Then the client is told `Unavailable`, "shard unavailable, please backoff and retry".
+
+When membership changes, the hosts don't hear of it at the same moment. For a while two hosts can take a shard for theirs, and then only the last one to have raised the range ID can write. Or two hosts name each other, and nobody serves the shard. What was only in memory is lost with the shard:
+
+- A query that waits for a workflow task fails with `Unavailable`, "buffered query cleared, please retry".
+- An update that no worker has accepted is sent again.
+- A speculative workflow task is gone. An update sent again makes the next one.
+
+A write that is on its way when its host loses the shard may still be made, though the caller is told that it failed. The request ID keeps a second try from doing it twice.
+
 How many shards there are is decided once, when the database is new. Temporal keeps the number with its cluster metadata, and so do we.
 
 ### Tasks, for matching
@@ -216,7 +226,7 @@ The queues are functions outside the service, and reach other workflows through 
 
 **In one process.** The services are layers, and a call between them is a function call. After each request the server runs the queues until nothing is due, so a task is ready for the next poll at once. Whoever drives the server still decides when time passes.
 
-**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. With more than one history service, each has some of the [shards](#shards). We have one, which takes them all.
+**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. With more than one history service, each has some of the [shards](#shards). In our process there is one host, which takes them all, unless `temporal.server.set_hosts` says otherwise. The simulation uses that to move shards around.
 
 ## Testing
 

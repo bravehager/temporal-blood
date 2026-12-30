@@ -1,0 +1,155 @@
+/// The hosts that history runs on, which one has each shard, and how a request
+/// finds it, as in Temporal's service/history/shard/ownership.go and
+/// client/history/caching_redirector.go.
+///
+/// Membership gives each shard to a host. When that changes, the hosts don't
+/// hear of it at the same moment, so for a while two can take a shard to be
+/// theirs, or none. The range ID decides which of them can write. A request
+/// that comes to the wrong host is sent on to the one that host names.
+///
+/// All hosts are in this process, and there is one unless `set_hosts` says
+/// otherwise.
+namespace temporal.server
+
+/// What went on between hosts, for a test to know that it happened.
+@derive(Copy, Eq, Show) pub struct HostEvents {
+    /// A host sent a request on to another.
+    pub redirected: bool = false
+    /// A write was refused, as another host had taken the shard.
+    pub refused: bool = false
+    /// A shard moved while a request was writing to it.
+    pub lost_in_write: bool = false
+    /// And the write was made all the same.
+    pub lost_after_write: bool = false
+    /// A new owner went on from where an earlier one had stored its queues to be.
+    pub went_on: bool = false
+}
+
+/// When a shard moves, seen from the next write.
+@derive(Copy, Eq, Show) pub enum MoveAt { BeforeWrite, AfterWrite }
+
+/// Each list has a place for each shard.
+struct Hosts {
+    count: u64 = 1
+    /// The host that membership gives the shard to.
+    owners: Vec<u64> = []
+    /// The same as each host knows it.
+    known: Vec<Vec<u64>> = []
+    /// Where each caller of history last found the shard. There are as many
+    /// callers as hosts.
+    routes: Vec<Vec<Option<u64>>> = []
+    /// The caller that requests come from now.
+    caller: u64 = 0
+    /// The host whose queues are at work now. Their own runs are there.
+    working: Option<u64> = .None
+    /// The shard that the next write is to moves then.
+    moves: Option<MoveAt> = .None
+    events: HostEvents = HostEvents {}
+}
+
+/// Every host is on its own again after a restart, but membership goes on.
+fn Hosts.restarted(h: Hosts) -> Hosts { Hosts { count: h.count, owners: h.owners.clone(), known: [h.owners.clone() for _ in 0..h.count], routes: [Vec.filled(h.owners.len(), Option.None) for _ in 0..h.count], caller: h.caller, moves: h.moves, events: h.events } }
+
+/// How many shards there are, for each of which every host has a place in
+/// `shards`.
+fn Queries.shard_total(qs: Queries) -> u64 { qs.shards.len() / qs.hosts.count }
+
+/// The host that place `s` in `shards` belongs to.
+fn Queries.host_at(qs: Queries, s: u64) -> u64 { s / qs.shard_total() }
+
+/// Whether the host at place `s` has the shard, or knows it to be its own and
+/// so takes it once it needs it.
+fn Queries.serves(qs: Queries, s: u64) -> bool {
+    if qs.shards[s].open { return true }
+    let (host, shard) = (qs.host_at(s), s % qs.shard_total())
+    qs.hosts.known[host][shard] == host
+}
+
+/// Lets history run on `count` hosts from now on. It loses what it had in
+/// memory.
+fn Queries.set_hosts(mut qs: Queries, count: u64) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    qs.shards = []
+    qs.hosts = Hosts { count }
+    let _ = qs.places()?
+}
+
+/// Membership gives shard `id` to `host`. Nobody knows yet.
+fn Queries.move_shard(mut qs: Queries, id: u64, host: u64) { qs.hosts.owners[id - 1] = host }
+
+/// Whether `host` has still to hear of a change.
+fn Queries.is_behind(qs: Queries, host: u64) -> bool { qs.hosts.known.len() > host && qs.hosts.known[host] != qs.hosts.owners }
+
+/// `host` hears who has which shard, and closes those it has no more.
+fn Queries.tell_host(mut qs: Queries, host: u64) {
+    if !qs.is_behind(host) { return }
+    qs.hosts.known[host] = qs.hosts.owners.clone()
+    let total = qs.shard_total()
+    for i in 0..total { if qs.hosts.owners[i] != host { qs.close_shard(host * total + i) } }
+}
+
+/// The place in `shards` of `workflow_id`'s shard at the host that answers for
+/// it, which has it after this. A host that isn't the owner names the one it
+/// takes for that, and the request goes there. They can name each other, for
+/// as long as one of them is behind.
+fn Queries.shard_with(mut qs: Queries, workflow_id: str) -> u64 needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let _ = qs.places()?
+    let total = qs.shard_total()
+    let i = temporal.server.persistence.executions.shard_of(workflow_id, total) - 1
+    if qs.hosts.working is .Some(host) {
+        let s = host * total + i
+        // Its queues stop with the shard.
+        if !qs.shards[s].open { fail shard_lost() }
+        qs.open_shard(s)?
+        return s
+    }
+    let caller = qs.hosts.caller
+    let host = qs.hosts.routes[caller][i] ?? qs.hosts.owners[i]
+    for _ in 0..=qs.hosts.count {
+        let s = host * total + i
+        if qs.serves(s) {
+            qs.hosts.routes[caller][i] = .Some(host)
+            qs.open_shard(s)?
+            return s
+        }
+        host = qs.hosts.known[host][i]
+        qs.hosts.events.redirected = true
+    }
+    qs.hosts.routes[caller][i] = .None
+    fail shard_lost()
+}
+
+/// The same, if that host has it already.
+fn Queries.open_with(qs: Queries, workflow_id: str) -> Option<u64> {
+    if qs.shards.is_empty() { return .None }
+    let total = qs.shard_total()
+    let i = temporal.server.persistence.executions.shard_of(workflow_id, total) - 1
+    let s = (qs.hosts.working ?? qs.hosts.routes[qs.hosts.caller][i] ?? qs.hosts.owners[i]) * total + i
+    if qs.shards[s].open { .Some(s) } else { .None }
+}
+
+/// Does `f` for the queues of place `s`.
+fn Queries.at_place<T>(mut qs: Queries, s: u64, f: (mut Queries) -> Result<T, temporal.Error>) -> T fails { temporal.Error } {
+    let before = std.mem.replace(mut qs.hosts.working, .Some(qs.host_at(s)))
+    let went = f(mut qs)
+    qs.hosts.working = before
+    went?
+}
+
+/// Calls history from outside of it, or from another run. If the shard is lost
+/// under the call, it is made again: to the host that the last one named, or
+/// once more to whichever membership says.
+fn Queries.at_history<T>(mut qs: Queries, f: (mut Queries) -> Result<T, temporal.Error>) -> T fails { temporal.Error } {
+    let before = std.mem.replace(mut qs.hosts.working, .None)
+    let went = f(mut qs)
+    if went is .Err(e) && is_shard_lost(e) { went = f(mut qs) }
+    qs.hosts.working = before
+    went?
+}
+
+/// Whoever called history finds the shard at place `s` gone from there. The
+/// host there says who has it now, if it knows.
+fn Queries.note_loss(mut qs: Queries, s: u64) {
+    let (host, i) = (qs.host_at(s), s % qs.shard_total())
+    let named = qs.hosts.known[host][i]
+    qs.hosts.routes[qs.hosts.caller][i] = if named == host { .None } else { .Some(named) }
+}
