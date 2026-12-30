@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 87 | 1 | 46 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 79 | 10 | 37 | 2 |
-| Rust tests, one by one | 285 | 195 | 28 | 60 | 2 |
+| Rust tests, in groups | 128 | 80 | 10 | 36 | 2 |
+| Rust tests, one by one | 285 | 197 | 28 | 58 | 2 |
 
 ## Blockers
 
@@ -44,7 +44,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
@@ -331,7 +330,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | priority.rs: Priority on workflows, children and activities | works | "children and activities have their workflow's priority on our server"; "children and activities have their workflow's priority on a real server"; "a task with a lower priority key goes first, and the older one of two with the same" | `priority_values_sent_to_server` |
 | queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
 | queries.rs: Workflow info inside a query | works | "a query can ask what the workflow is" | `query_returns_workflow_context_view_info` |
-| queries.rs: The workflow metadata query | blocked | built-in queries | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
+| queries.rs: The workflow metadata query | works | "the metadata query shows what the workflow and its handlers have set"; "a real server passes on the metadata query" | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
 | rejected_update_persistence.rs: A rejected update leaves no trace | works | "an update that is rejected while a local activity runs leaves nothing behind" | `rejected_update_on_forced_task_replays_real_history` |
 | replay.rs: The replaying flag | works | "what changes while a run goes on is the same on a replay, apart from the flags" | `replay_flag_is_correct`, `replay_flag_is_correct_partial_history` |
 | replay.rs: Replay a history, and report changed code | works | "our SDK replays the Rust SDK's histories"; "replaying with changed code reports nondeterminism" | `timer_workflow_replay`, `workflow_nondeterministic_replay`, `replay_using_wf_function` |
