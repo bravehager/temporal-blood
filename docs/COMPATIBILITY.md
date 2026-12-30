@@ -50,7 +50,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
+| sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
