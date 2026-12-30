@@ -61,7 +61,7 @@ By default anything can go wrong. In half of the runs, each seed picks a few of 
 ```blood
 simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Conditions {
     workers_fail: .Often,
-    outage: std.time.seconds(600),
+    server_down: std.time.seconds(600),
 })?
 ```
 
@@ -70,7 +70,7 @@ simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Condit
 | `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
 | `workers_fail` | Workers crash, or answer after a timeout | Activities that aren't idempotent |
 | `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
-| `outage` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
+| `server_down` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
 
 The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differs from seed to seed. Some situations to start from:
 
@@ -79,7 +79,7 @@ The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differ
 | Nothing fails, for mistakes about order alone | `{}` |
 | Temporal is struggling | `{ calls_fail: .Often, timers_late: .Often }` |
 | Workers keep crashing | `{ workers_fail: .Often }` |
-| Temporal is down for ten minutes | `{ outage: std.time.seconds(600) }` |
+| Temporal is down for ten minutes | `{ server_down: std.time.seconds(600) }` |
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
 
