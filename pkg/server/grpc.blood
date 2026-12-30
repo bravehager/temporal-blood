@@ -14,8 +14,16 @@ priv const SERVICE: str = "/temporal.api.workflowservice.v1.WorkflowService/"
 /// How long a parked poll waits before an empty answer, as a real server does.
 priv const LONG_POLL_NS: u64 = 60_000_000_000
 
-/// How long one pass waits on a connection with nothing to read.
+/// How long a pass waits for any connection to have something to read, when
+/// there is nothing else to do. Timers fire at most this late.
+priv const IDLE_WAIT_NS: u64 = 5_000_000
+
+/// How long to wait for what the poller says is there to read.
 priv const READ_WAIT_NS: u64 = 1_000_000
+
+/// How often to look at the parked polls while nothing happens. Some end by
+/// themselves, when their time is up, at most this late.
+priv const LOOK_NS: u64 = 100_000_000
 
 /// How long to wait for a client that doesn't read what it is sent, before
 /// the connection is dropped. It has to be much longer than a read waits: a
@@ -34,9 +42,6 @@ priv const MAX_REQUEST: u64 = 4 * 1_024 * 1_024 + 5
 /// The largest answer. A real server has no smaller limit, and a page of
 /// history can well be larger than a request may be.
 priv const MAX_ANSWER: u64 = 2_147_483_647
-
-/// How often to look for new connections and fire timers when idle.
-priv const IDLE_NS: u64 = 5_000_000
 
 /// How long the server remembers that a worker shut down
 /// (`shutdownWorkersCacheTTL` in service/matching/matching_engine.go).
@@ -80,6 +85,11 @@ priv struct Arriving {
 /// it.
 priv struct Conn {
     socket: http.H2Socket
+    /// Its token in the poller, and the descriptor that is registered there.
+    id: u64
+    fd: i32
+    /// Whether it may have something to read.
+    ready: bool = true
     arriving: Vec<Arriving> = []
     parked: Vec<Parked> = []
 }
@@ -445,16 +455,18 @@ priv fn Conn.arrived(mut c: Conn, stream: u32) -> Option<Arriving> {
 }
 
 /// Reads what `c` has ready, up to `PER_PASS` frames, and answers it. False
-/// once the connection is gone.
+/// once the connection is gone. `c.ready` then says whether there may be more.
 priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { http.FetchError, http.H2Error } {
-    for _ in 0..PER_PASS {
+    for n in 0..PER_PASS {
         // All there is to send goes first, so the read has nothing to write.
         c.socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
         let mono_now = std.sys.Clock.now()
-        let event = match c.socket.poll_stream(mono_now + READ_WAIT_NS)? {
+        // Only the first read may wait. With a deadline that has passed, the
+        // rest is what came with it, and the poller tells of anything newer.
+        let event = match c.socket.poll_stream(if n == 0 { mono_now + READ_WAIT_NS } else { mono_now })? {
             .Event(e) => move e,
             .Progress => continue,
-            .Timeout => return true,
+            .Timeout => { c.ready = false; return true },
             .Eof => return false,
         }
         match move event {
@@ -495,29 +507,50 @@ pub fn serve_grpc(listener: std.os.Fd, stop: std.tasks.CancelToken)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { std.sys.IoError } {
     // One task serves every connection, so accepting must not wait.
     std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
     let conns: Vec<Conn> = []
+    let last_id: u64 = 0
     let shutdowns = Shutdowns { until: Map.new() }
     let queries = Queries {}
+    // Whether the last pass answered anything: a poll on another connection
+    // may have been waiting for that.
+    let busy = false
+    let (tasks_done, look_at): (u64, u64) = (0, 0)
     while !stop.is_cancelled() {
+        // Without the poller, every connection is asked in turn.
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(if busy { 0 } else { IDLE_WAIT_NS }))) is .Err(_) { for i in 0..conns.len() { conns[i].ready = true } }
+        for e in events { if conns.find_index({ c => c.id == e.token.raw }) is .Some(i) { conns[i].ready = true } }
         loop {
             let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
+            last_id += 1
+            let fd = peer.borrow().raw_fd()
             let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config { max_send_body: MAX_ANSWER, max_send_buffered: MAX_ANSWER, ..http.H2Config.streaming() }) else { continue }
-            conns.push(Conn { socket })
+            if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: last_id }, std.sys.Interest.of(.Readable))).is_ok() { conns.push(Conn { socket, id: last_id, fd }) } else { socket.close() }
         }
         // A timer that can't fire now (the store is down) fires on a later pass.
         let _ = try queries.tick(std.sys.Clock.wall())
         let mono_now = std.sys.Clock.now()
         shutdowns.until.retain { _, until => until > mono_now }
+        let looks = busy || queries.tasks_done() != tasks_done || mono_now >= look_at
+        if looks { look_at = mono_now + LOOK_NS }
+        tasks_done = queries.tasks_done()
+        busy = false
         let i: u64 = 0
         while i < conns.len() {
+            if !conns[i].ready && !looks && !busy { i += 1; continue }
             // A connection that failed in a way a server can't answer is dropped.
-            let served: Option<bool> = try serve_conn(mut conns[i], mut queries, mut shutdowns)
+            let served: Option<bool> = .Some(true)
+            if conns[i].ready { busy = true; served = try serve_conn(mut conns[i], mut queries, mut shutdowns) }
             let alive = (served ?? false) && (try retry_parked(mut conns[i], mut queries, shutdowns, std.sys.Clock.now())).is_ok()
+                && (try conns[i].socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)).is_ok()
             if alive { i += 1 } else {
+                let _ = try std.sys.Poll.deregister(mut poller, conns[i].fd)
                 match try conns.remove(i) { .Ok(gone) => gone.close(), .Err(_) => break }
             }
         }
-        if conns.is_empty() { std.sys.Clock.sleep(std.time.nanos(IDLE_NS)) }
     }
     for c in move conns { c.close() }
 }
