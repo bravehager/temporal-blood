@@ -84,7 +84,7 @@ pub layer ApprovalWorkflow.Live: ApprovalWorkflow needs { temporal.Workflow } {
 }
 
 @derive(temporal.WorkflowWorker)
-pub fn approval(state: temporal.State<ApprovalState>) -> temporal.Served<ApprovalWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+pub fn approval(state: temporal.State<ApprovalState>) -> ApprovalWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     provide { ApprovalWorkflow.Live } { ApprovalWorkflow.serve(state)? }
 }
 
@@ -97,7 +97,7 @@ provide { temporal.Host, temporal.Client.Live(options), Greetings.Live, Greeting
 }
 
 // Client
-let h = temporal.Client.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+let h = temporal.Client.start_workflow(approval_workflow, "Ann", id: "approval-1", task_queue: "approvals")?
 h.approve("Bob")?
 let who = h.approver()?
 let said = h.result()?
@@ -108,9 +108,9 @@ What each derive goes on, and what it is for:
 | Derive | On | Writes |
 |---|---|---|
 | `ActivityDefinitions` | a service | typed calls for workflows, and what a worker registers |
-| `WorkflowDefinition` | a service | the typed handle for clients |
-| `WorkflowWorker` | the function that picks a layer | `approval_workflow`, to register |
-| `WorkflowFunction` | a workflow without handlers | `hello_world_workflow`, to start and to register |
+| `WorkflowDefinition` | a service | the typed handle, signals and updates |
+| `WorkflowWorker` | the function that picks a layer | `approval_workflow`, to start, register, test and run as a child |
+| `WorkflowFunction` | a workflow without handlers | `hello_world_workflow`, for the same |
 
 ## Activities
 
@@ -385,8 +385,10 @@ and nothing else can share its name, so the definition has its own.
 ### With handlers
 
 A service lists the main function and the handlers, each marked with what it
-is. A layer implements them. Clients need only the service, so the workflow
-can be in another program or written in another language.
+is. A layer implements them, and `@derive(temporal.WorkflowWorker)` writes
+`approval_workflow`, which names the workflow as `hello_world_workflow` does.
+Clients need only the service, so the workflow can be in another program or
+written in another language ([below](#clients-without-the-workflows-code)).
 
 - `@temporal.run` marks the main function. There is exactly one. It can
   return nothing, and the workflow then completes with `null`.
@@ -617,7 +619,7 @@ ID or who is asking. The options of every call have them:
 ```blood
 let headers = temporal.Headers.new()
 headers.insert("user", "Ann")
-let order = temporal.Client.start_workflow(OrderWorkflow.definition(), 7, id: "order-7", task_queue: "orders", headers: headers.clone())?
+let order = temporal.Client.start_workflow(order_workflow, 7, id: "order-7", task_queue: "orders", headers: headers.clone())?
 order.handle.signal(OrderWorkflow.signals().pay, 100, headers: headers.clone())?
 ```
 
@@ -934,9 +936,8 @@ let receipt = charge.child_result(child)?
 ```
 
 `start_child_workflow` returns once the child has started. For a workflow with
-handlers, it takes `ApprovalWorkflow.definition()`. `child.result()?` also gives
-the result, but a failure the child declares is then a `temporal.Failure`, as it
-is for `temporal.Workflow.execute_child_workflow(charge_workflow, order, ..)`,
+handlers, it takes `approval_workflow`. `child.result()?` also gives the result,
+but a failure the child declares is then a `temporal.Failure`, as it is for `temporal.Workflow.execute_child_workflow(charge_workflow, order, ..)`,
 which does both steps for any definition.
 
 Without a definition, `start_child_workflow_untyped("Ship", [payload], ..)` starts
@@ -977,7 +978,7 @@ workflow through a handle that it gets by ID:
 ```blood
 child.signal(ApprovalWorkflow.signals().approve, "Bob")?
 
-let stock = temporal.Workflow.get_external_workflow_handle(StockWorkflow.definition(), "stock")
+let stock = temporal.Workflow.get_external_workflow_handle(stock_workflow, "stock")
 stock.signal(StockWorkflow.signals().reserve, order)?
 stock.cancel("sold out")?
 ```
@@ -1018,9 +1019,8 @@ pub fn collect(collected: u64) -> u64 needs { temporal.Workflow } fails { tempor
 ```
 
 `Workflow.continue_as_new` takes a workflow and its input, both checked
-against each other. The workflow can be another one. With handlers it is
-`CartWorkflow.definition()`. `Workflow.continue_as_new_spread` takes several
-inputs, as a tuple.
+against each other. The workflow can be another one.
+`Workflow.continue_as_new_spread` takes several inputs, as a tuple.
 
 It returns what ends the run, so it needs `fail`, as it needs `return` in Go.
 If the function returns its result instead, the workflow task fails with a
@@ -1587,7 +1587,7 @@ its own code if it has no handlers:
 
 ```blood
 @derive(temporal.WorkflowWorker)
-pub fn order(state: temporal.State<Order>) -> temporal.Served<OrderWorkflow.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+pub fn order(state: temporal.State<Order>) -> OrderWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     provide { temporal.Workflow.Traced, OrderWorkflow.Live } { OrderWorkflow.serve(state)? }
 }
 
@@ -1705,7 +1705,7 @@ provide { temporal.Client.Live(target: "temporal:7233", retry_options: temporal.
 queue, as in Rust and Python:
 
 ```blood
-let h = temporal.Client.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+let h = temporal.Client.start_workflow(approval_workflow, "Ann", id: "approval-1", task_queue: "approvals")?
 let g = temporal.Client.start_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals")?
 ```
 
@@ -1793,10 +1793,9 @@ as it takes. They can't be changed later. A workflow can't set the current
 details that other SDKs have, as they can only be seen with a query that ours
 doesn't answer.
 
-A workflow with handlers is given as `ApprovalWorkflow.definition()`, which
-the derive on its service writes. The other SDKs pass the class or its main
-function, but a Blood function can't be passed as a value that knows its
-workflow.
+The workflow is given by the name its derive writes, with handlers or without.
+The other SDKs pass the class or its main function, but a Blood function can't
+be passed as a value that knows its workflow.
 
 The handle's `result()` waits for the result. `h.cancel("changed my mind")?`
 asks the workflow to stop. It returns once the server has the request, without
@@ -1813,7 +1812,7 @@ signal the workflow doesn't have, is a compile error. The main function's own
 name, `h.run()`, does the same as `h.result()`, because a derive can't leave
 one operation out.
 
-`temporal.Client.get_workflow_handle(ApprovalWorkflow.definition(), "approval-1")`
+`temporal.Client.get_workflow_handle(approval_workflow, "approval-1")`
 gives the handle of a workflow that is already started. A workflow whose main
 function takes nothing is started with `temporal.NoValue {}`.
 
@@ -1850,7 +1849,7 @@ declared under the workflow's name. A signal or query without a value uses
 with handlers. Use it to signal a workflow that may not be running yet:
 
 ```blood
-let h = temporal.Client.signal_with_start_workflow(CartWorkflow.definition(), temporal.NoValue {}, CartWorkflow.signals().check_out, temporal.NoValue {}, id: "cart-ann", task_queue: "carts")?
+let h = temporal.Client.signal_with_start_workflow(cart_workflow, temporal.NoValue {}, CartWorkflow.signals().check_out, temporal.NoValue {}, id: "cart-ann", task_queue: "carts")?
 ```
 
 As in Rust, it takes the workflow and its input, the signal and its value, and
@@ -1874,16 +1873,28 @@ before it, and nothing is written to history. One case differs from a
 running workflow: events that arrived just before a workflow was terminated,
 and that no workflow task showed it, aren't in its answers.
 
-For a workflow written in another SDK, declare its service and leave out the
-layer. Or give it a definition with a marker of your own, so that it too has
-its own signals. The definition's type says what the workflow takes and returns,
-the handle clients get, and who runs it:
+### Clients without the workflow's code
+
+A workflow can be in another program, or written in another SDK. If it has
+handlers, declare its service and leave out the layer. There is then no
+`approval_workflow`, and `ApprovalWorkflow.definition()` takes its place:
+
+```blood
+let h = temporal.Client.start_workflow(ApprovalWorkflow.definition(), "Ann", id: "approval-1", task_queue: "approvals")?
+```
+
+It has no code, so registering or simulating it doesn't compile. Where the code
+is at hand, use `approval_workflow`.
+
+Without a service, write the definition yourself, with a marker of your own, so
+that it too has its own signals. Its type says what the workflow takes and
+returns, the handle clients get, which workflow it is and who runs it:
 
 ```blood
 pub struct Shipping {}
-pub const ship: temporal.WorkflowDef<Order, str, temporal.WorkflowHandle<str, temporal.External<Shipping>>, temporal.External<Shipping>> =
+pub const ship: temporal.WorkflowDef<Order, str, temporal.WorkflowHandle<str, Shipping>, Shipping, temporal.External> =
     temporal.WorkflowDef { name: "Ship", worker: temporal.External {} }
-pub const packed: temporal.Signal<temporal.External<Shipping>, Box> = temporal.Signal { name: "packed" }
+pub const packed: temporal.Signal<Shipping, Box> = temporal.Signal { name: "packed" }
 ```
 
 If it takes several arguments, give the definition a tuple of 2 to 6 as its

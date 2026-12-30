@@ -222,7 +222,7 @@ A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termina
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
     provide { temporal.testing.Simulated, Desk.Live, Desk.Worker } {
-        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, PartyWorkflow.definition(), true, { h =>
+        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, true, { h =>
             h.invite("Cy")?
             h.close()?
         })?
@@ -239,7 +239,7 @@ Send an update with `h.handle.send_update(..)`, which doesn't wait. The simulate
 
 ```blood
 let sent: Vec<temporal.UpdateHandle<str>> = []
-let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h =>
+let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, temporal.NoValue {}, { h =>
     sent.push(h.handle.send_update(TabWorkflow.updates().buy, "tea")?)
     h.close()?
 })?
@@ -257,7 +257,7 @@ let checkout = checkout_workflow.with_child(charge_workflow).with_child(ship_wor
 assert temporal.testing.execute_locally(checkout, "order-1")? == "shipped"
 ```
 
-This works in every function on this page, and in the forms with a client: `simulate_with_client(mut tape, party_workflow.with_child(letter_workflow), PartyWorkflow.definition(), ..)`. Add each kind of child once, however many of them run. A child with children of its own is `buy_workflow.with_child(pay_workflow)`. If you forget one, the test fails and says what to add. `each_order` takes a worker, so register the child, or its fake, there.
+This works in every function on this page, and in the forms with a client: `simulate_with_client(mut tape, party_workflow.with_child(letter_workflow), ..)`. Add each kind of child once, however many of them run. A child with children of its own is `buy_workflow.with_child(pay_workflow)`. If you forget one, the test fails and says what to add. `each_order` takes a worker, so register the child, or its fake, there.
 
 If the child's own work isn't what the test is about, give it a fake:
 
@@ -267,7 +267,7 @@ If the child's own work isn't what the test is about, give it a fake:
 | `charge_workflow.failing(ChargeError.CardDeclined { code: "expired" })` | fails with that, or with any `temporal.Failure` |
 | `charge_workflow.hanging()` | never ends, unless it is canceled or terminated, or times out |
 
-The first two take `after: std.time.seconds(60)`. For a child with handlers, or in another program, make the fake from its definition: `ApprovalWorkflow.definition().returning(true)`. If the result depends on the input, write a small workflow for the test and give it the child's name: `lenient_charge_workflow.named("charge")`.
+The first two take `after: std.time.seconds(60)`. For a child whose code is in another program: `ApprovalWorkflow.definition().returning(true)`. If the result depends on the input, write a small workflow for the test and give it the child's name: `lenient_charge_workflow.named("charge")`.
 
 Everything that can go wrong for the workflow can go wrong for its children: their workers crash too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). In `each_upgrade` the new workflow can bring new code for its children.
 
@@ -297,7 +297,7 @@ test "no guest is lost" {
     while orders.next() {
         provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
             let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
-            let h = temporal.Client.start_workflow(PartyWorkflow.definition(), true, id: "p", task_queue: "q")?
+            let h = temporal.Client.start_workflow(party_workflow, true, id: "p", task_queue: "q")?
             orders.meanwhile(w)?      // the worker may do any number of tasks here
             h.invite("Cy")?
             orders.meanwhile(w)?
