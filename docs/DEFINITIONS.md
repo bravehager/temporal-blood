@@ -1034,6 +1034,7 @@ delay the next run:
 | `task_queue`, `run_timeout`, `task_timeout`, `retry_policy` | as for this run |
 | `memo` | what this run started with, without its own changes |
 | `backoff_start_interval` | the next run starts at once, or a second after this one did |
+| `initial_versioning_behavior` | on a [versioned worker](#versions), a pinned workflow stays on its version. `.AutoUpgrade` starts the next run on the current one, and `.UseRampingVersion` on the one that is being ramped up |
 
 What happens to everything else is Temporal's doing:
 
@@ -1461,7 +1462,8 @@ ramped up ([Worker deployments](#worker-deployments)). When another version
 takes over, the behavior says what the open runs do:
 
 - **`Pinned`**: a run stays with the version that it started on. Keep workers of
-  that version until its runs have closed.
+  that version until its runs have closed. One that never closes can move when
+  it [continues as new](#continuing-as-new), and then needs no patches.
 - **`AutoUpgrade`**: a run moves to the new version with its next workflow task.
   The code still needs patches ([Changing a workflow](#changing-a-workflow)).
 
@@ -1489,7 +1491,8 @@ Without it, the child of a pinned workflow starts on its parent's version, and
 any other goes where the deployment sends new workflows.
 
 Our server doesn't do worker versioning yet. It refuses the polls of a worker
-that asks for it, and the starts that have an override.
+that asks for it, a start that has an override, and a continue-as-new that has an
+`initial_versioning_behavior`.
 
 ### Names
 
