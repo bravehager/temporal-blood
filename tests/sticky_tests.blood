@@ -1,118 +1,269 @@
-/// Sticky task queues on our server (pkg/server/sticky.blood).
-namespace temporal.sticky_tests
+/// Sticky task queues, as a worker that keeps runs in memory meets them. Each
+/// story runs on our server and on Temporal's, and reads the same on both.
+namespace temporal.tests
 
-priv fn own() -> temporal.api.taskqueue.v1.TaskQueue { temporal.api.taskqueue.v1.TaskQueue { name: "own", kind: .Sticky, normal_name: "q" } }
-priv fn normal() -> temporal.api.taskqueue.v1.TaskQueue { temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal } }
+/// A run, and the queues it uses: every worker's, and one worker's own.
+priv struct StickyRun { id: str, normal: str, own: str, told: Vec<str>, signals: u64 }
 
-/// What the tests need of a server.
-layer Setup = { std.sys.Clock.Test, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
-
-priv fn poll(queue: temporal.api.taskqueue.v1.TaskQueue) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>
-    needs { temporal.Frontend } fails { temporal.Error } {
-    temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: .Some(queue.clone()), identity: "w" })?
+/// How a worker polls its own queue where no task is expected. If there is one,
+/// it is lost, and the events after it say so.
+service Glance { fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error }; }
+/// Our server answers at once.
+layer Glance.InProcess: Glance needs { temporal.Frontend } {
+    fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error } { let _ = temporal.Frontend.poll_workflow_task_queue(poll)? }
+}
+/// A real server would hold the poll for a minute.
+layer Glance.Live: Glance needs { temporal.Frontend, std.tasks.Tasks } {
+    fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error } {
+        scope {
+            let p = fork { let _ = (try temporal.Frontend.poll_workflow_task_queue(poll)).is_ok() }
+            std.tasks.sleep(std.time.seconds(1)) ?? ()
+            p.cancel()
+        }
+    }
 }
 
+fn StickyRun.own_queue(r: StickyRun) -> temporal.api.taskqueue.v1.TaskQueue { temporal.api.taskqueue.v1.TaskQueue { name: r.own.clone(), kind: .Sticky, normal_name: r.normal.clone() } }
+fn StickyRun.poll_of(r: StickyRun, own: bool) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest {
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: if own { .Some(r.own_queue()) } else { temporal.internal.task_queue(r.normal) }, identity: "worker" }
+}
+fn StickyRun.say(mut r: StickyRun, move line: str) { r.told.push(line) }
+
+/// An event, with what a sticky queue changes about it.
+fn StickyRun.event(r: StickyRun, e: temporal.api.history.v1.HistoryEvent) -> str {
+    let what = "${e.event_id} ${e.event_type}".replace("EventType.", "")
+    match e.attributes {
+        .Some(.WorkflowTaskScheduledEventAttributes(a)) => {
+            let q = a.task_queue.clone() ?? temporal.api.taskqueue.v1.TaskQueue {}
+            let where_to = if q.name == r.own && q.kind is .Sticky && q.normal_name == r.normal { "own" } else if q.name == r.normal && q.kind is .Normal && q.normal_name.is_empty() { "normal" } else { "neither" }
+            "$what on $where_to, attempt ${a.attempt}"
+        },
+        .Some(.WorkflowTaskTimedOutEventAttributes(a)) => "$what ${a.timeout_type}".replace("TimeoutType.", ""),
+        _ => what,
+    }
+}
+
+/// Who gets which task, how much of the history comes with it, and the events
+/// since the task before.
+fn StickyRun.say_task(mut r: StickyRun, own: bool, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) {
+    let who = if own { "own" } else { "normal" }
+    let events = (task.history.clone() ?? temporal.api.history.v1.History {}).events
+    if events.is_empty() { r.say("$who gets ${if task.query.is_some() { "a query" } else { "a task" }} without history"); return }
+    let new = [r.event(e) for e in events if e.event_id > task.previous_started_event_id]
+    r.say("$who gets attempt ${task.attempt}, from ${events[0].event_id}: ${std.text.join(new, ", ")}")
+}
+
+/// The next task on one of the queues, however long it takes to come.
+fn StickyRun.take(mut r: StickyRun, own: bool) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    loop {
+        if temporal.Frontend.poll_workflow_task_queue(r.poll_of(own))? is .Some(task) { r.say_task(own, task); return task }
+        Idle.idle()?
+    }
+}
+
+/// The worker polls its own queue, which has nothing for it.
+fn StickyRun.wait_at_own(r: StickyRun) needs { Glance } fails { temporal.Error } { Glance.glance(r.poll_of(true))? }
+
 /// Answers `task` with nothing, and asks for the next one on the worker's own
-/// queue if `sticky`.
-priv fn answer(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, sticky: bool)
-    needs { temporal.Frontend } fails { temporal.Error } {
+/// queue if `sticky`. It then has three seconds to take it.
+fn StickyRun.answer(r: StickyRun, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command], sticky: bool) needs { temporal.Frontend } fails { temporal.Error } {
     let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
-        task_token: task.task_token.clone(), identity: "w",
-        sticky_attributes: if sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(own()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 5 }) }) } else { .None },
+        task_token: task.task_token.clone(), identity: "worker", commands: commands.to_vec(),
+        sticky_attributes: if sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 3 }) }) } else { .None },
     })?
 }
 
-priv fn signal(n: u64)
-    needs { temporal.Frontend } fails { temporal.Error } {
-    temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "s" }), signal_name: "go", request_id: "$n" })?
+fn StickyRun.signal(mut r: StickyRun) needs { temporal.Frontend } fails { temporal.Error } {
+    r.signals += 1
+    temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: r.id.clone() }), signal_name: "go", request_id: "${r.id}-${r.signals}" })?
 }
 
-/// Starts a workflow and has a worker answer its first task.
-priv fn started(sticky: bool)
-    needs { temporal.Frontend } fails { temporal.Error } {
-    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: "s", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: .Some(normal()), request_id: "r" })?
-    let .Some(first) = poll(normal())? else { fail temporal.Error { kind: .Internal, message: "no first task" } }
-    answer(first, sticky)?
+fn StickyRun.reset(r: StickyRun) needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.reset_sticky_task_queue(temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: r.id.clone() }) })?
 }
 
-/// The first event a task has, and how many.
-priv fn part(t: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) -> str {
-    let .Some(task) = t else { return "none" }
-    let .Some(h) = task.history else { return "no history" }
-    if h.events.is_empty() { "no events" } else { "${h.events.len()} from ${h.events[0].event_id}" }
+/// A run whose worker has answered the first task, asked for the next on its
+/// own queue, and polls there.
+priv fn stuck_to(id: str) -> StickyRun needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = StickyRun { id: id.clone(), normal: id.clone(), own: "$id-own", told: [], signals: 0 }
+    let start = eager_start(id, r.normal)
+    start.request_eager_execution = false
+    start.workflow_task_timeout = .Some(google.protobuf.Duration { seconds: 2 })
+    let _ = temporal.Frontend.start_workflow_execution(start)?
+    r.answer(r.take(false)?, [], true)?
+    r.wait_at_own()?
+    r.told = []
+    r
 }
 
-test "a worker's own queue gets the task, with what is new" {
-    provide { Setup } {
-        started(true)?
-        assert poll(own())?.is_none()
-        signal(1)?
-        assert poll(normal())?.is_none()
-        // Completed, the signal, scheduled, started.
-        std.test.assert_eq("the task", part(poll(own())?), "4 from 4")
+/// Tasks go to the worker's own queue, until an answer doesn't ask for it.
+priv fn set_and_cleared(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    r.answer(r.take(true)?, [], true)?
+    r.wait_at_own()?
+    r.signal()?
+    r.answer(r.take(true)?, [], false)?
+    r.signal()?
+    r.answer(r.take(false)?, [complete()], true)?
+    r.told
+}
+
+/// Nobody takes a task from the worker's own queue in time.
+priv fn not_taken(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, std.sys.Clock } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    let before = std.sys.Clock.wall()
+    r.signal()?
+    let next = r.take(false)?
+    let waited = std.time.between(before, std.sys.Clock.wall())
+    r.say("after three seconds: ${waited >= std.time.millis(2900) && waited < std.time.seconds(6)}")
+    r.answer(next, [complete()], false)?
+    r.told
+}
+
+/// The worker fails a task that it took from its own queue, and the next one.
+priv fn failed(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    for own in [true, false] {
+        let task = r.take(own)?
+        temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: task.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, identity: "worker", failure: .Some(temporal.Failure.application("worker trouble").to_wire()) })?
     }
+    r.answer(r.take(false)?, [complete()], false)?
+    r.told
 }
 
-test "without a worker at its own queue, the normal one gets the whole history" {
-    provide { Setup } {
-        started(true)?
-        std.sys.Clock.Test.advance(std.time.seconds(20))
-        signal(1)?
-        std.test.assert_eq("the task", part(poll(normal())?), "7 from 1")
+/// The worker takes a task from its own queue and never answers.
+priv fn not_answered(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    let _ = r.take(true)?
+    r.answer(r.take(false)?, [complete()], false)?
+    r.told
+}
+
+/// The worker hasn't polled its own queue for longer than ten seconds.
+priv fn not_polled(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    Idle.pass(std.time.seconds(11))?
+    r.signal()?
+    r.answer(r.take(false)?, [complete()], false)?
+    r.told
+}
+
+/// The worker says that it stops.
+priv fn shut_down(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    temporal.Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { sticky_task_queue: r.own.clone(), identity: "worker", reason: "test" })?
+    r.signal()?
+    r.answer(r.take(false)?, [complete()], false)?
+    r.told
+}
+
+/// Somebody takes the run off the worker's own queue: before a task is there,
+/// and after.
+priv fn reset_before(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.reset()?
+    r.signal()?
+    r.answer(r.take(false)?, [complete()], false)?
+    r.say("closed: ${if (try r.reset()) is .Err(e) { "${e.kind}: ${bare_message(e)}" } else { "done" }}")
+    r.id = "$id-none"
+    r.say("unknown: ${if (try r.reset()) is .Err(e) { "${e.kind}: ${bare_message(e)}".replace(id, "ID") } else { "done" }}")
+    r.told
+}
+priv fn reset_after(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    r.reset()?
+    r.wait_at_own()?
+    r.answer(r.take(false)?, [complete()], false)?
+    r.told
+}
+
+/// A query comes to the worker's own queue.
+priv fn asked(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    scope {
+        let asking = fork { let _ = Asker.ask(id, "seen", .None) }
+        let worked = try {
+            // Lets the call begin where tasks take turns.
+            std.tasks.sleep(std.time.millis(1)) ?? ()
+            Asker.arrived()?
+            let task = r.take(true)?
+            temporal.Frontend.respond_query_task_completed(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered })?
+        }
+        let _ = asking.join().is_ok()
+        worked?
     }
+    r.signal()?
+    r.answer(r.take(true)?, [complete()], false)?
+    r.told
 }
 
-test "a task that nobody takes from the worker's own queue goes to the normal one in time" {
-    provide { Setup } {
-        started(true)?
-        assert poll(own())?.is_none()
-        signal(1)?
-        std.sys.Clock.Test.advance(std.time.seconds(4))
-        temporal.server.tick(std.sys.Clock.wall())?
-        assert poll(normal())?.is_none()
-        std.sys.Clock.Test.advance(std.time.seconds(1))
-        temporal.server.tick(std.sys.Clock.wall())?
-        // The one before is in history as timed out.
-        let task = poll(normal())?
-        std.test.assert_eq("the task", part(task), "9 from 1")
-        assert task is .Some(t) && t.attempt == 1
-        assert poll(own())?.is_none()
-    }
+/// Every story, each on queues of its own.
+priv fn sticky_stories(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let out: Vec<str> = []
+    out.push("== set and cleared")
+    out.append_move(set_and_cleared("$id-set")?)
+    out.push("== not taken")
+    out.append_move(not_taken("$id-late")?)
+    out.push("== asked")
+    out.append_move(asked("$id-asked")?)
+    out.push("== failed")
+    out.append_move(failed("$id-failed")?)
+    out.push("== not answered")
+    out.append_move(not_answered("$id-silent")?)
+    out.push("== not polled")
+    out.append_move(not_polled("$id-away")?)
+    out.push("== shut down")
+    out.append_move(shut_down("$id-stopped")?)
+    out.push("== reset before a task")
+    out.append_move(reset_before("$id-reset")?)
+    out.push("== reset after a task")
+    out.append_move(reset_after("$id-moved")?)
+    out
 }
 
-test "an answer that doesn't ask for the worker's own queue leaves it" {
-    provide { Setup } {
-        started(true)?
-        assert poll(own())?.is_none()
-        signal(1)?
-        let .Some(second) = poll(own())? else { std.test.fail_msg("no second task"); return }
-        answer(second, false)?
-        signal(2)?
-        assert poll(own())?.is_none()
-        assert part(poll(normal())?).ends_with("from 1")
-    }
+priv const STICKY_STORIES: [str; 27] = [
+    "== set and cleared",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "own gets attempt 1, from 8: 8 WorkflowTaskCompleted, 9 WorkflowExecutionSignaled, 10 WorkflowTaskScheduled on own, attempt 1, 11 WorkflowTaskStarted",
+    "normal gets attempt 1, from 1: 12 WorkflowTaskCompleted, 13 WorkflowExecutionSignaled, 14 WorkflowTaskScheduled on normal, attempt 1, 15 WorkflowTaskStarted",
+    "== not taken",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskTimedOut ScheduleToStart, 8 WorkflowTaskScheduled on normal, attempt 1, 9 WorkflowTaskStarted",
+    "after three seconds: true",
+    "== asked",
+    "own gets a query without history",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "== failed",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted, 8 WorkflowTaskFailed, 9 WorkflowTaskScheduled on normal, attempt 1, 10 WorkflowTaskStarted",
+    "normal gets attempt 2, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted, 8 WorkflowTaskFailed, 9 WorkflowTaskScheduled on normal, attempt 1, 10 WorkflowTaskStarted, 11 WorkflowTaskFailed, 12 WorkflowTaskScheduled on normal, attempt 2, 13 WorkflowTaskStarted",
+    "== not answered",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted, 8 WorkflowTaskTimedOut StartToClose, 9 WorkflowTaskScheduled on normal, attempt 1, 10 WorkflowTaskStarted",
+    "== not polled",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "== shut down",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "== reset before a task",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on normal, attempt 1, 7 WorkflowTaskStarted",
+    "closed: Kind.NotFound: workflow execution already completed",
+    "unknown: Kind.NotFound: workflow not found for ID: ID-none",
+    "== reset after a task",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskTimedOut ScheduleToStart, 8 WorkflowTaskScheduled on normal, attempt 1, 9 WorkflowTaskStarted",
+]
+
+test "sticky queues: our server" {
+    provide { ServerFamily, std.tasks.Tasks.Deterministic, Asker.InProcess, Glance.InProcess } { same_story(sticky_stories("w")?, STICKY_STORIES) }
 }
 
-test "a task that fails leaves the worker's own queue, and is a first attempt again" {
-    provide { Setup } {
-        started(true)?
-        assert poll(own())?.is_none()
-        signal(1)?
-        let .Some(second) = poll(own())? else { std.test.fail_msg("no second task"); return }
-        temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: second.task_token.clone(), identity: "w" })?
-        assert poll(own())?.is_none()
-        let task = poll(normal())?
-        assert part(task).ends_with("from 1")
-        assert task is .Some(t) && t.attempt == 1
-    }
-}
-
-test "once a worker says that it stops, its own queue gets nothing" {
-    provide { Setup } {
-        started(true)?
-        assert poll(own())?.is_none()
-        temporal.Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { sticky_task_queue: "own" })?
-        signal(1)?
-        assert part(poll(normal())?).ends_with("from 1")
+@tag("live")
+test "sticky queues: a real server" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Asker.Real(at), Glance.Live } { same_story(sticky_stories("sticky-${fresh_suffix()}")?, STICKY_STORIES) }
     }
 }

@@ -277,11 +277,13 @@ test "an order is charged once, whatever goes wrong while the code changes" (see
 }
 ```
 
+`simulate` rolls the new code out, as a Kubernetes `Deployment` does: for a while, old and new workers do tasks of the same run. [Another way to deploy it](#how-it-is-deployed) has to be said.
+
 Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. The simulation fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward.
 
 ### At every moment
 
-`simulate` picks the moment at random. `each_upgrade` tries them all: it runs the old code to its end, then runs it once for each moment at which the new code could take over, and always goes on to the end. Nothing else goes wrong:
+`simulate` picks when the deploy begins at random. `each_upgrade` changes over at one moment, and tries them all: it runs the old code to its end, then runs it once for each moment at which all workers could get the new code, and always goes on to the end. Nothing else goes wrong:
 
 ```blood
 test "an order is charged once, whenever the new code is deployed" {
@@ -310,11 +312,12 @@ A new run charges once, and every old history replays. But a run that was open h
 
 | `deploy` | What happens to open runs | Choose it when |
 |---|---|---|
-| `.AllAtOnce`, the default | From one moment on, all of them go on with the new code. | You stop the old workers before you start the new ones, or your workers have versions and the workflow is `.AutoUpgrade`. |
-| `.Rolling` | For a while, each workflow task goes to an old worker or a new one. | You replace workers one after another, as a Kubernetes `Deployment` does. |
+| `.Rolling`, the default in `simulate` | For a while, each workflow task goes to an old worker or a new one. | You replace workers one after another, as a Kubernetes `Deployment` does, or you don't know. |
+| `.AllAtOnce` | From one moment on, all of them go on with the new code. | You stop the old workers before you start the new ones, or your workers have versions and the workflow is `.AutoUpgrade`. |
+| `.Rainbow` | They stay with the version they began on, and only new runs get the new one. | You keep old workers beside the new ones, and your workflows are `.Pinned`. |
 
 ```blood
-checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .Rolling)
+checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .AllAtOnce)
 ```
 
 In a rolling deploy, an old worker can get a run that a new one has worked on. If its code can't go on with that history, it fails the task, and the server gives it out again. After that, a worker only leaves the task to time out, as the Rust SDK does. Each time costs ten seconds unless you set another timeout, and more after the third attempt:
@@ -333,6 +336,24 @@ This is normal, and doesn't fail the test. A workflow with a short deadline may 
 
 A change that is right all at once can be wrong here. Say the old code takes the full price first. The new code takes a deposit, and the rest once the order has shipped. It has no patch, as it fits every old history. But an old worker can take over a run that has paid only the deposit, and end it. With a patch around the change, the old worker can't.
 
+### Rainbow deploys
+
+In a [rainbow deployment](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning#deployment-systems), workers of several versions run side by side, and the server sends each run to its own version. That takes [worker versioning](DEFINITIONS.md#versions) with pinned workflows. On Kubernetes, Temporal's [Worker Controller](https://docs.temporal.io/production-deployment/worker-deployments/kubernetes-controller) does it for you.
+
+A pinned run never meets other code, so a change needs no patch. In return, old workers have to stay until their version has [drained](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning/sunset-and-gc): no open run is pinned to it. The server looks every three minutes, and the simulation lets the workers go after that.
+
+A run that never ends would keep its version for good. It can move when it [continues as new](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning/upgrade-on-continue-as-new), with `initial_versioning_behavior: .Some(.AutoUpgrade)`. Then old and new code only have to agree on the input that one run hands to the next.
+
+`drains_within` says how long you keep old workers. The test fails if a run still needs them after that, and names it:
+
+```blood
+queue_v1_workflow.upgraded_to(queue_workflow, deploy: .Rainbow, drains_within: .Some(std.time.seconds(86_400)))
+```
+
+If that fails, have the workflow continue as new on the new version, or keep the old workers longer.
+
+If one deploy of a test is `.Rainbow`, all of them have to be. A workflow that is `.AutoUpgrade` moves with its next task, so test it with `.AllAtOnce`.
+
 ### Several versions
 
 Deploys can follow one another, to go back or to go on to a third version:
@@ -341,7 +362,7 @@ Deploys can follow one another, to go back or to go on to a third version:
 checkout_v1_workflow.upgraded_to(checkout_workflow).upgraded_to(checkout_v1_workflow)
 ```
 
-This one fails if a run has come to a patch before you go back. Take the code from before a patch only if no open run has its marker. Otherwise, keep the patch and add another that skips the step.
+This one fails if a run has come to a patch before you go back, unless the deploys are `.Rainbow`. Take the code from before a patch only if no open run has its marker. Otherwise, keep the patch and add another that skips the step.
 
 A change behind a patch takes three deploys:
 
@@ -353,13 +374,14 @@ A change behind a patch takes three deploys:
 
 A query replays a closed run, so if you query those, wait until they are gone too. A test of all the versions in a row shows what a run that outlives two of the deploys does.
 
-`each_upgrade` takes one new version, for all workers at once. For the others, use `simulate`. If a mistake needs nothing but the deploys, turn the rest off with `during: temporal.testing.Conditions {}`, and it shows in more of the runs.
+`each_upgrade` takes one new version, for all workers at one moment. It refuses `.Rolling`, `.Rainbow` and several versions: for those, use `simulate`. If a mistake needs nothing but the deploys, turn the rest off with `during: temporal.testing.Conditions {}`, and it shows in more of the runs.
 
 ### What isn't covered
 
 - Inputs and signals that you don't give it. Replay recorded histories of real runs as well, with `temporal.replay`.
 - Changes to activities. All versions use the ones the test provides.
-- Workflows that stay on the version they began on, as pinned ones do.
+- Moving a pinned run by hand, and queries to one whose workers are gone.
+- A worker deployment with both pinned workflows and ones that upgrade.
 
 `each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/testing/deploys_tests.blood) one for each way to deploy it.
 
@@ -479,7 +501,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | What a workflow does when a child fails or hangs | any of these with a fake child |
 | Any of these for a workflow with handlers | the same with `_with_client` |
 | That a code change is right for runs that are open | `each_upgrade` with `upgraded_to` |
-| The same while old and new workers run side by side | `simulate` with `upgraded_to` and `deploy: .Rolling` |
+| The same while old and new workers run side by side | `simulate` with `upgraded_to` |
 | That you can go back, or on to a third version | `simulate` with several `upgraded_to` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
@@ -541,7 +563,7 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 - A run with a cron schedule that ends by itself is followed by another, at a time of the schedule.
 - When no visibility task waits, visibility has every run as its history says. A record is never replaced by an earlier one, and none is of a run that isn't there.
 
-The tasks for visibility are done late and in any order here, and its store fails (`tests/visibility_sim.blood`). `simulate` never does them, as a test can't list workflows there.
+The tasks for visibility are done late and in any order here, and its store fails (`tests/visibility_sim.blood`). `simulate` only does them for a [rainbow deploy](#rainbow-deploys), where the server counts workflows. A test can't list them there.
 
 It has the same two tests of the checks, with the planted bugs in `child_bugs`, `visibility_bugs` and `cron_bugs`.
 
@@ -576,6 +598,10 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 - The run after a pinned one, and its child, begin on its version. A child on a queue without workers of that version doesn't.
 - An activity on its workflow's queue goes to a worker of the version that last completed one of the workflow's tasks.
 - In the end every workflow has completed.
+
+```sh
+blood test tests -k 'worker deployment under faults' --seeds 0:250   # 2000 runs
+```
 
 It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
 

@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 85 | 0 | 49 | 7 |
+| Features | 141 | 86 | 1 | 47 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
-| Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
+| Rust tests, in groups | 128 | 75 | 10 | 41 | 2 |
+| Rust tests, one by one | 285 | 189 | 28 | 66 | 2 |
 
 ## Blockers
 
@@ -35,15 +35,14 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
-| describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
-| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version | 6 | 6 | 1 | 1 |
+| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
-| search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
+| search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 3 | 4 | 3 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
-| deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
+| deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -51,7 +50,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
+| sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
@@ -91,7 +90,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
 | client/http_proxy_nativeconn_auth | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
-| continue_as_new/continue_as_same | blocked | describing workflows. The input and the memo stay: "what a new run gets from the one before it" |
+| continue_as_new/continue_as_same | works | "what a new run gets from the one before it" |
 | continue_as_new/signals_block_continue_as_new (specification only) | works | "signals_block_continue_as_new: a signal in time is handled before the run ends" |
 | continue_as_new/updates_do_not_block_continue_as_new | works | "an update sent while the workflow continues as new is handled in the next run" |
 | data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
@@ -101,7 +100,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/failure | blocked | failure details |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
-| data_converter/transfer_types | blocked | describing workflows |
+| data_converter/transfer_types | untested | Test a type in `temporal.Converted` as the last failure's details and the heartbeat of an activity that `describe` shows |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | works | "workflows stay with their version or move on our server too"; "a workflow that upgrades moves to the current version on a real server" |
 | deployment_versioning/routing_pinned | works | "workflows stay with their version or move on our server too"; "a pinned workflow stays with its version on a real server" |
@@ -156,15 +155,15 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_arguments | works | "unexpected_arguments: a wrong or missing argument fails the query, and an extra one is dropped" (Go instead gives a missing argument its default) |
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
-| reset/reset_and_delete | blocked | deletion, describing workflows |
+| reset/reset_and_delete | blocked | deletion |
 | schedule/backfill | works | "the requests about schedules are the same on our server" |
 | schedule/basic | works | "a schedule's whole life on our server" |
 | schedule/cron | works | "the requests about schedules are the same on our server" |
 | schedule/duplicate_error | works | "a schedule's whole life on our server" |
 | schedule/pause | works | "a schedule's whole life on our server" |
 | schedule/trigger | works | "a schedule's whole life on our server" |
-| search_attributes/set (specification only) | blocked | search attributes, describing workflows |
-| search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
+| search_attributes/set (specification only) | blocked | search attributes |
+| search_attributes/upsert (specification only) | blocked | search attributes |
 | serialization_context/activity_payloads | blocked | payload conversion |
 | serialization_context/async_activity_completion | blocked | payload conversion |
 | serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
@@ -222,7 +221,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_parallel_activity | works | demo `parallel` |
 | hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
-| hello_search_attributes | blocked | search attributes, describing workflows |
+| hello_search_attributes | blocked | search attributes |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
 | hello_update | works | "hello_update: an update ends the workflow's wait" |
 
@@ -274,7 +273,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client_interactions.rs: Typed signals and queries, and a query that fails | works | "a workflow receives typed signals in order, and skips what it can't read"; "a query that can't be answered says why, and leaves the workflow alone" | `test_typed_signal`, `test_typed_query`, `test_fallible_query` |
 | client_interactions.rs: Typed and untyped updates and validators | works | "updates are validated, run and answered", "test_untyped_update: an update by name takes and gives plain JSON" | `test_typed_update`, `test_typed_signal_query_update`, `test_untyped_signal_query_update`, `test_update_validation` |
 | client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
-| client_interactions.rs: Static summary and details | blocked | describing workflows. They are in the started event | `static_summary_and_details_visible_after_start` |
+| client_interactions.rs: Static summary and details | works | "our server describes a workflow the same way", "a client describes a workflow by its handle" | `static_summary_and_details_visible_after_start` |
 | client_interactions.rs: Client interceptors | works | "layers around a client run in order, the last one first" | `client_interceptors_respect_registration_order` |
 | continue_as_new.rs: Random streams after continue-as-new | works | "a workflow draws the same numbers when it runs again, in branches and handlers too" | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | worker versioning. The hint itself works: "a workflow learns that the server suggests to continue as new" | `continue_as_new_suggested_flag_exposed` |
@@ -323,7 +322,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Delivery during shutdown, and after the workflow closes | works | "a worker that is told to stop finishes its local activities", "a local activity that still runs when its run ends leaves nothing" | `local_activities_can_be_delivered_during_shutdown`, `local_activity_after_wf_complete_is_discarded` |
 | local_activities.rs: Run local activities, in series, in parallel and between timers | works | `tests/local_activity_tests.blood`, in tests whose comments name these | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
 | modify_wf_properties.rs: Change the memo from a workflow | works | "a workflow reads and changes its memo" | `workflow_modify_props` |
-| modify_wf_properties.rs: Read the changed memo as a client | blocked | describing workflows | `sends_modify_wf_props` |
+| modify_wf_properties.rs: Read the changed memo as a client | works | "a workflow reads and changes its memo" | `sends_modify_wf_props` |
 | nexus.rs: Nexus operation cancellation | blocked | Nexus | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
 | nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
