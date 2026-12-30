@@ -1,0 +1,179 @@
+/// The workers of a simulation, and the versions of the code that they have: see
+/// `temporal.WorkflowDef.upgraded_to`. Versions count from 1.
+namespace temporal.testing
+
+priv const DEPLOYMENT: str = "simulated"
+
+struct Fleet {
+    /// How each version after the first comes.
+    deploys: Vec<temporal.Deploy> = []
+    /// For each, how many moments pass before it, and for how many workflow
+    /// tasks both kinds of workers are there. Empty if something else decides.
+    plan: Vec<(u64, u64)> = []
+    /// The version that every worker has, or that new workflows get.
+    at: u64 = 1
+    /// Whether some workers have the next one already.
+    rolling: bool = false
+    /// The old versions that still have workers beside it, and until when.
+    old: Vec<(u64, std.time.Timestamp)> = []
+    /// The worker that does workflow tasks was replaced, and lost its task.
+    replaced: bool = false
+    /// The newest version whose worker did a task, of any run.
+    used: u64 = 0
+    /// Which attempt at a task a worker holds, if its code is older than what the
+    /// run has met.
+    excused: Option<u64> = .None
+    /// The runs that were open when all workers got a version, and which.
+    met: Vec<(str, u64)> = []
+    /// How often in a row a task waited that no worker took.
+    unclaimed: u64 = 0
+}
+
+fn worker_name(version: u64) -> str { if version == 1 { "worker" } else { "worker of version $version" } }
+fn version_of_worker(name: str) -> u64 { try { std.num.parse_u64(std.text.strip_prefix(name, "worker of version ") ?? "1")? } catch { _ => 1 } }
+
+fn Fleet.of<W: temporal.WorkflowSet>(w: W) -> Fleet { Fleet { deploys: w.deploys() } }
+
+/// Whether the server sends each workflow to workers of its version.
+fn Fleet.is_versioned(f: Fleet) -> bool { f.deploys.any { d => d is .Rainbow { .. } } }
+
+/// What a worker of `version` says of itself.
+fn Fleet.options_of(f: Fleet, version: u64) -> Option<temporal.WorkerDeploymentOptions> {
+    let behavior: Option<temporal.VersioningBehavior> = .None
+    for d in f.deploys { if d is .Rainbow { behavior: b, .. } { behavior = .Some(b) } }
+    if behavior.is_none() { return .None }
+    .Some(temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: DEPLOYMENT, build_id: "$version" }, use_worker_versioning: true, default_versioning_behavior: behavior })
+}
+
+/// Draws when each version comes. Half of the rolling deploys are under way when
+/// the workflow starts, or when the one before is over. Several deploys come
+/// closer together, so that one run meets them all.
+fn Fleet.draw(mut f: Fleet) needs { std.sim.TapeCtrl } {
+    for d in f.deploys {
+        let tasks: u64 = 0
+        if d is .Rolling {
+            let most: [u64; 2] = [6, 40]
+            tasks = std.sim.TapeCtrl.pick(most[std.sim.TapeCtrl.pick(2)]) + 1
+        }
+        f.plan.push((if tasks > 0 && std.sim.TapeCtrl.pick(2) == 1 { 0 } else if f.deploys.len() > 1 { std.sim.TapeCtrl.pick([4u64, 8, 32][std.sim.TapeCtrl.pick(3)]) } else { draw_place() }, tasks))
+    }
+}
+
+/// A moment at which the next version could come. Whether it does.
+fn Fleet.is_due(mut f: Fleet) -> bool {
+    if f.rolling || f.at > f.plan.len() { return false }
+    let (wait, tasks) = f.plan[f.at - 1]
+    if wait > 0 { f.plan[f.at - 1] = (wait - 1, tasks) }
+    wait == 0
+}
+
+/// Workers of `version` look for tasks, before there are any. That is how the
+/// server hears of them.
+fn Fleet.register(f: Fleet, version: u64) needs { temporal.Frontend } {
+    let queue = temporal.task_queue("simulated")
+    provide { temporal.Frontend.OfVersion(f.options_of(version)) } {
+        for _ in 0..3 {
+            let _ = (try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: worker_name(version) })).is_ok()
+            let _ = (try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue.clone(), identity: worker_name(version) })).is_ok()
+        }
+    }
+}
+
+/// Makes `version` the current one of the deployment. False if that has to wait.
+fn make_current(version: u64) -> bool needs { temporal.Frontend, Chaos } fails { temporal.Error } {
+    loop {
+        match try temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: DEPLOYMENT, build_id: "$version", allow_no_pollers: true, ignore_missing_task_queues: true, identity: "operator" }) {
+            .Ok(_) => return true,
+            .Err(e) => if e.kind != .Unavailable { fail e.clone() },
+        }
+        if Chaos.down_until(.Server) is .Some(_) { return false }
+    }
+}
+
+/// The next version comes. `during` says what is going on.
+fn Story.deploy_next(mut s: Story, during: str) needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
+    let next = s.fleet.at + 1
+    match s.fleet.deploys[next - 2] {
+        .AllAtOnce => { s.reach(next); s.fleet.replaced = true; s.fault("upgraded ${if s.fleet.deploys.len() > 1 { "to version $next " } else { "" }}$during") },
+        .Rolling => { s.fleet.rolling = true; s.fault("version $next is being deployed") },
+        .Rainbow { old_workers_stay, .. } => {
+            if !make_current(next)? { return }
+            s.fleet.old.push((s.fleet.at, temporal.later(std.sys.Clock.wall(), old_workers_stay)))
+            s.fleet.at = next
+            s.fault("version $next is the current one, beside version ${next - 1}")
+        },
+    }
+}
+
+/// Every worker has `version` now. The runs that are open will meet it.
+priv fn Story.reach(mut s: Story, version: u64) {
+    s.fleet.at = version
+    s.fleet.rolling = false
+    if !s.run_id.is_empty() { s.fleet.met.push((s.run_id.clone(), version)) }
+    for r in s.family.open_runs() { s.fleet.met.push((r.clone(), version)) }
+}
+
+/// Whether version `v` has workers.
+priv fn Fleet.has_workers_of(f: Fleet, v: u64) -> bool { v == f.at || (f.rolling && v == f.at + 1) || f.old.any({ o => o.0 == v }) }
+
+/// Which version the worker has that looks for a task next. `answered` is one
+/// that gets this task in return for its last answer.
+fn Story.pick_version(mut s: Story, answered: Option<u64>) -> u64 needs { Chaos, std.sys.Clock } {
+    if s.fleet.rolling && s.fleet.plan[s.fleet.at - 1].1 == 0 {
+        s.reach(s.fleet.at + 1)
+        s.fault("all workers have version ${s.fleet.at}")
+    }
+    let now = std.sys.Clock.wall()
+    for (v, until) in s.fleet.old.clone() { if until <= now { s.fault("the workers of version $v are gone") } }
+    s.fleet.old.retain { o => o.1 > now }
+    if answered is .Some(v) && s.fleet.has_workers_of(v) { return v }
+    let all = [o.0 for o in s.fleet.old]
+    all.push(s.fleet.at)
+    if s.fleet.rolling { all.push(s.fleet.at + 1) }
+    if all.len() == 1 { all[0] } else { all[Chaos.pick(all.len())] }
+}
+
+/// A worker of `version` takes `task`.
+fn Story.takes(mut s: Story, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, version: u64) {
+    if s.fleet.rolling { let (wait, tasks) = s.fleet.plan[s.fleet.at - 1]; s.fleet.plan[s.fleet.at - 1] = (wait, tasks - 1) }
+    let events: [temporal.api.history.v1.HistoryEvent] = if task.history is .Some(h) { h.events.view_of() } else { [] }
+    let is_older = version < newest_in(events) || (is_from_another_run(events) && version < s.fleet.used)
+    s.fleet.excused = if is_older { .Some(task.attempt.to_u64()) } else { .None }
+}
+
+fn Story.answers(mut s: Story, reply: temporal.WorkflowReply) { if reply is .Completed(r) { s.fleet.used = std.num.max(s.fleet.used, version_of_worker(r.identity)) } }
+
+/// An old worker failed the task that it holds, though its code is right.
+/// Whether it says so: a worker reports only a task's first failure, and lets
+/// the next attempts time out.
+fn Story.old_worker_failed(mut s: Story, attempt: u64, child: str) -> bool needs { std.sys.Clock } {
+    let why = "an old worker couldn't go on with the new code's history$child"
+    s.fault(if attempt > 1 { "$why, and leaves the task to time out" } else { "$why, so the task is tried again" })
+    attempt <= 1
+}
+
+/// The newest version whose worker did one of the run's tasks.
+priv fn newest_in(events: [temporal.api.history.v1.HistoryEvent]) -> u64 {
+    let v: u64 = 1
+    for e in events { if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) { v = std.num.max(v, version_of_worker(a.identity)) } }
+    v
+}
+
+/// Which version may have to replay a run at the end.
+fn Fleet.version_for(f: Fleet, run_id: str, events: [temporal.api.history.v1.HistoryEvent]) -> u64 {
+    let v = newest_in(events)
+    for (r, m) in f.met { if r == run_id { v = std.num.max(v, m) } }
+    v
+}
+
+/// Whether another run started this one, a parent or the run before it: with
+/// what the new code gives it, perhaps.
+priv fn is_from_another_run(events: [temporal.api.history.v1.HistoryEvent]) -> bool {
+    events.len() > 0 && events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && (a.parent_workflow_execution.is_some() || !a.continued_execution_run_id.is_empty())
+}
+
+/// Why nobody takes a task, once it has waited long enough to be sure.
+fn Fleet.stuck(mut f: Fleet, name: str) fails { temporal.Failure } {
+    f.unclaimed += 1
+    if f.is_versioned() && f.unclaimed > 400 { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $name waits for a worker of a version that has none any more: its old workers left before it ended") }
+}
