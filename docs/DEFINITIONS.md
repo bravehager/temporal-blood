@@ -77,7 +77,7 @@ pub struct ApprovalState { pub approver: Option<str> = .None }
 pub layer ApprovalWorkflow.Live: ApprovalWorkflow needs { temporal.Workflow } {
     fn run(state: temporal.State<ApprovalState>, name: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
         state.wait_until { s => s.approver.is_some() }?
-        Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+        Greetings.execute_greet(name, close_timeouts: .StartToClose(std.time.seconds(10)))?
     }
     fn approve(mut s: ApprovalState, by: str) { s.approver = .Some(by.clone()) }
     fn approver(s: ApprovalState) -> Option<str> { s.approver.clone() }
@@ -168,7 +168,7 @@ encrypt or compress everything, use a [codec](#payload-codecs).
 Workflows call activities explicitly, as in Rust:
 
 ```blood
-Greetings.execute_greet(input, options)
+Greetings.execute_greet("Ann", close_timeouts: .StartToClose(std.time.seconds(10)))?
 ```
 
 The call is visibly a durable step, which can wait for hours or time out.
@@ -187,10 +187,18 @@ required and takes one of the first two, or both:
 | `heartbeat_timeout` | The time between heartbeats ([below](#the-running-attempt)) |
 
 ```blood
-temporal.ActivityOptions {
+Greetings.execute_greet("Ann",
     close_timeouts: .ScheduleAndStartToClose { schedule_to_close: std.time.seconds(3600), start_to_close: std.time.seconds(60) },
     heartbeat_timeout: .Some(std.time.seconds(5)),
-}
+)?
+```
+
+Calls that share their options take them as a value, which a function can make:
+
+```blood
+fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+Greetings.execute_greet("Ann", quick())?
 ```
 
 This is Rust's `ActivityCloseTimeouts`. Options without a close timeout don't
@@ -322,7 +330,7 @@ suits short calls, such as a lookup. Any activity will do. The derive writes
 `execute_local_greet` and `start_local_greet` beside the other two:
 
 ```blood
-let rate = Rates.execute_local_lookup("EUR", temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })?
+let rate = Rates.execute_local_lookup("EUR", close_timeouts: .StartToClose(std.time.seconds(5)))?
 ```
 
 `start_local_greet` returns the same handle as `start_greet`, so `wait_greet`,
@@ -374,7 +382,7 @@ A function is enough, as in Go and TypeScript:
 ```blood
 @derive(temporal.WorkflowFunction)
 pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
-    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+    Greetings.execute_greet(name, close_timeouts: .StartToClose(std.time.seconds(10)))?
 }
 ```
 
@@ -657,7 +665,7 @@ shows beside it:
 
 ```blood
 temporal.Workflow.sleep_with(duration: std.time.seconds(3600), summary: .Some("Time to change your mind"))?
-Shop.execute_ship(order, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)), summary: .Some("Ship order 7") })?
+Shop.execute_ship(order, close_timeouts: .StartToClose(std.time.seconds(60)), summary: .Some("Ship order 7"))?
 ```
 
 `Workflow.start_timer_with` is the same for a timer that is waited for later.
