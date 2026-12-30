@@ -879,7 +879,7 @@ it stays true.
   old way.
 - **One change needs one ID.** With two, a run can get the old half of one and the
   new half of the other
-  ([TESTING.md](TESTING.md#change-the-code-at-every-moment) has an example).
+  ([TESTING.md](TESTING.md#change-the-code-of-open-runs) has an example).
 - **A later change needs an ID of its own**, since a run may already have an
   answer for the first.
 
