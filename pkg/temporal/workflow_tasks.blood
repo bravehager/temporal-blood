@@ -159,6 +159,19 @@ service temporal.internal.WorkflowWork {
     fn free_local_slot();
     /// `internal.LocalSlots.leave`.
     fn leave_local_slots(number: u64) -> bool;
+    /// Where the tasks of the runs come that this worker keeps, if it does.
+    fn sticky_queue() -> Option<str>;
+    fn take_kept(run_id: str) -> Option<internal.CachedRun>;
+    fn put_kept(move r: internal.CachedRun);
+    /// `internal.RunCache.reserve`.
+    fn may_keep() -> bool;
+    fn kept_left();
+    /// Gives a run that is to be kept to the task that starts its thread.
+    /// False if the worker is stopping.
+    fn keep(move start: internal.KeptStart) -> bool;
+    fn next_to_keep() -> Option<internal.KeptStart>;
+    /// No more runs are kept, and those there are leave.
+    fn stop_keeping();
     /// `send_failed`.
     fn send_failed(e: Error);
     /// What all of the pollers saw, once they have returned.
@@ -196,7 +209,14 @@ priv fn close_sink(move s: std.sync.Sink<internal.TaskEnd>) { std.sync.Sink.rele
 priv fn close_ends(move ends: std.sync.Channel<internal.TaskEnd>) { std.sync.Channel.release(move ends) }
 priv fn drop_stopping(move stopping: std.sync.Shared<std.sync.Atomic<u64>>) { std.sync.Shared.release_atomic(move stopping) }
 
-layer temporal.internal.WorkflowWork.Of(options: WorkerOptions): internal.WorkflowWork needs { std.Log } {
+priv fn temporal.internal.new_starts() -> std.sync.Channel<internal.KeptStart> { std.sync.Channel.new(0) }
+priv fn temporal.internal.close_starts(move ch: std.sync.Channel<internal.KeptStart>) { std.sync.Channel.close_drain(move ch) { move s => internal.drop_start(move s) } }
+
+layer temporal.internal.WorkflowWork.Of(options: WorkerOptions, sticky: Option<str>): internal.WorkflowWork needs { std.Log } {
+    let cache: std.sync.Mutex<internal.RunCache> = internal.RunCache.new(options, sticky)
+    defer internal.RunCache.close(move cache)
+    let starts: std.sync.Channel<internal.KeptStart> = internal.new_starts()
+    defer internal.close_starts(move starts)
     let slots: std.sync.Shared<std.sync.Semaphore> = workflow_slots(options)
     defer drop_slots(move slots)
     let eager: std.sync.Channel<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = first_tasks()
@@ -214,6 +234,22 @@ layer temporal.internal.WorkflowWork.Of(options: WorkerOptions): internal.Workfl
     let stopping: std.sync.Shared<std.sync.Atomic<u64>> = not_stopping()
     defer drop_stopping(move stopping)
 
+    fn sticky_queue() -> Option<str> { sticky.clone() }
+    fn take_kept(run_id: str) -> Option<internal.CachedRun> { cache.with { mut c => c.take(run_id) } }
+    fn put_kept(move r: internal.CachedRun) { cache.with { mut c => c.put(move r) } }
+    fn may_keep() -> bool { cache.with { mut c => c.reserve() } }
+    fn kept_left() { cache.with { mut c => c.left() } }
+    fn keep(move start: internal.KeptStart) -> bool {
+        match move starts.try_send(move start) { .Ok(_) => true, .Err(.Full { item }) => { internal.drop_start(move item); false }, .Err(.Closed { item }) => { internal.drop_start(move item); false } }
+    }
+    fn next_to_keep() -> Option<internal.KeptStart> { (try starts.recv()).ok() }
+    fn stop_keeping() {
+        std.sync.Channel.close(starts)
+        cache.with { mut c => {
+            c.most = 0
+            loop { let oldest = c.waiting.try_remove(0); if move oldest is .Some(r) { r.evict() } else { break } }
+        } }
+    }
     fn take_slot() { slots.with { s => s.acquire(1) } }
     fn free_slot() { slots.with { s => s.release(1) } }
     fn deployment_version() -> Option<WorkerDeploymentVersion> { if options.deployment_options is .Some(d) { .Some(d.version.clone()) } else { .None } }
@@ -310,7 +346,7 @@ priv fn answer_workflow_task(reply: internal.WorkflowReply, task: temporal.api.w
                     log_failed_task(failed, task)
                     if task.attempt <= 1 { if (try send_workflow_reply(failed)) is .Err(why) { internal.WorkflowWork.send_failed(why) } }
                 },
-                .Err(e) => internal.WorkflowWork.send_failed(e),
+                .Err(e) => { internal.forget_kept(task); internal.WorkflowWork.send_failed(e) },
             }
         }
     }
@@ -338,6 +374,18 @@ priv fn go_on_with_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice
             return .Done
         }
         let came = locals.clock.now()
+        let by = internal.TaskWorker { temporal_namespace: Frontend.temporal_namespace(), deployment_version: internal.WorkflowWork.deployment_version() }
+        if internal.go_on_kept(task, number, queue, identity, mut locals, came, by) is .Some(h) {
+            if internal.WorkflowWork.woke_up(number) { return .Endless }
+            log_task(task)
+            pass_on_logs(h.take_logs(), task)
+            pass_on_metrics(h.take_metrics(), task)
+            held = .Some(h)
+        }
+    }
+    if held.is_none() {
+        let came = locals.clock.now()
+        let by = internal.TaskWorker { temporal_namespace: Frontend.temporal_namespace(), deployment_version: internal.WorkflowWork.deployment_version() }
         let fetched: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = .None
         let unreadable: Option<str> = .None
         fetch_workflow_task(task, mut fetched, mut unreadable)
@@ -352,7 +400,8 @@ priv fn go_on_with_task<W: WorkflowSet>(w: W, task: temporal.api.workflowservice
         locals.hear_all(news)
         log_task(full)
         locals.began = Metrics.clock()
-        let h = internal.HeldTask.take(w, full, identity, mut locals.jobs, locals.clock.now(), code_listener(number), .Some(came), lowest_level(WORKFLOW_LOG_TARGET), internal.TaskWorker { temporal_namespace: Frontend.temporal_namespace(), deployment_version: internal.WorkflowWork.deployment_version() })
+        let kept = internal.start_kept(full, number, queue, identity, mut locals, came, by)
+        let h = kept ?? internal.HeldTask.take(w, full, identity, mut locals.jobs, locals.clock.now(), code_listener(number), .Some(came), lowest_level(WORKFLOW_LOG_TARGET), by)
         if internal.WorkflowWork.woke_up(number) { return .Endless }
         pass_on_logs(h.take_logs(), task)
         pass_on_metrics(h.take_metrics(), task)
@@ -502,15 +551,94 @@ priv fn watch_endless<W: WorkflowSet>(w: W, queue: str, identity: str, rest_done
     stopped_with_workflows_that_never_end(internal.WorkflowWork.asleep())
 }
 
+/// Has the run of `task` leave, if it is kept.
+fn temporal.internal.forget_kept(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { internal.WorkflowWork } {
+    let kept = internal.WorkflowWork.take_kept(run_of(task))
+    if move kept is .Some(k) { k.evict(); internal.WorkflowWork.kept_left() }
+}
+
+/// Does `task` with the run that is kept for it. `.None` if there is none, or
+/// if it can't go on with this task: then the run starts over.
+fn temporal.internal.go_on_kept(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, queue: str, identity: str, mut locals: internal.RunLocals, came: std.time.Timestamp, by: internal.TaskWorker) -> Option<internal.HeldTask> needs { internal.WorkflowWork, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    // One asks a question and changes nothing, so the run can stay.
+    if internal.WorkflowWork.sticky_queue().is_none() || task.query.is_some() { return .None }
+    let kept = internal.WorkflowWork.take_kept(run_of(task))
+    let .Some(k) = move kept else { return .None }
+    if !internal.goes_on(task, k.started_id) { k.evict(); internal.WorkflowWork.kept_left(); return .None }
+    let flagged = k.flagged
+    locals.began = Metrics.clock()
+    let answers: std.sync.Channel<internal.KeptAnswer> = std.sync.Channel.new(0)
+    let events = if task.history is .Some(h) { h.events.clone() } else { [] }
+    let _ = k.feed(internal.Feed { events, messages: task.messages.clone(), log_from: lowest_level(WORKFLOW_LOG_TARGET), number, answers: answers.sink() })
+    internal.hear_kept(move answers, task, flagged, queue, identity, mut locals, came, by)
+}
+
+/// Does `task`, which has the whole history, and keeps the run if that can be.
+/// `.None` if it can't: then the caller does the task.
+fn temporal.internal.start_kept(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, number: u64, queue: str, identity: str, mut locals: internal.RunLocals, came: std.time.Timestamp, by: internal.TaskWorker) -> Option<internal.HeldTask> needs { internal.WorkflowWork, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if internal.WorkflowWork.sticky_queue().is_none() || task.query.is_some() || !task.queries.is_empty() || !locals.jobs.is_empty() { return .None }
+    let .Some(history) = task.history else { return .None }
+    if !internal.WorkflowWork.may_keep() { return .None }
+    let answers: std.sync.Channel<internal.KeptAnswer> = std.sync.Channel.new(0)
+    let _ = internal.WorkflowWork.keep(internal.KeptStart {
+        history: history.events.clone(), messages: task.messages.clone(), run: internal.TaskRun.of(task, by), log_from: lowest_level(WORKFLOW_LOG_TARGET), listener: .Some(internal.WorkflowWork.listener(number)), answers: answers.sink(),
+    })
+    internal.hear_kept(move answers, task, false, queue, identity, mut locals, came, by)
+}
+
+fn temporal.internal.hear_kept(move answers: std.sync.Channel<internal.KeptAnswer>, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, flagged: bool, queue: str, identity: str, mut locals: internal.RunLocals, came: std.time.Timestamp, by: internal.TaskWorker) -> Option<internal.HeldTask> needs { internal.WorkflowWork, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    let events: [temporal.api.history.v1.HistoryEvent] = if task.history is .Some(h) { h.events.view_of() } else { [] }
+    let log_from = lowest_level(WORKFLOW_LOG_TARGET)
+    match move internal.answer_from(move answers) {
+        .Restart | .Endless => { internal.WorkflowWork.kept_left(); .None },
+        .Left(done) => {
+            internal.WorkflowWork.kept_left()
+            .Some(internal.HeldTask.of(internal.reply_of(done, task, [], events, flagged, identity), task.clone(), identity, mut locals.jobs, locals.clock.now(), .Some(came), log_from, by))
+        },
+        .Waits { done, next } => {
+            let (reply, wanted, logs, metrics) = internal.reply_of(done, task, [], events, flagged, identity)
+            let has_flag = flagged || has_patch_flag(events) || (reply is .Completed(c) && c.sdk_metadata.is_some())
+            internal.WorkflowWork.put_kept(internal.CachedRun { run_id: run_of(task), started_id: task.started_event_id.to_u64(), flagged: has_flag, next })
+            let sticky = internal.WorkflowWork.sticky_queue() ?? ""
+            .Some(internal.HeldTask.of((internal.sticky_reply(reply, sticky, queue), wanted, logs, metrics), task.clone(), identity, mut locals.jobs, locals.clock.now(), .Some(came), log_from, by))
+        },
+    }
+}
+
+/// Starts the threads of the runs that are kept, and waits for them once there
+/// will be no more.
+priv fn keep_runs<W: WorkflowSet>(w: W) needs { internal.WorkflowWork, std.tasks.Tasks } {
+    // Runs on their way to their threads.
+    let begun: std.sync.Mutex<Vec<internal.KeptStart>> = std.sync.Mutex.new(Vec.new_linear<internal.KeptStart>())
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let next = internal.WorkflowWork.next_to_keep()
+            let .Some(start) = move next else { break }
+            let still: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for t in move running { if t.is_finished() { t.join_ok() } else { still.push(t) } }
+            running = still
+            begun.with { mut all => all.push_linear(move start) }
+            running.push(fork {
+                let first = begun.with({ mut all => all.try_remove(0) })
+                if move first is .Some(s) { internal.keep(w, move s) }
+            })
+        }
+        internal.WorkflowWork.stop_keeping()
+        for t in move running { t.join_ok() }
+    }
+    Vec.drain_with(std.sync.Mutex.into_inner(move begun)) { move s => internal.drop_start(move s) }
+}
+
 /// Polls `queue` until there is a workflow task. `.None` once `stop` or
 /// `quit` is cancelled or a poll fails for good.
-priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+priv fn next_workflow_task(mut r: PollerReport, on: Option<temporal.api.taskqueue.v1.TaskQueue>, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { internal.WorkflowWork, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
     let b = Backoff {}
     note_poll("workflow_task", 1)
     defer note_poll("workflow_task", -1)
     loop {
         if stop.is_cancelled() || quit.is_cancelled() { break .None }
-        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: internal.task_queue(queue), identity: identity.clone() }
+        let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: on.clone(), identity: identity.clone() }
         match try Frontend.poll_workflow_task_queue(req) {
             .Ok(.Some(task)) => { let _ = internal.WorkflowWork.poll_went(false); count_one("temporal_workflow_task_queue_poll_succeed"); break .Some(task) },
             .Ok(.None) => { let _ = internal.WorkflowWork.poll_went(false); b = Backoff {}; count_one("temporal_workflow_task_queue_poll_empty") },
@@ -526,7 +654,7 @@ priv fn next_workflow_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// for good, which stops the others too, by `quit`. Returns once the tasks it
 /// took are answered. Without `number` it doesn't poll, but takes the tasks of
 /// eager starts. Its client knows the worker by that number.
-priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     let r = PollerReport {}
     // Tasks on their way to the threads that run them.
     let taken: std.sync.Mutex<Vec<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)>> = std.sync.Mutex.new([])
@@ -536,7 +664,7 @@ priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, i
             // The slot comes before the poll: a task's timeout runs from when
             // the server hands it out.
             if number.is_some() { internal.WorkflowWork.take_slot() }
-            let next = if number.is_some() { next_workflow_task(mut r, queue, identity, stop, quit) } else { internal.WorkflowWork.next_eager() }
+            let next = if number.is_some() { next_workflow_task(mut r, on, queue, identity, stop, quit) } else { internal.WorkflowWork.next_eager() }
             let .Some(task) = next else {
                 // Another poller may be waiting for it, to find that it is over.
                 if number.is_some() { internal.WorkflowWork.free_slot() }
@@ -565,11 +693,11 @@ priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, w: W, queue: str, i
 
 /// Poller `i` of a worker. The first also answers for workflows that never
 /// end.
-priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    if i > 0 || !has_threads() { workflow_poller(number, w, queue, identity, stop, quit); return }
+priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if i > 0 || !has_threads() { workflow_poller(number, on, w, queue, identity, stop, quit); return }
     scope {
         let watcher = fork { watch_endless(w, queue, identity, rest_done) }
-        workflow_poller(number, w, queue, identity, stop, quit)
+        workflow_poller(number, on, w, queue, identity, stop, quit)
         watcher.join_ok()
     }
 }
@@ -594,20 +722,31 @@ pub fn temporal.internal.poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, i
     report
 }
 
+/// Where poller `i` of `polls` polls.
+priv fn queue_of_poll(i: u64, queue: str, sticky: Option<str>, polls: u64) -> Option<temporal.api.taskqueue.v1.TaskQueue> {
+    if sticky is .Some(own) && i >= normal_polls(polls) { return .Some(temporal.api.taskqueue.v1.TaskQueue { name: own.clone(), kind: .Sticky, normal_name: queue.clone() }) }
+    internal.task_queue(queue)
+}
+
 /// `poll_workflow_tasks`, for a worker the rest of which has finished once
 /// `rest_done` is set.
 priv fn workflow_pollers<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, rest_done: std.sync.WaitFlag) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    provide { internal.WorkflowWork.Of(options) } {
+    // Runs can only be kept where forks have threads of their own.
+    let sticky: Option<str> = if options.max_cached_workflows > 0 && has_threads() { .Some("$identity-$queue-${std.sys.Clock.wall().ns}") } else { .None }
+    provide { internal.WorkflowWork.Of(options, sticky) } {
         scope {
+            let keeper = fork { if sticky.is_some() { keep_runs(w) } }
             let quit = std.tasks.scope_token()
             let number = Frontend.add_eager_worker(internal.WorkflowWork.as_eager_worker(queue))
             let polls = polls_of(options.workflow_task_poller_behavior)
             scope {
                 // The one for eager starts is the last, so that it ends where forks
                 // run one after another.
-                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
+                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, sticky, polls), w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
                 for p in move pollers { p.join_ok() }
             }
+            internal.WorkflowWork.stop_keeping()
+            keeper.join_ok()
         }
         internal.WorkflowWork.report()
     }
