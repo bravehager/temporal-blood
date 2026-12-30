@@ -1,0 +1,160 @@
+/// Attempts of activities that hang before they do anything, and go on later.
+///
+/// A worker can begin an attempt and stand still: its process is paused, or
+/// it waits for a connection. The attempt times out, the next one runs, and
+/// the workflow goes on or closes. Nothing stops the first attempt from going
+/// on then and doing its work, after all of that. Its report comes too late,
+/// but what it did stays done. If all workers go down, the attempts that hang
+/// there are lost.
+namespace temporal.testing
+
+/// What the worker was asked to do.
+enum HungWork {
+    Task(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse)
+    /// With the `Holder.life` that knows of it.
+    Local(temporal.LocalAttempt, u64)
+}
+
+struct HungAttempt {
+    work: HungWork
+    /// `charge, attempt 1`, for the story.
+    name: str
+    /// What it adds to `Story.ran` once it runs.
+    key: (str, str)
+    /// When the attempt times out.
+    times_out: std.time.Timestamp
+    /// When it goes on. `.None`: once the workflow has closed, and any children
+    /// that it left.
+    due: Option<std.time.Timestamp>
+    /// Whether it may go on between any two steps after its timeout.
+    any_step: bool
+}
+
+/// The first of `times`.
+priv fn first_of(times: [Option<std.time.Timestamp>]) -> Option<std.time.Timestamp> {
+    let first: Option<std.time.Timestamp> = .None
+    for t in times { if t is .Some(at) && !(first is .Some(f) && f <= at) { first = .Some(at) } }
+    first
+}
+
+/// The end of a timeout that runs from `from`. A timeout of zero is unset.
+priv fn end_of(from: std.time.Timestamp, timeout: Option<std.time.Duration>) -> Option<std.time.Timestamp> {
+    if timeout is .Some(d) && d.ns > 0 { .Some(temporal.later(from, d)) } else { .None }
+}
+
+/// The worker began the activity of `task`, and hangs.
+fn Story.hang(mut s: Story, move task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, activity: str, name: str) needs { Chaos, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let scheduled = temporal.from_wire_timestamp(task.scheduled_time) ?? now
+    // A worker that hangs sends no heartbeats either.
+    let times_out = first_of([
+        end_of(now, temporal.from_wire_duration(task.start_to_close_timeout)),
+        end_of(now, temporal.from_wire_duration(task.heartbeat_timeout)),
+        end_of(scheduled, temporal.from_wire_duration(task.schedule_to_close_timeout)),
+    ])
+    let run_id = if task.workflow_execution is .Some(x) { x.run_id.clone() } else { "" }
+    let key = (activity.clone(), "$run_id ${task.activity_id}")
+    s.add_hung(.Task(move task), name, key, times_out)
+}
+
+/// The same for a local activity, in the `life` of the worker's `Holder`.
+fn Story.hang_local(mut s: Story, move a: temporal.LocalAttempt, life: u64, name: str) needs { Chaos, std.sys.Clock } {
+    let times_out = first_of([
+        end_of(a.info.started_at, a.info.start_to_close_timeout),
+        end_of(a.info.scheduled_at, a.info.schedule_to_close_timeout),
+    ])
+    let key = (a.info.activity_type.clone(), a.info.activity_id.clone())
+    s.add_hung(.Local(move a, life), name, key, times_out)
+}
+
+priv fn Story.add_hung(mut s: Story, move work: HungWork, name: str, key: (str, str), limit: Option<std.time.Timestamp>) needs { Chaos, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let times_out = limit ?? temporal.later(now, std.time.seconds(10))
+    // Half of them outlast the workflow. Those find the most: a shorter one
+    // is often over before the next attempt, or before a step that would undo
+    // what it does.
+    let how = Chaos.detail(4)
+    let due: Option<std.time.Timestamp> = if how < 3 { .None } else {
+        let twice = std.num.max(std.time.between(now, times_out).ns / 500_000, 1).to_u64()
+        .Some(temporal.later(now, std.time.millis(Chaos.detail(twice).to_i64())))
+    }
+    s.fault("the worker began $name, and hung")
+    s.hung.push(HungAttempt { work, name: name.clone(), key: key.clone(), times_out, due, any_step: how == 2 })
+}
+
+/// The worker that does workflow tasks crashed, and the local activities that
+/// hung there are gone with it.
+fn Story.lose_local_attempts(mut s: Story) { s.hung.retain { h => !(h.work is .Local(_, _)) } }
+
+/// When the next one goes on, as far as that is known.
+fn Story.next_to_go_on(s: Story) -> Option<std.time.Timestamp> {
+    let first: Option<std.time.Timestamp> = .None
+    for h in s.hung { first = first_of([first, h.due]) }
+    first
+}
+
+/// Nothing else is going to happen, so one of them goes on.
+fn Story.wake_one(mut s: Story) needs { std.sys.Clock } {
+    if s.hung.len() > 0 { s.hung[0].due = .Some(std.sys.Clock.wall()) }
+}
+
+/// One of the attempts that hang goes on, if it is time or `Chaos` says so.
+priv fn go_on_if_due(mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
+    let now = std.sys.Clock.wall()
+    for i in 0..log.hung.len() {
+        let is_due = log.hung[i].due is .Some(at) && at <= now
+        // Much can happen at one moment, so this may come between any two steps.
+        if is_due || (log.hung[i].any_step && log.hung[i].times_out <= now && Chaos.pick(8) == 7) {
+            go_on(i, false, mut holder, mut late, mut log)?
+            return true
+        }
+    }
+    false
+}
+
+/// One of the attempts that still hang goes on, now that the workflow has
+/// closed, and any children that it left. False if there are none.
+priv fn go_on_after_close(mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, Chaos, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    if log.hung.is_empty() { return false }
+    let i = Chaos.pick(log.hung.len())
+    let now = std.sys.Clock.wall()
+    if log.hung[i].due is .Some(at) && at > now { std.sys.Clock.Test.advance(std.time.between(now, at)) }
+    go_on(i, true, mut holder, mut late, mut log)?
+    true
+}
+
+/// Attempt number `which` of those that hang does its work, and reports it. It
+/// can fail like any other. `Activity.is_canceled` stays false in it, as for an
+/// attempt that hung after it last asked.
+priv fn go_on(which: u64, closed: bool, mut holder: Holder, mut late: Vec<Late>, mut log: Story)
+    needs { temporal.Activities, temporal.Activity, temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
+    let .Some(h) = log.hung.try_remove(which) else { return }
+    let when = if closed { " after the workflow closed" } else if std.sys.Clock.wall() >= h.times_out { " after its timeout" } else { "" }
+    let fails = fails_when()
+    if fails != .Before { log.ran.push(h.key.clone()) }
+    // The type of its failure, if it failed.
+    let failed: Option<str> = .None
+    let reply: Option<temporal.ActivityReply> = provide { temporal.testing.Activities.MadeToFail(fails) } {
+        match h.work {
+            .Task(task) => {
+                let r = temporal.handle_activity_task(task, "simulated", "worker")
+                if r is .Failed(f) { failed = .Some(temporal.Failure.from_wire(f.failure).kind) }
+                .Some(r)
+            },
+            .Local(a, life) => {
+                let end = temporal.run_local_attempt(a)
+                if end is .Failed(f) { failed = .Some(f.kind.clone()) }
+                if holder.life() == life { holder.ended(a.id, end, std.sys.Clock.wall()) }
+                .None
+            },
+        }
+    }
+    let how = if failed is .Some(kind) {
+        if fails == .Before { "went on$when, but failed before it did anything" } else if kind == SIMULATED_FAILURE { "went on$when and did its work, then failed" } else { "went on$when, but failed" }
+    } else { "went on and finished$when" }
+    log.fault("${h.name}, $how")
+    let .Some(r) = reply else { return }
+    send(.Activity(move r), mut late, mut log)?
+}

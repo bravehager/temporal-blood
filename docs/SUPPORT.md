@@ -178,6 +178,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
+| Retries of client calls | yes | `ClientOptions.retry_options`, with Rust's rules and defaults ([DEFINITIONS.md](DEFINITIONS.md#clients)). A worker's calls, `result()` and updates have their own instead, which these options don't change. Retries aren't logged |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |

@@ -7,41 +7,81 @@ namespace temporal.testing
 /// What goes wrong while a workflow runs. What isn't listed works as it
 /// should, except that tasks arrive in any order:
 ///
-///     Conditions { workers_fail: .Often, outage: std.time.seconds(600) }
+///     Conditions { workers_fail: .Often, server_down: std.time.seconds(600) }
 @derive(Copy, Eq, Show) pub struct Conditions {
     /// Calls to the server fail, or succeed and lose their reply.
     pub calls_fail: HowOften = .Never
-    /// Workers crash, or answer after a timeout.
+    /// Workers crash, hang, or answer after a timeout. An activity's attempt
+    /// that hangs does its work later, perhaps after the next attempt.
     pub workers_fail: HowOften = .Never
+    /// Activities fail by themselves, as when what they call is down: before
+    /// they do anything, or after their work. Such a failure is retried, and
+    /// has the kind `SIMULATED_FAILURE`. An activity that isn't retried
+    /// forever can fail for good.
+    pub activities_fail: HowOften = .Never
     /// Timers and timeouts fire late.
     pub timers_late: HowOften = .Never
     /// The server goes down once, for this long, and comes back. Until it
     /// does, no call gets through and no timer fires. Then all that is
     /// overdue happens at once, and workers report what they finished.
-    pub outage: std.time.Duration = std.time.Duration { ns: 0 }
+    pub server_down: std.time.Duration = NO_TIME
+    /// Every worker goes down once, for this long, and then they are back.
+    /// What they held is lost. The server goes on: timers and timeouts fire,
+    /// signals and updates arrive, and tasks wait. Then all of it reaches the
+    /// workers at once, in any order.
+    pub workers_down: std.time.Duration = NO_TIME
     /// What `simulate` does unless told otherwise. In half of the runs any
-    /// of the faults, each run with a few of its own. In the others only
-    /// workers fail, but often: many mistakes take several lost attempts in
-    /// a row, which the first half rarely has.
+    /// of the faults but `activities_fail`, each run with a few of its own.
+    /// In the others only workers fail, but often: many mistakes take several
+    /// lost attempts in a row, which the first half rarely has.
     anything: bool = false
 }
+
+const NO_TIME: std.time.Duration = std.time.Duration { ns: 0 }
+
+/// Who can be down for a while.
+@derive(Copy, Eq, Show) pub enum Party { Server, Workers }
 
 priv struct ConditionsState {
     priv rates: Vec<u64>
     /// How likely the server is to go down during a wait, or while a worker
     /// holds a task. A tenth as likely at any one call.
-    priv outage_rate: u64
-    /// When the server goes down and comes back, once that is decided.
-    priv outage: Option<(std.time.Timestamp, std.time.Timestamp)>
-    priv healed: bool
+    priv server_rate: u64
+    /// How many more places the workers get past before they go down: a step,
+    /// a wait or a task they hold. `.None` if they don't, or have.
+    priv workers_left: Option<u64>
+    /// When each goes down and comes back, once that is decided.
+    priv server: Option<(std.time.Timestamp, std.time.Timestamp)> = .None
+    priv workers: Option<(std.time.Timestamp, std.time.Timestamp)> = .None
+    priv healed: bool = false
 }
 
-/// Whether the one outage of a run is still to come.
-priv fn ConditionsState.may_go_down(c: ConditionsState) -> bool { c.outage_rate > 0 && c.outage is .None && !c.healed }
+/// `who` is down from `from` to `to`.
+priv fn ConditionsState.begin(mut c: ConditionsState, who: Party, from: std.time.Timestamp, to: std.time.Timestamp) {
+    match who { .Server => c.server = .Some((from, to)), .Workers => c.workers = .Some((from, to)) }
+}
 
-/// When the outage ends, if `now` is in it.
-priv fn ConditionsState.ends(c: ConditionsState, now: std.time.Timestamp) -> Option<std.time.Timestamp> {
-    if c.outage is .Some((from, to)) && !c.healed && now >= from && now < to { .Some(to) } else { .None }
+/// How likely the server is to go down, if that is still to come.
+priv fn ConditionsState.server_may_go(c: ConditionsState) -> u64 { if c.server is .None && !c.healed { c.server_rate } else { 0 } }
+
+/// The workers are at a place where they could go down. Whether they do.
+priv fn ConditionsState.workers_go(mut c: ConditionsState) -> bool {
+    let .Some(n) = c.workers_left else { return false }
+    c.workers_left = if n == 0 { .None } else { .Some(n - 1) }
+    n == 0 && !c.healed
+}
+
+/// When `who` is back, if it is down at `now`.
+priv fn ConditionsState.ends(c: ConditionsState, who: Party, now: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    let at = match who { .Server => c.server, .Workers => c.workers }
+    if at is .Some((from, to)) && !c.healed && now >= from && now < to { .Some(to) } else { .None }
+}
+
+/// Draws at which place the workers go down. A short workflow has about ten
+/// of them and each should have its turn. A long one has hundreds.
+priv fn draw_place() -> u64 needs { std.sim.TapeCtrl } {
+    let reach: [u64; 3] = [8, 32, 128]
+    std.sim.TapeCtrl.pick(reach[std.sim.TapeCtrl.pick(3)])
 }
 
 /// Has each of `faults` strike `often`, at one of three rates.
@@ -57,11 +97,17 @@ priv fn conditions_state(c: Conditions) -> std.sync.Mutex<ConditionsState> needs
     let rates: Vec<u64> = if c.anything && !only_workers { swarm_rates() } else { Vec.filled(all_faults().len(), 0) }
     set_rates(mut rates, [.RpcUnavailable, .RpcLostReply], c.calls_fail)
     set_rates(mut rates, worker_faults(), if only_workers { .Often } else { c.workers_fail })
+    if c.activities_fail == .Often {
+        // More often than the rest: it takes several failures in a row for an
+        // activity to fail for good, as when what it calls is down.
+        rates[Fault.ActivityFails.index()] = [2_500u64, 5_000, 8_000][std.sim.TapeCtrl.pick(3)]
+    } else { set_rates(mut rates, [.ActivityFails], c.activities_fail) }
     set_rates(mut rates, [.LateTimers], c.timers_late)
     // Early in some runs and late in others, however long the workflow is.
     let levels: [u64; 3] = [1_000, 3_000, 5_000]
-    let outage_rate: u64 = if c.outage.ns > 0 { levels[std.sim.TapeCtrl.pick(3)] } else { 0 }
-    std.sync.Mutex.new(ConditionsState { rates, outage_rate, outage: .None, healed: false })
+    let server_rate: u64 = if c.server_down.ns > 0 { levels[std.sim.TapeCtrl.pick(3)] } else { 0 }
+    let workers_left: Option<u64> = if c.workers_down.ns > 0 { .Some(draw_place()) } else { .None }
+    std.sync.Mutex.new(ConditionsState { rates, server_rate, workers_left })
 }
 
 /// The faults of `conditions`, drawn from the tape.
@@ -70,10 +116,10 @@ layer Chaos.During(conditions: Conditions): Chaos needs { std.sim.TapeCtrl, std.
     fn strikes(f: Fault) -> bool {
         if f == .RpcUnavailable || f == .RpcLostReply {
             let now = std.sys.Clock.wall()
-            if st.with({ c => c.ends(now) is .Some(_) }) { return true }
+            if st.with({ c => c.ends(.Server, now) is .Some(_) }) { return true }
             // The first call to find it down may have applied: its reply is lost.
-            if strike(st.with({ c => if c.may_go_down() { c.outage_rate / 10 } else { 0 } })) {
-                st.with { mut c => c.outage = .Some((now, temporal.later(now, conditions.outage))) }
+            if strike(st.with({ c => c.server_may_go() / 10 })) {
+                st.with { mut c => c.begin(.Server, now, temporal.later(now, conditions.server_down)) }
                 return true
             }
         }
@@ -81,21 +127,29 @@ layer Chaos.During(conditions: Conditions): Chaos needs { std.sim.TapeCtrl, std.
     }
     fn pick(n: u64) -> u64 { std.sim.TapeCtrl.pick(n) }
     fn detail(n: u64) -> u64 { std.sim.TapeCtrl.pick(n) }
-    fn down_until() -> Option<std.time.Timestamp> {
+    fn down_until(who: Party) -> Option<std.time.Timestamp> {
         let now = std.sys.Clock.wall()
-        st.with { c => c.ends(now) }
+        st.with { c => c.ends(who, now) }
     }
-    fn down_before(next: std.time.Timestamp) -> Option<std.time.Timestamp> {
-        if !strike(st.with({ c => if c.may_go_down() { c.outage_rate } else { 0 } })) { return .None }
-        // So that `next` falls in the outage.
-        let early = std.time.millis(std.sim.TapeCtrl.pick(std.num.max(conditions.outage.ns / 1_000_000, 1).to_u64()).to_i64())
+    fn down_before(who: Party, next: std.time.Timestamp) -> Option<std.time.Timestamp> {
+        let goes = match who { .Server => strike(st.with { c => c.server_may_go() }), .Workers => st.with { mut c => c.workers_go() } }
+        if !goes { return .None }
+        // So that `next` falls in the time it is down.
+        let length = match who { .Server => conditions.server_down, .Workers => conditions.workers_down }
+        let early = std.time.millis(std.sim.TapeCtrl.pick(std.num.max(length.ns / 1_000_000, 1).to_u64()).to_i64())
         let from = std.num.max(std.sys.Clock.wall(), std.time.Timestamp { ns: next.ns - early.ns })
-        st.with { mut c => c.outage = .Some((from, temporal.later(from, conditions.outage))) }
+        st.with { mut c => c.begin(who, from, temporal.later(from, length)) }
         .Some(from)
+    }
+    fn workers_leave() -> bool {
+        let now = std.sys.Clock.wall()
+        st.with { mut c => let goes = c.workers_go(); if goes { c.begin(.Workers, now, temporal.later(now, conditions.workers_down)) }; goes }
     }
     fn heal() { st.with { mut c => c.healed = true } }
     fn describe() -> str {
-        let faults = st.with { c => describe_rates(c.rates) }
-        if conditions.outage.ns > 0 { "$faults, and an outage of ${seconds_text(conditions.outage)}" } else { faults }
+        let told = st.with { c => describe_rates(c.rates) }
+        if conditions.server_down.ns > 0 { told = "$told, the server down for ${seconds_text(conditions.server_down)}" }
+        if conditions.workers_down.ns > 0 { told = "$told, the workers down for ${seconds_text(conditions.workers_down)}" }
+        told
     }
 }

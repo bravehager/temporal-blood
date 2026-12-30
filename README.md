@@ -7,7 +7,7 @@ The server runs inside your test. That puts everything around a workflow under t
 > [!WARNING]
 > This is early, and the API will change. The server is for testing. Don't run production workflows on it.
 
-- **Simulation.** Run your workflow through crashes, lost replies, late timers and a server outage, in virtual time.
+- **Simulation.** Run your workflow through crashes, lost replies, late timers, and a time when the server or all workers are down, in virtual time.
 - **A Temporal server.** It implements the workflow, activity, timer, signal and query parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
 - **An SDK.** Workflows and activities are plain Blood functions. Workers and clients also run against a real Temporal server.
 - **Checked against Temporal.** The server's histories are compared, event by event, with histories recorded from Temporal v1.33.0.
@@ -25,7 +25,7 @@ pub service Payments {
 @derive(temporal.WorkflowFunction)
 pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(3600))?
-    Payments.execute_charge(order, 500, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+    Payments.execute_charge(order, 500, close_timeouts: .StartToClose(std.time.seconds(10)))?
 }
 ```
 
@@ -65,6 +65,7 @@ Temporal's own SDKs can mock an activity, skip time and replay a history. None o
 | Skip timers | Yes, except Rust | Yes |
 | Replay a recorded history | Yes | Yes |
 | Worker crashes after an activity's side effect | Script it by hand | Simulated |
+| Activity fails after its side effect | Script it by hand | Simulated |
 | Worker answers after its task timed out | Script it by hand, where possible | Simulated |
 | RPC and database failures | No | Simulated |
 | Timers that fire late | No | Simulated |
@@ -104,7 +105,7 @@ pub layer Greetings.Live: Greetings {
 
 @derive(temporal.WorkflowFunction)
 pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
-    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+    Greetings.execute_greet(name, close_timeouts: .StartToClose(std.time.seconds(10)))?
 }
 ```
 
