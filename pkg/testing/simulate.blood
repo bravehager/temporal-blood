@@ -33,8 +33,8 @@ priv layer FaultyServer = { temporal.server.Persistence.Memory, temporal.testing
 
 /// Runs workflow `def` with `input` to completion on an in-memory server
 /// while things go wrong around it, and returns its result. `tape` decides
-/// what: calls fail or lose their reply, workers crash or answer after a
-/// timeout, timers fire late, and tasks arrive in any order. In half of the
+/// what: calls fail or lose their reply, workers crash, hang or answer after
+/// a timeout, timers fire late, and tasks arrive in any order. In half of the
 /// runs only workers fail, but often. To choose what goes wrong, pass
 /// `during: Conditions { .. }`. Faults stop after a while, so a correct
 /// workflow finishes.
@@ -52,6 +52,10 @@ priv layer FaultyServer = { temporal.server.Persistence.Memory, temporal.testing
 ///
 /// A workflow that continues as new goes on in the simulation, and this
 /// returns its last run's result.
+///
+/// An attempt of an activity that hangs goes on in the end, at the latest
+/// once the workflow has closed. This returns after that, so your asserts see
+/// what it did.
 ///
 /// Time is virtual, for activities too: provide `Simulated`. Fails with
 /// `Failure` if the workflow fails or can't finish, or if its code doesn't
@@ -156,6 +160,8 @@ struct Story {
     /// The run that is open, and the one that was when the worker got it.
     run_id: str = ""
     upgraded_in: str = ""
+    /// The activities' attempts that hang now: see hung.blood.
+    hung: Vec<HungAttempt> = []
 }
 
 /// The worker that does workflow tasks.
@@ -254,10 +260,12 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
         if !open {
             Chaos.heal()
             if reset_if_due(mut log)? { continue(step + 1) }
+            if go_on_after_close(mut worker.holder, mut late, mut log)? { continue(step + 1) }
             break
         }
         if may_stop("before the next step", mut log)? { continue(step + 1) }
         may_restart(mut log)
+        if go_on_if_due(mut worker.holder, mut late, mut log)? { continue(step + 1) }
         client.follow_updates(mut log)
         if Chaos.down_until() is .None && client.calls_first() { client.make_call(mut log)?; continue(step + 1) }
         let first = Chaos.pick(2)
@@ -267,7 +275,7 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
             simulate_activity_task(queue, mut late, mut log)? || simulate_either(w, after, mut worker, queue, mut late, mut log)?
         }
         if !acted {
-            if client.calls_now(nothing_due(late)) { client.make_call(mut log)? } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
+            if client.calls_now(nothing_due(late) && log.next_to_go_on() is .None) { client.make_call(mut log)? } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
         }
         continue(step + 1)
     }
@@ -336,6 +344,7 @@ priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, mu
     may_restart(mut log)
     if Chaos.strikes(.WorkerCrashWorkflowTask) {
         holder.crash()
+        log.lose_local_attempts()
         log.fault("the worker crashed holding a workflow task")
         return true
     }
@@ -360,15 +369,19 @@ priv fn simulate_local_attempt(mut holder: Holder, which: u64, mut log: Story) n
     if crashes && Chaos.detail(2) == 1 {
         log.fault("the worker crashed before running $name")
         holder.crash()
+        log.lose_local_attempts()
         return
     }
+    let slow = !crashes && Chaos.strikes(.WorkerSlowActivity)
+    if slow && Chaos.detail(2) == 0 { log.hang_local(move a, holder.life(), name); return }
     log.ran.push((a.info.activity_type.clone(), a.info.activity_id.clone()))
     let end = temporal.run_local_attempt(a)
     let now = std.sys.Clock.wall()
     if crashes {
         log.fault("the worker ran $name, then crashed")
         holder.crash()
-    } else if Chaos.strikes(.WorkerSlowActivity) {
+        log.lose_local_attempts()
+    } else if slow {
         // As likely as not, longer than its timeout.
         let timeout = a.info.start_to_close_timeout ?? a.info.schedule_to_close_timeout ?? std.time.seconds(10)
         let took = std.time.millis(Chaos.detail(std.num.max(timeout.ns.to_u64() / 500_000, 1)).to_i64())
@@ -398,6 +411,8 @@ priv fn simulate_activity_task(queue: Option<temporal.api.taskqueue.v1.TaskQueue
         log.fault("the worker crashed before running $name")
         return true
     }
+    let slow = !crashes && Chaos.strikes(.WorkerSlowActivity)
+    if slow && Chaos.detail(2) == 0 { log.hang(move task, activity, name); return true }
     log.ran.push((activity, "${if task.workflow_execution is .Some(x) { x.run_id.clone() } else { "" }} ${task.activity_id}"))
     let reply = temporal.handle_activity_task(task, "simulated", "worker")
     if crashes {
@@ -405,7 +420,7 @@ priv fn simulate_activity_task(queue: Option<temporal.api.taskqueue.v1.TaskQueue
         return true
     }
     let _ = Chaos.down_before(std.sys.Clock.wall())
-    if Chaos.strikes(.WorkerSlowActivity) {
+    if slow {
         log.fault("the worker ran $name, but is slow to report it")
         // As likely as not, later than its timeout.
         let timeout = temporal.from_wire_duration(task.start_to_close_timeout) ?? std.time.seconds(10)
@@ -453,8 +468,8 @@ priv fn simulate_time(mut late: Vec<Late>, held: Option<std.time.Timestamp>, res
         let due = late[i].due
         continue(i + 1, if at is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
     }
-    for t in [held, resumes] { if t is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) } }
-    let .Some(next) = next else { return }
+    for t in [held, resumes, log.next_to_go_on()] { if t is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) } }
+    let .Some(next) = next else { log.wake_one(); return }
     if Chaos.down_before(next) is .Some(from) {
         std.sys.Clock.Test.advance(std.time.between(now, from))
         return
