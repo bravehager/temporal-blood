@@ -185,7 +185,8 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
-| Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
+| Failure details | yes | `Failure.details`, one payload each, `cause` and `next_retry_delay` ([DEFINITIONS.md](DEFINITIONS.md#failures)). A stack trace of another SDK is kept and can be read, and ours have none, as Blood can't tell where a failure is raised. An application failure's category isn't read, but is passed on |
+| Failure converters | yes | `PayloadCodec.encode_failure` and `decode_failure` for all failures, and `temporal.FailureType` for one type ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)) |
 
 ## Visibility
 
