@@ -1919,17 +1919,20 @@ how many there are. The query is in Temporal's
 finds all:
 
 ```blood
-let overdue = temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")
-while overdue.next()? is .Some(w) {
+for w in temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")? {
     let owner = w.memo().get<str>("owner")?
     temporal.Client.get_workflow_handle(order_workflow, w.id()).cancel("taking too long")?
 }
-let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20)).collect()?
+let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20))?
 ```
 
-The list fetches a page from the server when `next` needs one. If that fails,
-`next` can be called again, and goes on from there. Open workflows come first,
-and then the last to close.
+Open workflows come first, and then the last to close. If there may be very
+many, `scan_workflows` gives them one by one, and holds only a page of them at a
+time. It stops when the closure fails:
+
+```blood
+temporal.Client.scan_workflows("WorkflowType = 'order'") { w => archive(w)? }?
+```
 
 What it gives of each is a copy, which can be a moment old. A workflow
 that was just started may not be there yet. To act on one, get its handle.
@@ -2004,8 +2007,8 @@ fn plan() needs { temporal.Client, temporal.Schedules } fails { temporal.Error }
 ```
 
 The names are the Rust SDK's. `temporal.Client.get_schedule_handle(id)` gives the
-handle of a schedule that exists, and `temporal.Client.list_schedules()` a list that
-fetches a page when `next` needs one. The server adds the time to each
+handle of a schedule that exists, and `temporal.Client.list_schedules()?` all of them,
+or those of a query. `scan_schedules` gives them one by one. The server adds the time to each
 workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
