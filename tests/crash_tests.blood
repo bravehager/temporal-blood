@@ -156,6 +156,86 @@ priv fn epochs(mut rt: verify.ReachTracker) needs { std.sys.Fs, std.sim.Disk, st
     }
 }
 
+/// What is in the stores: three runs, and matching's tasks.
+priv struct Stored { known: Vec<Known>, tasks: KnownTasks = KnownTasks {} }
+
+/// Whether the stores have exactly this.
+priv fn Stored.is_there(w: Stored) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks } {
+    for k in w.known {
+        let loaded: Option<temporal.server.persistence.executions.MutableState> = (try temporal.server.persistence.executions.Executions.load(k.run_id)).ok()
+        if loaded != k.committed { return false }
+        let events = (try temporal.server.persistence.executions.Executions.history(k.run_id)).ok() ?? []
+        if loaded is .Some(m) && events.len() + 1 != m.next_event_id { return false }
+    }
+    ((try temporal.server.persistence.tasks.Tasks.tasks(partition(), 0, 1_000)).ok() ?? []) == w.tasks.committed
+}
+
+/// When the power goes in a pass.
+@derive(Copy, Eq) priv enum PowerLoss { Never, AtWork(u64), AtAnswers }
+
+/// What a server of ours has while it goes through its passes.
+priv struct Passes {
+    /// What the clients were told of.
+    told: Stored
+    /// What the server has written.
+    written: Stored
+    loss: PowerLoss = .Never
+    is_down: bool = false
+}
+
+/// Nothing gets to the disk from here on.
+priv fn Passes.lose_power(mut p: Passes) needs { std.sim.Disk, std.sim.TapeCtrl } {
+    p.is_down = true
+    std.sim.Env.disk_crash()
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+}
+
+/// What a few requests write. One that the store refuses is undone alone.
+priv fn Passes.work(mut p: Passes) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, std.sim.Disk, std.sim.TapeCtrl } {
+    for n in 0..1 + std.sim.TapeCtrl.pick(5) {
+        if p.loss == .AtWork(n) { p.lose_power(); return }
+        let i = std.sim.TapeCtrl.pick(p.written.known.len() + 1)
+        if i < p.written.known.len() { let _ = write(mut p.written.known[i]); p.written.known[i].in_doubt = .None } else { let _ = write_task(mut p.written.tasks); p.written.tasks.in_doubt = .None }
+    }
+}
+
+priv fn Passes.answer(mut p: Passes) needs { std.sim.Disk, std.sim.TapeCtrl } {
+    if p.is_down { return }
+    p.told = p.written.clone()
+    if p.loss == .AtAnswers { p.lose_power() }
+}
+
+/// Four epochs of passes as `serve_grpc` makes them. Each ends when the power
+/// goes or a commit fails. The server then starts again from the file, which
+/// must have all that clients were told of. What they weren't told of is there
+/// whole or not at all.
+priv fn passes(mut rt: verify.ReachTracker) -> Option<str> needs { std.sys.Fs, std.sim.Disk, std.sim.TapeCtrl, temporal.server.Bugs } fails { bsqlite.Error, temporal.server.persistence.executions.Executions.Error, temporal.server.persistence.tasks.Tasks.Error, temporal.server.persistence.visibility.Visibility.Error } {
+    let none = Stored { known: [Known { run_id: id.clone(), committed: .None, in_doubt: .None } for id in ["a", "b", "c"]] }
+    let p = Passes { told: none.clone(), written: none }
+    let eio_at = 1 + std.sim.TapeCtrl.pick(400)
+    for _ in 0..4 {
+        p.is_down = false
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.Persistence.Sqlite } {
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at, space: if std.sim.TapeCtrl.pick(2) == 0 { 0 } else { 8_192 + std.sim.TapeCtrl.pick(65_536) } })
+            for _ in 0..8 {
+                p.loss = match std.sim.TapeCtrl.pick(16) { 0 => .AtAnswers, 1 | 2 => .AtWork(std.sim.TapeCtrl.pick(4)), _ => .Never }
+                let saved = (try temporal.server.pass(mut p, { mut p => p.work() }, { mut p => p.answer() })).is_ok()
+                let _ = rt.sometimes("a commit failed", !saved && !p.is_down)
+                if !saved || p.is_down { break }
+            }
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            std.sim.Env.disk_crash()
+        }
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.Persistence.Sqlite } {
+            let kept = p.told.is_there()
+            if !kept && !p.written.is_there() { return .Some("the file has neither what clients were told of nor all of the last pass") }
+            let _ = rt.sometimes("a pass was lost", kept && !p.written.is_there())
+            if kept { p.written = p.told.clone() } else { p.told = p.written.clone() }
+        }
+    }
+    .None
+}
+
 /// One trial on a fresh simulated disk, every choice drawn from `t`.
 priv fn crash_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
     let tape = std.mem.replace(mut t, std.tape.fresh(0))
@@ -172,6 +252,22 @@ priv fn crash_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
     }
 }
 
+priv fn pass_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check needs { temporal.server.Bugs } {
+    let tape = std.mem.replace(mut t, std.tape.fresh(0))
+    provide { std.sim.SimTapeStore } {
+        std.sim.TapeCtrl.load_tape(move tape)
+        let wrong: Option<Option<str>> = provide { std.sim.SimDisk, std.sys.SimFs } { try passes(mut rt) }
+        let (used, token) = std.sim.TapeCtrl.take_tape()
+        std.sim.TapeCtrl.put_tape(std.tape.fresh(0), token)
+        t = used
+        match wrong {
+            .Some(.None) => verify.Check.Pass,
+            .Some(.Some(why)) => verify.Check.fail("answers", .Custom("told"), why),
+            .None => verify.Check.fail("reopen", .Custom("open"), "the stores failed to open after a crash"),
+        }
+    }
+}
+
 /// The SQLite stores over `std.sim`'s simulated disk (`SimDisk`): acknowledged
 /// writes survive power loss, and a write that failed with an I/O error
 /// lands whole or not at all, across 200 trials.
@@ -183,4 +279,20 @@ test "sqlite stores survive disk faults and power loss" {
     let proof = verify.simulate_with("sqlite crash", verify.CampaignOptions { seed: 3, trials: 200, shrink_replays: 64 }, mut reach, crash_trial)
     proof.assert_ok()
     reach.assert_all()
+}
+
+@timeout(ms: 120_000)
+test "a crash undoes nothing that a client was told of, and a pass is lost whole" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "a commit failed")
+    reach.expect(.Sometimes, "a pass was lost")
+    provide { temporal.server.Bugs.None } { verify.simulate_with("passes", verify.CampaignOptions { seed: 5, trials: 200, shrink_replays: 64 }, mut reach, pass_trial).assert_ok() }
+    reach.assert_all()
+}
+
+@timeout(ms: 120_000)
+test "answers before the commit are found out" {
+    let reach = verify.ReachTracker.new()
+    let proof = provide { temporal.server.Bugs.Planted(.AnswersBeforeCommit) } { verify.simulate_with("passes", verify.CampaignOptions { seed: 5, trials: 200, shrink_replays: 0 }, mut reach, pass_trial) }
+    verify.assert_all_break([verify.breaks("AnswersBeforeCommit", proof, kind: .Some(verify.FailureKind.Custom("told")))])
 }
