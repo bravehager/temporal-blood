@@ -1436,6 +1436,42 @@ anything takes metrics, and `temporal.Metrics.prometheus()` is always empty. So
 metrics never change what a workflow does. `temporal.testing.simulate` drops
 them.
 
+### Versions
+
+A worker can say which version of the program it is. The server then sends each
+workflow to a version that may run it, so that new code doesn't meet runs it
+wasn't made for:
+
+```blood
+temporal.Worker.new("checkout").register_workflow(order_workflow).run(temporal.WorkerOptions {
+    deployment_options: .Some(temporal.WorkerDeploymentOptions {
+        version: temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2024-06-01" },
+        use_worker_versioning: true,
+        default_versioning_behavior: .Some(.Pinned),
+    }),
+})?
+```
+
+Such a worker gets nothing until its version is made the current one, or is
+ramped up ([Worker deployments](#worker-deployments)). When another version
+takes over, the behavior says what the open runs do:
+
+- **`Pinned`**: a run stays with the version that it started on. Keep workers of
+  that version until its runs have closed.
+- **`AutoUpgrade`**: a run moves to the new version with its next workflow task.
+  The code still needs patches ([Changing a workflow](#changing-a-workflow)).
+
+The behavior is for all of the worker's workflows. A versioned worker that has
+workflows and no `default_versioning_behavior` doesn't start. The Rust SDK lets
+it start, and Go's doesn't.
+
+Without `use_worker_versioning`, the worker gets any task, and the version is only
+written to history, for people to see. `WorkerDeploymentOptions.from_build_id(..)`
+is that with nothing but a build ID.
+
+Our server doesn't do worker versioning yet, and refuses the polls of a worker
+that asks for it.
+
 ### Names
 
 On the wire, a thing has its Blood name: a function's or operation's for
