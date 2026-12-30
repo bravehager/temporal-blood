@@ -1186,6 +1186,34 @@ ends with one, the engine takes it to be an activity's if an activity gave the
 workflow an equal one. So a workflow that catches an activity's failure and
 raises a new, identical one is recorded as passing it on.
 
+A failure can say more than what it is. The functions work on a declared one too,
+once `to_failure()` has made it a `temporal.Failure`, which the operation then has
+to list in its `fails` row:
+
+```blood
+fail BankError.Busy.to_failure().with_next_retry_delay(std.time.seconds(30))
+fail temporal.Failure.application("no receipt").with_cause(why)
+```
+
+- `next_retry_delay` is how long to wait before the next attempt. It counts before
+  the retry policy's own wait, also where that has a longest one. The policy still
+  says whether there is a next attempt. In the workflow, the first of these is
+  still a `BankError.Busy`. For a workflow with a retry policy it works too.
+- `cause` is the failure that brought this one about, and may have one itself:
+  `if e.cause is .Some(why) { why.get().message }`. For an activity that timed out,
+  it is what its last attempt failed with.
+- `stack_trace` is what the SDK that raised it says of where that was. Blood can't
+  tell where in the code a failure is raised, so ours have none. To show one's own
+  text there, set the field.
+
+What a failure had that `temporal.Failure` doesn't, such as which timeout it was,
+stays with it when it is passed on or made a cause, unless it is changed.
+
+To change every failure that a program sends or gets, whatever raised it, use
+[a codec](#payload-codecs). The other SDKs have a failure converter for that. To
+change how one type is sent, implement `temporal.FailureType` for it by hand
+instead of deriving it.
+
 Blood doesn't allow a type parameter in a `fails` row, so only the derived
 per-activity functions are typed. The generic `temporal.execute_activity`,
 for an `ActivityDef` written by hand, fails with `temporal.Failure`.
@@ -2116,6 +2144,10 @@ and a workflow replays even if it gives other bytes each time.
 - A layer that needs a `temporal.PayloadCodec` and is one makes a chain. With
   `{ Encryption, Compression, temporal.Client.Encoded }`, values are compressed
   and then encrypted, if `Compression` calls the codec under it.
+- `encode_failure` and `decode_failure` can change a whole failure, with its causes:
+  the first before its values are encoded, the second after they are decoded. By
+  default they leave it as it is. Workflow code sees what `decode_failure` gives,
+  so it has to give the same each time.
 - To read a history that was fetched without the codec, or saved, use
   `temporal.decode_history`. `temporal.replay` can then run it.
 
