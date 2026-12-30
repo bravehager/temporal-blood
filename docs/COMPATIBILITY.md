@@ -44,7 +44,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
+| sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
