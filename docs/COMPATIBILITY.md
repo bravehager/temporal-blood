@@ -40,7 +40,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
-| search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
+| search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
