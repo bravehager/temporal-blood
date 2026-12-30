@@ -1967,17 +1967,20 @@ In `temporal.testing.simulate`, a test can't list or count workflows.
 ```blood
 let d = temporal.Client.get_workflow_handle(order_workflow, "order-1").describe()?
 if d.status() == .Running { std.Log.info("${d.static_summary()? ?? d.id()}: ${d.history_length()} events", []) }
-for a in d.raw.pending_activities { std.Log.info("waits for ${a.activity_id}, attempt ${a.attempt}", []) }
+for a in d.pending_activities() {
+    let why = if a.last_failure() is .Some(f) { f.message.clone() } else { "" }
+    std.Log.info("waits for ${a.activity_type()}, attempt ${a.attempt()} $why", [])
+}
 ```
 
 A handle with a run describes that run, and one without a run the workflow's
 current one. Unlike a list, the answer is never out of date.
 
 A `WorkflowExecutionDescription` has the functions of a listed
-[`WorkflowExecution`](#finding-workflows), and `static_summary()` and
-`static_details()`. As in Rust, the rest is in `raw`: the timeouts, and the
-activities, children and workflow task that are pending. A workflow with handlers
-has a handle of its own, whose `handle` field has `describe`.
+[`WorkflowExecution`](#finding-workflows), and `static_summary()`,
+`static_details()` and `pending_activities()`. As in Rust, the rest is in `raw`:
+the timeouts, and the children and workflow task that are pending. A workflow with
+handlers has a handle of its own, whose `handle` field has `describe`.
 
 In `temporal.testing.simulate`, a test can't describe a workflow.
 
