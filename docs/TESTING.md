@@ -306,9 +306,9 @@ The faults are layers that wrap the real ones. Only calls between history and ma
 
 ```blood
 provide {
-    temporal.server.Persistence.Memory, temporal.testing.Executions.Faulty, temporal.testing.Tasks.Faulty,
-    temporal.testing.Chaos.Swarm, temporal.testing.Dispatch.Chaos,
-    temporal.server.Frontend.InProcess, temporal.testing.Frontend.Faulty,
+    temporal.server.Persistence.Memory, temporal.testing.internal.Executions.Faulty, temporal.testing.internal.Tasks.Faulty,
+    temporal.testing.internal.Chaos.Swarm, temporal.testing.internal.Dispatch.Chaos,
+    temporal.server.Frontend.InProcess, temporal.testing.internal.Frontend.Faulty,
 } { sim.run(..) }
 ```
 
