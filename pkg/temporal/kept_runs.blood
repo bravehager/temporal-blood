@@ -230,6 +230,8 @@ fn temporal.internal.activate_kept<W: WorkflowSet>(w: W, history: [temporal.api.
     start.known_activities = start.activities
     let first_task = start.tasks.len()
     let ty = start.workflow_type.clone()
+    // The caller knows what to say then.
+    if !w.handles(ty) { internal.release(move listener); internal.leave_with(move desk, .Restart); return }
     let args = start.args.clone()
     let engine = internal.Engine.new(move start, move listener, .Some(move desk))
     let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
@@ -317,3 +319,109 @@ fn temporal.internal.drop_feed(move f: internal.Feed) { let internal.Feed { answ
 /// Has the code leave.
 pub fn temporal.internal.KeptRun.evict(move k: internal.KeptRun) { let internal.KeptRun { next } = move k; std.sync.Sink.release(move next) }
 pub fn temporal.internal.let_go(move k: Option<internal.KeptRun>) { if move k is .Some(run) { run.evict() } }
+
+/// What `internal.compare_kept` found.
+@derive(Eq, Show) pub struct temporal.internal.Compared {
+    /// How many tasks a kept run went on with, and how many times one had to
+    /// start over, not counting the first or `evicts`.
+    pub went_on: u64 = 0
+    pub started_over: u64 = 0
+    /// The first answer that a kept run gave which a run from the start doesn't.
+    pub differs: Option<str> = .None
+}
+
+/// Whether a run of `w` that is kept in memory answers each workflow task of
+/// `history` as one from the start does: the same commands, messages and logs.
+/// `evicts` says after which tasks it is evicted, by the number of the task.
+/// The code runs on threads, so `Tasks` has to have some.
+pub fn temporal.internal.compare_kept<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], evicts: (u64) -> bool) -> internal.Compared needs { std.tasks.Tasks } {
+    // Where the tasks that were completed end, and the last one.
+    let ends: Vec<u64> = []
+    let started: Option<u64> = .None
+    for i in 0..history.len() {
+        match history[i].attributes {
+            .Some(.WorkflowTaskStartedEventAttributes(_)) => started = .Some(i),
+            .Some(.WorkflowTaskCompletedEventAttributes(_)) => if started is .Some(s) { ends.push(s); started = .None },
+            .Some(.WorkflowTaskFailedEventAttributes(_)) | .Some(.WorkflowTaskTimedOutEventAttributes(_)) => started = .None,
+            _ => {},
+        }
+    }
+    if started is .Some(s) { ends.push(s) }
+    let evicted: Vec<bool> = [evicts(t) for t in 0..ends.len()]
+    let out = internal.Compared {}
+    if ends.is_empty() { return out }
+    // Runs on their way to their threads.
+    let begun: std.sync.Mutex<Vec<internal.KeptStart>> = std.sync.Mutex.new(Vec.new_linear<internal.KeptStart>())
+    scope {
+        let kept: Option<internal.KeptRun> = .None
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for t in 0..ends.len() {
+            let messages = messages_of(history, ends[t])
+            let prefix = history[0..ends[t] + 1]
+            let whole = activate_settled(w, prefix, messages.view_of(), [], [], .None, .Some(.Trace), internal.TaskRun {})
+            let got: internal.KeptEnd = .Restart
+            let was = std.mem.replace(mut kept, .None)
+            if was.is_none() && t > 0 && !evicted[t - 1] { out.started_over += 1 }
+            if move was is .Some(run) {
+                let (end, still) = run.go_on(history[ends[t - 1] + 1..ends[t] + 1].to_vec(), messages.clone())
+                internal.let_go(std.mem.replace(mut kept, move still))
+                if end is .Done(_) { out.went_on += 1 } else { out.started_over += 1 }
+                got = end
+            }
+            if got is .Restart {
+                let answers: std.sync.Channel<internal.KeptAnswer> = std.sync.Channel.new(0)
+                let start = internal.KeptStart { history: prefix.to_vec(), messages: messages.clone(), run: internal.TaskRun {}, log_from: .Some(.Trace), answers: answers.sink() }
+                begun.with { mut all => all.push_linear(move start) }
+                running.push(fork {
+                    let first = begun.with({ mut all => all.try_remove(0) })
+                    if move first is .Some(s) { internal.keep(w, move s) }
+                })
+                let (end, still) = internal.step_of(move answers)
+                internal.let_go(std.mem.replace(mut kept, move still))
+                got = end
+            }
+            if out.differs.is_none() && got is .Done(done) && difference(done, whole) is .Some(why) { out.differs = .Some("workflow task ${t + 1}: $why") }
+            if evicted[t] { internal.let_go(std.mem.replace(mut kept, .None)) }
+        }
+        internal.let_go(move kept)
+        for t in move running { t.join_ok() }
+    }
+    Vec.drain_with(std.sync.Mutex.into_inner(move begun)) { move s => internal.drop_start(move s) }
+    out
+}
+
+/// The messages that a worker got with the task that event `at` started, as far
+/// as history has them: the updates it accepted then.
+priv fn messages_of(history: [temporal.api.history.v1.HistoryEvent], at: u64) -> Vec<temporal.api.protocol.v1.Message> {
+    let out: Vec<temporal.api.protocol.v1.Message> = []
+    for i in at + 1..history.len() {
+        match history[i].attributes {
+            .Some(.WorkflowTaskScheduledEventAttributes(_)) | .Some(.WorkflowTaskStartedEventAttributes(_)) => break,
+            .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
+                // One that came as an event is in history already.
+                let id = if a.accepted_request is .Some(r) && r.meta is .Some(m) { m.update_id.clone() } else { "" }
+                let admitted = history[0..at].any { e => e.attributes is .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(x)) && x.request is .Some(r) && r.meta is .Some(m) && m.update_id == id }
+                if !admitted { out.push(temporal.api.protocol.v1.Message {
+                    id: a.accepted_request_message_id.clone(), protocol_instance_id: a.protocol_instance_id.clone(), sequencing_id: .Some(.EventId(a.accepted_request_sequencing_event_id)),
+                    body: .Some(google.protobuf.Any { type_url: update_type("Request"), value: (a.accepted_request.clone() ?? temporal.api.update.v1.Request {}).encode() }),
+                }) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// How `kept`, from a run that is kept, differs from `whole`.
+priv fn difference(kept: internal.Activation, whole: internal.Activation) -> Option<str> {
+    match (kept.completion, whole.completion) {
+        (.Failed { message, .. }, .Failed { message: other, .. }) => if message != other { return .Some("a kept run fails with $message, one from the start with $other") },
+        (.Commands(a), .Commands(b)) => if [x.encode() for x in a] != [x.encode() for x in b] { return .Some("a kept run sends [${std.text.join([internal.describe_command(x) for x in a], ", ")}], one from the start [${std.text.join([internal.describe_command(x) for x in b], ", ")}]") },
+        (.Failed { message, .. }, .Commands(b)) => return .Some("a kept run fails with $message, one from the start sends [${std.text.join([internal.describe_command(x) for x in b], ", ")}]"),
+        (.Commands(a), .Failed { message, .. }) => return .Some("a kept run sends [${std.text.join([internal.describe_command(x) for x in a], ", ")}], one from the start fails with $message"),
+    }
+    if [m.encode() for m in kept.messages] != [m.encode() for m in whole.messages] { return .Some("a kept run sends ${kept.messages.len()} messages about updates, one from the start ${whole.messages.len()}, or others") }
+    if kept.logs.len() != whole.logs.len() || kept.logs != whole.logs { return .Some("a kept run logs ${kept.logs.len()} lines, one from the start ${whole.logs.len()}, or others") }
+    if kept.metrics.len() != whole.metrics.len() { return .Some("a kept run measures ${kept.metrics.len()} times, one from the start ${whole.metrics.len()}") }
+    .None
+}
