@@ -1,0 +1,290 @@
+/// Looks for lost money in a server that goes on in memory
+/// (pkg/server/ahead.blood), with one process and an object store.
+///
+/// Each workflow asks for a price and then pays it, several times. The price
+/// is another one each time that it is asked for, and what is paid says which
+/// is the last signal the workflow had by then. If that has an odd number, it
+/// pays a fee where it would have asked for a price. So a history that is lost and
+/// made again takes another course. What was really done is in a ledger outside.
+/// A payment in it that the final history knows nothing of is lost money, and
+/// so is one that the history has and that was never made.
+namespace temporal.tests.money
+
+pub const QUOTE: str = "quote"
+pub const PAY: str = "pay"
+priv const WORKFLOWS: u64 = 2
+
+/// Ways to get it wrong, to see that the checks would tell.
+@derive(Copy, Eq, Show) pub enum Mistake {
+    None
+    /// A payment is started before it is stored.
+    PaysAhead
+    /// A client hears of its signal before it is stored.
+    AnswersAhead
+}
+
+pub struct Setup {
+    /// Activities that may run for a history that is then lost.
+    pub ahead: Vec<str> = []
+    pub mistake: Mistake = .None
+    /// Of 1000 calls to the object store.
+    pub rate: u64 = 50
+    /// How many activities each workflow has.
+    pub steps: u64 = 6
+}
+
+/// Something an activity did.
+priv struct Effect {
+    priv workflow: str
+    priv activity_id: str
+    priv kind: str
+    priv input: str
+    priv value: str = ""
+}
+
+/// An activity that ran, whose result the server hasn't acknowledged.
+priv struct Ran {
+    priv token: Vec<u8>
+    priv kind: str
+    priv value: str
+}
+
+/// Everything outside of the servers. Nothing here is ever lost.
+pub struct World {
+    pub violations: Vec<str> = []
+    pub lives: u64 = 0
+    pub zombies: u64 = 0
+    /// Lives that ended because the object store or another server ended them.
+    pub doomed: u64 = 0
+    pub done: u64 = 0
+    /// Activities that ran for a history that was lost.
+    pub in_vain: u64 = 0
+    pub refused: u64 = 0
+    priv ledger: Vec<Effect> = []
+    priv workflow_tasks: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = []
+    priv results: Vec<Ran> = []
+    priv started: Vec<str> = []
+    priv signals: Vec<(str, str)> = []
+    priv signals_sent: u64 = 0
+    priv ends: Map<str, str>
+}
+
+/// What the server has to say and holds back.
+priv enum Message {
+    Started(str)
+    Signaled(str, str)
+    Ended(str, str)
+    Run(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse)
+    Taken(Vec<u8>)
+}
+
+priv struct Held { priv mark: u64, priv message: Message }
+
+priv fn name_of(i: u64) -> str { "wf-$i" }
+
+priv fn text_of(p: Option<temporal.api.common.v1.Payloads>) -> str { temporal.Payload.from_wire_result(p).text() ?? "?" }
+
+priv fn type_name(t: Option<temporal.api.common.v1.ActivityType>) -> str { if t is .Some(x) { x.name.clone() } else { "" } }
+
+priv fn workflow_of(e: Option<temporal.api.common.v1.WorkflowExecution>) -> str { if e is .Some(x) { x.workflow_id.clone() } else { "" } }
+
+priv fn queue() -> Option<temporal.api.taskqueue.v1.TaskQueue> { .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q" }) }
+
+priv fn execution(id: str) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }) }
+
+/// The workflow: what it does next after `events`.
+priv fn decide(workflow: str, events: [temporal.api.history.v1.HistoryEvent], steps: u64) -> Vec<temporal.api.command.v1.Command> {
+    let step: u64 = 0
+    let open: Option<i64> = .None
+    let results: Vec<str> = []
+    let signals: u64 = 0
+    for e in events {
+        match e.attributes {
+            .Some(.ActivityTaskScheduledEventAttributes(_)) => { step += 1; open = .Some(e.event_id) },
+            .Some(.ActivityTaskCompletedEventAttributes(a)) => { if open == .Some(a.scheduled_event_id) { open = .None }; results.push(text_of(a.result)) },
+            .Some(.WorkflowExecutionSignaledEventAttributes(a)) => signals = std.num.parse_u64(a.signal_name) ?? 0,
+            _ => {},
+        }
+    }
+    if open.is_some() { return [] }
+    if step == steps {
+        return [temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: temporal.to_wire_args([temporal.text(std.text.join(results, ", "))]) })) }]
+    }
+    let priced = !results.is_empty() && results[results.len() - 1].starts_with("price")
+    let kind = if priced || signals % 2 == 1 { PAY } else { QUOTE }
+    let input = if priced { "$workflow pays the ${results[results.len() - 1]} for item $step after signal $signals" } else if kind == PAY { "$workflow pays a fee at $step after signal $signals" } else { "$workflow asks for item $step after signal $signals" }
+    [temporal.api.command.v1.Command { command_type: .ScheduleActivityTask, attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+        activity_id: "a$step", activity_type: .Some(temporal.api.common.v1.ActivityType { name: kind }), task_queue: queue(), input: temporal.to_wire_args([temporal.text(input)]),
+        start_to_close_timeout: .Some(temporal.to_wire_duration(std.time.seconds(5))),
+    })) }]
+}
+
+/// A message gets to whom it is for.
+priv fn World.gets(mut w: World, m: Message) needs { std.sim.TapeCtrl } {
+    match m {
+        .Started(id) => if !w.started.contains(id) { w.started.push(id.clone()) },
+        .Signaled(id, name) => w.signals.push((id.clone(), name.clone())),
+        .Ended(id, result) => {
+            if w.ends.get_cloned(id) is .Some(before) && before != result { w.violations.push("$id ended with $before, and later with $result") }
+            w.ends.insert(id.clone(), result.clone())
+        },
+        // The worker runs it right away. It may die before it can say so.
+        .Run(task) => {
+            let kind = type_name(task.activity_type)
+            let input = text_of(task.input)
+            let workflow = workflow_of(task.workflow_execution)
+            let value = if kind == QUOTE { "price of ${std.sim.TapeCtrl.pick(1_000)}" } else { "receipt for $input" }
+            w.ledger.push(Effect { workflow, activity_id: task.activity_id.clone(), kind: kind.clone(), input: input.clone(), value: value.clone() })
+            if std.sim.TapeCtrl.pick(10) != 9 { w.results.push(Ran { token: task.task_token.clone(), kind, value }) }
+        },
+        .Taken(token) => w.results.retain { r => r.token != token },
+    }
+}
+
+priv fn World.ended(w: World) -> bool { w.ends.len() == WORKFLOWS }
+
+/// One life of a server process, from what the object store has. It ends when
+/// it dies, or finds that it built on something that is lost. In the last one
+/// nothing goes wrong, and it goes on until every workflow has ended.
+priv fn live(mut w: World, setup: Setup, depth: u64, last: bool) needs { temporal.server.persistence.objects.Objects, std.sim.TapeCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    w.lives += 1
+    let options = temporal.server.persistence.executions.ObjectStoreOptions { run_ahead: true, rebuild_queues: true, checkpoint_every: 15 }
+    provide { temporal.server.persistence.executions.Executions.Objects(options), temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.server.Frontend.Bound(true) } {
+        let held: Vec<Held> = []
+        let ahead = setup.ahead.clone()
+        if setup.mistake == .PaysAhead { ahead.push(PAY.clone()) }
+        for i in 0..WORKFLOWS {
+            let id = name_of(i)
+            if w.started.contains(id) { continue }
+            let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "buys" }), task_queue: queue(), request_id: "start-$id" }
+            if (try temporal.Frontend.start_workflow_execution(req)).is_ok() { held.push(Held { mark: temporal.server.persistence.executions.Upkeep.mark(), message: .Started(id) }) }
+        }
+        let most: u64 = if last { 20_000 } else { 60 }
+        for _step in 0..most {
+            if last && w.ended() { break }
+            match std.sim.TapeCtrl.pick(if last { 11 } else { 13 }) {
+                0 => {
+                    if w.signals_sent < 20 {
+                        w.signals_sent += 1
+                        let id = name_of(std.sim.TapeCtrl.pick(WORKFLOWS))
+                        let name = "${w.signals_sent}"
+                        let went = try temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: execution(id), signal_name: name.clone(), request_id: name.clone() })
+                        if went.is_ok() {
+                            if setup.mistake == .AnswersAhead { w.gets(.Signaled(id, name)) } else { held.push(Held { mark: temporal.server.persistence.executions.Upkeep.mark(), message: .Signaled(id, name) }) }
+                        }
+                    }
+                },
+                1 | 2 => {
+                    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue(), identity: "w" }
+                    // Nothing has to be stored for it to leave.
+                    assert !temporal.server.must_wait(.WorkflowTask { local_activities: false }, ahead)
+                    if (try temporal.Frontend.poll_workflow_task_queue(req)) is .Ok(.Some(task)) { w.workflow_tasks.push(task.clone()) }
+                },
+                3 | 4 => {
+                    if w.workflow_tasks.is_empty() { continue }
+                    let i = std.sim.TapeCtrl.pick(w.workflow_tasks.len())
+                    let task = w.workflow_tasks[i].clone()
+                    let id = workflow_of(task.workflow_execution)
+                    let events: Vec<temporal.api.history.v1.HistoryEvent> = if task.history is .Some(h) { h.events.clone() } else { [] }
+                    let commands = decide(id, events.view_of(), setup.steps)
+                    let went = try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands, identity: "w" })
+                    if went is .Err(e) && e.kind is .NotFound { w.refused += 1 }
+                    // It may be sent again, if no answer came.
+                    if std.sim.TapeCtrl.pick(4) != 3 { let _ = try w.workflow_tasks.swap_remove(i) }
+                },
+                5 | 6 => {
+                    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "w" }
+                    if (try temporal.Frontend.poll_activity_task_queue(req)) is .Ok(.Some(task)) {
+                        let kind = type_name(task.activity_type)
+                        let m: Message = .Run(task.clone())
+                        if temporal.server.must_wait(.ActivityTask { activity_type: kind }, ahead) { held.push(Held { mark: temporal.server.persistence.executions.Upkeep.mark(), message: m }) } else { w.gets(m) }
+                    }
+                },
+                7 | 8 => {
+                    // An activity takes a while.
+                    if w.results.is_empty() || std.sim.TapeCtrl.pick(2) == 0 { continue }
+                    let r = w.results[std.sim.TapeCtrl.pick(w.results.len())].clone()
+                    let went = try temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: r.token.clone(), result: temporal.to_wire_args([temporal.text(r.value)]), identity: "w" })
+                    match went {
+                        .Ok(_) => if temporal.server.must_wait(.ActivityResultTaken { activity_type: r.kind }, ahead) { held.push(Held { mark: temporal.server.persistence.executions.Upkeep.mark(), message: .Taken(r.token.clone()) }) } else { w.gets(.Taken(r.token.clone())) },
+                        // The attempt is over, or its history is lost.
+                        .Err(e) => if e.kind is .NotFound { w.refused += 1; w.gets(.Taken(r.token.clone())) },
+                    }
+                },
+                9 => {
+                    if (try temporal.server.persistence.executions.Upkeep.wait(temporal.server.persistence.executions.Upkeep.mark())).is_err() { w.doomed += 1; break }
+                    for h in move held { w.gets(h.message) }
+                    held = []
+                },
+                10 => {
+                    let wait = 1 + std.sim.TapeCtrl.pick(if last { 20_000 } else { 1_000 })
+                    std.sys.Clock.TestControl.advance(std.time.millis(wait.to_i64()))
+                    let _ = try temporal.server.tick(std.sys.Clock.wall())
+                    for i in 0..WORKFLOWS {
+                        let req = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution(name_of(i)) }
+                        let .Ok(r) = try temporal.Frontend.get_workflow_execution_history(req) else { continue }
+                        for e in (r.history ?? temporal.api.history.v1.History {}).events {
+                            if e.attributes is .Some(.WorkflowExecutionCompletedEventAttributes(a)) { held.push(Held { mark: temporal.server.persistence.executions.Upkeep.mark(), message: .Ended(name_of(i), text_of(a.result)) }) }
+                        }
+                    }
+                },
+                11 => if std.sim.TapeCtrl.pick(3) == 0 { break },
+                // This one stops for a while, long enough for another to take
+                // over and do its work. Then it goes on as if nothing were.
+                _ => if depth < 2 && std.sim.TapeCtrl.pick(4) == 0 { w.zombies += 1; live(mut w, setup, depth + 1, false) },
+            }
+        }
+        if last { w.check(ahead_of(setup)) }
+    }
+}
+
+/// The activities that may run in vain, whatever the mistake.
+priv fn ahead_of(s: Setup) -> Vec<str> { s.ahead.clone() }
+
+/// The activity that event `at` scheduled.
+priv fn activity_at(events: Vec<temporal.api.history.v1.HistoryEvent>, at: i64) -> str {
+    for e in events { if e.event_id == at && e.attributes is .Some(.ActivityTaskScheduledEventAttributes(a)) { return a.activity_id.clone() } }
+    ""
+}
+
+priv fn World.check(mut w: World, ahead: Vec<str>) needs { temporal.Frontend } {
+    if !w.ended() { w.violations.push("only ${w.ends.len()} workflows ended"); return }
+    let scheduled: Vec<Effect> = []
+    let signals: Vec<(str, str)> = []
+    for i in 0..WORKFLOWS {
+        let id = name_of(i)
+        let r = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution(id) }) catch { e => { w.violations.push("$id has no history: ${e.message}"); continue } }
+        let events: Vec<temporal.api.history.v1.HistoryEvent> = if r.history is .Some(h) { h.events.clone() } else { [] }
+        for e in events {
+            match e.attributes {
+                .Some(.ActivityTaskScheduledEventAttributes(a)) => scheduled.push(Effect { workflow: id.clone(), activity_id: a.activity_id.clone(), kind: type_name(a.activity_type), input: text_of(a.input) }),
+                .Some(.ActivityTaskCompletedEventAttributes(a)) => {
+                    let result = text_of(a.result)
+                    let of = activity_at(events, a.scheduled_event_id)
+                    if !w.ledger.any({ x => x.workflow == id && x.activity_id == of && x.value == result }) { w.violations.push("$id has '$result' of $of, which never gave that") }
+                },
+                .Some(.WorkflowExecutionSignaledEventAttributes(a)) => signals.push((id.clone(), a.signal_name.clone())),
+                .Some(.WorkflowExecutionCompletedEventAttributes(a)) => if w.ends.get_cloned(id) != .Some(text_of(a.result)) { w.violations.push("$id was said to end with something else") },
+                _ => {},
+            }
+        }
+    }
+    for x in w.ledger.clone() {
+        let known = scheduled.any { s => s.workflow == x.workflow && s.activity_id == x.activity_id && s.kind == x.kind && s.input == x.input }
+        if known { w.done += 1 } else if ahead.contains(x.kind) { w.in_vain += 1 } else { w.violations.push("lost money: ${x.input}") }
+    }
+    for s in w.signals.clone() {
+        let times = signals.filter({ x => x == s }).len()
+        if times != 1 { w.violations.push("signal ${s.1} was acknowledged and is in ${s.0} $times times") }
+    }
+}
+
+pub fn World.new() -> World { World { ends: Map.new() } }
+
+/// A run from an empty object store.
+pub fn run(setup: Setup) -> World needs { temporal.server.persistence.objects.Objects, std.sim.TapeCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    let w = World.new()
+    provide { temporal.server.persistence.objects.Objects.Faulty(setup.rate) } { for _life in 0..5 { live(mut w, setup, 0, false) } }
+    live(mut w, setup, 0, true)
+    w
+}

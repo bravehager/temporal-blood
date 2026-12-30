@@ -6,23 +6,181 @@ Marks on numbers: † was only seen in a search result's summary, not on the pag
 
 ## Summary
 
-**It works, but every write waits for the object store.** On S3 Standard a write takes 30 to 60 ms, and a workflow of 10 short activities in a row takes 2 to 3 seconds in the store alone. On Cassandra that is about 0.4. This suits approvals, nightly jobs and activities that take minutes. It ruins chains of quick steps that a person waits for.
+**Object storage alone is enough, and it can be fast.** On S3 Standard, with nothing else, our server runs 10 activities in a row in 0.33 s of storage time. If every write waits, as in Temporal today, it takes 1.5 s. On Cassandra it is about 0.4, by our estimate.
 
-**It is cheap only if all shards of a host share one log.** One request for each write costs $20 per million actions, more than Cassandra. One log for each shard costs $9 to $19. One log for each host costs $0.10 to $0.33 at medium and high load.
+**It was slow because every step waited for its commit, and most don't need to.** A crash may undo anything that nobody outside has seen. So the server goes on in memory, and only what leaves it waits: an activity that is handed out, and an answer to a client. Workflow tasks don't count, because a worker only thinks and answers, unless it has local activities. That makes 11 waits of 43, and Temporal's promises stay as they are.
 
-**A small quorum log in front is the better design for general use.** A write counts once two of three machines have it on disk, and S3 gets everything later. That is as fast as today's databases and keeps the bulk on S3. Neon, Restate and Rivet do it, and Temporal Cloud has a log in front of its databases. S3 Express sits between the two: 6 to 15 ms for a write, but in one zone, whose loss can lose data.
+**A workflow can wait even less, if its author says where that is safe.** An activity that only reads may start before the history that led to it is stored. Then 10 of them wait once, at the end. The price: after a crash the workflow may take another path, and an activity has run for nothing. A payment must never be one of those, so waiting stays the default.
 
-**The prototype is right in every test we have.** It is a layer behind our `Executions` service, with one log for each host, on nothing but object storage. Shards are fenced by conditional writes alone, without clocks or leases. The simulation of our whole server ends byte for byte as it does in memory. Hosts that steal shards, pause and die, on a store that loses answers and makes writes late, never lost or doubled an acknowledged write in 200 simulated runs. Its conditional writes also hold on MinIO, a real S3 server.
+**It is cheap if all workflows of a process share one log:** $0.10 to $0.33 per million actions at medium and high load. Cassandra is about $3.
 
-**In Temporal, this needs no fork, but it needs settings and care.** The store plugs in as a custom data store. A shard has to be allowed several writes at once, and new tasks have to come from memory. To make workflows fast again, fewer writes should be waited for.
+**The prototype loses no money in our tests.** A simulation kills servers and workers at every point, brings paused servers back, and loses answers. In 960 runs of each mode, no payment was made that history doesn't know, and no acknowledged signal was lost. It also showed what Temporal would have to change: an activity's task token has to name its dispatch. Otherwise a late result can be taken for another activity's.
 
-**The smallest useful step for us is not a new store.** Our server answers one request at a time, so on S3 it would do about 30 writes a second, and sharing objects between writes would never happen. First let it go on with other requests while a write is on its way. That helps SQLite too. Then the prototype could become an option for quiet servers without a disk.
+**What is left:** with 40 workflows at once, ours take 1.4 s, partly because our server works on one request at a time, and partly because writes of the log follow one another. S3's slowest requests are the other limit. A small log on disks would be faster (2 to 5 ms for a write), but it isn't needed to be as fast as today.
 
-**Least sure of:** the real latency tails of S3 and S3 Express under steady load, and what Cassandra and Postgres really take. We measured neither.
+**What is assumed:** the latencies of Cassandra and Postgres, as nobody publishes them in a usable form. S3's are published numbers in a model. We measured no real S3.
+
+## Running ahead
+
+### Which waits are real
+
+| What leaves the server | Waits until it is stored? | Why |
+|---|---|---|
+| Answer to a start, signal, cancel, update | yes | the client relies on it |
+| Answer to a query, a description, a history | yes | it may tell of something that is then lost. Netherite [forgets this one](https://github.com/microsoft/durabletask-netherite/blob/main/src/DurableTask.Netherite/Events/PartitionEvents/External/FromClients/StateRequestReceived.cs) |
+| A workflow's result | yes | |
+| A workflow task | **no**, if the workflow has no local activities | the worker only thinks and answers. If the history is lost, its answer is refused. A local activity acts on the world inside the task, so then it has to wait |
+| That a workflow task's answer was taken | **no** | the worker needs nothing from it. If activities come with it (eager), they wait as any do |
+| An activity handed out | yes, unless its author says otherwise | it acts on the world |
+| That an activity's result was taken | yes, but nothing waits for it | the worker would send it again. The workflow goes on meanwhile |
+| Answer to a heartbeat | yes | it can say that the activity is canceled |
+| A timer that fires, a child, a signal to another workflow | **no**, within one server | they are changes in the same log. To another server: yes |
+| Visibility | no | it is behind already |
+
+So an activity's round trip has one wait. Its result, the workflow task that follows and the next activity are four writes in memory and one object in the log.
+
+### What each step brings
+
+Ten activities in a row, one workflow at a time, p50 / p99 of the time in the store, by `tools/object-storage-math.py`:
+
+| | waits | Standard | Express |
+|---|---|---|---|
+| Every write waits | 43 | 1.5 s / 2.0 s | 269 ms / 301 ms |
+| + not for what says that a task has started | 22 | 767 ms / 1.1 s | 138 ms / 160 ms |
+| + only what leaves the server waits | 11 | 378 ms / 651 ms | 69 ms / 84 ms |
+| + a second PUT after 45 ms (Express: 9 ms) | 11 | 357 ms / 527 ms | 69 ms / 85 ms |
+| or two of three Express zones | 11 |  | 67 ms / 78 ms |
+| + activities that may run ahead | 1 | 28 ms / 91 ms | 6 ms / 12 ms |
+
+- **Not waiting for "started".** If that is lost, the task is handed out again. For an activity with one attempt at most, that would break a promise. But with the next step it is stored before the activity leaves anyway.
+- **Only the edge waits.** A crash undoes the last few steps, none of which anybody saw. This is the [output commit](https://www.cs.utexas.edu/~lorenzo/papers/SurveyFinal.pdf)† of the literature on recovery, and [Rethink the Sync](https://www.usenix.org/legacy/event/osdi06/tech/nightingale.html)† for file systems. It loses nothing that counts.
+- **A second PUT.** If the first takes long, send the same again. Both create the same object if there is none, so only one is made. It cuts the tail, for about a quarter more requests.
+- **Two of three Express zones** survive the loss of a zone, for three times the price. This needs a rule for a new owner that finds a write in only one zone. We have no prototype of it.
+- **Running ahead** is the next section.
+
+Fewer round trips help too, on any store. Local activities already do what we call running ahead: ten in a row are stored with one workflow task, and [a crash runs them all again](https://github.com/temporalio/documentation/blob/main/docs/encyclopedia/activities/local-activity.mdx).
+
+### The danger, exactly
+
+Let an activity start before its history is stored, and let the server die. The new server knows nothing of it. The workflow goes on from an earlier point, and may go elsewhere:
+
+1. The workflow asks for a price, and gets 90. It pays 90. Then the server dies, before any of that is stored.
+2. The new server has the workflow ask again. Now the price is 95, and it pays 95.
+3. Both payments were made. History knows of one.
+
+Temporal lets an activity run twice, but always with the same input, because the input was stored first. What is new here is an activity that ran with an input that never was.
+
+- **Harmless:** the activity only reads, or it does the same whenever it runs. Asking for the price is such a one.
+- **Harmful:** the activity acts on something that can differ the next time: an earlier result, the order of signals, the time.
+- **An idempotency key doesn't help** if it is made from what was lost.
+
+The rule that follows: whatever acts on the world waits until everything before it is stored. Asking for the price needn't wait. Paying does, and then the price is stored too.
+
+**A late result can hit the wrong activity.** Temporal's token for an activity names the run, the event and the attempt. After a crash, another activity can have the same three. In our test, a price that was asked for in the lost history was then accepted as the receipt of a fee. Temporal's code [compares no more than that](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/activity_util.go#L58-L80) for activities. For workflow tasks it also compares when they started. We put the ID of the dispatch in each token, and refuse one that the run doesn't have.
+
+### Who chooses
+
+Safe by default, so that existing workflows keep what they were promised:
+
+```blood
+let price = Shop.execute_quote(item, run_ahead: true)?   // may run in vain
+let receipt = Shop.execute_pay(price)?                   // waits, and price is stored with it
+```
+
+The reverse, for a workflow that only computes, would be a worker option and a call that waits:
+
+```blood
+let page = Crawl.execute_fetch(url)?     // everything runs ahead
+temporal.Workflow.settle()?              // until all of that is stored
+Mail.execute_send(page.summary)?
+```
+
+The second is easy to get wrong: a forgotten `settle` loses money only in a crash. This is a design. The SDK doesn't have it, and the prototype takes a list of activity types.
+
+Others have such a choice. AWS's durable functions have [`AtLeastOnceAsync`](https://github.com/aws/aws-durable-execution-sdk-js) for a step, with the same warning in its documentation. Golem has persistence levels and a call that waits. Inngest has `checkpointing` with a number of steps and a time. Netherite starts activities before their cause is stored, unless told not to.
+
+### Can the worker bring the history back?
+
+The server could hand out an activity with the part of the history that isn't stored, and the worker would send that back with the result. A new server could then go on where the old one was.
+
+- It works if the run has not changed since it was stored: the lost part fits exactly at its end.
+- It fails if the workflow has gone elsewhere meanwhile, for example because a signal came first.
+- It fails if server and worker die together, or if the worker answers late.
+
+So it saves work, but no payment may rely on it. We didn't build it.
+
+### What was measured
+
+Our whole server on the modeled store, in real time. Workers answer at once. `cmd/object-store/chains.blood`:
+
+| | Workflows at once | S3 Standard | S3 Express | PUTs for a workflow, Standard |
+|---|---|---|---|---|
+| Every write waits | 1 | 1.5 s | 0.29 s | 43 |
+| **Waits at the edge** | 1 | **0.33 s** | **0.07 s** | 11 |
+| | 40 | 1.4 s | 1.0 s | 1 |
+| Runs ahead, written every 100 ms | 1 | 0.01 s | 0.006 s | 1 |
+| | 40 | 0.5 s | 0.4 s | 0.5 |
+
+- **One at a time**, it is what the math says. Those rows are one workflow each, so take them as rough. The one that runs ahead waited for a single quick PUT, where 30 ms is usual.
+- **With 40**, about 0.4 s is our server's own work. It does one request at a time, behind one lock. The rest is that a write just misses the object that is being written, and waits for the next. Starting the next object before the last is done would halve that, at the cost of more PUTs. A reader then has to stop at the first gap.
+- **A signal or an update** waits once: about 30 ms on Standard and 6 on Express.
+- **What a crash loses:** at the edge, nothing that anyone saw. Running ahead, up to 100 ms of work.
+- **Cost** at low load falls with the waits: 11 PUTs for 11 actions are $5 per million, instead of $20. At higher load objects are shared, and it is the $0.10 to $0.33 below.
+
+### How it was tested
+
+`tests/money_sim.blood` has one process, an object store, and workers. Each workflow asks for prices, which differ each time, and pays them, or pays a fee if another signal came. A ledger outside notes what was really done. Servers die, stop for a while and come back when another has taken over, and lose requests to the store. In the end:
+
+- every payment in the ledger is in history, with the same amount,
+- every result in history is one that this activity gave,
+- every signal that was acknowledged is there once, and every result that a client was told is the final one,
+- every workflow ends.
+
+A payment that doesn't wait, and an answer that doesn't, are both found within 40 runs. The mix-up of tokens is so rare that 1,400 random runs didn't find it. It has a test of its own.
+
+Matching and visibility have no store here. Their tasks stay in the log until they are of no more use, and whoever takes over gets them again. So this is one process and a bucket, and nothing else.
+
+## Without shards
+
+"One server process can do anything" is almost true on object storage. No data belongs to a server, there is no fixed number of shards, and no separate services. One thing stays: **each open workflow has one owner at a time.** The shared log needs that, or each workflow pays for its own PUTs. So do the memory, the timers and matching.
+
+**A design.** Workflows are in groups, by a hash of their ID. The prototype's shards are such groups, with a fixed number.
+
+- **Claiming.** A group has a manifest with an epoch. Taking it means sealing its last log and replacing the manifest, as the prototype does. No election, no clock.
+- **Splitting.** One object lists the groups and their ranges of hashes. A split writes two new manifests that point to the old checkpoint and log, and then replaces that list. Each half reads only what is its own. Merging is the reverse.
+- **How often.** A manifest changes when a group moves, splits or has a checkpoint: a few times a minute. The limit is about 15 a second† for one object on S3. GCS allows one.
+- **Finding the owner.** The manifest names it. Every server keeps the list in memory, and forwards a call. A server that isn't the owner any more says so, and the caller reads again. A wrong idea costs time, never correctness.
+- **Joining and leaving.** A new process takes groups from busy ones, which first write down what they have. If a process dies, others take its groups.
+- **Reading another's log.** Each object of a log can begin with an index of groups, so that a new owner reads only its part. The prototype reads everything since the last checkpoint.
+
+**No owner at all** is the other end: one object for each workflow, replaced if unchanged, as [Resonate](https://github.com/resonatehq/resonate/blob/main/impl/server/core/crates/resonate-server-blob/README.md) does. Any process can do any step. But:
+
+| | One log for each process | One object for each workflow |
+|---|---|---|
+| A wait on S3 Standard | 28 ms | about 60 ms† (compare-and-set) |
+| PUTs when idle | one for each wait | one for each wait |
+| PUTs under load | shared, 20 and more writes in one | one for each wait, $5 per million actions |
+| Timers | in the owner's memory | an object for each, and somebody who lists them |
+| Matching | in the owner's memory | polling, or a queue object that is contended |
+
+The shared log is never dearer. So there is no load at which to start without owners: a single process with one log is the simplest form, and already the cheapest.
+
+**What leans on shards in Temporal, and what replaces it:**
+
+| | |
+|---|---|
+| Range ID, the fence of every write | the seal of the log and the group's epoch |
+| Order and numbers of tasks | the number of the change in the group. It survives a split if each half goes on from there |
+| Finding a repeated request | it is in the workflow's state, or by its ID. Nothing changes. An unanswered request that is lost is simply sent again |
+| One open run for each workflow ID | an ID is always in one group |
+| Vector clocks in task tokens | they compare numbers within a shard. After a split, the epoch has to be in them |
+| Handing a namespace over to another cluster | still needed. Not studied |
+
+**What gets better,** beyond the price: servers that keep nothing, so that another takes over in about half a second once it knows; as many groups as wanted; history and retention without limit; a copy or a branch of a namespace that is only a new manifest; and analytics that read the bucket without touching a server. A namespace, or a task queue, could also choose its log: Standard for the cheap ones and Express for the quick. The prototype would need a second log for each process for that.
 
 ## The napkin math
 
-`tools/object-storage-math.py` prints this table. Its inputs are at the top of the file, with where each is from.
+This is the cost of today's pattern, where every write waits, on each kind of store. [Running ahead](#running-ahead) says how to need fewer waits. `tools/object-storage-math.py` prints the tables. Its inputs are at the top of the file, with where each is from.
 
 **What counts as a write.** One change to a workflow is one write to the store: the new events, the new state and the new tasks together. (On Cassandra today it is two requests, one after the other.) Counted in v1.33.0's code, with every task handed straight to a waiting worker:
 
@@ -117,11 +275,11 @@ From the code of [v1.33.0](https://github.com/temporalio/temporal/tree/v1.33.0).
 - **External storage** in the SDKs, in preview, puts payloads above 256 KB in S3 or GCS. It makes writes smaller, not fewer.
 - **Temporal Cloud** has [three parts](https://github.com/temporalio/documentation/blob/main/docs/cloud/slo.mdx) of its own: several databases, a write-ahead log that gathers updates before they go to them, and closed histories in object storage. That is (c) and (d) together, with databases kept. What the log is stored on isn't public, as far as we found.
 - **Custom stores** plug in with [`AbstractDataStoreFactory`](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/client/abstract_data_store_factory.go#L16), without a fork.
-- We found no issue or project that puts a Temporal server on object storage. A request for FoundationDB was closed in 2026 because the team has [no capacity for another store](https://github.com/temporalio/temporal/issues/10818).
+- **[waltz](https://github.com/aromanovich/waltz)** puts a write-ahead log in front of Temporal's stores, as a layer for server v1.29. It calls itself research and has only stores in memory. Its list of failures is worth reading. We found nothing that puts a whole server on object storage. A request for FoundationDB was closed in 2026 because the team has [no capacity for another store](https://github.com/temporalio/temporal/issues/10818).
 
 ## What others do
 
-All of them write immutable data first and then commit something small. They differ in where that small thing is, and in whether anyone waits for S3. What we say of WarpStream and turbopuffer rests on search summaries of their pages. Husky's articles, and the repositories of SlateDB, Restate, Neon, Rivet, Resonate, Delta and Iceberg, were read.
+All of them write immutable data first and then commit something small. They differ in where that small thing is, and in whether anyone waits for S3. What we say of WarpStream, turbopuffer and GitHub rests on search summaries of their pages. Husky's articles, a copy of Cursor's, and the repositories of walgit, SlateDB, Restate, Neon, Rivet, Netherite, Resonate, Delta and Iceberg, were read.
 
 | | Who orders the writes | Someone waits for | Latency, p50 / p99 |
 |---|---|---|---|
@@ -148,9 +306,29 @@ All of them write immutable data first and then commit something small. They dif
 
 **Restate, Neon, Rivet.** All three keep a small log on the disks of several machines, answer from there, and write to object storage later. Neon says why: ["we do not want to wait for [S3] before committing"](https://github.com/neondatabase/neon/blob/main/docs/walservice.md). Restate competes with Temporal and is the clearest evidence for (c). To move a log, it seals the old segment and then changes the metadata.
 
+**Netherite** is the closest to running ahead. It is a backend for Durable Functions with a log for each partition. The next step of a workflow and messages within the partition don't wait for the log, and messages to other partitions and answers do. Its paper also lets those go ahead, and takes them back after a crash†. Activities don't wait by default. The gain in throughput was only about 10%†, but latency is what we are after.
+
 **Resonate** runs durable functions with one S3 object for each workflow and no owner at all. It is simple, but each workflow pays for its own PUTs.
 
 **Delta and Iceberg** commit a table by creating the [next numbered file](https://github.com/delta-io/delta/blob/master/PROTOCOL.md), or by [swapping a pointer](https://github.com/apache/iceberg/blob/main/format/spec.md). Each allows one commit at a time for a table.
+
+### Git on object storage
+
+Git hosts had our problem: small updates, in order, that someone waits for. There are two camps.
+
+| | walgit, Cursor's Continuity, Netlify | GitHub's new storage |
+|---|---|---|
+| Truth | the bucket alone | Azure Blob for packs, a replicated log for references |
+| A push | write the pack, then compare-and-set a manifest | write the pack, then one transaction in the log |
+| Limit | round trips on one object: [120 pushes a second](https://github.com/tobi/walgit/blob/main/docs/reference/cursor-git-at-any-scale.md) at Cursor on S3 Standard, over 300 on Express. About 1 a second on GCS, times up to 64 in a batch | [tens of thousands of references a second](https://github.blog/engineering/architecture-optimization/inside-githubs-new-git-storage-architecture/)† |
+| To run | nothing | a quorum |
+
+- **[walgit](https://github.com/tobi/walgit)** is one binary with a bucket. A push checks the manifest, writes pack, index and log object at once, and replaces the manifest if it is unchanged. A batch gathers for 5 ms, and a lone push doesn't wait. After a lost answer it reads the manifest to see whether its push is in, and if that can't be told, it says so. Reads ask the bucket each time whether the manifest is still the same, in 15 to 18 ms. We think that a retry inside the AWS library could make it take its own success for a refusal. We read the code and didn't run it.
+- **GitHub** tried a single log object in the bucket first, and got to some hundreds of pushes a second†. That is why they have a quorum.
+
+**What it means for us.** Packs are to references what history and payloads are to the state of a run. But a Git repository has many writers, and a group of workflows has one owner. So the compare-and-set is only for changing owners, and writes need no manifest: a numbered object is enough. That is one round trip where walgit has three. The limit that drove GitHub to a quorum doesn't apply to an owner, who puts any number of changes in one object.
+
+**The smallest set that must be quick** is then small: for each wait, the events since the last one. That is one write for an action, of about 1 KB‡. State, tasks and visibility all follow from the events, and the prototype writes them, 4 KB each time, only to be simple. At 1000 actions a second that is 1 MB a second. A quorum of disks would hold minutes of it, and everything else is on S3 either way.
 
 ### Object stores today
 
@@ -229,6 +407,7 @@ Tests found these before we did:
 ```sh
 blood test tests -k "object store"
 blood test tests -k "one owner" --seeds 0:100      # more of the hosts
+blood test tests/money_tests.blood                # the hunt for lost money
 blood run --release temporal.server.object_store.main         # the table above
 python3 tools/object-storage-math.py                          # the napkin math
 ```
@@ -243,28 +422,26 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testtest blood run --release tempor
 
 ## Verdict
 
-**Could it work?** Yes. The fence, which was the open question, holds with two conditional writes and no other service.
+**Could it work?** Yes, on object storage alone. The fence holds with two conditional writes and no other service.
 
-**At what latency and cost?**
+**At what latency and cost?** Storage time, one workflow at a time. The cost is at medium load.
 
-| | A write | 10 activities in a row | Per million actions, medium load | Loses data if |
-|---|---|---|---|---|
-| S3 Standard | 30 to 60 ms | 2 to 3 s | about $0.30 | a region is lost |
-| S3 Express, one zone | 6 to 15 ms | 0.3 to 0.7 s | about $0.50 | a zone is lost |
-| Quorum log and S3 | 2 to 5 ms | 0.1 to 0.2 s | about $0.70, and disks to run | two of three machines are lost at once |
-| Cassandra today | about 9 ms | about 0.4 s | about $3 | two of three machines are lost at once |
-
-Express in three zones would close its gap at three times the price. It then needs a protocol for a majority of buckets, which this prototype doesn't have.
+| | A signal | 10 activities, every write waits | 10 activities, waits at the edge | Per million actions | Loses data if |
+|---|---|---|---|---|---|
+| S3 Standard | 30 ms | 1.5 s | 0.33 s | about $0.30 | a region is lost |
+| S3 Express, one zone | 6 ms | 0.29 s | 0.07 s | about $0.50 | a zone is lost |
+| Quorum log and S3 | 2 ms | 0.09 s | about 0.02 s | about $0.70, and disks to run | two of three machines are lost at once |
+| Cassandra today | about 9 ms | about 0.4 s | | about $3 | two of three machines are lost at once |
 
 **What would have to change in Temporal?**
 
-1. A custom data store that makes history and state one write, and shares one log between all shards of a process.
-2. `history.shardIOConcurrency` above 1. We didn't check every place that may count on 1.
-3. New tasks read from the owner's memory.
-4. Fewer writes that someone waits for. The start of a workflow task needn't be durable before the worker gets it, as with speculative tasks: if it is lost, the task is given out again. With that and [eager activities](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go), 43 writes in a row become about 22. That halves the time on any store.
-5. The same for matching's tasks. It gathers them already.
+1. A custom data store that makes history and state one write, and shares one log between all shards of a process. This much needs no fork, but `history.shardIOConcurrency` has to be above 1.
+2. To run ahead: a write that returns before it is stored, and a gate in front of every answer and every activity. That is a change to the server. Reads need the gate too, because they come from memory.
+3. The ID of the dispatch in an activity's token, and a check of it.
+4. New tasks read from the owner's memory, and matching rebuilt from them.
+5. An option on activities, only for those who want to go further.
 
-**What is the smallest useful step for us?** Split a write in two, "make it" and "wait until it is stored", and let the server answer others in between. If (d) is wanted before that, history can move to objects in the background without slowing anything.
+**What is the smallest useful step for us?** Waiting at the edge. Our server could then let others go on while a write is on its way, which helps SQLite as well. `serve_grpc` needs the gate for that: hold each answer until its mark is stored. The prototype has everything below it.
 
 **What are we unsure of?**
 
@@ -272,8 +449,10 @@ Express in three zones would close its gap at three times the price. It then nee
 - Express: whether creating an object with a condition is as fast as without. One benchmark has 22 ms† for a compare-and-set.
 - The latencies of Cassandra and Postgres, which are assumed.
 - Sizes. We assume 4 KB for a write. Large payloads change the cost of Express and of the quorum log.
+- Which workflow tasks run local activities. The server isn't told today. The worker would have to say so when it polls, or wait itself.
+- Running ahead was tested with activities and signals. Children, updates and calls to other servers have the same rule, but no test yet.
 - What Temporal Cloud's own log is stored on. If it is object storage, this has been answered at scale.
 
 ## What we couldn't read
 
-This machine's network blocks most sites. The pages of AWS, WarpStream, turbopuffer, Temporal, S2, AutoMQ, Google and Microsoft, and the papers, were only seen as search summaries. Of Temporal's documentation we read the sources on GitHub, but not its [article on Cloud's storage](https://temporal.io/blog/higher-throughput-and-lower-latency-temporal-clouds-custom-persistence-layer), its forum or its talks. Before anyone decides on money, check the prices at AWS.
+This machine's network blocks most sites. The pages of AWS, WarpStream, turbopuffer, Temporal, S2, AutoMQ, Google, Microsoft, GitHub's blog, Netlify and Neon's blog, and the papers, Netherite's too, were only seen as search summaries. A second try with another tool was refused as well. Of Temporal's documentation we read the sources on GitHub, but not its [article on Cloud's storage](https://temporal.io/blog/higher-throughput-and-lower-latency-temporal-clouds-custom-persistence-layer), its forum or its talks. Before anyone decides on money, check the prices at AWS.

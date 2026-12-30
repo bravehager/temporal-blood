@@ -1,0 +1,96 @@
+/// Measures workflows of activities one after another on our whole server, when
+/// it waits for every write and when it runs ahead (pkg/server/ahead.blood).
+/// Workers answer at once, and are in this process.
+namespace temporal.server.object_store
+
+priv const ACTIVITIES: u64 = 10
+
+/// When something waits until it is stored.
+@derive(Copy, Eq) enum Waits {
+    /// Every write.
+    Always
+    /// Whatever leaves the server and isn't a workflow task.
+    AtTheEdge
+    /// The first answer and the last. Activities run ahead, and the log is
+    /// written every `CHECKPOINT`.
+    AtTheEnds
+}
+
+priv const CHECKPOINT: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+
+priv fn on(queue: str) -> Option<temporal.api.taskqueue.v1.TaskQueue> { .Some(temporal.api.taskqueue.v1.TaskQueue { name: queue.clone() }) }
+
+priv fn failed(e: temporal.server.persistence.executions.Executions.Error) -> temporal.Error { temporal.Error { kind: .Unavailable, message: "$e" } }
+
+/// Waits until what the server has done so far is stored.
+priv fn hold() needs { temporal.server.persistence.executions.Upkeep } fails { temporal.Error } { temporal.server.persistence.executions.Upkeep.wait(temporal.server.persistence.executions.Upkeep.mark()) catch { e => fail failed(e) } }
+
+/// Runs a workflow. How long it took from its start until its result could be
+/// told, in microseconds.
+priv fn chain(id: str, waits: Waits) -> u64 needs { temporal.Frontend, temporal.server.persistence.executions.Upkeep, std.sys.Clock } fails { temporal.Error } {
+    let from = std.sys.Clock.now()
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "chain" }), task_queue: on(id), request_id: id.clone() })?
+    // The client hears of its start by and by. The workflow doesn't wait for
+    // that, and neither does it for the acknowledgment of a result.
+    for i in 0..=ACTIVITIES {
+        let task = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: on(id), identity: "w" })? ?? fail temporal.Error { kind: .Internal, message: "no workflow task" }
+        let command = if i == ACTIVITIES {
+            temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) }
+        } else {
+            temporal.api.command.v1.Command { command_type: .ScheduleActivityTask, attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { activity_id: "a$i", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "step" }), task_queue: on(id), start_to_close_timeout: .Some(temporal.to_wire_duration(std.time.seconds(60))) })) }
+        }
+        let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: [command], identity: "w" })?
+        if i == ACTIVITIES { break }
+        let activity = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: on(id), identity: "w" })? ?? fail temporal.Error { kind: .Internal, message: "no activity task" }
+        if waits == .AtTheEdge { hold()? }
+        temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: activity.task_token.clone(), result: temporal.to_wire_args([temporal.text("x".repeat(200))]), identity: "w" })?
+    }
+    if waits != .Always { hold()? }
+    (std.sys.Clock.now() - from) / 1_000
+}
+
+/// Runs `clients` workflows at once and prints a row.
+fn measure_chains(name: str, log: temporal.server.persistence.objects.Latencies, clients: u64, waits: Waits) needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let options = temporal.server.persistence.executions.ObjectStoreOptions { run_ahead: waits != .Always, rebuild_queues: true, checkpoint_every: 1_000_000 }
+    provide {
+        std.sim.SimTapeStore, temporal.server.persistence.objects.Objects.Memory, temporal.server.persistence.objects.Objects.Distant(log, temporal.server.persistence.objects.STANDARD), temporal.server.persistence.objects.Objects.Metered,
+        temporal.server.persistence.executions.Executions.Objects(options), temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory,
+        temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.server.Frontend.Bound(true),
+    } {
+        std.sim.TapeCtrl.seed(1)
+        // The shard is taken before the clock starts.
+        let _ = try chain("warm-up", waits)
+        let before = temporal.server.persistence.objects.Meter.usage().puts
+        let done: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        scope {
+            let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for c in 0..clients {
+                running.push_linear(fork {
+                    let us = chain("w$c", waits) ?? 0
+                    done.with { mut v => v.push(us) }
+                })
+            }
+            while waits == .AtTheEnds && done.with({ v => v.len() }) < clients { std.sys.Clock.sleep(CHECKPOINT); let _ = try hold() }
+            Vec.drain_with(move running) { move t => std.tasks.Task.join_ok(move t) }
+        }
+        let puts = temporal.server.persistence.objects.Meter.usage().puts - before
+        let times = [t for t in std.sync.Mutex.into_inner(move done) if t > 0]
+        times.sort()
+        if times.len() != clients { std.sys.Stdio.eprintln("${clients - times.len()} workflows failed") }
+        let tenths = puts * 10 / clients
+        print("| $name | $clients | ${at(times, 50)} / ${at(times, 99)} | ${tenths / 10}.${tenths % 10} |\n")
+    }
+}
+
+fn measure_all_chains() needs { std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    print("\n| | workflows at once | 10 activities in a row | puts for a workflow |\n|---|---|---|---|\n")
+    for (store, log) in [("Standard", temporal.server.persistence.objects.STANDARD), ("Express", temporal.server.persistence.objects.EXPRESS)] {
+        // Our server does nothing else while it waits for a write, so several
+        // at once would only queue up.
+        measure_chains("$store, every write waits", log, 1, .Always)
+        measure_chains("$store, waits at the edge", log, 1, .AtTheEdge)
+        measure_chains("$store, waits at the edge", log, 40, .AtTheEdge)
+        measure_chains("$store, waits at the ends", log, 1, .AtTheEnds)
+        measure_chains("$store, waits at the ends", log, 40, .AtTheEnds)
+    }
+}

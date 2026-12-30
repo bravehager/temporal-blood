@@ -20,10 +20,12 @@ struct ShardView {
     changes: u64 = 0
     /// History that is in objects of its own, by branch.
     pieces: Map<str, Vec<Piece>>
+    /// `ObjectStoreOptions.rebuild_queues`.
+    rebuild: bool = false
 }
 
-fn ShardView.new(id: u64) -> ShardView {
-    ShardView { id, runs: MemoryExecutions { runs: [], current: Map.new(), shards: [MemoryShard { info: ShardInfo { id } }], decided: true }, pieces: Map.new() }
+fn ShardView.new(id: u64, rebuild: bool) -> ShardView {
+    ShardView { id, rebuild, runs: MemoryExecutions { runs: [], current: Map.new(), shards: [MemoryShard { info: ShardInfo { id } }], decided: true }, pieces: Map.new() }
 }
 
 fn ShardView.info(v: ShardView) -> ShardInfo { v.runs.shards[0].info.clone() }
@@ -41,11 +43,46 @@ fn ShardView.apply(mut v: ShardView, change: Change) fails { Executions.Error } 
             MemoryExecutions.update_with_new(mut v.runs, at, updates, run.clone())?
         },
         .Info(info) => { v.runs.shards[0].info = info.clone() },
-        .TimersDone(last) => v.runs.shards[0].timer_tasks.retain { t => last.before(t.key()) },
-        .TransfersDone(last) => v.runs.shards[0].transfer_tasks.retain { t => t.id > last },
-        .VisibilityDone(last) => v.runs.shards[0].visibility_tasks.retain { t => t.id > last },
+        .TimersDone(last) => {
+            let kept: Vec<TimerTask> = if v.rebuild { [t.clone() for t in v.runs.shards[0].timer_tasks if !last.before(t.key()) && v.timer_waits(t)] } else { [] }
+            v.runs.shards[0].timer_tasks.retain { t => last.before(t.key()) || kept.any { k => k.id == t.id } }
+        },
+        .TransfersDone(last) => {
+            let kept: Vec<u64> = if v.rebuild { [t.id for t in v.runs.shards[0].transfer_tasks if t.id <= last && v.transfer_waits(t)] } else { [] }
+            v.runs.shards[0].transfer_tasks.retain { t => t.id > last || kept.contains(t.id) }
+        },
+        .VisibilityDone(last) => {
+            let kept: Vec<u64> = if v.rebuild { v.newest_records() } else { [] }
+            v.runs.shards[0].visibility_tasks.retain { t => t.id > last || kept.contains(t.id) }
+        },
     }
     v.changes += 1
+}
+
+/// Whether attempt `attempt` of an activity still waits for a worker.
+priv fn ShardView.activity_waits(v: ShardView, run_id: str, scheduled_id: u64, attempt: u64) -> bool {
+    v.runs.runs.any { r => r.run_id == run_id && r.status == .Running && r.activities.any { a => a.scheduled_id == scheduled_id && a.attempt == attempt && a.phase is .Scheduled { .. } } }
+}
+
+/// Whether matching would have to get this again if it lost its memory.
+priv fn ShardView.transfer_waits(v: ShardView, t: TransferTask) -> bool {
+    match t.kind {
+        .Workflow => v.runs.runs.any { r => r.run_id == t.task.run_id && r.status == .Running && r.workflow_task is .Scheduled { scheduled_id, attempt, .. } && scheduled_id == t.task.scheduled_id && attempt == t.task.attempt },
+        .Activity => v.activity_waits(t.task.run_id, t.task.scheduled_id, t.task.attempt),
+        _ => false,
+    }
+}
+
+/// The same for a timer: an activity's next attempt gets to matching by one.
+priv fn ShardView.timer_waits(v: ShardView, t: TimerTask) -> bool {
+    match t.work { .ActivityRetry { scheduled_id, attempt } => v.activity_waits(t.run_id, scheduled_id, attempt), _ => false }
+}
+
+/// The last visibility task of each run, which records the run as it is.
+priv fn ShardView.newest_records(v: ShardView) -> Vec<u64> {
+    let newest: Map<str, u64> = Map.new()
+    for t in v.runs.shards[0].visibility_tasks { newest.insert(t.run_id.clone(), t.id) }
+    newest.values()
 }
 
 /// Makes a change that a log has, unless it is in already. One that was made
@@ -59,6 +96,11 @@ fn ShardView.replay(mut v: ShardView, e: Entry) fails { Executions.Error } {
 
 /// Whether the shard has this branch.
 fn ShardView.has_branch(v: ShardView, id: str) -> bool { v.runs.branches.any { b => b.id == id } }
+
+/// Whether the shard has all of this branch in memory.
+fn ShardView.is_warm(v: ShardView, branch: temporal.server.api.persistence.v1.HistoryBranch) -> bool {
+    branch_ranges(branch).all { r => v.has_branch(r.branch_id) && !v.pieces.contains(r.branch_id) }
+}
 
 /// The batches of `branch` that begin at `from` or later and before `upto`.
 fn ShardView.batches(v: ShardView, branch: temporal.server.api.persistence.v1.HistoryBranch, from: i64, upto: i64) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
@@ -138,8 +180,8 @@ fn ShardView.encode(v: ShardView) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-fn ShardView.decode(id: u64, data: Vec<u8>) -> ShardView fails { Executions.Error } {
-    let v = ShardView.new(id)
+fn ShardView.decode(id: u64, data: Vec<u8>, rebuild: bool) -> ShardView fails { Executions.Error } {
+    let v = ShardView.new(id, rebuild)
     let d = Decoder { data: data.clone() }
     v.changes = d.number()?
     v.runs.shards[0].info = d.info()?

@@ -17,6 +17,12 @@
 /// there when it next has something to write, by a change of its manifest. That
 /// is refused for the shard that was taken.
 ///
+/// With `run_ahead`, a write returns once it is made in memory. Everything the
+/// server does then builds on it, and nothing may leave the server before
+/// `Upkeep.wait`, or `is_stored`, has said that it is stored. If changes are
+/// lost instead, so is everything built on them: this then fails every call,
+/// and the process has to start again from what is stored.
+///
 ///     cluster                          how many shards there are
 ///     log/<shard>.<range ID>-<n>/<number>
 ///                                      a host's nth log, named after the first shard it took
@@ -49,6 +55,12 @@ namespace temporal.server.persistence.executions
     /// A checkpoint of a shard follows so many changes. The write that is the
     /// last of them waits for it, unless `Upkeep.checkpoint` comes first.
     pub checkpoint_every: u64 = 200
+    /// A write doesn't wait until it is stored.
+    pub run_ahead: bool = false
+    /// Matching and visibility have only memory. So the tasks for them are
+    /// kept until what they are for has happened, and whoever takes a shard
+    /// gets them again.
+    pub rebuild_queues: bool = false
     pub bug: ObjectStoreBug = .None
 }
 
@@ -56,6 +68,13 @@ namespace temporal.server.persistence.executions
 pub shareable service Upkeep {
     /// Makes a checkpoint of each shard with at least `changes` since the last.
     fn checkpoint(changes: u64);
+    /// The last change so far. What leaves the server now may depend on it.
+    fn mark() -> u64;
+    /// Whether everything up to `mark` is stored. Fails if it never will be.
+    fn is_stored(mark: u64) -> bool fails { Executions.Error };
+    /// Waits for that. The first who waits has everything written that is
+    /// there by then.
+    fn wait(mark: u64) fails { Executions.Error };
 }
 
 /// Changes that wait for the next object of a log.
@@ -124,6 +143,8 @@ priv struct Host {
     priv held: Vec<Held> = []
     priv keys: u64 = 0
     priv shards: u64 = 0
+    /// Changes that others were built on are lost.
+    priv doomed: bool = false
 }
 
 // ---------------------------------------------------------------------------
@@ -304,10 +325,10 @@ priv fn read_manifest(shard: u64) -> Option<(Manifest, str)> needs { temporal.se
 
 /// The shard as the objects have it now. With `end`, up to there in the last
 /// log.
-priv fn read_shard(id: u64, m: Manifest, end: Option<u64>) -> ShardView needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
-    let v = if m.snapshot.is_empty() { ShardView.new(id) } else {
+priv fn read_shard(id: u64, m: Manifest, end: Option<u64>, rebuild: bool) -> ShardView needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
+    let v = if m.snapshot.is_empty() { ShardView.new(id, rebuild) } else {
         let o = read_object(m.snapshot)? ?? fail Executions.Error.Unavailable { message: "a newer checkpoint has replaced ${m.snapshot}" }
-        ShardView.decode(id, o.data)?
+        ShardView.decode(id, o.data, rebuild)?
     }
     for i in 0..m.logs.len() {
         let l = m.logs[i]
@@ -328,9 +349,9 @@ priv fn read_shard(id: u64, m: Manifest, end: Option<u64>) -> ShardView needs { 
     v
 }
 
-priv fn stored_shard(id: u64) -> ShardView needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
-    let .Some((m, _)) = read_manifest(id)? else { return ShardView.new(id) }
-    read_shard(id, m, .None)?
+priv fn stored_shard(id: u64, rebuild: bool) -> ShardView needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
+    let .Some((m, _)) = read_manifest(id)? else { return ShardView.new(id, rebuild) }
+    read_shard(id, m, .None, rebuild)?
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +377,7 @@ priv fn unclear() -> Executions.Error { Executions.Error.Unavailable { message: 
 priv fn Host.enqueue(mut h: Host, shard: ShardRef, change: Change, awaited: bool) -> Ticket fails { Executions.Error } {
     let i = h.find(shard.id, shard.range_id) ?? fail lost(shard)
     let l = h.held[i].log
-    if h.logs[l].unclear { fail unclear() }
+    if h.doomed || h.logs[l].unclear { fail unclear() }
     h.held[i].view.apply(change)?
     let data = std.bytes.Bytes.new()
     put_entry(mut data, Entry { shard: shard.id, range_id: shard.range_id, number: h.held[i].view.changes, change: change.clone() })
@@ -449,7 +470,10 @@ priv fn flush(host: std.sync.Mutex<Host>, options: ObjectStoreOptions, l: u64) n
         }
         continue(left - 1)
     }
-    host.with { mut h => { if written { h.logs[l].done = count } else { h.logs[l].unclear = true } } }
+    host.with { mut h => {
+        if written { h.logs[l].done = count } else { h.logs[l].unclear = true }
+        if options.run_ahead && (!written || changes.any({ c => if h.at(c.key) is .Some(i) { h.held[i].lost_from.is_some() } else { false } })) { h.doomed = true }
+    } }
 }
 
 /// The present log is sealed at `end`. What comes next goes to another.
@@ -507,17 +531,44 @@ priv fn Host.end_of(h: Host, l: u64, log: str) -> Option<u64> {
 
 /// A write to a shard. It returns once the change is stored.
 priv fn write(host: std.sync.Mutex<Host>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, options: ObjectStoreOptions, shard: ShardRef, change: Change) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Executions.Error } {
-    let queued: Result<Ticket, Executions.Error> = host.with { mut h => try h.enqueue(shard, change, true) }
+    let queued: Result<Ticket, Executions.Error> = host.with { mut h => try h.enqueue(shard, change, !options.run_ahead) }
     if queued is .Err(e) && (e is .ConditionFailed { .. } | .AlreadyExists { .. } | .NotFound { .. }) {
         // That is so in this host's memory. If it has lost the shard, it may
         // not be true any more, and only a write can tell.
         let t = host.with { mut h => let info = h.held[h.find(shard.id, shard.range_id) ?? fail lost(shard)].view.info(); h.enqueue(shard, .Info(info), true)? }
         stored(host, bell, options, t)?
     }
-    stored(host, bell, options, queued?)?
+    let ticket = queued?
+    if !options.run_ahead { stored(host, bell, options, ticket)? }
     let due = host.with { h => if h.find(shard.id, shard.range_id) is .Some(i) { h.held[i].since_checkpoint >= options.checkpoint_every } else { false } }
     // If it fails, the log still has everything.
     if due { let _ = try checkpoint(host, bell, options, shard) }
+}
+
+// ---------------------------------------------------------------------------
+// Running ahead
+
+/// All logs of this process together, which has one, or few.
+priv fn Host.last_change(h: Host) -> u64 { h.logs.fold(0, { n, l => n + l.queued }) }
+
+priv fn Host.is_stored(h: Host, mark: u64) -> bool fails { Executions.Error } {
+    let behind = h.logs.any { l => l.done < l.queued }
+    if behind && (h.logs.len() > 1 || h.logs[0].done < mark) { if h.doomed { fail unclear() }; return false }
+    // What was lost counts as done with.
+    if h.doomed { fail unclear() }
+    true
+}
+
+priv fn await_mark(host: std.sync.Mutex<Host>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, options: ObjectStoreOptions, mark: u64) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Executions.Error } {
+    loop {
+        if (host.with { h => h.is_stored(mark)? }) { break }
+        let behind: Option<Ticket> = host.with { h =>
+            if h.logs.find_index({ l => l.done < l.queued }) is .Some(i) { Option.Some(Ticket { shard: ShardRef {}, key: 0, log: i, number: h.logs[i].queued }) } else { .None }
+        }
+        let .Some(t) = behind else { break }
+        stored(host, bell, options, t)?
+    }
+    if (host.with { h => h.doomed }) { fail unclear() }
 }
 
 /// Tasks of a shard are done. If that is lost in a crash, they are done again,
@@ -553,7 +604,7 @@ priv fn take(host: std.sync.Mutex<Host>, bell: std.sync.Mutex<std.sync.Shared<st
         let last = old.logs.len() - 1
         if old.logs[last].end.is_none() { old.logs[last].end = .Some(seal(old.logs[last].log, old.logs[last].start, options.bug)?) }
     }
-    let view = read_shard(info.id, old, if old.logs.is_empty() { .None } else { old.logs[old.logs.len() - 1].end })?
+    let view = read_shard(info.id, old, if old.logs.is_empty() { .None } else { old.logs[old.logs.len() - 1].end }, options.rebuild_queues)?
     view.runs.shards[0].info = info.clone()
     let (log, turn, start, joins) = host.with { mut h =>
         if h.logs.find_index({ x => x.owner == info.owner && !x.unclear }) is .Some(l) { h.logs[l].starts.push(h.logs[l].next); (h.logs[l].id(), h.logs[l].turn, h.logs[l].next, true) } else { ("${info.id}.${info.range_id}-0", 0u64, 0u64, false) }
@@ -697,11 +748,20 @@ priv fn Host.newest(h: Host, id: u64) -> Option<u64> {
 /// Another host may have taken the shard since. Then this is old, as with
 /// Temporal's cache of mutable state. A write that builds on it is refused.
 priv fn view_of(host: std.sync.Mutex<Host>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, options: ObjectStoreOptions, id: u64) -> ShardView needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Executions.Error } {
+    if (host.with { h => h.doomed }) { fail unclear() }
     let mine: Option<(ShardView, Ticket)> = host.with { h => if h.newest(id) is .Some(i) { Option.Some((h.held[i].view.clone(), Ticket { shard: ShardRef { id, range_id: h.held[i].range_id }, key: h.held[i].key, log: h.held[i].log, number: h.held[i].awaited })) } else { .None } }
-    let .Some((view, last)) = mine else { return stored_shard(id)? }
+    let .Some((view, last)) = mine else { return stored_shard(id, options.rebuild_queues)? }
     // If they are lost, so is the shard.
-    if (try stored(host, bell, options, last)).is_err() { return stored_shard(id)? }
+    if (try stored(host, bell, options, last)).is_err() { return stored_shard(id, options.rebuild_queues)? }
     view
+}
+
+/// Where the shard is, if this host has it and nothing in it has to be waited
+/// for. Then it can be read without a copy.
+priv fn Host.ready(h: Host, id: u64) -> Option<u64> {
+    if h.doomed { return .None }
+    let i = h.newest(id)?
+    if h.logs[h.held[i].log].done >= h.held[i].awaited { .Some(i) } else { .None }
 }
 
 /// The view of the first shard for which `f` holds.
@@ -751,7 +811,15 @@ pub layer Executions.Objects(options: ObjectStoreOptions): Executions, Upkeep ne
     }
     fn shard_count() -> u64 fails { Executions.Error } { temporal.server.persistence.executions.shard_count(host, 1)? }
     fn set_shard_count(count: u64) fails { Executions.Error } { let _ = temporal.server.persistence.executions.shard_count(host, count)? }
-    fn shard(id: u64) -> ShardInfo fails { Executions.Error } { stored_shard(id)?.info() }
+    fn mark() -> u64 { host.with { h => h.last_change() } }
+    fn is_stored(mark: u64) -> bool fails { Executions.Error } { host.with { h => h.is_stored(mark)? } }
+    fn wait(mark: u64) fails { Executions.Error } { await_mark(host, bell, options, mark)? }
+    fn shard(id: u64) -> ShardInfo fails { Executions.Error } {
+        let info = stored_shard(id, options.rebuild_queues)?.info()
+        // The new owner reads its queues from the start, for what is kept.
+        if options.rebuild_queues { info.timers_done = TimerKey {}; info.transfers_done = 0; info.visibility_done = 0 }
+        info
+    }
     fn update_shard(info: ShardInfo, range_id: u64) fails { Executions.Error } {
         if info.range_id == range_id { write(host, bell, options, ShardRef { id: info.id, range_id }, .Info(info.clone()))? } else { take(host, bell, options, info, range_id)? }
     }
@@ -765,6 +833,8 @@ pub layer Executions.Objects(options: ObjectStoreOptions): Executions, Upkeep ne
     }
     fn load(run_id: str) -> MutableState fails { Executions.Error } {
         for id in 1..=temporal.server.persistence.executions.shard_count(host, 1)? {
+            let seen: Option<Option<MutableState>> = host.with { h => if h.ready(id) is .Some(at) { Option.Some(if h.held[at].view.runs.runs.find_index({ r => r.run_id == run_id }) is .Some(i) { Option.Some(h.held[at].view.runs.runs[i].clone()) } else { .None }) } else { .None } }
+            if seen is .Some(found) { if found is .Some(m) { return m.clone() }; continue }
             if (try MemoryExecutions.load(view_of(host, bell, options, id)?.runs, run_id)) is .Ok(m) { return m.clone() }
         }
         fail .NotFound { run_id: run_id.clone() }
@@ -778,23 +848,29 @@ pub layer Executions.Objects(options: ObjectStoreOptions): Executions, Upkeep ne
         v.batches(branch, 1, std.i64.MAX)?
     }
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } {
+        // What a worker reads is mostly recent, and still in memory.
+        for id in 1..=temporal.server.persistence.executions.shard_count(host, 1)? {
+            let seen: Option<Vec<temporal.api.history.v1.HistoryEvent>> = host.with { h => if h.ready(id) is .Some(at) && h.held[at].view.is_warm(branch) { Option.Some(MemoryExecutions.read_events(h.held[at].view.runs, branch, from.to_i64(), upto.to_i64())) } else { .None } }
+            if seen is .Some(events) { return events.clone() }
+        }
         let found = view_where(host, bell, options, { v => branch_ranges(branch).any { r => v.has_branch(r.branch_id) } })?
         let .Some(v) = found else { return [] }
         joined(move v.batches(branch, from.to_i64(), upto.to_i64())?)
     }
     fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error } {
         let id = shard_of(workflow_id, temporal.server.persistence.executions.shard_count(host, 1)?)
-        view_of(host, bell, options, id)?.runs.current.get_cloned(workflow_id)
+        let seen: Option<Option<str>> = host.with { h => if h.ready(id) is .Some(at) { Option.Some(h.held[at].view.runs.current.get_cloned(workflow_id)) } else { .None } }
+        seen ?? view_of(host, bell, options, id)?.runs.current.get_cloned(workflow_id)
     }
     fn runs() -> Vec<str> fails { Executions.Error } {
         let out: Vec<str> = []
         for id in 1..=temporal.server.persistence.executions.shard_count(host, 1)? { for r in MemoryExecutions.run_ids(view_of(host, bell, options, id)?.runs) { out.push(r.clone()) } }
         out
     }
-    fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { MemoryShard.read_tasks(view_of(host, bell, options, shard_id)?.runs.shards[0], after, upto, limit) }
+    fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { let seen: Option<Vec<TimerTask>> = host.with { h => if h.ready(shard_id) is .Some(at) { Option.Some(MemoryShard.read_tasks(h.held[at].view.runs.shards[0], after, upto, limit)) } else { .None } }; seen ?? MemoryShard.read_tasks(view_of(host, bell, options, shard_id)?.runs.shards[0], after, upto, limit) }
     fn complete_timer_tasks(shard_id: u64, last: TimerKey) fails { Executions.Error } { note_done(host, shard_id, .TimersDone(last)) }
-    fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error } { MemoryShard.read_transfers(view_of(host, bell, options, shard_id)?.runs.shards[0], after, limit) }
+    fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error } { let seen: Option<Vec<TransferTask>> = host.with { h => if h.ready(shard_id) is .Some(at) { Option.Some(MemoryShard.read_transfers(h.held[at].view.runs.shards[0], after, limit)) } else { .None } }; seen ?? MemoryShard.read_transfers(view_of(host, bell, options, shard_id)?.runs.shards[0], after, limit) }
     fn complete_transfer_tasks(shard_id: u64, last: u64) fails { Executions.Error } { note_done(host, shard_id, .TransfersDone(last)) }
-    fn visibility_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<VisibilityTask> fails { Executions.Error } { MemoryShard.read_visibility(view_of(host, bell, options, shard_id)?.runs.shards[0], after, limit) }
+    fn visibility_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<VisibilityTask> fails { Executions.Error } { let seen: Option<Vec<VisibilityTask>> = host.with { h => if h.ready(shard_id) is .Some(at) { Option.Some(MemoryShard.read_visibility(h.held[at].view.runs.shards[0], after, limit)) } else { .None } }; seen ?? MemoryShard.read_visibility(view_of(host, bell, options, shard_id)?.runs.shards[0], after, limit) }
     fn complete_visibility_tasks(shard_id: u64, last: u64) fails { Executions.Error } { note_done(host, shard_id, .VisibilityDone(last)) }
 }

@@ -137,6 +137,42 @@ ROWS = [
 ]
 
 
+def hedged(put, after):
+    """The same request again, if there is no answer after a while. The first
+    to be made counts, and the other is refused."""
+    return lambda: min(draw(put), after + draw(put))
+
+
+def second_of_three(put):
+    """A request to each of three zones. Two have to answer."""
+    return lambda: sorted(draw(put) for _ in range(3))[1]
+
+
+TRICKS = [
+    # what is done, waits one after another, how one waits on Standard and on Express
+    ("Every write waits", 43, alone(STANDARD), alone(EXPRESS)),
+    ("+ not for what says that a task has started", 22, alone(STANDARD), alone(EXPRESS)),
+    ("+ only what leaves the server waits", 11, alone(STANDARD), alone(EXPRESS)),
+    ("+ a second PUT after 45 ms (Express: 9 ms)", 11, hedged(STANDARD, 45), hedged(EXPRESS, 9)),
+    ("or two of three Express zones", 11, None, second_of_three(EXPRESS)),
+    ("+ activities that may run ahead", 1, hedged(STANDARD, 45), hedged(EXPRESS, 9)),
+]
+
+
+def tricks():
+    print()
+    print("What each trick does to 10 activities in a row:")
+    print()
+    print("| | waits | Standard | Express |")
+    print("|---|---|---|---|")
+    for name, waits, standard, express in TRICKS:
+        cells = ["" if c is None else " / ".join(ms(x) for x in percentiles(c, waits)) for c in (standard, express)]
+        print(f"| {name} | {waits} | " + " | ".join(cells) + " |")
+    late = sum(draw(STANDARD) > 45 for _ in range(N)) / N
+    print()
+    print(f"Second PUTs on Standard: {late:.0%} of all. Express: {sum(draw(EXPRESS) > 9 for _ in range(N)) / N:.0%}.")
+
+
 def main():
     print("| | " + " | ".join(COMMITS) + " | low | medium | high |")
     print("|---|" + "---|" * (len(COMMITS) + 3))
@@ -153,6 +189,7 @@ def main():
     print("|---|---|---|---|")
     for name, commit, _ in ROWS:
         print(f"| {name} | " + " | ".join(ms(percentiles(commit, n)[0]) for n in (43, 33, 22)) + " |")
+    tricks()
 
 
 if __name__ == "__main__":
