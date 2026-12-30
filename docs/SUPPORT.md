@@ -180,8 +180,8 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 
 | Feature | Status | Notes |
 |---|---|---|
-| Listing workflows | server | `ListWorkflowExecutions`, so `temporal workflow list` works. The SDK has the call (`temporal.Frontend`), and no function for it in `temporal.Client` |
-| Counting workflows | server | `CountWorkflowExecutions`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
+| Listing workflows | yes | `temporal.Client.list_workflows` ([DEFINITIONS.md](DEFINITIONS.md#finding-workflows)), and `temporal workflow list` works |
+| Counting workflows | yes | `temporal.Client.count_workflows`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
 | The query language | yes | as on Temporal's SQLite and other SQL stores: no `ORDER BY`. Search attributes that a namespace defines are unknown, since ours defines none |
 | Speed with many runs | differs | The server reads the records one after another, and Temporal's database has an index for each attribute. A list stops when its page is full, and a count reads them all |
 | `ScanWorkflowExecutions`, `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions` | no | Older calls. Temporal answers them with the same lists |

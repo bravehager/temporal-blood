@@ -40,6 +40,7 @@ The model is ahead of the code.
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
+| Listing and counting workflows from a client | built |
 | Child workflows | built |
 | Signals and cancels from one workflow to another | built |
 | Dynamic handlers | not part of the model yet |
@@ -885,8 +886,8 @@ needs the old code.
 Neither can be called in a query handler, which must not add to history. Ask in
 the workflow, and keep the answer in the state.
 
-Every patch of a run is also in its search attribute `TemporalChangeVersion`. On a
-server with visibility, this finds the open runs without any:
+Every patch of a run is also in its search attribute `TemporalChangeVersion`. This
+query [finds](#finding-workflows) the open runs without any:
 
 ```
 WorkflowType = "checkout" AND ExecutionStatus = "Running" AND TemporalChangeVersion IS NULL
@@ -1807,6 +1808,55 @@ input and start it with
 sends one payload per element. `temporal.Client.start_workflow` refuses a tuple.
 `temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
+
+### Finding workflows
+
+`list_workflows` gives the workflows that a query finds, and `count_workflows`
+how many there are. The query is in Temporal's
+[list filter](https://docs.temporal.io/list-filter) language, and an empty one
+finds all:
+
+```blood
+let overdue = temporal.Client.list_workflows("WorkflowType = 'order' AND ExecutionStatus = 'Running'")
+while overdue.next()? is .Some(w) {
+    let owner = w.memo().get<str>("owner")?
+    temporal.Client.get_workflow_handle(order_workflow, w.id()).cancel("taking too long")?
+}
+let latest = temporal.Client.list_workflows("WorkflowType = 'order'", limit: .Some(20)).collect()?
+```
+
+The list fetches a page from the server when `next` needs one. If that fails,
+`next` can be called again, and goes on from there. Open workflows come first,
+and then the last to close.
+
+What it gives of each is a copy, which can be a moment old. A workflow
+that was just started may not be there yet. To act on one, get its handle.
+Each `WorkflowExecution` is one run, and has Rust's functions: `id()`,
+`run_id()`, `workflow_type()`, `status()`, `task_queue()`, `start_time()`,
+`execution_time()`, `close_time()`, `history_length()`, `memo()`,
+`parent_id()`, `parent_run_id()` and `search_attributes()`. `raw` is all that the
+server said.
+
+A search attribute is read with a key that knows its type:
+
+```blood
+const CHANGES: temporal.SearchAttributeKey<Vec<str>> = temporal.SearchAttributeKey.keyword_list("TemporalChangeVersion")
+
+let changes = w.search_attributes().get(CHANGES)?
+```
+
+`keys()` has the names. A value that isn't of the key's type fails with
+`temporal.Failure`, and so does a memo's. This is what Rust's `try_get` does.
+Setting search attributes isn't possible yet.
+
+A count can be split up:
+
+```blood
+let c = temporal.Client.count_workflows("WorkflowType = 'order' GROUP BY ExecutionStatus")?
+for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
+```
+
+In `temporal.testing.simulate`, a test can't list or count workflows.
 
 ### Schedules
 

@@ -34,10 +34,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
-| Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 9 |
+| Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 2 | 2 |
-| describe and list | both | DescribeWorkflowExecution, and a client's function to list. The server lists and counts | 7 | 2 | 4 | 2 |
-| schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
+| schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 7 | 0 | 0 |
+| describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
@@ -92,7 +92,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
 | client/http_proxy_nativeconn_auth | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
-| continue_as_new/continue_as_same | blocked | describe and list. The input and the memo stay: "what a new run gets from the one before it" |
+| continue_as_new/continue_as_same | blocked | describing workflows. The input and the memo stay: "what a new run gets from the one before it" |
 | continue_as_new/signals_block_continue_as_new (specification only) | works | "signals_block_continue_as_new: a signal in time is handled before the run ends" |
 | continue_as_new/updates_do_not_block_continue_as_new | works | "an update sent while the workflow continues as new is handled in the next run" |
 | data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
@@ -102,7 +102,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/failure | blocked | failure details |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
-| data_converter/transfer_types | blocked | describe and list |
+| data_converter/transfer_types | blocked | describing workflows |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | blocked | worker versioning |
 | deployment_versioning/routing_pinned | blocked | worker versioning |
@@ -157,15 +157,15 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_arguments | works | "unexpected_arguments: a wrong or missing argument fails the query, and an extra one is dropped" (Go instead gives a missing argument its default) |
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
-| reset/reset_and_delete | blocked | deletion, describe and list |
+| reset/reset_and_delete | blocked | deletion, describing workflows |
 | schedule/backfill | blocked | schedules and cron |
 | schedule/basic | blocked | schedules and cron |
-| schedule/cron | blocked | schedules and cron, describe and list |
+| schedule/cron | blocked | schedules and cron |
 | schedule/duplicate_error | blocked | schedules and cron |
 | schedule/pause | blocked | schedules and cron |
 | schedule/trigger | blocked | schedules and cron |
-| search_attributes/set (specification only) | blocked | search attributes, describe and list |
-| search_attributes/upsert (specification only) | blocked | search attributes, describe and list |
+| search_attributes/set (specification only) | blocked | search attributes, describing workflows |
+| search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
 | serialization_context/activity_payloads | blocked | payload conversion |
 | serialization_context/async_activity_completion | blocked | payload conversion |
 | serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
@@ -223,7 +223,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_parallel_activity | works | demo `parallel` |
 | hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
-| hello_search_attributes | blocked | search attributes, describe and list |
+| hello_search_attributes | blocked | search attributes, describing workflows |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
 | hello_update | works | "hello_update: an update ends the workflow's wait" |
 
@@ -275,7 +275,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client_interactions.rs: Typed signals and queries, and a query that fails | works | "a workflow receives typed signals in order, and skips what it can't read"; "a query that can't be answered says why, and leaves the workflow alone" | `test_typed_signal`, `test_typed_query`, `test_fallible_query` |
 | client_interactions.rs: Typed and untyped updates and validators | works | "updates are validated, run and answered", "test_untyped_update: an update by name takes and gives plain JSON" | `test_typed_update`, `test_typed_signal_query_update`, `test_untyped_signal_query_update`, `test_update_validation` |
 | client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
-| client_interactions.rs: Static summary and details | blocked | describe and list. They are in the started event | `static_summary_and_details_visible_after_start` |
+| client_interactions.rs: Static summary and details | blocked | describing workflows. They are in the started event | `static_summary_and_details_visible_after_start` |
 | client_interactions.rs: Client interceptors | works | "layers around a client run in order, the last one first" | `client_interceptors_respect_registration_order` |
 | continue_as_new.rs: Random streams after continue-as-new | works | "a workflow draws the same numbers when it runs again, in branches and handlers too" | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | worker versioning. The hint itself works: "a workflow learns that the server suggests to continue as new" | `continue_as_new_suggested_flag_exposed` |
@@ -324,11 +324,11 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Delivery during shutdown, and after the workflow closes | works | "a worker that is told to stop finishes its local activities", "a local activity that still runs when its run ends leaves nothing" | `local_activities_can_be_delivered_during_shutdown`, `local_activity_after_wf_complete_is_discarded` |
 | local_activities.rs: Run local activities, in series, in parallel and between timers | works | `tests/local_activity_tests.blood`, in tests whose comments name these | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
 | modify_wf_properties.rs: Change the memo from a workflow | works | "a workflow reads and changes its memo" | `workflow_modify_props` |
-| modify_wf_properties.rs: Read the changed memo as a client | blocked | describe and list | `sends_modify_wf_props` |
+| modify_wf_properties.rs: Read the changed memo as a client | blocked | describing workflows | `sends_modify_wf_props` |
 | nexus.rs: Nexus operation cancellation | blocked | Nexus | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
 | nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
-| nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus, describe and list | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
+| nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
 | nexus_typed.rs: Typed Nexus operations | blocked | Nexus | `nexus_typed`, `nexus_typed_async` |
 | nexus_workers.rs: Nexus worker | blocked | Nexus | `nexus_worker` |
 | patches.rs: Patch markers together with search attributes | works | `tests/patches_tests.blood`, in tests of the same names | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |

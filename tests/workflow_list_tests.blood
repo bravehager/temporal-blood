@@ -1,0 +1,206 @@
+/// Lists and counts from the client: what a program sees of its workflows, on
+/// a real server and on ours, and how the pages are fetched.
+namespace temporal.workflow_list_tests
+
+@derive(temporal.WorkflowFunction)
+pub fn parcel(place: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    let _ = temporal.Workflow.patched("weigh-first")
+    "sent to $place"
+}
+
+/// Sends a parcel as a child workflow, then waits to be told that it came.
+@derive(temporal.WorkflowFunction)
+pub fn shipment(place: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let id = "${temporal.Workflow.info().workflow_id}-parcel"
+    let sent = temporal.Workflow.execute_child_workflow(parcel_workflow, place, id: id) catch { temporal.ChildWorkflowStartError.AlreadyStarted { .. } | temporal.ChildWorkflowStartError.Failed { .. } => "not sent", _ => ? }
+    let _ = temporal.Workflow.recv(shipment.came)?
+    sent
+}
+pub const shipment.came: temporal.Signal<shipment.Workflow, temporal.NoValue> = temporal.Signal { name: "came" }
+
+priv const CHANGES: temporal.SearchAttributeKey<Vec<str>> = temporal.SearchAttributeKey.keyword_list("TemporalChangeVersion")
+
+/// A run without what differs from one time to the next. `suffix` begins its
+/// workflow ID.
+priv fn seen(w: temporal.WorkflowExecution, suffix: str) -> str fails { temporal.Failure } {
+    let memo = w.memo()
+    let end = if w.close_time() is .Some(t) { "closed ${w.start_time() is .Some(s) && s <= t} with ${w.history_length() > 0} events" } else { "open" }
+    let parent = if w.parent_id() is .Some(p) { "child of $p ${w.parent_run_id() is .Some(r) && !r.is_empty()}" } else { "no child" }
+    let owner = memo.get<str>("owner")?
+    let items = memo.get<u64>("items")?
+    let changes = w.search_attributes().get(CHANGES)?
+    "${w.id()} ${w.workflow_type()} on ${w.task_queue()} ${w.status()}, run ${!w.run_id().is_empty()}, starts at once ${w.start_time() == w.execution_time()}, $end, $parent, owner $owner, items $items, changes $changes".replace(suffix, "S").replace("WorkflowExecutionStatus.", "")
+}
+
+priv fn counted(query: str) -> str needs { temporal.Frontend } fails { temporal.Error, temporal.Failure } {
+    let c = temporal.Client.count_workflows(query)?
+    let groups = ["${g.get<str>(0)?} ${g.count} ${g.get<str>(1)?}" for g in c.groups]
+    groups.sort()
+    "${c.count} $groups"
+}
+
+/// Three parcels that are sent, and a shipment that is still open.
+priv fn look_at(suffix: str) -> Vec<str> needs { temporal.Client, temporal.tests.Idle } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let out: Vec<str> = []
+    let queue = "$suffix-q"
+    for (letter, items) in [("a", 1u64), ("b", 2), ("c", 3)] {
+        let memo = temporal.Memo.new()
+        memo.insert("owner", "Ann")
+        memo.insert("items", items)
+        let _ = temporal.Client.execute_workflow(parcel_workflow, "Rome", id: "$suffix-$letter", task_queue: queue.clone(), memo: memo)?
+    }
+    let open = temporal.Client.start_workflow(shipment_workflow, "Oslo", id: "$suffix-d", task_queue: queue)?
+    let mine = "WorkflowId STARTS_WITH '$suffix-'"
+    // A run is listed a moment after it changes.
+    loop (tries: u64 = 0) {
+        if temporal.Client.count_workflows("$mine AND ExecutionStatus = 'Completed'")?.count == 4 && temporal.Client.count_workflows("$mine AND ExecutionStatus = 'Running'")?.count == 1 { break }
+        if tries > 200 { fail temporal.Error { kind: .Internal, message: "the runs aren't listed" } }
+        temporal.tests.Idle.pass(std.time.millis(50))?
+        continue(tries + 1)
+    }
+    for w in temporal.Client.list_workflows(mine).collect()? { out.push(seen(w, suffix)?) }
+    let two = temporal.Client.list_workflows(mine, limit: .Some(2)).collect()?
+    out.push("two: ${[w.id().replace(suffix, "S") for w in two]}")
+    out.push("none: ${temporal.Client.list_workflows("$mine AND WorkflowType = 'none'").collect()?.len()}")
+    out.push("count: ${counted(mine)?}")
+    out.push("by status: ${counted("$mine GROUP BY ExecutionStatus")?}")
+    let l = temporal.Client.list_workflows("nonsense")
+    let bad = try l.next()
+    out.push("nonsense: ${if bad is .Err(e) { "${e.kind}" } else { "taken" }}")
+    let bad = try temporal.Client.count_workflows("nonsense")
+    out.push("count nonsense: ${if bad is .Err(e) { "${e.kind}" } else { "taken" }}")
+    open.signal(shipment.came, temporal.NoValue {})?
+    let _ = open.result()?
+    out
+}
+
+priv fn with_worker(at: temporal.ClientOptions, suffix: str) -> Vec<str>
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.tests.Idle, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+        let seen = scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { try temporal.Worker.new("$suffix-q").register_workflow(parcel_workflow).register_workflow(shipment_workflow).run_until(stop) }
+            let seen = look_at(suffix) catch {
+                temporal.Error { kind, message, .. } => ["$kind: $message"].to_vec(),
+                temporal.Failure { message, .. } => ["failed: $message"].to_vec(),
+                temporal.Canceled { .. } => ["canceled"].to_vec(),
+            }
+            stop.cancel()
+            let _ = worker.join_ok()
+            seen
+        }
+        seen
+    }
+}
+
+/// What a real server gives.
+priv const SEEN: [str; 11] = [
+    "S-d shipment on S-q Running, run true, starts at once true, open, no child, owner Option.None, items Option.None, changes Option.None",
+    "S-d-parcel parcel on S-q Completed, run true, starts at once true, closed true with true events, child of S-d true, owner Option.None, items Option.None, changes Option.Some { value: [weigh-first] }",
+    "S-c parcel on S-q Completed, run true, starts at once true, closed true with true events, no child, owner Option.Some { value: Ann }, items Option.Some { value: 3 }, changes Option.Some { value: [weigh-first] }",
+    "S-b parcel on S-q Completed, run true, starts at once true, closed true with true events, no child, owner Option.Some { value: Ann }, items Option.Some { value: 2 }, changes Option.Some { value: [weigh-first] }",
+    "S-a parcel on S-q Completed, run true, starts at once true, closed true with true events, no child, owner Option.Some { value: Ann }, items Option.Some { value: 1 }, changes Option.Some { value: [weigh-first] }",
+    "two: [S-d, S-d-parcel]",
+    "none: 0",
+    "count: 5 []",
+    "by status: 5 [Option.Some { value: Completed } 4 Option.None, Option.Some { value: Running } 1 Option.None]",
+    "nonsense: Kind.InvalidArgument",
+    "count nonsense: Kind.InvalidArgument",
+]
+
+@tag("live")
+test "a client lists and counts workflows on a real server" {
+    provide { temporal.tests.Idle.Real, std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        temporal.tests.same_story(with_worker(at, "parcels${std.sys.Clock.wall().ns}")?, SEEN.to_vec())
+    }
+}
+
+test "a client lists and counts workflows on our server" {
+    provide { temporal.tests.Idle.Real, std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try with_worker(at, "parcels")
+            stop.cancel()
+            server.join()?
+            temporal.tests.same_story(got?, SEEN.to_vec())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+priv service Asked { fn note(what: str); fn all() -> Vec<str>; }
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Asked.Kept: Asked {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn note(what: str) { lines.with { mut l => l.push(what.clone()) } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+
+/// Pages of `ab`, of none, and of `c`. The second fails the first time.
+priv layer Pages: temporal.Frontend needs { temporal.Frontend, Asked } {
+    fn list_workflow_executions(req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse fails { temporal.Error } {
+        let call = "${req.query} ${req.page_size} ${req.next_page_token}"
+        let again = Asked.all().contains(call)
+        Asked.note(call)
+        let n: u8 = if req.next_page_token.is_empty() { 0 } else { req.next_page_token[0] }
+        if n == 1 && !again { fail temporal.Error { kind: .Unavailable, message: "gone" } }
+        let ids: Vec<str> = if n == 0 { ["a", "b"] } else if n == 1 { [] } else { ["c"] }
+        temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse {
+            executions: [temporal.api.workflow.v1.WorkflowExecutionInfo { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }) } for id in ids],
+            next_page_token: if n < 2 { [n + 1] } else { [] },
+        }
+    }
+    ..
+}
+
+priv fn next_id(mut l: temporal.WorkflowList) -> str needs { temporal.Frontend } fails { temporal.Error } { if l.next()? is .Some(w) { w.id() } else { "none" } }
+
+test "a list fetches a page when it needs one" {
+    provide { temporal.registry_tests.OwnServer, Asked.Kept, Pages } {
+        let l = temporal.Client.list_workflows("q")
+        assert Asked.all().is_empty()
+        std.test.assert_eq("first", next_id(mut l)?, "a")
+        std.test.assert_eq("second", next_id(mut l)?, "b")
+        std.test.assert_eq("one page so far", Asked.all(), ["q 0 []"])
+        assert (try l.next()) is .Err(e) && e.kind == .Unavailable
+        // The list goes on from there, over a page with nothing in it.
+        std.test.assert_eq("the rest", [w.id() for w in l.collect()?], ["c"])
+        std.test.assert_eq("four requests", Asked.all(), ["q 0 []", "q 0 [1]", "q 0 [1]", "q 0 [2]"])
+    }
+}
+
+test "a limit ends a list, and saves the pages after it" {
+    provide { temporal.registry_tests.OwnServer, Asked.Kept, Pages } {
+        for (limit, ids) in [(0u64, Vec<str>.new()), (1, ["a"].to_vec()), (2, ["a", "b"].to_vec())] {
+            std.test.assert_eq("limit $limit", [w.id() for w in temporal.Client.list_workflows("$limit", limit: .Some(limit)).collect()?], ids)
+        }
+        std.test.assert_eq("requests", Asked.all(), ["1 0 []", "2 0 []"])
+    }
+}
+
+test "search attributes are read by the types of their keys" {
+    let wire = [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: key.clone(), value: .Some(p.to_wire()) } for (key, p) in [
+        ("When", temporal.text("2024-05-01T10:00:00.5Z")), ("Sum", temporal.Payload.encode(2.5f64)), ("Paid", temporal.Payload.encode(true)),
+        ("Tags", temporal.Payload.encode(["x", "y"].to_vec())), ("Name", temporal.text("Ann")), ("Items", temporal.Payload.encode(-3i64)),
+    ]]
+    let s = temporal.SearchAttributes.from_wire(.Some(temporal.api.common.v1.SearchAttributes { indexed_fields: wire }))
+    std.test.assert_eq("keys", s.keys(), ["Items", "Name", "Paid", "Sum", "Tags", "When"])
+    std.test.assert_eq("int", s.get(temporal.SearchAttributeKey.int("Items"))?, .Some(-3i64))
+    std.test.assert_eq("keyword", s.get(temporal.SearchAttributeKey.keyword("Name"))?, .Some("Ann"))
+    std.test.assert_eq("text", s.get(temporal.SearchAttributeKey.text("Name"))?, .Some("Ann"))
+    std.test.assert_eq("bool", s.get(temporal.SearchAttributeKey.bool("Paid"))?, .Some(true))
+    std.test.assert_eq("float", s.get(temporal.SearchAttributeKey.float("Sum"))?, .Some(2.5))
+    std.test.assert_eq("list", s.get(temporal.SearchAttributeKey.keyword_list("Tags"))?, .Some(["x", "y"].to_vec()))
+    std.test.assert_eq("time", s.get(temporal.SearchAttributeKey.datetime("When"))?, .Some(std.time.parse_rfc3339("2024-05-01T10:00:00.5Z")?))
+    std.test.assert_eq("absent", s.get(temporal.SearchAttributeKey.bool("Gone"))?, .None)
+    assert s.contains_key(temporal.SearchAttributeKey.bool("Paid")) && !s.contains_key(temporal.SearchAttributeKey.bool("Gone"))
+    assert (try s.get(temporal.SearchAttributeKey.int("Name"))).is_err() && (try s.get(temporal.SearchAttributeKey.datetime("Name"))).is_err()
+}
