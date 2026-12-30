@@ -140,7 +140,7 @@ priv fn serve_version(name: str, build_id: str, behavior: temporal.VersioningBeh
     let version = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() }
     let options = temporal.WorkerOptions { deployment_options: .Some(temporal.WorkerDeploymentOptions { version, use_worker_versioning: true, default_versioning_behavior: .Some(behavior) }) }
     provide { Till.Of(build_id), Till.Worker } {
-        temporal.Worker.new(name).register_workflow(shopping_workflow).register_activities(Till.activities()).run_until(stop, options)?
+        temporal.Worker.new(name).register_workflow(shopping_workflow).register_workflow(built_by_workflow).register_workflow(offspring_workflow).register_activities(Till.activities()).run_until(stop, options)?
     }
 }
 
@@ -472,6 +472,127 @@ test "a workflow knows which build of its worker began it on our server" {
             stop.cancel()
             server.join()?
             std.test.assert_eq("a build", got?, "began on  1, turned on  1, ended on  2; asked: [ 1,  1]")
+        }
+    }
+}
+
+/// The version its first task ran on.
+@derive(temporal.WorkflowFunction)
+pub fn built_by(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { if temporal.Workflow.current_deployment_version() is .Some(v) { v.build_id.clone() } else { "none" } }
+
+/// What the children of a workflow start on, once it is told to start them.
+@derive(temporal.WorkflowFunction)
+pub fn offspring(deployment: str) -> Vec<str> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let _ = temporal.Workflow.recv(offspring.go)?
+    let second = temporal.WorkerDeploymentVersion { deployment_name: deployment.clone(), build_id: "2" }
+    let out: Vec<str> = []
+    for (what, versioning_override) in [
+        ("no override", Option<temporal.VersioningOverride>.None), ("Pinned", .Some(.Pinned(second.clone()))), ("AutoUpgrade", .Some(.AutoUpgrade)), ("OneTime", .Some(.OneTime(second.clone()))),
+        ("no version", .Some(.Pinned(temporal.WorkerDeploymentVersion { deployment_name: "", build_id: "" }))),
+    ] {
+        let on = temporal.Workflow.execute_child_workflow(built_by_workflow, temporal.NoValue {}, versioning_override: versioning_override.clone()) catch {
+            temporal.ChildWorkflowStartError.Failed { cause, .. } => "$cause",
+            temporal.ChildWorkflowStartError.AlreadyStarted { .. } => "runs already",
+            temporal.Failure { message, .. } => "failed: $message",
+            _ => ?,
+        }
+        out.push("$what: $on")
+    }
+    out
+}
+pub const offspring.go: temporal.Signal<offspring.Workflow, temporal.NoValue> = temporal.Signal { name: "go" }
+
+/// Two versions of a worker, pinned and not, with the first current.
+priv fn override_routes(name: str) -> Vec<str>
+    needs { temporal.Frontend, temporal.Schedules, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let one = fork { try serve_version(name, "1", .Pinned, stop) }
+        let two = fork { try serve_version(name, "2", .AutoUpgrade, stop) }
+        let said = try shop_with_overrides(name)
+        stop.cancel()
+        let _ = one.join_ok()
+        let _ = two.join_ok()
+        said
+    }
+    said?
+}
+
+/// What a schedule's workflow runs on, if the schedule pins it to `version`.
+priv fn scheduled_on(name: str, version: temporal.WorkerDeploymentVersion) -> str needs { temporal.Frontend, temporal.Schedules, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let schedule = temporal.Client.create_schedule("$name-schedule", temporal.CreateScheduleOptions {
+        action: temporal.start_workflow_action(built_by_workflow, temporal.NoValue {}, id: "$name-scheduled", task_queue: name.clone(), versioning_override: .Some(.Pinned(version.clone())))?,
+        spec: temporal.ScheduleSpec.from_interval(std.time.seconds(1_000_000)), trigger_immediately: true,
+    })?
+    let id = loop (tries: u64 = 1) {
+        let found = temporal.Client.list_workflows("WorkflowType = 'built_by' AND TaskQueue = '$name'").collect()?
+        if !found.is_empty() { break found[0].id() }
+        if tries == 100 { fail temporal.Error { kind: .NotFound, message: "the schedule started nothing" } }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+        continue(tries + 1)
+    }
+    schedule.delete()?
+    temporal.workflow_info_tests.result_of(temporal.Client.get_workflow_handle(built_by_workflow, id))?
+}
+
+priv fn shop_with_overrides(name: str) -> Vec<str> needs { temporal.Frontend, temporal.Schedules, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let _ = deployment_with(name, "2")?
+    let _ = make_current(name, "1")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    let second = temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: "2" }
+    let pinned = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-pinned", task_queue: name.clone(), versioning_override: .Some(.Pinned(second.clone())))?
+    let once = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-once", task_queue: name.clone(), versioning_override: .Some(.OneTime(second.clone())))?
+    let upgrades = temporal.Client.start_workflow(shopping_workflow, "tea", id: "$name-upgrades", task_queue: name.clone(), versioning_override: .Some(.AutoUpgrade))?
+    let signaled = temporal.Client.signal_with_start_workflow(shopping_workflow, "tea", shopping.more, "milk", temporal.StartWorkflowOptions { id: "$name-signaled", task_queue: name.clone(), versioning_override: .Some(.Pinned(second.clone())) })?
+    let parent = temporal.Client.start_workflow(offspring_workflow, name, id: "$name-parent", task_queue: name.clone())?
+    for id in ["pinned", "once", "upgrades"] { first_rung("$name-$id")? }
+    pinned.signal(shopping.more, "milk")?
+    once.signal(shopping.more, "milk")?
+    let out = [
+        "pinned: ${bought(pinned)?}; ${answered_by("$name-pinned")?}",
+        "one time: ${bought(once)?}; ${answered_by("$name-once")?}",
+        "signaled: ${bought(signaled)?}; ${answered_by("$name-signaled")?}",
+        "scheduled: ${scheduled_on(name, second)?}",
+    ].to_vec()
+    let _ = make_current(name, "2")?
+    std.tasks.sleep(std.time.seconds(1)) ?? ()
+    upgrades.signal(shopping.more, "milk")?
+    out.push("upgrades: ${bought(upgrades)?}; ${answered_by("$name-upgrades")?}")
+    parent.signal(offspring.go, temporal.NoValue {})?
+    for line in temporal.workflow_info_tests.result_of(parent)? { out.push("child with $line") }
+    out
+}
+
+@tag("live")
+test "an override says which version gets a workflow on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            same_story(override_routes(fresh_deployment())?, [
+                "pinned: tea on 2, milk on 2; VersioningBehavior.AutoUpgrade on 2",
+                "one time: tea on 2, milk on 1; VersioningBehavior.AutoUpgrade on 2, VersioningBehavior.Pinned on 1",
+                "signaled: tea on 2, milk on 2; VersioningBehavior.AutoUpgrade on 2",
+                "scheduled: 2",
+                "upgrades: tea on 1, milk on 2; VersioningBehavior.Pinned on 1, VersioningBehavior.AutoUpgrade on 2",
+                "child with no override: 1",
+                "child with Pinned: 2",
+                "child with AutoUpgrade: 2",
+                "child with OneTime: 2",
+                "child with no version: StartChildWorkflowExecutionFailedCause.InvalidVersioningOverride",
+            ])
+        }
+    }
+}
+
+test "our server refuses to start a workflow with a versioning override" {
+    provide { temporal.registry_tests.OwnServer } {
+        let options = temporal.StartWorkflowOptions { id: "s", task_queue: "q", versioning_override: .Some(.AutoUpgrade) }
+        for sent in [
+            try { let _ = temporal.Client.start_workflow(shopping_workflow, "tea", options)? },
+            try { let _ = temporal.Client.signal_with_start_workflow(shopping_workflow, "tea", shopping.more, "milk", options)? },
+        ] {
+            assert sent is .Err(e) && e.kind == .InvalidArgument && e.message.contains("versioning_override")
         }
     }
 }

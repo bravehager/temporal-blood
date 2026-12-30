@@ -1473,8 +1473,23 @@ Without `use_worker_versioning`, the worker gets any task, and the version is on
 written to history, for people to see. `WorkerDeploymentOptions.from_build_id(..)`
 is that with nothing but a build ID.
 
-Our server doesn't do worker versioning yet, and refuses the polls of a worker
-that asks for it.
+One workflow can go elsewhere, if its start says so. That is for trying a new
+version on one run, or for moving a kind of workflow off a bad one:
+
+```blood
+let version = temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2024-06-08" }
+let trial = temporal.Client.start_workflow(order_workflow, order, id: "trial", task_queue: "checkout",
+    versioning_override: .Some(.Pinned(version)))?
+```
+
+`.Pinned(version)` keeps it on that version and `.AutoUpgrade` on the current one,
+whatever the behavior of the worker. `.OneTime(version)` is for its first task
+only. The start of a child and of a schedule's workflow take the same option.
+Without it, the child of a pinned workflow starts on its parent's version, and
+any other goes where the deployment sends new workflows.
+
+Our server doesn't do worker versioning yet. It refuses the polls of a worker
+that asks for it, and the starts that have an override.
 
 ### Names
 
