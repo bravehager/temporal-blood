@@ -52,7 +52,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | yes | `sticky_timeout`; the next task is a first attempt on the normal queue | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | yes | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker asks for one with `WorkerOptions.max_cached_workflows`, off by default, and keeps the history but not the code ([DESIGN.md](DESIGN.md#kept-histories)) | `WorkflowExecutionInfo.sticky_task_queue` |
+| Sticky task queues | yes | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker asks for one unless `WorkerOptions.max_cached_workflows` is 0, and keeps the history but not the code ([DESIGN.md](DESIGN.md#kept-histories)) | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
