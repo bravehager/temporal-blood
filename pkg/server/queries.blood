@@ -55,6 +55,13 @@ priv struct HeldQuery {
     state: QueryState
     /// Which workers may get it once it is `Ready`.
     version: temporal.server.api.TaskVersion
+    /// The run's sticky queue, and until when only that one may have it.
+    sticky: Option<(str, std.time.Timestamp)> = .None
+}
+fn HeldQuery.get_ready(mut q: HeldQuery, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) {
+    q.state = .Ready
+    q.version = task_version(state)
+    q.sticky = if state.sticky_task_queue.is_empty() { .None } else { .Some((state.sticky_task_queue.clone(), temporal.internal.later(now, state.sticky_timeout))) }
 }
 
 /// What the server has in memory only: the queries clients are waiting on,
@@ -144,7 +151,7 @@ pub fn query_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.Quer
         temporal.server.persistence.executions.Executions.update(qs.shards[s].info.at(), temporal.server.persistence.executions.RunWrite { state: written, events: [] }) catch { e => fail error_from_executions(e) }
     }
     let settled = !open || state.workflow_task == .Idle || Bugs.planted(.QuerySkipsPendingTask)
-    if has_run && settled { held.state = .Ready } else {
+    if has_run && settled { held.get_ready(state, now) } else {
         let buffered = qs.held.filter { q => q.run_id == run_id && q.state is .Buffered }
         if buffered.len() >= MAX_BUFFERED {
             fail error(.ResourceExhausted, "consistent query buffer is full, this may be caused by too many queries and workflow not able to process query fast enough")
@@ -195,6 +202,12 @@ pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice
         // A worker that keeps the run can be asked on its own queue.
         let mine = if own { req.task_queue is .Some(t) && t.normal_name == q.task_queue } else { q.task_queue == queue && qs.matching.workflow_route(queue, q.workflow_id, q.version)?.to == version }
         if !(q.state is .Ready) || q.until <= now || !mine { continue }
+        if !own && q.sticky is .Some((name, until)) {
+            if until > now && qs.matching.was_polled(name, std.time.Timestamp { ns: now.ns - STICKY_WINDOW.ns }) { continue }
+            // Its worker is gone, or too slow for the run to stay with it.
+            let t = qs.load(q.run_id, now)?
+            if t.state.status == .Running { t.clear_sticky(); qs.commit(move t)? } else { qs.keep(move t) }
+        }
         let .Some(task) = query_task(qs.held[i], sticky)? else { continue }
         qs.held[i].state = .Dispatched
         return .Some(task)
@@ -222,7 +235,7 @@ priv fn query_task(q: HeldQuery, sticky: Option<str>) -> Option<temporal.api.wor
     let state = temporal.server.persistence.executions.Executions.load(q.run_id) catch { e => fail error_from_executions(e) }
     let events = temporal.server.persistence.executions.Executions.history(q.run_id) catch { e => fail error_from_executions(e) }
     if sticky is .Some(own) && state.sticky_task_queue != own { return .None }
-    let page = if sticky.is_some() { temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History {}) } } else { Queries {}.history_page(PageToken { run_id: q.run_id.clone(), from: 0, end: events.len(), unwritten: false }, MAX_PAGE)? }
+    let page = if sticky.is_some() { temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History {}) } } else { Queries {}.history_page(first_page(state, 0, events.len(), false), MAX_PAGE)? }
     .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
         task_token: std.bytes.of_str(std.json.encode(QueryToken { query_id: q.id.clone() })),
         workflow_execution: execution(state),
@@ -275,7 +288,7 @@ pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice
     // With no other workflow task to wait for, the rest can go out directly.
     if state.workflow_task == .Idle {
         for i in 0..qs.held.len() {
-            if qs.held[i].run_id == run_id && qs.held[i].state is .Buffered { qs.held[i].state = .Ready; qs.held[i].version = task_version(state) }
+            if qs.held[i].run_id == run_id && qs.held[i].state is .Buffered { qs.held[i].get_ready(state, now) }
         }
     }
     if resp.workflow_task is .Some(task) { resp.workflow_task = .Some(qs.with_queries(task.clone())) }

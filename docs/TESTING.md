@@ -91,6 +91,18 @@ Both start at a different moment for each seed, and in some runs the workflow fi
 
 `Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
+### Workers that keep histories
+
+If your workers run with `max_cached_workflows`, pass it to `simulate` too:
+
+```blood
+let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1", max_cached_workflows: 10)?
+```
+
+The simulated workers then keep the histories of their runs, each with a task queue of its own, and lose them when they crash. The tape also has them drop some. A task that waits in the queue of a worker that is gone goes to another after ten seconds, as on a real server, so a workflow with a short deadline can miss it. A run's tasks mostly stay with one worker, so a rolling deploy shows fewer mistakes: test that without the option too.
+
+Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK. A run takes about half as long again.
+
 ### When the workers are gone
 
 Choose a time that is longer than the timeouts and deadlines you want to test. Then the workflow may rightly end in another way, or fail. Assert what must hold in each case:
