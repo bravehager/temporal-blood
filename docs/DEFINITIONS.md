@@ -828,6 +828,9 @@ again:
 - `history_length()` is how many events the history had, and `history_size()`
   how many bytes. The server counts the bytes. The Rust SDK doesn't have the
   second.
+- `current_deployment_version()` is the [version](#versions) of the worker that
+  ran this point of the code first, or `.None` if it didn't say one. In a query
+  it is the one that answered the last workflow task.
 - `continue_as_new_suggested()` is under
   [Continuing as new](#continuing-as-new).
 

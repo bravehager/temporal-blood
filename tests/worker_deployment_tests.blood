@@ -378,3 +378,100 @@ test "a worker that only names its version gets any task on a real server" {
         }
     }
 }
+
+pub struct Ripening { pub ripe: bool = false, pub heard: str = "" }
+/// Notes its worker's version when it starts, in a signal's handler, and at
+/// the end.
+@derive(temporal.WorkflowDefinition)
+pub service Cheese {
+    @temporal.run    fn run(state: temporal.State<Ripening>) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn turn(mut s: Ripening);
+    @temporal.signal fn ripe(mut s: Ripening);
+    @temporal.query  fn version(s: Ripening) -> str;
+}
+priv fn version_now() -> str needs { temporal.Workflow } { if temporal.Workflow.current_deployment_version() is .Some(v) { "${v.deployment_name} ${v.build_id}" } else { "none" } }
+pub layer Cheese.Live: Cheese needs { temporal.Workflow } {
+    fn run(state: temporal.State<Ripening>) -> str fails { temporal.Suspend, temporal.Canceled } {
+        let first = version_now()
+        state.wait_until { s => s.ripe }?
+        "began on $first, turned on ${state.read { s => s.heard.clone() }}, ended on ${version_now()}"
+    }
+    fn turn(mut s: Ripening) { s.heard = version_now() }
+    fn ripe(mut s: Ripening) { s.ripe = true }
+    fn version(s: Ripening) -> str { version_now() }
+}
+@derive(temporal.WorkflowWorker)
+pub fn cheese(state: temporal.State<Ripening>) -> temporal.Served<Cheese.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Cheese.Live } { Cheese.serve(state)? } }
+
+/// Turns the cheese, or in the end waits for it, and asks for the version before.
+priv fn look_after(id: str, is_last: bool) -> str needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.get_workflow_handle(Cheese.definition(), id)
+    if !is_last { h.turn()? }
+    let said = h.version() catch { temporal.QueryError.Failed { message } => "no answer: $message", temporal.QueryError.Rejected { .. } => "closed", _ => ? }
+    if is_last {
+        h.ripe()?
+        let _ = temporal.workflow_info_tests.result_of(h.handle)?
+    }
+    said
+}
+
+/// `look_after` with a worker of this version.
+priv fn with_version(id: str, deployment: temporal.WorkerDeploymentOptions, is_last: bool) -> str
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let said = scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { try temporal.Worker.new(id).register_workflow(cheese_workflow).run_until(stop, temporal.WorkerOptions { deployment_options: .Some(deployment.clone()) }) }
+        let said = try look_after(id, is_last)
+        stop.cancel()
+        let _ = worker.join_ok()
+        said
+    }
+    said?
+}
+
+/// One worker begins the workflow and is asked, and stops. Another, with the
+/// next version, is asked too and ends it.
+priv fn ripen(id: str, first: temporal.WorkerDeploymentOptions, second: temporal.WorkerDeploymentOptions) -> str
+    needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activity, temporal.Activities, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let h = temporal.Client.start_workflow(Cheese.definition(), temporal.NoValue {}, id: id.clone(), task_queue: id.clone())?
+    let asked: Vec<str> = [with_version(id, first, false)?, with_version(id, second, true)?]
+    "${temporal.workflow_info_tests.result_of(h.handle)?}; asked: $asked".replace(id, "it")
+}
+
+/// A worker's version, which it only names.
+priv fn only_named(name: str, build_id: str) -> temporal.WorkerDeploymentOptions { temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: name.clone(), build_id: build_id.clone() } } }
+
+@tag("live")
+test "a workflow knows which version of its worker began it on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+            let id = fresh_deployment()
+            std.test.assert_eq("named", ripen(id, only_named(id, "1"), only_named(id, "2"))?, "began on it 1, turned on it 1, ended on it 2; asked: [it 1, it 1]")
+            let id = fresh_deployment()
+            std.test.assert_eq("a build", ripen(id, temporal.WorkerDeploymentOptions.from_build_id("1"), temporal.WorkerDeploymentOptions.from_build_id("2"))?, "began on  1, turned on  1, ended on  2; asked: [ 1,  1]")
+        }
+    }
+}
+
+priv fn ripen_builds(at: temporal.ClientOptions) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, temporal.Activity, temporal.Activities, std.Log } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { ripen("cheese", temporal.WorkerDeploymentOptions.from_build_id("1"), temporal.WorkerDeploymentOptions.from_build_id("2"))? }
+}
+
+test "a workflow knows which build of its worker began it on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try ripen_builds(at)
+            stop.cancel()
+            server.join()?
+            std.test.assert_eq("a build", got?, "began on  1, turned on  1, ended on  2; asked: [ 1,  1]")
+        }
+    }
+}

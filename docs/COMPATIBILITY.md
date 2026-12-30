@@ -237,7 +237,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | workflow_tests.rs: A workflow that fails | works | demo `uncaught_failure` | `fail_workflow_execution` |
 | workflow_tests.rs: Signals, including one that arrives as the workflow completes | works | "signals are buffered and delivered in order"; "seeded runs under faults keep every invariant" | `signal_workflow`, `signal_workflow_signal_not_handled_on_workflow_completion` |
 | workflow_tests.rs: A task timeout with signals arriving | works | "wft_timeout_doesnt_create_unsolvable_autocomplete: signals survive a workflow task that times out" | `wft_timeout_doesnt_create_unsolvable_autocomplete` |
-| workflow_tests.rs: Deployment version in workflow info | blocked | worker versioning | `deployment_version_correct_in_wf_info` |
+| workflow_tests.rs: Deployment version in workflow info | blocked | worker versioning. The SDK does it on a Temporal server: "a workflow knows which version of its worker began it on a real server". Ours keeps the build ID only | `deployment_version_correct_in_wf_info` |
 | workflow_tests.rs: Fail the workflow on nondeterminism, as configured | blocked | worker execution and options | `nondeterminism_errors_fail_workflow_when_configured_to` |
 | workflow_tests.rs: Out-of-order history after a restart | blocked | worker execution and options | `history_out_of_order_on_restart` |
 | workflow_tests.rs: Timer summary | works | "a summary goes out with the command" | `pass_timer_summary_to_metadata` |
