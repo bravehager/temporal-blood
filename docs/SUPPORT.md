@@ -110,7 +110,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule-to-start timeout | yes | `schedule_to_start`, counted again for each attempt; never retried | `ActivityInfo.schedule_to_start_timeout` |
 | Schedule-to-close timeout | yes | `schedule_to_close`, for all attempts together; no retry starts after it | `ActivityInfo.schedule_to_close_timeout`, `retry_expiration_time` |
 | Timeouts left unset, too long or invalid | yes | `activity_timeouts`: filled in, cut or refused as Temporal does | `chasm/lib/activity/validator.go` |
-| Timeouts in the retry policy's non-retryable types (`TemporalTimeout:StartToClose`) | no | accepted and ignored | `retrypolicy.IsRetryableFailure` |
+| Timeouts in the retry policy's non-retryable types | yes | `TemporalTimeout:StartToClose` and `TemporalTimeout:Heartbeat`, for activities and workflows. The other two timeouts are never retried | `retrypolicy.IsRetryableFailure` |
+| Task queue and ID of an activity | yes | `ActivityOptions.task_queue` and `activity_id` ([DEFINITIONS.md](DEFINITIONS.md#activities)). A second open activity with the same ID fails the workflow task | `ActivityInfo.task_queue`, `activity_id` |
 | Why retries stopped (`retry_state`) | yes | `RetryStop`, or cancellation was requested | `RetryState` |
 | Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |

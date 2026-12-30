@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 85 | 0 | 49 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
-| Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
+| Rust tests, in groups | 128 | 74 | 10 | 42 | 2 |
+| Rust tests, one by one | 285 | 188 | 28 | 67 | 2 |
 
 ## Blockers
 
@@ -41,7 +41,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
-| activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
@@ -50,6 +49,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
+| activity options | both | Priority | 0 | 0 | 1 | 0 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
@@ -171,7 +171,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | serialization_context/child_workflow_payloads_default_id | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/continue_as_new | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/external_signal | works | "keys change and codecs fail on our server" |
-| serialization_context/failure | blocked | payload conversion, failure details, activity options |
+| serialization_context/failure | blocked | payload conversion, failure details |
 | serialization_context/local_activity_payloads | blocked | payload conversion |
 | serialization_context/workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
@@ -284,7 +284,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: Changed code around a patch marker | works | "a patch whose call is gone is named" | `repro_channel_missing_because_nondeterminism` |
 | determinism.rs: Fail the workflow, not the task, on nondeterminism | blocked | worker execution and options | `changed_code_before_a_replayed_timer_fails_the_workflow_with_langs_error`, `changed_code_that_core_finds_fails_the_workflow_with_cores_error` |
 | determinism.rs: The same, at a local activity | blocked | worker execution and options | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
-| determinism.rs: A changed activity ID or type | blocked | activity options. A changed type is caught; an activity ID can't be set | `activity_id_or_type_change_is_nondeterministic` |
+| determinism.rs: A changed activity ID or type | works | "a changed activity ID isn't deterministic"; "every kind of code change is caught on replay"; "code that no longer matches its history is told" | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | works | "code that starts another child than history has isn't deterministic" | `child_wf_id_or_type_change_is_nondeterministic` |
 | determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
 | determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
