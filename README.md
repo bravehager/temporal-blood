@@ -43,15 +43,15 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-If `Payments.Live` charges every time it is called, `blood test` fails at seed 2 and prints, abridged:
+If `Payments.Live` charges every time it is called, `blood test` fails at seed 0 and prints, abridged:
 
 ```text
-3600.000s the worker crashed before running charge, attempt 1
-3611.000s the worker ran charge, attempt 2, but is slow to report it
+3600.000s the worker ran charge, attempt 1, then crashed before reporting it
+3611.000s the worker crashed before running charge, attempt 2
 3623.000s the worker ran charge, attempt 3
 assert failed: 2 != 1
 
-rerun: blood test 'an order is charged once' --seeds 2:1
+rerun: blood test 'an order is charged once' --seeds 0:1
 ```
 
 Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes.
