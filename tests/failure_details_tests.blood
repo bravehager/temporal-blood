@@ -1,0 +1,185 @@
+/// What a failure has beside its message: its causes, a stack trace from another
+/// SDK, and its own retry delay. And codecs that change failures.
+namespace temporal.failure_details_tests
+
+@derive(Eq, Show, temporal.FailureType) pub enum BankError { Busy { queue: u64 }, Closed }
+
+@derive(temporal.ActivityDefinitions)
+pub service Bank {
+    /// Is busy the first time, and asks to be tried again soon.
+    fn pay(cents: u64) -> str fails { BankError, temporal.Failure };
+    /// Fails for a reason that has one, too.
+    fn audit(year: u64) -> str fails { temporal.Failure };
+    fn stall(year: u64) fails { temporal.WillCompleteAsync };
+}
+pub layer Bank.Live: Bank needs { temporal.Activity } {
+    fn pay(cents: u64) -> str fails { BankError, temporal.Failure } {
+        let attempt = temporal.Activity.info().attempt
+        if cents == 0 { fail BankError.Busy { queue: 9 }.to_failure().with_next_retry_delay(std.time.millis(1)) }
+        if attempt == 1 { fail BankError.Busy { queue: cents }.to_failure().with_next_retry_delay(std.time.millis(20)) }
+        "paid at attempt $attempt"
+    }
+    fn audit(year: u64) -> str fails { temporal.Failure } {
+        let root = temporal.Failure { message: "disk full", kind: "Disk", details: [temporal.Payload.encode(year)] }
+        fail temporal.Failure.from_kind("Audit", "no audit").with_cause(temporal.Failure.application("no report").with_cause(root))
+    }
+    fn stall(year: u64) fails { temporal.WillCompleteAsync } { fail temporal.WillCompleteAsync {} }
+}
+
+/// The first wait would be an hour, if the failure didn't bring its own.
+priv fn slowly(attempts: u64) -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(1)), retry: temporal.RetryPolicy { initial_interval: std.time.seconds(3600), maximum_attempts: .Some(attempts) } } }
+
+/// A failure and its causes, one after another.
+priv fn chain(f: temporal.Failure) -> str {
+    let own = "${f.kind}: ${f.message}${if f.activity is .Some(a) { " in ${a.activity_type}" } else { "" }}"
+    if f.cause is .Some(c) { "$own < ${chain(c.get())}" } else { own }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn ledger(year: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let paid = Bank.execute_pay(5, slowly(2)) catch { BankError.Busy { .. } | BankError.Closed => "no luck", _ => ? }
+    let refused = Bank.execute_pay(0, slowly(2)) catch { BankError.Busy { queue } => "$queue are waiting", BankError.Closed => "closed", _ => ? }
+    let stalled = try { Bank.execute_stall(year, slowly(1))?; "done" } catch { temporal.Failure { kind, .. } => kind.clone(), _ => ? }
+    let _ = Bank.execute_audit(year, slowly(1)) catch {
+        temporal.Suspend { reason } => fail temporal.Suspend { reason: reason.clone() },
+        temporal.Canceled { reason, .. } => fail temporal.Canceled { reason: reason.clone() },
+        f => fail temporal.Failure.from_kind("Ledger", "$paid; $refused; $stalled").with_cause(f),
+    }
+    ""
+}
+priv const LEDGER: str = "Ledger: paid at attempt 2; 9 are waiting; TimeoutFailure < Audit: no audit in audit < ApplicationFailure: no report < Disk: disk full"
+
+/// Encodes nothing but the messages and stack traces of failures, and says of
+/// each failure whose it was.
+priv layer temporal.PayloadCodec.Sourced: temporal.PayloadCodec {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { payloads.clone() }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { payloads.clone() }
+    fn encode_common_attributes() -> bool { true }
+    fn encode_failure(failure: temporal.api.failure.v1.Failure, context: temporal.SerializationContext) -> temporal.api.failure.v1.Failure fails { temporal.PayloadConversionError } {
+        if failure.message == "unspeakable" { fail temporal.PayloadConversionError { message: "it can't be said" } }
+        temporal.api.failure.v1.Failure { source: "from ${context.workflow_id}", ..failure.clone() }
+    }
+    fn decode_failure(failure: temporal.api.failure.v1.Failure, context: temporal.SerializationContext) -> temporal.api.failure.v1.Failure fails { temporal.PayloadConversionError } {
+        temporal.api.failure.v1.Failure { stack_trace: "read by ${context.workflow_id}", ..failure.clone() }
+    }
+}
+
+/// The failures that history has for run `id`, as anyone can read them.
+priv fn in_history(id: str) -> Vec<str> needs { temporal.Frontend } fails { temporal.Error } {
+    let out: Vec<str> = []
+    for e in temporal.tests.final_history(id)? {
+        let f = match e.attributes { .Some(.ActivityTaskFailedEventAttributes(a)) => a.failure.clone(), .Some(.WorkflowExecutionFailedEventAttributes(a)) => a.failure.clone(), _ => continue }
+        let said: Vec<str> = []
+        let at = f
+        while at is .Some(w) {
+            let hidden = if w.encoded_attributes is .Some(p) { temporal.Payload.from_wire(p).json } else { "" }
+            said.push("${w.source}: ${w.message}${w.stack_trace} $hidden")
+            at = if w.cause is .Some(c) { .Some(c.get().clone()) } else { .None }
+        }
+        out.push(std.text.join(said, " < "))
+    }
+    out
+}
+
+// data_converter/failure
+priv fn ledger_at(at: temporal.ClientOptions, id: str) -> Vec<str>
+    needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Client.Live(at) } {
+        let out: Vec<str> = []
+        for encoded in [false, true] {
+            let run = "$id-$encoded"
+            let got = if encoded { provide { temporal.PayloadCodec.Sourced, temporal.Client.Encoded } { ledger_ends(run)? } } else { ledger_ends(run)? }
+            out.push(got)
+            for line in in_history(run)? { out.push(line.clone()) }
+        }
+        out
+    }
+}
+priv fn ledger_ends(id: str) -> str needs { temporal.Frontend, temporal.Connection, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    provide { Bank.Live, Bank.Worker } { scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new(id).register_workflow(ledger_workflow).register_activities(Bank.activities()).run_until(stop)? }
+        let got = try { temporal.Client.execute_workflow(ledger_workflow, 1999, id: id.clone(), task_queue: id.clone()) catch {
+            temporal.Canceled { .. } => "canceled",
+            temporal.Error { kind, message, .. } => fail temporal.Error { kind, message: message.clone() },
+            f => "${chain(f)}${f.stack_trace}",
+        } }
+        stop.cancel()
+        let _ = worker.join()?
+        got?
+    } }
+}
+/// What `in_history` says of failures with these messages, each brought about by
+/// the next.
+priv fn said(messages: [str], source: Option<str>) -> str {
+    let out: Vec<str> = []
+    for i in 0..messages.len() {
+        out.push(if source is .Some(from) { "${if i == 0 { from } else { "temporal-blood" }}: Encoded failure {\"message\":\"${messages[i]}\",\"stack_trace\":\"\"}" } else { "temporal-blood: ${messages[i]} " })
+    }
+    std.text.join(out, " < ")
+}
+priv fn check_ledger(got: Vec<str>, id: str) needs { std.test.Asserts } {
+    let own = "paid at attempt 2; 9 are waiting; TimeoutFailure"
+    let want: Vec<str> = []
+    for (run, source) in [("$id-false", Option.None<str>), ("$id-true", Option.Some("from $id-true"))] {
+        want.push("$LEDGER${if source.is_some() { "read by $run" } else { "" }}")
+        want.push(said(["Busy"], source))
+        want.push(said(["no audit", "no report", "disk full"], source))
+        // The activity's failure is passed on as the workflow got it.
+        let passed_on = std.text.replace(said(["no audit", "no report", "disk full"], source), "\"no audit\",\"stack_trace\":\"\"", "\"no audit\",\"stack_trace\":\"read by $run\"")
+        want.push("${said([own.clone(), "Activity task failed"], source)} < $passed_on")
+    }
+    if got != want { std.test.fail_msg("got\n${std.text.join(got, "\n")}\nand not\n${std.text.join(want, "\n")}") }
+}
+
+@tag("live")
+test "failures have causes and retry delays, and a codec changes them, on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let id = "ledger-${std.time.format_rfc3339(std.sys.Clock.wall())}"
+        check_ledger(ledger_at(at, id)?, id)
+    }
+}
+
+test "failures have causes and retry delays, and a codec changes them, on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try ledger_at(at, "ledger")
+            stop.cancel()
+            server.join()?
+            check_ledger(got?, "ledger")
+        }
+    }
+}
+
+test "a cause goes out as it came, whatever this SDK can't say of it" {
+    let timeout = temporal.api.failure.v1.Failure {
+        message: "too slow", source: "Server", stack_trace: "main.go:7",
+        failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type: .Heartbeat })),
+        cause: .Some(std.Box.new(temporal.api.failure.v1.Failure { message: "reset", source: "GoSDK", failure_info: .Some(.ServerFailureInfo(temporal.api.failure.v1.ServerFailureInfo { non_retryable: true })) })),
+    }
+    let f = temporal.Failure.from_wire(.Some(timeout.clone()))
+    std.test.assert_eq("read", chain(f), "TimeoutFailure: too slow < Failure: reset")
+    assert f.stack_trace == "main.go:7"
+    let w = temporal.Failure.application("gave up").with_cause(f).to_wire()
+    assert w.cause is .Some(c) && c.get().encode() == timeout.encode()
+    // Changed, it is this SDK's own. Its cause still isn't.
+    let changed = temporal.Failure { message: "far too slow", ..f.clone() }.to_wire()
+    assert changed.source == "temporal-blood" && changed.stack_trace == "main.go:7" && changed.cause is .Some(c) && timeout.cause is .Some(was) && c.get().encode() == was.get().encode()
+    // Where it came from doesn't make it another failure.
+    assert f == temporal.Failure { received: temporal.internal.ReceivedFailure {}, ..f.clone() }
+}
+
+test "a retry delay goes on the wire and comes back" {
+    let f = BankError.Busy { queue: 3 }.to_failure().with_next_retry_delay(std.time.millis(1500))
+    let w = f.to_wire()
+    assert w.failure_info is .Some(.ApplicationFailureInfo(i)) && i.next_retry_delay == .Some(google.protobuf.Duration { seconds: 1, nanos: 500_000_000 })
+    let back = temporal.Failure.from_wire(.Some(w))
+    assert back == f && temporal.FailureType.from_failure<BankError>(back) == .Some(BankError.Busy { queue: 3 })
+}
