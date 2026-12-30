@@ -92,6 +92,7 @@ The rules are Temporal's, from the server's source at v1.33.0 and the Rust SDK's
 - To evict a run is to let go of the handle. The wait then raises `temporal.Suspend`, as every wait does today. So `defer`s and code that catches it see nothing new.
 - The commands of the last task are still compared with history once that has them.
 - Handlers need no thread. They run again from their start when they can go on, as today, within the state that is kept.
+- A workflow that catches every `Suspend` in a loop does well while it is kept, since it is only told of waits that are over. Once it is evicted it fails its tasks, as today. So the mistake shows later than it does now.
 - What a kept run can't do sends it back to a run from the start: waits inside `temporal.all`, local activities in progress, a reset, and queries that come with a task.
 
 ## Correct before fast
