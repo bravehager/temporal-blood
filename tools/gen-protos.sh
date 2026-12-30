@@ -8,6 +8,9 @@
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
 # wire format, so we strip them into a build copy and generate from that.
 #
+# What bproto writes then goes through split_oneof_readers.py, which works around
+# a bug that makes reading a history slow.
+#
 # bproto is Blood's protobuf compiler. The first run builds it from the Blood
 # release this workspace pins, into build/. Set BPROTO to use another.
 #
@@ -35,14 +38,24 @@ while IFS= read -r f; do
 done
 
 mode=${1:-generate}
-# generate PACKAGE DIR: the code for the protos in DIR, in pkg/PACKAGE/gen.
+out=${OUT:-$root/pkg}
+# To check, the code is made anew and compared.
+[ "$mode" = generate ] || out="$stage/pkg"
+# generate PACKAGE DIR: the code for the protos in DIR, in PACKAGE/gen.
 generate() {
+  mkdir -p "$out/$1/gen"
   # shellcheck disable=SC2046
-  "$bproto" "$mode" --grpc --proto-path "$stage" --out "${OUT:-$root/pkg}/$1/gen" $(cd "$stage" && find "$2" -name '*.proto' | sort)
+  "$bproto" generate --grpc --proto-path "$stage" --out "$out/$1/gen" $(cd "$stage" && find "$2" -name '*.proto' | sort)
 }
 generate protobuf google/protobuf
 generate api temporal/api
 generate server/api temporal/server
+python3 -I "$root/tools/split_oneof_readers.py" "$out/protobuf/gen" "$out/api/gen" "$out/server/api/gen"
+if [ "$mode" = check ]; then
+  for package in protobuf api server/api; do
+    diff -r --exclude temporal.desc "$out/$package/gen" "$root/pkg/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; exit 1; }
+  done
+fi
 
 # The descriptor set: every message's field names and types, so tests can
 # print any message with its field names (tests/schema.blood).
