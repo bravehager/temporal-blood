@@ -725,5 +725,5 @@ GitHub runs every test on each push to main and on pull requests ([ci.yml](../.g
 | none | Nothing. Time is simulated |
 | `live` | A Temporal server on port 7233; skipped without one |
 | `docker` | Docker, and a Temporal server; skipped without them |
-| `slow` | Nothing, but waits on the real clock |
+| `slow` | Nothing, but uses the real clock: it waits, or measures how much longer something takes (`tests/speed_tests.blood`) |
 | `record` | A Temporal server; rewrites the fixtures |
