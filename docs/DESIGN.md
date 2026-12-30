@@ -67,7 +67,7 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test. A worker with `max_cached_workflows` keeps runs in memory instead: see [sticky-workflows.md](proposals/sticky-workflows.md).
 
 ### Handlers
 
@@ -277,7 +277,9 @@ A task only names a run, an event and an attempt, and which version of a worker 
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
-Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits and sticky queues aren't modeled either.
+Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness and rate limits aren't modeled either.
+
+A worker can ask for a run's next task on a queue of its own (`pkg/server/sticky.blood`), as [sticky-workflows.md](proposals/sticky-workflows.md) describes.
 
 **Versions.** A worker with versioning only gets tasks for its version. `pkg/server/user_data.blood` holds what each partition knows of the deployments whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. A copy catches up when a worker polls its partition, and when a deployment tells the queue something, which it repeats until every copy has it. `pkg/server/routing.blood` decides from that data which version a task goes to, each time that a worker polls. So a task that waits when the current version changes goes to the new one.
 

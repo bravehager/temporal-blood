@@ -50,8 +50,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Fail, with cause | yes | `respond_workflow_task_failed`; terminating a run fails the task a worker holds, with cause `ForceCloseCommand` | same |
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
-| Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | no | a worker may poll one, and never gets anything from it. All of a workflow's tasks go through its own queue, so they go to the right version | `WorkflowExecutionInfo.sticky_task_queue` |
+| Schedule-to-start timeout (sticky queues) | yes | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
+| Sticky task queues | partly | [as described](proposals/sticky-workflows.md); no `ResetStickyTaskQueue`, and `ShutdownWorker` doesn't close one | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
@@ -74,7 +74,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Describing a worker deployment, setting its current and ramping version | Yes | `temporal.Frontend.describe_worker_deployment` and the two beside it ([DEFINITIONS.md](DEFINITIONS.md#worker-deployments)). On our server a version that is no longer used says that it is draining, and never that it is drained. There is no limit on how many versions or task queues a deployment has | `service/worker/workerdeployment` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
-| Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
+| Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; sticky queues with `max_cached_workflows`, off by default; no resource-based slots or poller autoscaling | in the SDKs |
 | Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
 | Graceful shutdown | partial | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |

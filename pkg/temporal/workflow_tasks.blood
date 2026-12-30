@@ -201,7 +201,9 @@ priv fn temporal.internal.close_local_slots(move all: std.sync.Mutex<internal.Lo
     let internal.LocalSlots { waiting, .. } = std.sync.Mutex.into_inner(move all)
     for internal.SlotWaiter { news, .. } in move waiting { std.sync.Sink.release(move news) }
 }
-priv fn new_board(options: WorkerOptions) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { pollers: polls_of(options.workflow_task_poller_behavior) + 1 }) }
+/// How many pollers a worker has. One that keeps runs polls two queues.
+priv fn polls_with(options: WorkerOptions, sticky: Option<str>) -> u64 { std.num.max(polls_of(options.workflow_task_poller_behavior), if sticky.is_some() { 2 } else { 1 }) }
+priv fn new_board(options: WorkerOptions, sticky: Option<str>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { pollers: polls_with(options, sticky) + 1 }) }
 priv fn new_ends() -> std.sync.Channel<internal.TaskEnd> { std.sync.Channel.new(0) }
 priv fn not_stopping() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.new_atomic(0) }
 priv fn a_sink(ends: std.sync.Channel<internal.TaskEnd>) -> std.sync.Sink<internal.TaskEnd> { ends.sink() }
@@ -223,7 +225,7 @@ layer temporal.internal.WorkflowWork.Of(options: WorkerOptions, sticky: Option<s
     defer close_first_tasks(move eager)
     let local_slots: std.sync.Mutex<internal.LocalSlots> = internal.new_local_slots(options)
     defer internal.close_local_slots(move local_slots)
-    let board: std.sync.Mutex<Board> = new_board(options)
+    let board: std.sync.Mutex<Board> = new_board(options, sticky)
     let failures: std.sync.Mutex<Vec<Error>> = no_errors()
     let ends: std.sync.Channel<internal.TaskEnd> = new_ends()
     defer close_ends(move ends)
@@ -644,9 +646,17 @@ fn temporal.internal.hear_kept(move answers: std.sync.Channel<internal.KeptAnswe
     }
 }
 
+priv fn still_running(all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> u64 {
+    let n: u64 = 0
+    for t in all { if !t.is_finished() { n += 1 } }
+    n
+}
+
 /// Starts the threads of the runs that are kept, and waits for them once there
-/// will be no more.
-priv fn keep_runs<W: WorkflowSet>(w: W) needs { internal.WorkflowWork, std.tasks.Tasks } {
+/// will be no more. A thread whose code catches every wait doesn't leave when it
+/// is told to. If there is one after `rest_done`, the rest of the worker, the
+/// program stops as it does for other workflows that never end.
+priv fn keep_runs<W: WorkflowSet>(w: W, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, std.tasks.Tasks } {
     // Runs on their way to their threads.
     let begun: std.sync.Mutex<Vec<internal.KeptStart>> = std.sync.Mutex.new(Vec.new_linear<internal.KeptStart>())
     scope {
@@ -664,6 +674,16 @@ priv fn keep_runs<W: WorkflowSet>(w: W) needs { internal.WorkflowWork, std.tasks
             })
         }
         internal.WorkflowWork.stop_keeping()
+        if still_running(running) > 0 {
+            while !rest_done.is_set() { let _ = rest_done.wait_timeout(1_000_000_000) }
+            let pause = std.sync.WaitFlag.new()
+            for _ in 0..100u64 { if still_running(running) > 0 { let _ = pause.wait_timeout(10_000_000) } }
+            // One that is only very long gets a second to end after all.
+            if still_running(running) > 0 { internal.WorkflowWork.wake_all() }
+            for _ in 0..100u64 { if still_running(running) > 0 { let _ = pause.wait_timeout(10_000_000) } }
+            std.sync.WaitFlag.close(move pause)
+            stopped_with_workflows_that_never_end(still_running(running))
+        }
         for t in move running { t.join_ok() }
     }
     Vec.drain_with(std.sync.Mutex.into_inner(move begun)) { move s => internal.drop_start(move s) }
@@ -773,20 +793,32 @@ priv fn workflow_pollers<W: WorkflowSet>(w: W, queue: str, identity: str, stop: 
     // Runs can only be kept where forks have threads of their own.
     let sticky: Option<str> = if options.max_cached_workflows > 0 && has_threads() { .Some("$identity-$queue-${std.sys.Clock.wall().ns}") } else { .None }
     provide { internal.WorkflowWork.Of(options, sticky) } {
-        scope {
-            let keeper = fork { if sticky.is_some() { keep_runs(w) } }
-            let quit = std.tasks.scope_token()
-            let number = Frontend.add_eager_worker(internal.WorkflowWork.as_eager_worker(queue))
-            let polls = polls_of(options.workflow_task_poller_behavior)
+        if sticky.is_none() { run_pollers(w, queue, identity, stop, options, sticky, rest_done) } else {
             scope {
-                // The one for eager starts is the last, so that it ends where forks
-                // run one after another.
-                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, sticky, polls), w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
-                for p in move pollers { p.join_ok() }
+                let over = std.sync.WaitFlag.new()
+                let keeper = fork { keep_runs(w, over) }
+                run_pollers(w, queue, identity, stop, options, sticky, rest_done)
+                internal.WorkflowWork.stop_keeping()
+                over.notify_all()
+                keeper.join_ok()
+                std.sync.WaitFlag.close(move over)
             }
-            internal.WorkflowWork.stop_keeping()
-            keeper.join_ok()
         }
         internal.WorkflowWork.report()
+    }
+}
+
+/// Runs the pollers until they stop.
+priv fn run_pollers<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, sticky: Option<str>, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    scope {
+        let quit = std.tasks.scope_token()
+        let number = Frontend.add_eager_worker(internal.WorkflowWork.as_eager_worker(queue))
+        let polls = polls_with(options, sticky)
+        scope {
+            // The one for eager starts is the last, so that it ends where forks
+            // run one after another.
+            let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, sticky, polls), w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
+            for p in move pollers { p.join_ok() }
+        }
     }
 }
