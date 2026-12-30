@@ -277,11 +277,13 @@ test "an order is charged once, whatever goes wrong while the code changes" (see
 }
 ```
 
+`simulate` rolls the new code out, as a Kubernetes `Deployment` does: for a while, old and new workers do tasks of the same run. [Another way to deploy it](#how-it-is-deployed) has to be said.
+
 Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. The simulation fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward.
 
 ### At every moment
 
-`simulate` picks the moment at random. `each_upgrade` tries them all: it runs the old code to its end, then runs it once for each moment at which the new code could take over, and always goes on to the end. Nothing else goes wrong:
+`simulate` picks when the deploy begins at random. `each_upgrade` changes over at one moment, and tries them all: it runs the old code to its end, then runs it once for each moment at which all workers could get the new code, and always goes on to the end. Nothing else goes wrong:
 
 ```blood
 test "an order is charged once, whenever the new code is deployed" {
@@ -310,11 +312,11 @@ A new run charges once, and every old history replays. But a run that was open h
 
 | `deploy` | What happens to open runs | Choose it when |
 |---|---|---|
-| `.AllAtOnce`, the default | From one moment on, all of them go on with the new code. | You stop the old workers before you start the new ones, or your workers have versions and the workflow is `.AutoUpgrade`. |
-| `.Rolling` | For a while, each workflow task goes to an old worker or a new one. | You replace workers one after another, as a Kubernetes `Deployment` does. |
+| `.Rolling`, the default in `simulate` | For a while, each workflow task goes to an old worker or a new one. | You replace workers one after another, as a Kubernetes `Deployment` does, or you don't know. |
+| `.AllAtOnce` | From one moment on, all of them go on with the new code. | You stop the old workers before you start the new ones, or your workers have versions and the workflow is `.AutoUpgrade`. |
 
 ```blood
-checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .Rolling)
+checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .AllAtOnce)
 ```
 
 In a rolling deploy, an old worker can get a run that a new one has worked on. If its code can't go on with that history, it fails the task, and the server gives it out again. After that, a worker only leaves the task to time out, as the Rust SDK does. Each time costs ten seconds unless you set another timeout, and more after the third attempt:
@@ -353,7 +355,7 @@ A change behind a patch takes three deploys:
 
 A query replays a closed run, so if you query those, wait until they are gone too. A test of all the versions in a row shows what a run that outlives two of the deploys does.
 
-`each_upgrade` takes one new version, for all workers at once. For the others, use `simulate`. If a mistake needs nothing but the deploys, turn the rest off with `during: temporal.testing.Conditions {}`, and it shows in more of the runs.
+`each_upgrade` takes one new version, for all workers at one moment. It refuses `.Rolling` and several versions: for those, use `simulate`. If a mistake needs nothing but the deploys, turn the rest off with `during: temporal.testing.Conditions {}`, and it shows in more of the runs.
 
 ### What isn't covered
 
@@ -479,7 +481,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | What a workflow does when a child fails or hangs | any of these with a fake child |
 | Any of these for a workflow with handlers | the same with `_with_client` |
 | That a code change is right for runs that are open | `each_upgrade` with `upgraded_to` |
-| The same while old and new workers run side by side | `simulate` with `upgraded_to` and `deploy: .Rolling` |
+| The same while old and new workers run side by side | `simulate` with `upgraded_to` |
 | That you can go back, or on to a third version | `simulate` with several `upgraded_to` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
