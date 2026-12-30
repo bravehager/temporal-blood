@@ -1387,7 +1387,8 @@ that the worker measures:
 | `local_activity_total`, `local_activity_execution_cancelled` | counter | `activity_type`, `workflow_type` |
 | `local_activity_execution_latency`, `local_activity_succeed_endtoend_latency` | histogram | `activity_type`, `workflow_type` |
 | `local_activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
-| `activity_task_received`, `activity_poll_no_task` | counter | |
+| `activity_task_received` | counter | `activity_type`, `workflow_type`, `eager` |
+| `activity_poll_no_task` | counter | |
 | `worker_start` | counter | |
 | `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
 | `num_pollers` | gauge | `poller_type` |
