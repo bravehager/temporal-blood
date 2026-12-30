@@ -10,8 +10,12 @@ priv struct MemoryBranch {
 /// `Executions.Memory`'s state: runs in creation order.
 priv struct MemoryExecutions {
     priv runs: Vec<MutableState>
+    /// Where each run is in `runs`, by its ID. None is ever removed.
+    priv places: Map<str, u64>
     priv current: Map<str, str>
     priv branches: Vec<MemoryBranch> = []
+    /// The same for `branches`.
+    priv branch_places: Map<str, u64>
     priv shards: Vec<MemoryShard> = [MemoryShard { info: ShardInfo { id: 1 } }]
     /// Nothing can change how many there are.
     priv decided: bool = false
@@ -25,10 +29,10 @@ priv struct MemoryShard {
     priv visibility_tasks: Vec<VisibilityTask> = []
 }
 
-priv fn MemoryExecutions.new() -> MemoryExecutions { MemoryExecutions { runs: [], current: Map.new() } }
+priv fn MemoryExecutions.new() -> MemoryExecutions { MemoryExecutions { runs: [], places: Map.new(), current: Map.new(), branch_places: Map.new() } }
 
 priv fn MemoryExecutions.index_of(m: MemoryExecutions, run_id: str) -> u64 fails { Executions.Error } {
-    m.runs.find_index { r => r.run_id == run_id } ?? fail .NotFound { run_id: run_id.clone() }
+    m.places.lookup(run_id) ?? fail .NotFound { run_id: run_id.clone() }
 }
 
 priv fn MemoryExecutions.shard_count(mut m: MemoryExecutions) -> u64 {
@@ -62,7 +66,7 @@ priv fn MemoryExecutions.update_shard(mut m: MemoryExecutions, info: ShardInfo, 
 priv fn MemoryExecutions.create(mut m: MemoryExecutions, shard: ShardRef, move run: RunWrite) fails { Executions.Error } {
     let s = m.held(shard)?
     if m.current.get_view(run.state.workflow_id) is .Some(current) {
-        let running = m.runs.any { r => r.run_id == current && r.status == .Running }
+        let running = m.places.lookup(current) is .Some(i) && m.runs[i].status == .Running
         if running { fail .AlreadyExists { workflow_id: run.state.workflow_id.clone(), run_id: current.to_owned() } }
     }
     m.insert_run(s, move run)
@@ -74,16 +78,31 @@ priv fn MemoryExecutions.insert_run(mut m: MemoryExecutions, s: u64, move run: R
     m.shards[s].add_tasks(move tasks)
     for t in move transfers { m.shards[s].transfer_tasks.push(move t) }
     if move visibility is .Some(t) { m.shards[s].visibility_tasks.push(move t) }
-    if begins_history(events) { m.branches.push(MemoryBranch { id: state.history_branch().branch_id }) }
+    if begins_history(events) { m.add_branch(state.history_branch().branch_id) }
     m.append_events(state, move events)
     m.current.insert(state.workflow_id.clone(), state.run_id.clone())
+    m.places.insert(state.run_id.clone(), m.runs.len())
     m.runs.push(move state)
+}
+
+priv fn MemoryExecutions.add_branch(mut m: MemoryExecutions, id: str) {
+    m.branch_places.insert(id.clone(), m.branches.len())
+    m.branches.push(MemoryBranch { id: id.clone() })
 }
 
 priv fn MemoryExecutions.append_events(mut m: MemoryExecutions, state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) {
     let id = state.history_branch().branch_id
-    let .Some(i) = m.branches.find_index { b => b.id == id } else { return }
-    for batch in move cut_batches(move events) { m.branches[i].batches.push(move batch) }
+    let .Some(i) = m.branch_places.lookup(id) else { return }
+    for batch in move cut_batches(move events) { m.branches[i].batches.push(fitted(move batch)) }
+}
+
+/// `batch` without the room for more that a list has once something was added:
+/// at least four events of 3.4 KB, where most batches have one or two.
+priv fn fitted(move batch: Vec<temporal.api.history.v1.HistoryEvent>) -> Vec<temporal.api.history.v1.HistoryEvent> {
+    if batch.cap() == batch.len() { return batch }
+    let out: Vec<temporal.api.history.v1.HistoryEvent> = Vec.with_capacity(batch.len())
+    for e in move batch { out.push(move e) }
+    out
 }
 
 /// How many tasks come before the first one after `key`.
@@ -142,7 +161,7 @@ priv fn MemoryExecutions.update(mut m: MemoryExecutions, shard: ShardRef, move r
 
 priv fn MemoryExecutions.fork_events(mut m: MemoryExecutions, run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } {
     let branch = forked(m.runs[m.index_of(run_id)?].history_branch(), fork_id.to_i64(), new_run_id)
-    m.branches.push(MemoryBranch { id: new_run_id.clone() })
+    m.add_branch(new_run_id)
     branch
 }
 
@@ -152,7 +171,7 @@ priv fn MemoryExecutions.update_with_new(mut m: MemoryExecutions, shard: ShardRe
     check_new(run.state, updates, m.current.get_cloned(run.state.workflow_id))?
     for w in updates { check_update(m.runs[m.index_of(w.state.run_id)?], w.state, w.events.view_of())? }
     let id = run.state.history_branch().branch_id
-    if !begins_history(run.events) && !m.branches.any({ b => b.id == id }) { fail .NotFound { run_id: run.state.run_id.clone() } }
+    if !begins_history(run.events) && !m.branch_places.contains(id) { fail .NotFound { run_id: run.state.run_id.clone() } }
     for w in updates { m.update(shard, w.clone())? }
     m.insert_run(s, move run)
 }
@@ -166,7 +185,7 @@ priv fn MemoryExecutions.batches_in(m: MemoryExecutions, branch: temporal.server
     for r in branch_ranges(branch) {
         let lo = std.num.max(from, r.begin_node_id)
         let hi = std.num.min(upto, r.end_node_id)
-        let .Some(i) = m.branches.find_index { b => b.id == r.branch_id } else { continue }
+        let .Some(i) = m.branch_places.lookup(r.branch_id) else { continue }
         for j in 0..m.branches[i].batches.len() {
             let begins = m.branches[i].batches[j][0].event_id
             if begins >= lo && begins < hi { out.push(BatchAt { branch: i, batch: j }) }
