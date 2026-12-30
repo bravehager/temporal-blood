@@ -29,6 +29,8 @@ Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, w
 
 A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.internal.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
+The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. These names are declared in full, as in `pub struct temporal.internal.Engine`, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
+
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
 The wire types in `pkg/api` are generated from Temporal's protos, and the server's own records in `pkg/server/api` too, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
@@ -81,7 +83,7 @@ Queries run last, on the state as the main function and handlers left it.
 
 ### Logs
 
-`Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+`temporal.internal.Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
 
 It is a layer of `temporal.Metrics` in the same way, and the count covers metrics along with lines. What a workflow measures is kept even if nothing takes metrics, and then dropped by the worker.
 
@@ -172,7 +174,7 @@ The defaults are Rust's. The worker takes a slot before it polls, because a task
 
 ### Workflow tasks at once
 
-Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
+Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `temporal.internal.WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
 
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
