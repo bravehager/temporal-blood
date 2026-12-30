@@ -152,7 +152,7 @@ and goes in a `temporal.Converted`:
 
 ```blood
 impl temporal.PayloadConverter for Money {
-    fn to_payload(m: Money) -> temporal.api.common.v1.Payload { temporal.Payload.with_encoding("text/money", std.bytes.of_str("${m.cents}")) }
+    fn to_payload(m: Money) -> temporal.api.common.v1.Payload fails { temporal.PayloadConversionError } { temporal.Payload.with_encoding("text/money", std.bytes.of_str("${m.cents}")) }
     fn from_payload(p: temporal.api.common.v1.Payload) -> Money fails { temporal.PayloadConversionError } { .. }
 }
 
@@ -164,6 +164,19 @@ all of a client's values, which tries each encoding in turn. There is none here:
 each type says how it is sent, so a value is never sent in another way because of
 a client's options. To change JSON alone, write the type's `std.Json` by hand. To
 encrypt or compress everything, use a [codec](#payload-codecs).
+
+`to_payload` can fail. Then so does what would have sent the value, wherever it
+is in it, and nothing is sent:
+
+| Who sends it | What happens |
+|---|---|
+| A workflow that waits for an activity, or signals another workflow | the call raises a `temporal.Failure` whose `kind` is `PayloadEncode` |
+| A workflow that starts a child | the call raises `temporal.ChildWorkflowStartError.PayloadConversion` |
+| A workflow that lets either through, or whose result, failure, memo or next run can't be sent | its workflow task fails, and is tried again |
+| An update or a query | it fails |
+| An activity, with its result or failure | the attempt fails, and the retry policy decides |
+| An activity, with a heartbeat | the heartbeat goes out without it, and the worker logs a warning, once for each attempt |
+| A client | the call fails with `PayloadConversion` |
 
 Workflows call activities explicitly, as in Rust:
 
@@ -2177,8 +2190,13 @@ and a workflow replays even if it gives other bytes each time.
 - `context` has the namespace and the workflow's ID, to choose a key by or to
   tie a value to its workflow. A child's input and result have the child's ID,
   and a signal to another workflow has that one's. The ID is empty for a
-  schedule, and for an activity that is finished by its task token. The
-  other SDKs' context also describes the activity; ours doesn't.
+  schedule.
+- `context.activity` has the ID, type and task queue of an activity, for its
+  input, headers and summary, its heartbeats and how it ended, and whether it
+  is a local one. As in Go, Java and Python, it is the same for the workflow and
+  the worker. A program that [finishes an activity](#finishing-later) which it
+  didn't run has to say whose it is: `h.with_context(context).complete("yes")?`.
+  Without that, the context has only the workflow, or nothing for a task token.
 - A layer that needs a `temporal.PayloadCodec` and is one makes a chain. With
   `{ Encryption, Compression, temporal.Client.Encoded }`, values are compressed
   and then encrypted, if `Compression` calls the codec under it.

@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 86 | 0 | 48 | 7 |
+| Features | 141 | 90 | 0 | 44 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 78 | 10 | 38 | 2 |
-| Rust tests, one by one | 285 | 195 | 28 | 60 | 2 |
+| Rust tests, in groups | 128 | 81 | 10 | 35 | 2 |
+| Rust tests, one by one | 285 | 200 | 28 | 55 | 2 |
 
 ## Blockers
 
@@ -37,10 +37,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version | 6 | 6 | 1 | 1 |
-| payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 5 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
+| external storage | SDK | Storing large payloads elsewhere. Experimental in the other SDKs | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
@@ -104,7 +104,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way" |
 | eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
-| external_storage (specification only) | blocked | payload conversion |
+| external_storage (specification only) | blocked | external storage |
 | local_activity/backoff_with_persistent_timer (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/cancel_abandon (specification only) | works | "canceling a local activity" |
 | local_activity/cancel_failing (specification only) | works | "canceling a local activity", "canceling a local activity that the worker waits to try again" |
@@ -160,14 +160,14 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | schedule/trigger | works | "a schedule's whole life on our server" |
 | search_attributes/set (specification only) | blocked | search attributes, describing workflows |
 | search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
-| serialization_context/activity_payloads | blocked | payload conversion |
-| serialization_context/async_activity_completion | blocked | payload conversion |
+| serialization_context/activity_payloads | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
+| serialization_context/async_activity_completion | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/child_workflow_payloads_default_id | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/continue_as_new | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/external_signal | works | "keys change and codecs fail on our server" |
-| serialization_context/failure | blocked | payload conversion |
-| serialization_context/local_activity_payloads | blocked | payload conversion |
+| serialization_context/failure | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
+| serialization_context/local_activity_payloads | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
 | signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
@@ -239,7 +239,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
 | activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
 | activities.rs: An activity type the worker does not serve | works | "a worker runs only the activities registered on it" | `unregistered_activity_type_fails_activity_task_not_worker` |
-| activities.rs: An argument that fails to serialize | blocked | payload conversion. Arguments are encoded with `std.Json` or a `PayloadConverter`, which can't fail | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
+| activities.rs: An argument that fails to serialize | works | "a workflow task fails if the workflow sends what can't be converted"; "a workflow can go on after a value that can't be converted" | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
 | activities.rs: Start-to-close timeout reaches the workflow | works | "a timeout keeps saying which timeout it was" | `started_activity_timeout` |
 | activities.rs: A long activity past its timeout | works | "long_activity_timeout_repro: a running worker outlasts start-to-close and carries on" | `long_activity_timeout_repro` |
 | activities.rs: A retry sees the latest heartbeat details | works | "heartbeats are throttled, and the last one reaches the retry" | `activity_failure_includes_latest_heartbeat_on_retry` |
@@ -259,7 +259,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | cancel_wf.rs: Workflow cancellation: details, shielded cleanup, how the run closes | works | "a canceled workflow cleans up, wherever the cancel comes", "a cancel lasts, so the next wait raises it too", "workflow code cancels, is canceled and cleans up, on a real server" | `workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details`, `wf_completing_with_cancelled` |
 | child_workflows.rs: Start a child and get its result | works | "children start, end and are canceled on our server" | `child_workflow_happy_path`, `untyped_child_workflow_happy_path`, `single_child_workflow_until_completion`, `child_workflow_unit_result_none_payload` |
 | child_workflows.rs: A child that fails to start | works | "a child that doesn't start says why" | `single_child_workflow_start_fail` |
-| child_workflows.rs: Child arguments or signals that fail to serialize | blocked | payload conversion | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
+| child_workflows.rs: Child arguments or signals that fail to serialize | works | "a workflow can go on after a value that can't be converted" | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
 | child_workflows.rs: Signal a child | works | "a workflow signals its child and another workflow, and cancels both" | `signal_child_workflow` |
 | child_workflows.rs: Cancel after continue-as-new | works | "children start, end and are canceled on our server" | `cancel_child_workflow_after_continue_as_new` |
 | child_workflows.rs: Cancel a child after canceling an external workflow | works | "a workflow signals its child and another workflow, and cancels both" | `cancel_child_after_cancel_external_uses_correct_seq` |
@@ -345,7 +345,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signals.rs: Signal-with-start from a workflow test | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs"; "headers reach the code they are for on our server" | `sends_signal_with_create_wf` |
 | signals.rs: Signal a child | works | "children start, end and are canceled on our server" | `sends_signal_to_child` |
 | signals.rs: Cancel a signal before it is sent | works | "a signal canceled in the task that sends it is never sent" | `cancels_before_sending` |
-| signals.rs: A signal that fails to serialize | blocked | payload conversion | `signal_serialization_failure` |
+| signals.rs: A signal that fails to serialize | works | "a workflow can go on after a value that can't be converted" | `signal_serialization_failure` |
 | stickyness.rs: A workflow that never sticks, and one replayed after a cache miss | works | "every demo scenario completes with its expected result" (every task replays the whole history here, so each is a cache miss) | `timer_workflow_not_sticky`, `cache_miss_ok` |
 | stickyness.rs: Task timeout on a sticky queue | blocked | sticky execution | `timer_workflow_timeout_on_sticky` |
 | timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |

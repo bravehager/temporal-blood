@@ -18,8 +18,21 @@ namespace temporal
 @derive(Eq, Show) pub struct SerializationContext {
     pub temporal_namespace: str
     /// Empty if it isn't known: in a schedule, whose server gives each workflow
-    /// its ID, and when an activity is finished by its task token.
+    /// its ID, and when an activity is finished by its task token in a program
+    /// that doesn't know it (`AsyncActivityHandle.with_context`).
     pub workflow_id: str
+    /// The activity whose payloads they are: its input, headers and summary,
+    /// its heartbeats, and how it ended. `.None` for the workflow's own.
+    pub activity: Option<ActivitySerializationContext> = .None
+}
+
+/// An activity, for a codec.
+@derive(Eq, Show) pub struct ActivitySerializationContext {
+    pub activity_id: str
+    pub activity_type: str
+    /// Empty for a local activity, which has none.
+    pub task_queue: str
+    pub is_local: bool = false
 }
 
 /// Why payloads can't be encoded or decoded. Someone who may not read the
@@ -83,6 +96,8 @@ priv struct Coding {
 priv fn Coding.of(c: Coding, workflow_id: str) -> Coding {
     Coding { out: c.out, context: SerializationContext { temporal_namespace: c.context.temporal_namespace.clone(), workflow_id: workflow_id.clone() } }
 }
+/// For one of the workflow's activities, if it is known.
+priv fn Coding.of_activity(c: Coding, a: Option<ActivitySerializationContext>) -> Coding { Coding { out: c.out, context: SerializationContext { activity: a.clone(), ..c.context.clone() } } }
 priv fn Coding.of_run(c: Coding, run: Option<temporal.api.common.v1.WorkflowExecution>) -> Coding { c.of(if run is .Some(r) { r.workflow_id.clone() } else { "" }) }
 
 priv fn Coding.all(c: Coding, payloads: Vec<temporal.api.common.v1.Payload>) -> Vec<temporal.api.common.v1.Payload> needs { PayloadCodec } fails { PayloadConversionError } {
@@ -238,15 +253,22 @@ priv fn is_value_in_marker(name: str, key: str) -> bool { name == LOCAL_ACTIVITY
 priv fn Coding.command(c: Coding, mut command: temporal.api.command.v1.Command) needs { PayloadCodec } fails { PayloadConversionError } {
     let its = c.of(c.context.workflow_id)
     command.attributes = match command.attributes {
-        .Some(.ScheduleActivityTaskCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.ScheduleActivityTaskCommandAttributes(n)) },
+        .Some(.ScheduleActivityTaskCommandAttributes(a)) => {
+            let n = a.clone()
+            its = c.of_activity(.Some(activity_context(n.activity_id, n.activity_type, n.task_queue)))
+            its.list(mut n.input)?
+            its.header(mut n.header)?
+            .Some(.ScheduleActivityTaskCommandAttributes(n))
+        },
         .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.result)?; .Some(.CompleteWorkflowExecutionCommandAttributes(n)) },
         .Some(.FailWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.FailWorkflowExecutionCommandAttributes(n)) },
         .Some(.CancelWorkflowExecutionCommandAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.CancelWorkflowExecutionCommandAttributes(n)) },
         .Some(.RecordMarkerCommandAttributes(a)) => {
             let n = a.clone()
-            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { c.list(mut n.details[i].value)? } }
-            c.header(mut n.header)?
-            c.failure(mut n.failure)?
+            its = c.of_activity(if n.marker_name == LOCAL_ACTIVITY_MARKER { local_activity_context([v.clone() for d in n.details if d.key == "data" && d.value is .Some(v)]) } else { .None })
+            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { its.list(mut n.details[i].value)? } }
+            its.header(mut n.header)?
+            its.failure(mut n.failure)?
             .Some(.RecordMarkerCommandAttributes(n))
         },
         .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(a)) => {
@@ -289,8 +311,43 @@ priv fn Coding.command(c: Coding, mut command: temporal.api.command.v1.Command) 
     for i in 0..command.event_group_markers.len() { c.group_marker(mut command.event_group_markers[i])? }
 }
 
-priv fn Coding.event(c: Coding, mut e: temporal.api.history.v1.HistoryEvent) needs { PayloadCodec } fails { PayloadConversionError } {
-    let its = c.of(c.context.workflow_id)
+/// The activities that have been scheduled in a history, by their events.
+priv struct Scheduled { all: Map<i64, ActivitySerializationContext> }
+priv fn Scheduled.new() -> Scheduled { Scheduled { all: Map.new() } }
+priv fn Scheduled.note(mut s: Scheduled, e: temporal.api.history.v1.HistoryEvent) {
+    if e.attributes is .Some(.ActivityTaskScheduledEventAttributes(a)) { s.all.insert(e.event_id, activity_context(a.activity_id, a.activity_type, a.task_queue)) }
+}
+
+/// The event that scheduled the activity that `e` is about.
+priv fn scheduled_before(e: temporal.api.history.v1.HistoryEvent) -> Option<i64> {
+    match e.attributes {
+        .Some(.ActivityTaskStartedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskFailedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => .Some(a.scheduled_event_id),
+        _ => .None,
+    }
+}
+
+priv fn activity_context(id: str, ty: Option<temporal.api.common.v1.ActivityType>, queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> ActivitySerializationContext {
+    ActivitySerializationContext { activity_id: id.clone(), activity_type: if ty is .Some(t) { t.name.clone() } else { "" }, task_queue: if queue is .Some(q) { q.name.clone() } else { "" } }
+}
+
+/// The local activity of a marker, from what the SDK wrote in it.
+priv fn local_activity_context(data: Vec<temporal.api.common.v1.Payloads>) -> Option<ActivitySerializationContext> {
+    for d in data {
+        let of: Option<LocalActivityName> = try internal.Payload.from_wire_result(.Some(d.clone())).decode<LocalActivityName>()
+        if of is .Some(x) { return .Some(ActivitySerializationContext { activity_id: x.activity_id.clone(), activity_type: x.activity_type.clone(), task_queue: "", is_local: true }) }
+    }
+    .None
+}
+@derive(std.Json) priv struct LocalActivityName { pub activity_id: str, pub activity_type: str }
+
+priv fn Coding.event(c: Coding, mut e: temporal.api.history.v1.HistoryEvent, mut scheduled: Scheduled) needs { PayloadCodec } fails { PayloadConversionError } {
+    scheduled.note(e)
+    let about = if e.attributes is .Some(.ActivityTaskScheduledEventAttributes(_)) { Option.Some(e.event_id) } else { scheduled_before(e) }
+    let its = if about is .Some(id) { c.of_activity(scheduled.all.get_cloned(id)) } else { c.of(c.context.workflow_id) }
     e.attributes = match e.attributes {
         .Some(.WorkflowExecutionStartedEventAttributes(a)) => {
             let n = a.clone()
@@ -315,17 +372,18 @@ priv fn Coding.event(c: Coding, mut e: temporal.api.history.v1.HistoryEvent) nee
             .Some(.WorkflowExecutionContinuedAsNewEventAttributes(n))
         },
         .Some(.WorkflowTaskFailedEventAttributes(a)) => { let n = a.clone(); c.remark(mut n.failure); .Some(.WorkflowTaskFailedEventAttributes(n)) },
-        .Some(.ActivityTaskScheduledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.ActivityTaskScheduledEventAttributes(n)) },
-        .Some(.ActivityTaskStartedEventAttributes(a)) => { let n = a.clone(); c.remark(mut n.last_failure); .Some(.ActivityTaskStartedEventAttributes(n)) },
-        .Some(.ActivityTaskCompletedEventAttributes(a)) => { let n = a.clone(); c.list(mut n.result)?; .Some(.ActivityTaskCompletedEventAttributes(n)) },
-        .Some(.ActivityTaskFailedEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.ActivityTaskFailedEventAttributes(n)) },
-        .Some(.ActivityTaskTimedOutEventAttributes(a)) => { let n = a.clone(); c.failure(mut n.failure)?; .Some(.ActivityTaskTimedOutEventAttributes(n)) },
-        .Some(.ActivityTaskCanceledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.details)?; .Some(.ActivityTaskCanceledEventAttributes(n)) },
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => { let n = a.clone(); its.list(mut n.input)?; its.header(mut n.header)?; .Some(.ActivityTaskScheduledEventAttributes(n)) },
+        .Some(.ActivityTaskStartedEventAttributes(a)) => { let n = a.clone(); its.remark(mut n.last_failure); .Some(.ActivityTaskStartedEventAttributes(n)) },
+        .Some(.ActivityTaskCompletedEventAttributes(a)) => { let n = a.clone(); its.list(mut n.result)?; .Some(.ActivityTaskCompletedEventAttributes(n)) },
+        .Some(.ActivityTaskFailedEventAttributes(a)) => { let n = a.clone(); its.failure(mut n.failure)?; .Some(.ActivityTaskFailedEventAttributes(n)) },
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) => { let n = a.clone(); its.failure(mut n.failure)?; .Some(.ActivityTaskTimedOutEventAttributes(n)) },
+        .Some(.ActivityTaskCanceledEventAttributes(a)) => { let n = a.clone(); its.list(mut n.details)?; .Some(.ActivityTaskCanceledEventAttributes(n)) },
         .Some(.MarkerRecordedEventAttributes(a)) => {
             let n = a.clone()
-            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { c.list(mut n.details[i].value)? } }
-            c.header(mut n.header)?
-            c.failure(mut n.failure)?
+            its = c.of_activity(if n.marker_name == LOCAL_ACTIVITY_MARKER { local_activity_context([v.clone() for d in n.details if d.key == "data" && d.value is .Some(v)]) } else { .None })
+            for i in 0..n.details.len() { if is_value_in_marker(n.marker_name, n.details[i].key) { its.list(mut n.details[i].value)? } }
+            its.header(mut n.header)?
+            its.failure(mut n.failure)?
             .Some(.MarkerRecordedEventAttributes(n))
         },
         .Some(.WorkflowExecutionSignaledEventAttributes(a)) => { let n = a.clone(); c.list(mut n.input)?; c.header(mut n.header)?; .Some(.WorkflowExecutionSignaledEventAttributes(n)) },
@@ -394,25 +452,47 @@ priv fn Coding.event(c: Coding, mut e: temporal.api.history.v1.HistoryEvent) nee
     for i in 0..e.event_group_markers.len() { c.group_marker(mut e.event_group_markers[i])? }
 }
 
-priv fn Coding.history(c: Coding, mut h: Option<temporal.api.history.v1.History>) needs { PayloadCodec } fails { PayloadConversionError } {
+/// Decodes a page of the history of `run`. One that ends an activity needn't
+/// have its start, which is on a page before it then.
+priv fn Coding.history(c: Coding, mut h: Option<temporal.api.history.v1.History>, run: Option<temporal.api.common.v1.WorkflowExecution>) needs { Frontend, PayloadCodec } fails { PayloadConversionError } {
     if std.mem.replace(mut h, .None) is .Some(all) {
-        for i in 0..all.events.len() { c.event(mut all.events[i])? }
+        let scheduled = Scheduled.new()
+        for e in all.events { scheduled.note(e) }
+        let missing = [id for e in all.events if scheduled_before(e) is .Some(id) && scheduled.all.get_view(id).is_none()]
+        if !missing.is_empty() { scheduled.find(missing, run)? }
+        for i in 0..all.events.len() { c.event(mut all.events[i], mut scheduled)? }
         h = .Some(all)
+    }
+}
+
+/// Reads the history of `run` from its start until it has found the activities
+/// that the events `missing` scheduled.
+priv fn Scheduled.find(mut s: Scheduled, missing: Vec<i64>, run: Option<temporal.api.common.v1.WorkflowExecution>) needs { Frontend } fails { PayloadConversionError } {
+    let token: Vec<u8> = []
+    loop {
+        let page = Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: run.clone(), next_page_token: token.clone() }) catch {
+            e => fail PayloadConversionError { message: "can't read which activity a result is of: ${e.message}" }
+        }
+        if page.history is .Some(h) { for e in h.events { s.note(e) } }
+        token = page.next_page_token.clone()
+        if token.is_empty() || missing.all({ id => s.all.get_view(id).is_some() }) { return }
     }
 }
 
 /// `events`, the history of the workflow in `context`, decoded. This is for a
 /// history that didn't come from a client with `Client.Encoded`, such as a
-/// file, so that `replay` can read it.
+/// file, so that `replay` can read it. The end of an activity whose start isn't
+/// in `events` is decoded without `activity` in the context.
 pub fn decode_history(events: Vec<temporal.api.history.v1.HistoryEvent>, context: SerializationContext) -> Vec<temporal.api.history.v1.HistoryEvent> needs { PayloadCodec } fails { PayloadConversionError } {
     let c = Coding { out: false, context: context.clone() }
     let out = events.clone()
-    for i in 0..out.len() { c.event(mut out[i])? }
+    let scheduled = Scheduled.new()
+    for i in 0..out.len() { c.event(mut out[i], mut scheduled)? }
     out
 }
 
-priv fn Coding.workflow_task(c: Coding, mut t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { PayloadCodec } fails { PayloadConversionError } {
-    c.history(mut t.history)?
+priv fn Coding.workflow_task(c: Coding, mut t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { Frontend, PayloadCodec } fails { PayloadConversionError } {
+    c.history(mut t.history, t.workflow_execution)?
     c.query(mut t.query)?
     for i in 0..t.queries.len() { c.query(mut t.queries[i].value)? }
     for i in 0..t.messages.len() { c.message(mut t.messages[i])? }
@@ -469,6 +549,25 @@ priv fn id_in_resource(resource_id: str) -> str { std.text.strip_prefix(resource
 priv const OPEN_QUERY_TASKS: u64 = 10_000
 priv fn no_query_tasks() -> std.sync.Mutex<Vec<(Vec<u8>, str)>> { std.sync.Mutex.new([]) }
 
+/// The activities that programs of this client have to answer for, by what they
+/// are answered with. One that is finished later may stay for long.
+priv const OPEN_ACTIVITIES: u64 = 10_000
+priv fn no_activities() -> std.sync.Mutex<Vec<(ActivityIdentifier, SerializationContext)>> { std.sync.Mutex.new([]) }
+priv fn keep_activity(mut open: Vec<(ActivityIdentifier, SerializationContext)>, by: ActivityIdentifier, context: SerializationContext) {
+    if open.find_index({ a => a.0 == by }) is .Some(i) { let _ = open.try_remove(i) }
+    if open.len() >= OPEN_ACTIVITIES { let _ = open.try_remove(0) }
+    open.push((by.clone(), context.clone()))
+}
+/// The context of the activity that `by` answers for. If it isn't known, it is
+/// that of the workflow.
+priv fn context_of(open: Vec<(ActivityIdentifier, SerializationContext)>, by: ActivityIdentifier, otherwise: SerializationContext) -> SerializationContext {
+    for a in open { if a.0 == by { return a.1.clone() } }
+    otherwise.clone()
+}
+priv fn forget_activity(mut open: Vec<(ActivityIdentifier, SerializationContext)>, by: ActivityIdentifier) {
+    if open.find_index({ a => a.0 == by }) is .Some(i) { let _ = open.try_remove(i) }
+}
+
 /// Tells the server that `task` can't be decoded. As with other failures, only
 /// the first is told. The worker's next tries are left to time out. `by` is the
 /// worker's version.
@@ -490,7 +589,7 @@ priv fn refuse_workflow_task(task: temporal.api.workflowservice.v1.PollWorkflowT
 priv fn refuse_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, e: PayloadConversionError, queue: str, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) needs { Frontend, PayloadCodec, std.Log } {
     let reply = unreadable_activity(task, "Failed decoding activity task: ${e.message}", identity)
     log_failed_activity(.Failed(reply.clone()), task, queue)
-    let told: Option<Error> = match try sending(id_in(task.workflow_execution)).failure(mut reply.failure) {
+    let told: Option<Error> = match try sending(id_in(task.workflow_execution)).of_activity(.Some(activity_of(task, queue))).failure(mut reply.failure) {
         .Ok(_) => (try Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { worker_version: stamp_of(by), deployment_options: by.clone(), ..reply })).err(),
         .Err(why) => .Some(why.encoding()),
     }
@@ -513,10 +612,18 @@ priv fn receive_task(mut came: Option<temporal.api.workflowservice.v1.PollWorkfl
     }
 }
 
+priv fn activity_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> ActivitySerializationContext {
+    ActivitySerializationContext { activity_id: task.activity_id.clone(), task_queue: queue.clone(), ..activity_context("", task.activity_type, .None) }
+}
+
+priv fn task_context(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> SerializationContext needs { Frontend } {
+    SerializationContext { temporal_namespace: Frontend.temporal_namespace(), workflow_id: id_in(task.workflow_execution), activity: .Some(activity_of(task, queue)) }
+}
+
 /// Decodes an activity's task. If that fails, the attempt does too, and the
 /// worker shouldn't see it.
 priv fn receive_activity(mut task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, by: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) -> bool needs { Frontend, PayloadCodec, std.Log } {
-    let c = receiving(id_in(task.workflow_execution))
+    let c = receiving(id_in(task.workflow_execution)).of_activity(.Some(activity_of(task, queue)))
     let read = try { c.header(mut task.header)?; c.list(mut task.input)?; c.list(mut task.heartbeat_details)? }
     if read is .Err(e) { refuse_activity_task(task, e, queue, identity, by) }
     read.is_ok()
@@ -543,6 +650,7 @@ priv fn queue_asked(req: temporal.api.workflowservice.v1.RespondWorkflowTaskComp
 /// task instead, and the server tries it again.
 pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
     let queries: std.sync.Mutex<Vec<(Vec<u8>, str)>> = no_query_tasks()
+    let activities: std.sync.Mutex<Vec<(ActivityIdentifier, SerializationContext)>> = no_activities()
 
     fn start_workflow_execution(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
@@ -565,6 +673,7 @@ pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
     // No calls to the server. The tasks come with the answers below.
     fn add_eager_worker(move w: internal.EagerWorker) -> u64 { Frontend.add_eager_worker(move w) }
     fn remove_eager_worker(number: u64) { Frontend.remove_eager_worker(number) }
+    fn describe_activity(identifier: ActivityIdentifier, context: SerializationContext) { activities.with { mut open => keep_activity(mut open, identifier, context) } }
     fn reserve_eager_slot(task_queue: str) -> Option<internal.EagerSlot> { Frontend.reserve_eager_slot(task_queue) }
     fn reset_workflow_execution(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse fails { Error } {
         let r = req.clone()
@@ -613,7 +722,7 @@ pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
     fn count_workflow_executions(req: temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest) -> temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse fails { Error } { Frontend.count_workflow_executions(req)? }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { Error } {
         let page = Frontend.get_workflow_execution_history(req)?
-        receiving(id_in(req.execution)).history(mut page.history) catch { e => fail e.decoding() }
+        receiving(id_in(req.execution)).history(mut page.history, req.execution) catch { e => fail e.decoding() }
         page
     }
     fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
@@ -637,7 +746,12 @@ pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
         let answer = Frontend.respond_workflow_task_completed(r)?
         receive_task(mut answer.workflow_task, req.identity, req.deployment_options)
         let came = std.mem.take(mut answer.activity_tasks)
-        for i in 0..came.len() { if receive_activity(mut came[i], queue_asked(req, came[i].activity_id), req.identity, req.deployment_options) { answer.activity_tasks.push(came[i].clone()) } }
+        for i in 0..came.len() {
+            let queue = queue_asked(req, came[i].activity_id)
+            if !receive_activity(mut came[i], queue, req.identity, req.deployment_options) { continue }
+            activities.with { mut open => keep_activity(mut open, .TaskToken(came[i].task_token.clone()), task_context(came[i], queue)) }
+            answer.activity_tasks.push(came[i].clone())
+        }
         answer
     }
     fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { Error } {
@@ -676,49 +790,72 @@ pub layer Frontend.Encoded: Frontend needs { Frontend, PayloadCodec, std.Log } {
     fn update_outcome(wait_id: str) -> UpdateProgress fails { Error } { decoded_update(Frontend.update_outcome(wait_id)?)? }
     fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
         let .Some(task) = Frontend.poll_activity_task_queue(req)? else { return .None }
-        if receive_activity(mut task, if req.task_queue is .Some(q) { q.name.clone() } else { "" }, req.identity, req.deployment_options) { .Some(task) } else { .None }
+        let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+        if !receive_activity(mut task, queue, req.identity, req.deployment_options) { return .None }
+        activities.with { mut open => keep_activity(mut open, .TaskToken(task.task_token.clone()), task_context(task, queue)) }
+        .Some(task)
     }
     fn record_activity_task_heartbeat(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse fails { Error } {
         let r = req.clone()
-        sending(id_in_resource(r.resource_id)).list(mut r.details) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.TaskToken(r.task_token.clone())
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(id_in_resource(r.resource_id)).context) } }
+        c.list(mut r.details) catch { e => fail e.encoding() }
         Frontend.record_activity_task_heartbeat(r)?
     }
     fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { Error } {
         let r = req.clone()
-        sending(id_in_resource(r.resource_id)).list(mut r.result) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.TaskToken(r.task_token.clone())
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(id_in_resource(r.resource_id)).context) } }
+        c.list(mut r.result) catch { e => fail e.encoding() }
         Frontend.respond_activity_task_completed(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     fn respond_activity_task_canceled(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest) fails { Error } {
         let r = req.clone()
-        sending(id_in_resource(r.resource_id)).list(mut r.details) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.TaskToken(r.task_token.clone())
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(id_in_resource(r.resource_id)).context) } }
+        c.list(mut r.details) catch { e => fail e.encoding() }
         Frontend.respond_activity_task_canceled(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     fn respond_activity_task_failed(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest) fails { Error } {
         let r = req.clone()
-        let c = sending(id_in_resource(r.resource_id))
+        let by = ActivityIdentifier.TaskToken(r.task_token.clone())
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(id_in_resource(r.resource_id)).context) } }
         try { c.failure(mut r.failure)?; c.list(mut r.last_heartbeat_details)? } catch { e => fail e.encoding() }
         Frontend.respond_activity_task_failed(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     fn record_activity_task_heartbeat_by_id(req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse fails { Error } {
         let r = req.clone()
-        sending(r.workflow_id).list(mut r.details) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.ById { workflow_id: r.workflow_id.clone(), activity_id: r.activity_id.clone(), run_id: r.run_id.clone() }
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(r.workflow_id).context) } }
+        c.list(mut r.details) catch { e => fail e.encoding() }
         Frontend.record_activity_task_heartbeat_by_id(r)?
     }
     fn respond_activity_task_completed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest) fails { Error } {
         let r = req.clone()
-        sending(r.workflow_id).list(mut r.result) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.ById { workflow_id: r.workflow_id.clone(), activity_id: r.activity_id.clone(), run_id: r.run_id.clone() }
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(r.workflow_id).context) } }
+        c.list(mut r.result) catch { e => fail e.encoding() }
         Frontend.respond_activity_task_completed_by_id(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     fn respond_activity_task_canceled_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest) fails { Error } {
         let r = req.clone()
-        sending(r.workflow_id).list(mut r.details) catch { e => fail e.encoding() }
+        let by = ActivityIdentifier.ById { workflow_id: r.workflow_id.clone(), activity_id: r.activity_id.clone(), run_id: r.run_id.clone() }
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(r.workflow_id).context) } }
+        c.list(mut r.details) catch { e => fail e.encoding() }
         Frontend.respond_activity_task_canceled_by_id(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     fn respond_activity_task_failed_by_id(req: temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest) fails { Error } {
         let r = req.clone()
-        let c = sending(r.workflow_id)
+        let by = ActivityIdentifier.ById { workflow_id: r.workflow_id.clone(), activity_id: r.activity_id.clone(), run_id: r.run_id.clone() }
+        let c = Coding { out: true, context: activities.with { open => context_of(open, by, sending(r.workflow_id).context) } }
         try { c.failure(mut r.failure)?; c.list(mut r.last_heartbeat_details)? } catch { e => fail e.encoding() }
         Frontend.respond_activity_task_failed_by_id(r)?
+        activities.with { mut open => forget_activity(mut open, by) }
     }
     // Names, versions and times.
     fn describe_worker_deployment(req: temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse fails { Error } { Frontend.describe_worker_deployment(req)? }
