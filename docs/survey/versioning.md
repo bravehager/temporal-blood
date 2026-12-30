@@ -8,7 +8,7 @@ versions of the code in one worker and lets each run remember which it uses.
 server send each run to the right one.
 
 Patching is built here ([DEFINITIONS.md](../DEFINITIONS.md#changing-a-workflow)),
-and so is a way to test a change ([TESTING.md](../TESTING.md#change-the-code-at-every-moment)).
+and so is a way to test a change ([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
 Worker versioning isn't.
 
 Checked against source at the releases below on 2026-12-29. "Seen" marks what
@@ -444,7 +444,7 @@ In all but the last rows, the old workflow charges, sleeps for a minute and ship
 
 The row in bold is the reason for the tool. No history disagrees with the code.
 Only running on shows the second charge, and only the test's own `assert` can say
-that it is wrong. [TESTING.md](../TESTING.md#change-the-code-at-every-moment)
+that it is wrong. [TESTING.md](../TESTING.md#change-the-code-of-open-runs)
 shows the code.
 
 | | Recorded histories | Every moment |
@@ -466,7 +466,9 @@ Its limits:
   the old branch does.
 - **The two versions share the activities.** A worker that no longer has an
   activity the old code scheduled isn't covered.
-- **One switch in each run.** In a rolling deployment tasks go back and forth, and
-  an old worker that meets a new marker fails its task. Temporal expects that and
-  retries. Our own simulation has it ([TESTING.md](../TESTING.md#simulation)).
+- **One switch in each run, for all workers.** In a rolling deployment tasks go
+  back and forth, and an old worker that meets a new marker fails its task.
+  Temporal expects that and retries. `temporal.testing.simulate` has rolling
+  deployments, and several one after another
+  ([TESTING.md](../TESTING.md#how-it-is-deployed)).
 - **Nothing else goes wrong**, as in `each_termination`.

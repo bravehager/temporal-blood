@@ -264,25 +264,38 @@ A reset takes back the results of local activities that came after the point, so
 
 Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/testing/resets_tests.blood) has a shop that passes and one that charges twice.
 
-## Change the code at every moment
+## Change the code of open runs
 
-Runs that are open when you deploy a change to a workflow go on with the new code ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)). `each_upgrade` runs the old code to its end, then runs it once for each moment at which the new code could take over, and always goes on to the end:
+Runs that are open when you deploy a change to a workflow go on with the new code ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)). `upgraded_to` says so in a test. Pass its result wherever a workflow goes:
+
+```blood
+test "an order is charged once, whatever goes wrong while the code changes" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+        let _ = temporal.testing.simulate(mut tape, checkout_v1_workflow.upgraded_to(checkout_workflow), "order-1")?
+        assert Ledger.charged("order-1") == 1
+    }
+}
+```
+
+Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. The simulation fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward.
+
+### At every moment
+
+`simulate` picks the moment at random. `each_upgrade` tries them all: it runs the old code to its end, then runs it once for each moment at which the new code could take over, and always goes on to the end. Nothing else goes wrong:
 
 ```blood
 test "an order is charged once, whenever the new code is deployed" {
     let upgrades = temporal.testing.each_upgrade()
     while upgrades.next()? {
         provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
-            let _ = upgrades.simulate(checkout_v1_workflow, checkout_workflow, "order-1")?
+            let _ = upgrades.simulate(checkout_v1_workflow.upgraded_to(checkout_workflow), "order-1")?
             assert Ledger.charged("order-1") == 1
         }
     }
 }
 ```
 
-Keep a copy of the old function under another name for this, such as `checkout_v1`. The run always has the old one's workflow type. `simulate` fails if the new code disagrees with the history, never finishes, or can't replay the whole run afterward. Runs that continued as new before the upgrade don't count.
-
-The assert matters as much. This change moves the charge to the end, with a patch for each half:
+The assert matters as much as the replay. This change moves the charge to the end, with a patch for each half:
 
 ```blood
 if !temporal.Workflow.patched("no-early-charge") { let _ = Shop.execute_charge(order, quick())? }
@@ -293,34 +306,66 @@ if temporal.Workflow.patched("late-charge") { let _ = Shop.execute_charge(order,
 
 A new run charges once, and every old history replays. But a run that was open has already charged. It gets false for the first patch, then comes to the second one live, gets true, and charges again. With the same ID in both places it gets false twice, and charges once.
 
-A change goes through three deployments, each with its own test:
+### How it is deployed
 
-| Deployment | Old code in the test | New code | Deploy when |
+| `deploy` | What happens to open runs | Choose it when |
+|---|---|---|
+| `.AllAtOnce`, the default | From one moment on, all of them go on with the new code. | You stop the old workers before you start the new ones, or your workers have versions and the workflow is `.AutoUpgrade`. |
+| `.Rolling` | For a while, each workflow task goes to an old worker or a new one. | You replace workers one after another, as a Kubernetes `Deployment` does. |
+
+```blood
+checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .Rolling)
+```
+
+In a rolling deploy, an old worker can get a run that a new one has worked on. If its code can't go on with that history, it fails the task, and the server gives it out again. After that, a worker only leaves the task to time out, as the Rust SDK does. Each time costs ten seconds unless you set another timeout, and more after the third attempt:
+
+```text
+0.000s version 2 is being deployed
+0.000s the worker ran pay, attempt 1
+60.000s the worker ran check, attempt 1
+60.000s an old worker couldn't go on with the new code's history, so the task is tried again
+60.000s an old worker couldn't go on with the new code's history, and leaves the task to time out
+70.000s an old worker couldn't go on with the new code's history, and leaves the task to time out
+80.000s the worker ran ship, attempt 1
+```
+
+This is normal, and doesn't fail the test. A workflow with a short deadline may miss it, though.
+
+A change that is right all at once can be wrong here. Say the old code takes the full price first. The new code takes a deposit, and the rest once the order has shipped. It has no patch, as it fits every old history. But an old worker can take over a run that has paid only the deposit, and end it. With a patch around the change, the old worker can't.
+
+### Several versions
+
+Deploys can follow one another, to go back or to go on to a third version:
+
+```blood
+checkout_v1_workflow.upgraded_to(checkout_workflow).upgraded_to(checkout_v1_workflow)
+```
+
+This one fails if a run has come to a patch before you go back. Take the code from before a patch only if no open run has its marker. Otherwise, keep the patch and add another that skips the step.
+
+A change behind a patch takes three deploys:
+
+| Deploy | Old code in the test | New code | Deploy when |
 |---|---|---|---|
 | Change | the code before | `if patched("id") { new } else { old }` | the test passes, and recorded histories replay |
 | Deprecate | with `patched` | `deprecate_patch("id")`, then the new code | no open run began on the old code |
 | Remove | with `deprecate_patch` | only the new code | no open run has the marker `patched` wrote |
 
-A query replays a closed run, so if you query those, wait until they are gone too. To see from where you can't roll back, swap the arguments: the test fails at the first moment after the patch is written.
+A query replays a closed run, so if you query those, wait until they are gone too. A test of all the versions in a row shows what a run that outlives two of the deploys does.
 
-In `each_upgrade` nothing else goes wrong. `simulate_upgrade` is `simulate` with an upgrade: the seed decides when the new code comes, and what goes wrong before and after. A test that passes with `simulate` needs only the second workflow:
+`each_upgrade` takes one new version, for all workers at once. For the others, use `simulate`. If a mistake needs nothing but the deploys, turn the rest off with `during: temporal.testing.Conditions {}`, and it shows in more of the runs.
 
-```blood
-test "an order is charged once, whatever goes wrong while the code changes" (seed: u64, mut tape: std.Tape) {
-    provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
-        let _ = temporal.testing.simulate_upgrade(mut tape, checkout_v1_workflow, checkout_workflow, "order-1")?
-        assert Ledger.charged("order-1") == 1
-    }
-}
-```
+### What isn't covered
 
-It takes `during` as well, and with `during: temporal.testing.Conditions {}` only the upgrade happens. In some runs the workflow is over before the new code comes, so use a few hundred seeds.
+- Inputs and signals that you don't give it. Replay recorded histories of real runs as well, with `temporal.replay`.
+- Changes to activities. All versions use the ones the test provides.
+- Workflows that stay on the version they began on, as pinned ones do.
 
-Both only cover the inputs and signals you give them. Replay recorded histories of real runs as well, with `temporal.replay`. Both versions use the same activities. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change.
+`each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/testing/deploys_tests.blood) one for each way to deploy it.
 
 ## With signals and updates
 
-A workflow with handlers needs a client. `simulate`, `simulate_upgrade`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset`, `each_upgrade` and `execute_locally` each have a form that takes one:
+A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset`, `each_upgrade` and `execute_locally` each have a form that takes one:
 
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
@@ -334,7 +379,7 @@ test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-The calls stay in order. `simulate_with_client` and `simulate_upgrade_with_client` make each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
+The calls stay in order. `simulate_with_client` makes each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
 
 The client only says which signals, updates and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
 
@@ -372,7 +417,7 @@ If the child's own work isn't what the test is about, give it a fake:
 
 The first two take `after: std.time.seconds(60)`. For a child whose code is in another program: `ApprovalWorkflow.definition().returning(true)`. If the result depends on the input, write a small workflow for the test and give it the child's name: `lenient_charge_workflow.named("charge")`.
 
-Everything that can go wrong for the workflow can go wrong for its children: their workers crash and go down too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). In `each_upgrade` the new workflow can bring new code for its children.
+Everything that can go wrong for the workflow can go wrong for its children: their workers crash and go down too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). A deploy can bring new code for the children too: name them on both workflows, or say `.with_child(charge_v1_workflow.upgraded_to(charge_workflow))`. A child that the new workflow doesn't name keeps its code.
 
 A child that the workflow abandons goes on after it, and the simulation goes on until that has closed too, or only waits for something that never comes. So check what it did in the `Ledger`. One that goes on forever needs a fake: `hanging()`.
 
@@ -433,7 +478,9 @@ Local activities that run at once also end in every order, and calls come betwee
 | That a terminated workflow can be reset | `each_termination_and_reset` |
 | What a workflow does when a child fails or hangs | any of these with a fake child |
 | Any of these for a workflow with handlers | the same with `_with_client` |
-| That a code change is right for runs that are open | `each_upgrade`, `simulate_upgrade` |
+| That a code change is right for runs that are open | `each_upgrade` with `upgraded_to` |
+| The same while old and new workers run side by side | `simulate` with `upgraded_to` and `deploy: .Rolling` |
+| That you can go back, or on to a third version | `simulate` with several `upgraded_to` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
 ## How we test the server and SDK
@@ -446,15 +493,7 @@ A restart is of the whole server, or of its history or matching service alone. H
 
 In half of the runs, history also has two or three hosts, and shards move between them, sometimes while a request is being written. Each host hears of that at its own time (`tests/shard_moves.blood`). A client that waits to try again gives them time to.
 
-The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
-
-```blood
-provide {
-    temporal.server.Persistence.Memory, temporal.testing.Executions.Faulty, temporal.testing.Tasks.Faulty,
-    temporal.testing.Chaos.Swarm, temporal.testing.Dispatch.Chaos,
-    temporal.server.Frontend.InProcess, temporal.testing.Frontend.Faulty,
-} { sim.run(..) }
-```
+The faults are layers that wrap the real ones: the two stores, and `temporal.Frontend` for the calls of clients and workers. Calls between history and matching have no layer of their own. They ask `temporal.server.Dispatch` whether they get through. `tests/sim.blood` provides them all.
 
 We only inject what a real Temporal deployment can do. Otherwise the simulator would report bugs that can't happen.
 
@@ -620,7 +659,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code and the counts in COMPATIBILITY.md, checks that the compiler refuses workflows that read the real clock (`tools/check-determinism.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock (`tools/check-determinism.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 ### Tags
 
