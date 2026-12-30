@@ -1,0 +1,84 @@
+/// Sticky task queues: a worker that keeps a run in memory asks for the run's
+/// next workflow task on a queue of its own, as in Temporal v1.33.0
+/// (service/history/workflow/mutable_state_impl.go, task_generator.go and
+/// api/recordworkflowtaskstarted).
+///
+/// - The answer to a workflow task sets the queue, or clears it.
+/// - While it is set, workflow tasks go there, with only the events since the
+///   last one. A task that nobody takes in time times out, and the next one is
+///   on the normal queue.
+/// - If nobody has polled the sticky queue lately, matching gives the task to
+///   the normal queue at once. The worker that takes it there gets the whole
+///   history, and the queue is cleared.
+/// - A failed or timed out workflow task clears it.
+namespace temporal.server
+
+/// How lately the worker must have polled its queue
+/// (`stickyPollerUnavailableWindow`).
+priv const STICKY_WINDOW: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+
+/// Where the run's next workflow task goes.
+fn next_queue(state: temporal.server.persistence.executions.MutableState) -> str { if state.sticky_task_queue.is_empty() { state.task_queue.clone() } else { state.sticky_task_queue.clone() } }
+
+/// The same, as its event says it.
+fn next_queue_on_wire(state: temporal.server.persistence.executions.MutableState) -> Option<temporal.api.taskqueue.v1.TaskQueue> {
+    if state.sticky_task_queue.is_empty() { return temporal.internal.task_queue(state.task_queue) }
+    .Some(temporal.api.taskqueue.v1.TaskQueue { name: state.sticky_task_queue.clone(), kind: .Sticky, normal_name: state.task_queue.clone() })
+}
+
+/// When a worker must have taken the task that is scheduled now, if there is a
+/// limit.
+fn Transaction.sticky_deadline(t: Transaction) -> Option<std.time.Timestamp> {
+    if t.state.sticky_task_queue.is_empty() { .None } else { .Some(temporal.internal.later(t.now, t.state.sticky_timeout)) }
+}
+
+fn Transaction.clear_sticky(mut t: Transaction) {
+    t.state.sticky_task_queue = ""
+    t.state.sticky_timeout = std.time.seconds(0)
+}
+
+/// What the answer to a workflow task says.
+fn Transaction.set_sticky(mut t: Transaction, wanted: Option<temporal.api.taskqueue.v1.StickyExecutionAttributes>) {
+    let queue = if wanted is .Some(w) && w.worker_task_queue is .Some(q) && !is_moving(t.state) { q.name.clone() } else { "" }
+    t.clear_sticky()
+    if queue.is_empty() { return }
+    t.state.sticky_task_queue = queue
+    if wanted is .Some(w) && temporal.internal.from_wire_duration(w.schedule_to_start_timeout) is .Some(d) { t.state.sticky_timeout = d }
+}
+
+/// Whether a poll of `queue` may start the run's workflow task. One that a
+/// worker takes elsewhere is no longer the sticky one's.
+fn Transaction.polled_from(mut t: Transaction, queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> bool {
+    let .Some(q) = queue else { return true }
+    if t.state.sticky_task_queue.is_empty() { return !(q.kind is .Sticky) }
+    if t.state.sticky_task_queue != q.name { t.clear_sticky() }
+    true
+}
+
+/// Gives matching a workflow task, for the queue that the run had when it was
+/// scheduled. If that is a sticky one and its worker seems to be gone, the task
+/// goes to the normal queue. A sticky queue has no versions: a run leaves it when
+/// it moves to another.
+fn Queries.add_workflow_task(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, queue: str, task: temporal.server.api.TaskRef, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } fails { temporal.Error } {
+    if queue != state.task_queue && qs.matching.was_polled(queue, std.time.Timestamp { ns: now.ns - STICKY_WINDOW.ns }) {
+        qs.matching.add(.Workflow, queue, task, .Routed { version: .None, revision: 0, use_ramping: false }, state.priority, now)?
+        return
+    }
+    qs.matching.add(.Workflow, state.task_queue, task, task_version(state), state.priority, now)?
+}
+
+fn is_sticky(queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> bool { queue is .Some(q) && q.kind is .Sticky }
+
+/// A worker has stopped, and what waits on its own queue goes to the normal
+/// one: Temporal unloads the queue. A task that had been given to it before
+/// waits until its time is up.
+fn Queries.shutdown_worker(mut qs: Queries, req: temporal.api.workflowservice.v1.ShutdownWorkerRequest) { if !req.sticky_task_queue.is_empty() { qs.matching.forget_polls(req.sticky_task_queue) } }
+
+/// Takes a run off its worker's own queue. This schedules nothing: a task that
+/// waits there already comes to the normal queue once its time is up.
+fn Queries.reset_sticky_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.load_named(req.execution, now)?
+    if t.state.status != .Running { qs.keep(move t); fail error(.NotFound, "workflow execution already completed") }
+    t.clear_sticky()
+    qs.commit(move t)?
+}
