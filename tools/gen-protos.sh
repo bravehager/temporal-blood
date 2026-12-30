@@ -2,7 +2,7 @@
 # Regenerates the Blood code for the vendored protos in proto/ (see
 # proto/VERSION). Each package may only declare its own namespace, so it goes
 # to three: google.protobuf to pkg/protobuf, temporal.api to pkg/api, and
-# temporal.server to pkg/server, each in gen/.
+# temporal.server.api to pkg/server/api, each in gen/.
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
@@ -42,7 +42,7 @@ generate() {
 }
 generate protobuf google/protobuf
 generate api temporal/api
-generate server temporal/server
+generate server/api temporal/server
 
 # The descriptor set: every message's field names and types, so tests can
 # print any message with its field names (tests/schema.blood).

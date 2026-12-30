@@ -31,7 +31,7 @@ A package that another project fetches may only declare names under its own. So 
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and a `Store`. Whoever calls them decides when time passes.
 
-The wire types in `pkg/api` are generated from Temporal's protos, and the server's own records in `pkg/server/gen` too, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
+The wire types in `pkg/api` are generated from Temporal's protos, and the server's own records in `pkg/server/api` too, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
 
 ## Why Blood
 
