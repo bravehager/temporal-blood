@@ -29,13 +29,15 @@ Two things differ from the other workers, because a branch of `temporal.all` can
 
 ## Bugs it found
 
-With local activities turned on, the fuzzer found a workflow that can't be replayed: a local activity runs in a branch of `temporal.all` or `temporal.both` beside an ordinary activity, and an update's handler runs one of its own at the same time. Both are canceled after a timer, once they have ended. The next replay fails with `history has a result of local activity .., but the workflow code did not start it`, each time. `repro.blood` does the same without omes, and prints `failed` for as long as the bug is there:
+Both are fixed.
+
+With local activities turned on, the fuzzer found a workflow that couldn't be replayed: a local activity ran in a branch of `temporal.all` or `temporal.both` beside an ordinary activity, and an update's handler ran one of its own at the same time. `repro.blood` does the same without omes, and prints `failed` if the bug is back:
 
 ```sh
 blood run temporal.omes.repro.main 7233
 ```
 
-With ten workflows at once, `throughput_stress` sometimes stops for 30 seconds. The client makes at most ten short calls at a time (`few` in `pkg/temporal/frontend_grpc.blood`). Ten activities that each wait for a query of their workflow use them all, so the worker can't send the answers. Run this a few times against our server, which is fast enough to show it. It happened in 3 of 9 runs:
+With ten workflows at once, `throughput_stress` sometimes stopped for 30 seconds. Ten activities that each waited for a query of their workflow used all the calls that a client makes at a time, so the worker couldn't send the answers. This showed it in 3 of 9 runs, and now in none of 8:
 
 ```sh
 omes run-scenario --run-id try1 --scenario throughput_stress --iterations 10 --max-concurrent 10 --timeout 20s \
