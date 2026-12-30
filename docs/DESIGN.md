@@ -67,7 +67,7 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return every task is also a replay test. A worker can keep the history between tasks ([Kept histories](#kept-histories)), but not the code.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return every task is also a replay test. A worker keeps the history between tasks ([Kept histories](#kept-histories)), but not the code.
 
 ### Handlers
 
@@ -179,7 +179,8 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
-| `max_cached_workflows` | 0, where Rust has 1,000 | Rust's core |
+| `max_cached_workflows` | 1,000 | Rust's core |
+| `max_cached_bytes` | 64 MiB | ours |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
@@ -193,16 +194,16 @@ A worker never does two tasks of one run at once. A second one can come if the f
 
 ### Kept histories
 
-With `max_cached_workflows`, a worker keeps the histories of that many runs between their tasks, decoded (`pkg/temporal/kept_histories.blood`). It asks for each run's next task on a [sticky queue](#matching) of its own, and gets only the new events. The code still runs from its start, on the same history as without the cache, so the cache can't change what a workflow does as long as the events are the right ones.
+A worker keeps the histories of up to `max_cached_workflows` runs between their tasks, decoded (`pkg/temporal/kept_histories.blood`). It asks for each run's next task on a [sticky queue](#matching) of its own, and gets only the new events. The code still runs from its start, on the same history as without the cache, so the cache can't change what a workflow does as long as the events are the right ones.
 
 - A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
 - If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
 - A query uses what is there, and changes nothing.
-- The history that has waited longest leaves first. There is no limit by size, so the option has to fit the memory: an event takes about 3 KB once decoded, so a history of 1,000 events takes 3 MB.
+- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 3 KB once decoded, whatever it says, so 64 MiB are some 20,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself isn't kept, and stays on the normal queue.
 - One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
 - As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
 
-It is off by default.
+`max_cached_workflows: 0` turns it off.
 
 ### Tasks without a poll
 
@@ -313,7 +314,7 @@ A task only names a run, an event and an attempt, and which version of a worker 
 
 Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Fairness and rate limits aren't modeled either.
 
-**Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. A query goes to the sticky queue first too. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once.
+**Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. A query goes to the sticky queue first too. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once. It does so too for a run that isn't pinned, if its queue now sends it to another version than the one it was on.
 
 **Versions.** A worker with versioning only gets tasks for its version. `pkg/server/user_data.blood` holds what each partition knows of the deployments whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. A copy catches up when a worker polls its partition, and when a deployment tells the queue something, which it repeats until every copy has it. `pkg/server/routing.blood` decides from that data which version a task goes to, each time that a worker polls. So a task that waits when the current version changes goes to the new one.
 
