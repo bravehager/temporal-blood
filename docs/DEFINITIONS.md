@@ -956,6 +956,9 @@ The options are those of the other SDKs:
 - `id_reuse_policy`, `execution_timeout`, `run_timeout`, `task_timeout`,
   `retry_policy`, `memo`, `static_summary` and `static_details`, as for a client.
   A child isn't retried unless it has a retry policy.
+- `cron_schedule`, as for a client. This workflow hears of the child's end only
+  once no other run follows. So don't wait for the result, also not in
+  `temporal.testing.simulate`, where such a wait fails with `WorkflowStuck`.
 
 A child that doesn't start raises `temporal.ChildWorkflowStartError`:
 `AlreadyStarted` if a workflow with its ID is running, and otherwise `Failed` with
@@ -1054,6 +1057,8 @@ What happens to everything else is Temporal's doing:
   its next heartbeat.
 - The execution timeout counts all runs together, and the run timeout each of
   them.
+- A [cron schedule](#clients) isn't passed on, so the next run is the last. The
+  Rust SDK does the same.
 - `defer` and `errdefer` both run.
 
 ## Failures
@@ -1691,10 +1696,24 @@ taken. A signal waits with it, and a cancel request or
 end of the delay, `execution_timeout` from the start. Only the first run waits.
 Rust's client has no such option; the name is Python's.
 
+`cron_schedule: .Some("0 3 * * *")` runs the workflow again and again, each time
+in a new run with the same ID and input. It is a cron line of five fields, a
+name like `@hourly`, or `@every 90s`, in UTC unless it begins with
+`CRON_TZ=Europe/London` or the like. The first run waits for its time too, and a
+signal doesn't end that wait. A run that takes longer than the time between two
+skips what it missed. A failed one is retried first if there is a
+`retry_policy`, and then the schedule goes on. It ends when the workflow is
+canceled or terminated, or its `execution_timeout` is over, and until then
+`result()` doesn't return. The server refuses a line that it can't read, and a
+`start_delay` besides. [Schedules](#schedules) are the newer way, and Temporal
+advises to use them instead: you can change or pause them, and say what happens
+if the last run still goes on. Our server only has this one.
+
 With `enable_eager_workflow_start: true`, a worker in the same program can get
 the first workflow task with the answer to the start, which saves a poll. The
 worker must use the same client, and have the workflow's task queue and a free
-slot. Otherwise, or with a `start_delay`, it is an ordinary start:
+slot. Otherwise, or with a `start_delay` or a `cron_schedule`, it is an ordinary
+start:
 
 ```blood
 provide { temporal.Client.Live(temporal.ClientOptions {}) } {
@@ -1907,9 +1926,10 @@ workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
 `start_workflow_action` takes the options of `start_workflow`. It fails with
-`InvalidArgument` if they have a `start_delay`, an `id_conflict_policy` or
-`enable_eager_workflow_start`, which a schedule can't pass on. Temporal's server refuses a schedule with an
-`id_reuse_policy` other than `AllowDuplicate`.
+`InvalidArgument` if they have a `start_delay`, a `cron_schedule`, an
+`id_conflict_policy` or `enable_eager_workflow_start`, which a schedule can't
+pass on. Temporal's server refuses a schedule with an `id_reuse_policy` other
+than `AllowDuplicate`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.

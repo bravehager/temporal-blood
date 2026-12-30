@@ -24,7 +24,7 @@ When something is built, go through the rows that name it, then run `tools/count
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
 | Features | 141 | 75 | 0 | 59 | 7 |
-| Python hello samples | 22 | 18 | 0 | 3 | 1 |
+| Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
 | Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
 
@@ -36,8 +36,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 1 | 1 |
-| schedules and cron | both | Keeping and running schedules on the server, as the client works with a Temporal server. In the SDK, a cron schedule on a workflow start, which the server follows | 7 | 7 | 0 | 0 |
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
+| schedules | server | Keeping and running schedules, as the client works with a Temporal server | 6 | 6 | 0 | 0 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
@@ -158,12 +158,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
 | reset/reset_and_delete | blocked | deletion, describing workflows |
-| schedule/backfill | blocked | schedules and cron |
-| schedule/basic | blocked | schedules and cron |
-| schedule/cron | blocked | schedules and cron |
-| schedule/duplicate_error | blocked | schedules and cron |
-| schedule/pause | blocked | schedules and cron |
-| schedule/trigger | blocked | schedules and cron |
+| schedule/backfill | blocked | schedules |
+| schedule/basic | blocked | schedules |
+| schedule/cron | blocked | schedules |
+| schedule/duplicate_error | blocked | schedules |
+| schedule/pause | blocked | schedules |
+| schedule/trigger | blocked | schedules |
 | search_attributes/set (specification only) | blocked | search attributes, describing workflows |
 | search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
 | serialization_context/activity_payloads | blocked | payload conversion |
@@ -216,7 +216,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_change_log_level | not planned | Configures Python's logging of workflow task failures |
 | hello_child_workflow | works | "children start, end and are canceled on our server" |
 | hello_continue_as_new | works | `samples/hello_continue_as_new` |
-| hello_cron | blocked | schedules and cron |
+| hello_cron | works | "a workflow, a child and a signal can start on a cron schedule on our server" |
 | hello_exception | works | "a failure a workflow lets through says which activity it was" |
 | hello_local_activity | works | `samples/hello_local_activity` |
 | hello_mtls | blocked | TLS |
