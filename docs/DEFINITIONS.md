@@ -34,6 +34,7 @@ The model is ahead of the code.
 | A workflow's memo | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
+| What a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
 | Child workflows | built. Our own server can't pass on a cancel yet |
 | Signals and cancels from one workflow to another | not built |
@@ -653,6 +654,45 @@ such as a sleep between tries.
 
 **`dbg` prints from code that doesn't count**, so a line can appear several
 times, or with a default in it. [`std.Log`](#logs) doesn't.
+
+## What a workflow knows of itself
+
+`temporal.Workflow.info()` says which run this is and how it was started:
+
+```blood
+let info = temporal.Workflow.info()
+let key = "${info.workflow_id}/${info.original_execution_run_id}"
+let caller = if info.parent is .Some(p) { p.workflow_id.clone() } else { "nobody" }
+```
+
+| | |
+|---|---|
+| `workflow_id`, `run_id`, `workflow_type`, `task_queue`, `temporal_namespace` | |
+| `attempt` | 1 for the first try, by the workflow's own `retry_policy` |
+| `first_execution_run_id`, `continued_from_run_id` | the first of the runs that continue each other, and the one before this |
+| `original_execution_run_id` | the run this history began with |
+| `start_time`, `execution_timeout`, `run_timeout`, `task_timeout`, `retry_policy`, `cron_schedule`, `priority` | |
+| `parent`, `root` | for a child, the workflow that started it and the one at the top. `.None` otherwise |
+
+After a reset, `run_id` is the new run's, also for the code before that point,
+which runs again. So take `original_execution_run_id` for what goes to history,
+like an ID or an activity's input.
+
+What changes while the run goes on has functions of its own. They say what was
+so when the current workflow task started, and say it again when the code runs
+again:
+
+- `history_length()` is how many events the history had, and `history_size()`
+  how many bytes. The server counts the bytes. The Rust SDK doesn't have the
+  second.
+- `continue_as_new_suggested()` is under
+  [Continuing as new](#continuing-as-new).
+
+`is_replaying()` differs between those times. It is true while the code runs
+again for a task that was answered before, in a query handler and in a
+validator. `is_replaying_history_events()` leaves the last two out. They are for
+what happens outside the workflow, such as a metric that should count once. A
+workflow that acts on them breaks its replay. `std.log` needs neither.
 
 ## Changing a workflow
 

@@ -131,6 +131,18 @@ pub service Workflow {
     /// Whether the server suggests to continue as new, as the run's history
     /// has grown long, or it has taken many updates.
     fn continue_as_new_suggested() -> bool;
+    /// What the run is: its IDs, its type, how it was started.
+    fn info() -> WorkflowInfo;
+    /// How many events the run's history had when this workflow task started.
+    fn history_length() -> u64;
+    /// How many bytes that was, as far as the server says. 0 if it doesn't.
+    fn history_size() -> u64;
+    /// Whether the code runs again for a workflow task that was answered before,
+    /// or to answer a query or validate an update. Only for what happens outside
+    /// the workflow, like metrics: what it does must not depend on this.
+    fn is_replaying() -> bool;
+    /// `is_replaying`, but `false` for queries and validators.
+    fn is_replaying_history_events() -> bool;
     /// `Workflow.continue_as_new`, without a definition. Raise what it returns.
     fn continue_run(workflow_type: str, args: Vec<Payload>, options: ContinueAsNewOptions) -> Suspend;
     /// Schedules activity `activity_type` without waiting for it.
@@ -283,6 +295,11 @@ pub layer Workflow.On(engine: Engine): Workflow, std.Log {
     fn deprecate_patch(id: str) -> bool { engine.ctx.with { c => c.patched(id, true) } }
     fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
     fn upsert_memo(updates: Vec<(str, Option<Payload>)>) { engine.ctx.with { c => c.upsert_memo(updates.view_of()) } }
+    fn info() -> WorkflowInfo { engine.ctx.with { c => c.info.clone() } }
+    fn history_length() -> u64 { engine.ctx.with { c => c.history_length() } }
+    fn history_size() -> u64 { engine.ctx.with { c => c.history_size() } }
+    fn is_replaying() -> bool { engine.ctx.with { c => c.is_replaying() } }
+    fn is_replaying_history_events() -> bool { engine.ctx.with { c => c.is_replaying_history_events() } }
     fn continue_as_new_suggested() -> bool { engine.ctx.with { c => c.is_suggested() } }
     fn continue_run(workflow_type: str, args: Vec<Payload>, options: ContinueAsNewOptions) -> Suspend { engine.check_ends(); engine.ctx.with { c => c.continue_run(workflow_type, args.view_of(), options) } }
     fn new_scope() -> CancellationScope { engine.ctx.with { c => c.new_scope() } }
@@ -354,6 +371,10 @@ priv struct Task {
     priv started_time: std.time.Timestamp
     /// Whether the server suggested to continue as new.
     priv suggests: bool
+    /// The event that started it, which is how long history was then, and its
+    /// size in bytes.
+    priv started_id: u64
+    priv history_size: u64
     /// The results that began it, in `Context.locals`.
     priv results: Vec<u64> = []
     /// The command events it wrote (none for the task in flight), without the
@@ -458,6 +479,7 @@ pub struct Context {
     /// The event that scheduled each activity, by the number history gives it.
     priv scheduled_ids: Map<Handle, i64>
     priv child_ids: ChildIds
+    info: WorkflowInfo
     /// Why each canceled wait of a handler was canceled.
     priv cancellations: Vec<Canceled> = []
     /// The branch the main function is in, and how many groups it has begun.
@@ -528,7 +550,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
     let first_steps: Vec<u64> = []
     // The last `activation_index` in the task.
     let activation: u64 = 0
-    let pending: Option<(u64, std.time.Timestamp, bool)> = .None
+    let pending: Option<(u64, std.time.Timestamp, bool, u64)> = .None
     let collecting = false
     for e in history {
         if collecting {
@@ -558,12 +580,12 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
                 memo = Memo.from_wire(a.memo)
                 continuing = Continuing { retry_policy: a.retry_policy.clone(), search_attributes: a.search_attributes.clone() }
             },
-            .Some(.WorkflowTaskStartedEventAttributes(a)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch(), a.suggest_continue_as_new)) },
+            .Some(.WorkflowTaskStartedEventAttributes(a)) => { pending = .Some((e.event_id.to_u64(), from_wire_timestamp(e.event_time) ?? epoch(), a.suggest_continue_as_new, std.num.max(a.history_size_bytes, 0).to_u64())) },
             .Some(.WorkflowTaskCompletedEventAttributes(_)) => {
                 if pending is .Some(p) {
                     started_ids.push(p.0)
                     first_steps.push(tasks.len() + 1)
-                    tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, commands: [] })
+                    tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, started_id: p.0, history_size: p.3, commands: [] })
                 }
                 pending = .None
                 activation = 0
@@ -577,7 +599,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
     if pending is .Some(p) {
         started_ids.push(p.0)
         first_steps.push(tasks.len() + 1)
-        tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, commands: [] })
+        tasks.push(Task { number: started_ids.len(), started_time: p.1, suggests: p.2, started_id: p.0, history_size: p.3, commands: [] })
         for ends in settled {
             next_step(mut tasks)
             for end in ends { add_local_result(mut tasks, mut locals, end.clone(), true) }
@@ -655,6 +677,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids, child_ids,
+        info: workflow_info(history, TaskRun {}),
         call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), hints.denied.view_of()),
         memo: MemoState { started: memo }, continuing, updates,
         locals, local_results, local_starts: Map.new(), numbers: hints.numbers.clone(),
@@ -1207,14 +1230,15 @@ pub fn activate_heard<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.Hi
 
 /// `activate_heard`, with the results that local activities have had in this
 /// task: a list for each time that some came in, since the last time the code
-/// ran.
-pub fn activate_settled<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>) -> Activation {
-    activate_hinted(w, history, messages, queries, settled, move listener, log_from, Hints.none())
+/// ran. `run` says which run it is for.
+pub fn activate_settled<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>, run: TaskRun = TaskRun {}) -> Activation {
+    activate_hinted(w, history, messages, queries, settled, move listener, log_from, run, Hints.none())
 }
 
 /// `activate_settled`, once more if that is what this run shows it needs.
-priv fn activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>, hints: Hints) -> Activation {
+priv fn activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<LocalEnd>], move listener: Option<Listener>, log_from: Option<std.log.Level>, run: TaskRun, hints: Hints) -> Activation {
     let start = context_of(history, settled, hints)
+    start.info = workflow_info(history, run)
     start.queries = queries.to_vec()
     start.log_from = log_from
     start.receive(messages)
@@ -1237,14 +1261,14 @@ priv fn activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.
     if c.patches.denied is .Some(id) {
         let more = hints.denied.clone()
         more.push(id.clone())
-        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: more, numbers: Map.new(), apart: hints.apart.clone() })
+        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, run, Hints { denied: more, numbers: Map.new(), apart: hints.apart.clone() })
     }
     if c.too_early is .Some(i) {
         let apart = hints.apart.clone()
         apart.push(c.locals[i].end.seq)
-        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: hints.denied.clone(), numbers: Map.new(), apart })
+        return activate_hinted(w, history, messages, queries, settled, move heard, log_from, run, Hints { denied: hints.denied.clone(), numbers: Map.new(), apart })
     }
-    if c.learned() is .Some(numbers) { return activate_hinted(w, history, messages, queries, settled, move heard, log_from, Hints { denied: hints.denied.clone(), numbers, apart: hints.apart.clone() }) }
+    if c.learned() is .Some(numbers) { return activate_hinted(w, history, messages, queries, settled, move heard, log_from, run, Hints { denied: hints.denied.clone(), numbers, apart: hints.apart.clone() }) }
     release(move heard)
     // Queries are answered before the workflow's own end is noted.
     c.answering = .None
@@ -1644,6 +1668,8 @@ priv fn Context.arrive(mut c: Context) fails { Suspend } {
     Started(Handle)
     Now(std.time.Timestamp)
     Suggested(bool)
+    /// Asked for a number that changes while the run goes on.
+    Told(u64)
     /// Used copy N of the state.
     Used(u64)
     /// `wait_any` gave this index.
