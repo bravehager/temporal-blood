@@ -303,11 +303,24 @@ A change goes through three deployments, each with its own test:
 
 A query replays a closed run, so if you query those, wait until they are gone too. To see from where you can't roll back, swap the arguments: the test fails at the first moment after the patch is written.
 
-This only covers the inputs and signals you give it. Replay recorded histories of real runs as well, with `temporal.replay`. Both versions use the same activities, and nothing else goes wrong. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change.
+In `each_upgrade` nothing else goes wrong. `simulate_upgrade` is `simulate` with an upgrade: the seed decides when the new code comes, and what goes wrong before and after. A test that passes with `simulate` needs only the second workflow:
+
+```blood
+test "an order is charged once, whatever goes wrong while the code changes" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Ledger.Memory, Shop.Live, Shop.Worker } {
+        let _ = temporal.testing.simulate_upgrade(mut tape, checkout_v1_workflow, checkout_workflow, "order-1")?
+        assert Ledger.charged("order-1") == 1
+    }
+}
+```
+
+It takes `during` as well, and with `during: temporal.testing.Conditions {}` only the upgrade happens. In some runs the workflow is over before the new code comes, so use a few hundred seeds.
+
+Both only cover the inputs and signals you give them. Replay recorded histories of real runs as well, with `temporal.replay`. Both versions use the same activities. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change.
 
 ## With signals and updates
 
-A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset`, `each_upgrade` and `execute_locally` each have a form that takes one:
+A workflow with handlers needs a client. `simulate`, `simulate_upgrade`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset`, `each_upgrade` and `execute_locally` each have a form that takes one:
 
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
@@ -321,7 +334,7 @@ test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-The calls stay in order. `simulate_with_client` makes each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
+The calls stay in order. `simulate_with_client` and `simulate_upgrade_with_client` make each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
 
 The client only says which signals, updates and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
 
@@ -420,7 +433,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | That a terminated workflow can be reset | `each_termination_and_reset` |
 | What a workflow does when a child fails or hangs | any of these with a fake child |
 | Any of these for a workflow with handlers | the same with `_with_client` |
-| That a code change is right for runs that are open | `each_upgrade` |
+| That a code change is right for runs that are open | `each_upgrade`, `simulate_upgrade` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
 
 ## How we test the server and SDK

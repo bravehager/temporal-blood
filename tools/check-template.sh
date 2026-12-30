@@ -66,6 +66,11 @@ fn survives<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(mut tape: s
     temporal.testing.simulate(mut tape, d, input)?
 }
 
+fn survives_upgrade<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet, J, X, V: temporal.WorkflowSet + Clone>(mut tape: std.Tape, old: temporal.WorkflowDef<I, O, H, W, R>, new: temporal.WorkflowDef<I, O, J, X, V>, input: I) -> O
+    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    temporal.testing.simulate_upgrade(mut tape, old, new, input)?
+}
+
 fn survives_each_fault<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(d: temporal.WorkflowDef<I, O, H, W, R>, input: I) -> O
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     let faults = temporal.testing.each_fault()
@@ -82,6 +87,7 @@ fn with_client<I: std.Json, O, H: temporal.Opens, W, R: temporal.WorkflowSet>(mu
 test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
     provide { temporal.testing.Simulated, hello.Greetings.Live, hello.Greetings.Worker } {
         assert survives(mut tape, with_hello(twice_workflow.clone()), "Ann")? == said()
+        assert survives_upgrade(mut tape, hello.hello_world_workflow, hello.hello_world_workflow, "Ann")? == "Hello Ann!"
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
         let _ = with_client(mut tape, hello.hello_world_workflow, "Ann")?
     }
