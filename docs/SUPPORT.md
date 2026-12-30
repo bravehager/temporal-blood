@@ -177,6 +177,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |
 | Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
+| Waiting for all handlers, and a warning when a workflow ends before them | yes | `Workflow.all_handlers_finished`, `unfinished_policy` ([DEFINITIONS.md](DEFINITIONS.md#waiting-for-handlers)) |
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
 | Retries of client calls | yes | `ClientOptions.retry_options`, with Rust's rules and defaults ([DEFINITIONS.md](DEFINITIONS.md#clients)). A worker's calls, `result()` and updates have their own instead, which these options don't change. Retries aren't logged |

@@ -1,0 +1,164 @@
+/// Whether all handlers have finished, and what is logged when a workflow ends
+/// before they have.
+namespace temporal.unfinished_handlers_tests
+
+/// How the main function ends, once a handler has begun.
+@derive(Copy, Eq, Show, std.Json) pub enum End { Waits, Returns, Fails, ContinuesAsNew, IsCanceled }
+
+pub struct Seen { pub begun: u64 = 0, pub ended: u64 = 0 }
+
+@derive(temporal.WorkflowDefinition)
+pub service Counter {
+    @temporal.run fn run(state: temporal.State<Seen>, end: End) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    /// Changes the state only when it begins, so that nothing but its own end
+    /// tells the main function that it has.
+    @temporal.signal fn quick(mut s: Seen);
+    @temporal.signal fn slow(state: temporal.State<Seen>, seconds: i64) fails { temporal.Suspend };
+    @temporal.signal(name: "side-job", unfinished_policy: .Abandon) fn side_job(state: temporal.State<Seen>, seconds: i64) fails { temporal.Suspend };
+    @temporal.update(unfinished_policy: .WarnAndAbandon) fn ask(state: temporal.State<Seen>, seconds: i64) -> bool fails { temporal.Suspend, temporal.Canceled };
+    @temporal.validator(of: "ask") fn may_ask(s: Seen, seconds: i64) fails { temporal.Failure };
+    @temporal.query fn idle(s: Seen) -> bool;
+}
+
+pub layer Counter.Live: Counter needs { temporal.Workflow } {
+    fn run(state: temporal.State<Seen>, end: End) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.wait_until { s => s.begun > 0 }?
+        let at_first = temporal.Workflow.all_handlers_finished()
+        match end {
+            .Waits => state.wait_until { _ => temporal.Workflow.all_handlers_finished() }?,
+            .Returns => {},
+            .Fails => fail temporal.Failure.application("no patience"),
+            .ContinuesAsNew => fail temporal.Workflow.continue_as_new(counter_workflow, End.Returns),
+            .IsCanceled => temporal.Workflow.sleep(std.time.seconds(1000))?,
+        }
+        "$at_first, then ${temporal.Workflow.all_handlers_finished()}"
+    }
+    fn quick(mut s: Seen) { s.begun += 1 }
+    fn slow(state: temporal.State<Seen>, seconds: i64) fails { temporal.Suspend } { nap(state, seconds)? }
+    fn side_job(state: temporal.State<Seen>, seconds: i64) fails { temporal.Suspend } { nap(state, seconds)? }
+    /// Whether it is itself counted, before and after a wait.
+    fn ask(state: temporal.State<Seen>, seconds: i64) -> bool fails { temporal.Suspend, temporal.Canceled } {
+        state.update { mut s => s.begun += 1 }
+        let before = temporal.Workflow.all_handlers_finished()
+        temporal.Workflow.sleep(std.time.seconds(seconds))?
+        !before && !temporal.Workflow.all_handlers_finished()
+    }
+    fn may_ask(s: Seen, seconds: i64) fails { temporal.Failure } { if seconds == 0 { fail temporal.Failure.application("too short") } }
+    fn idle(s: Seen) -> bool { temporal.Workflow.all_handlers_finished() }
+}
+priv fn nap(state: temporal.State<Seen>, seconds: i64) needs { temporal.Workflow } fails { temporal.Suspend } {
+    state.update { mut s => s.begun += 1 }
+    try { temporal.Workflow.sleep(std.time.seconds(seconds))? } catch { temporal.Canceled { .. } => {}, _ => ? }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn counter(state: temporal.State<Seen>) -> Counter.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { Counter.Live } { Counter.serve(state)? }
+}
+
+/// The same with more to do once a handler has returned.
+@derive(temporal.WorkflowWorker)
+pub fn longer(state: temporal.State<Seen>) -> Counter.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { Counter.Live } {
+        let served = Counter.serve(state)?
+        if temporal.Workflow.call().key != "run" && temporal.Workflow.call().key != "init" { temporal.Workflow.sleep(std.time.seconds(5))? }
+        served
+    }
+}
+
+// all_handlers_finished_waits_for_handler_chain, rejected_update_does_not_leave_a_handler_in_progress
+test "a workflow waits for its handlers in every order" {
+    let after_a_wait = 0u64
+    for rejects in [false, true] {
+        let orders = temporal.testing.each_order()
+        while orders.next() {
+            provide { temporal.testing.AnyOrder } {
+                let w = temporal.Worker.new("q").register_workflow(counter_workflow)
+                let h = temporal.Client.start_workflow(counter_workflow, End.Waits, id: "w", task_queue: "q")?
+                orders.meanwhile(w)?
+                let asked = h.handle.send_update(Counter.updates().ask, if rejects { 0 } else { 7 })?
+                orders.meanwhile(w)?
+                h.slow(10)?
+                orders.finish(w, "w")?
+                let got = h.result()?
+                assert got.ends_with("then true")
+                if got.starts_with("false") { after_a_wait += 1 }
+                // One that begins once the main function has gone on isn't waited for.
+                let answer = asked.result() catch { temporal.Failure { .. } => false, _ => ? }
+                assert !rejects || !answer
+                std.test.assert_eq("replay", temporal.replay(counter_workflow, temporal.server.whole_history("w")?), .None)
+            }
+        }
+    }
+    assert after_a_wait > 0
+}
+
+test "a handler that changes nothing as it ends still lets the workflow go on, also with a layer's work after it" {
+    provide { temporal.testing.AnyOrder } {
+        let orders = temporal.testing.each_order()
+        assert orders.next()
+        let h = temporal.Client.start_workflow(counter_workflow, End.Waits, id: "w", task_queue: "q")?
+        h.quick()?
+        orders.finish(temporal.Worker.new("q").register_workflow(counter_workflow), "w")?
+        std.test.assert_eq("quick", h.result()?, "true, then true")
+        let w = longer_workflow.named("longer")
+        let longer = temporal.Client.start_workflow(w, End.Waits, id: "longer", task_queue: "q")?
+        longer.quick()?
+        orders.finish(temporal.Worker.new("q").register_workflow(w), "longer")?
+        std.test.assert_eq("longer", longer.result()?, "false, then true")
+    }
+}
+
+/// Starts a run that ends as `end`, with handlers that take 10 seconds.
+priv fn begun(id: str, end: End) -> Counter.Handle needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Random, std.Log, temporal.Metrics } fails { temporal.Error } {
+    let h = temporal.Client.start_workflow(counter_workflow, end, id: id.clone(), task_queue: "q")?
+    h.slow(10)?
+    h.slow(10)?
+    h.side_job(10)?
+    let _ = h.handle.send_update(Counter.updates().ask, 10i64, id: "u")?
+    temporal.logs_tests.work(counter_workflow)?
+    h
+}
+/// The warnings of run `id`, without the fields that say so.
+priv fn warnings(id: str) -> str needs { temporal.logs_tests.Lines } {
+    std.text.join([std.text.split(l, " workflow_id=")[0].clone() for l in temporal.logs_tests.Lines.all() if l.starts_with("warn ") && l.contains(" workflow_id=$id ")], "\n")
+}
+priv const IDLE: temporal.Query<Counter.Workflow, temporal.NoValue, bool> = temporal.Query { name: "idle" }
+priv const HOW_TO: str = "To wait for them, use state.wait_until { _ => temporal.Workflow.all_handlers_finished() }. If they may be left, give their mark unfinished_policy: .Abandon"
+
+test "a workflow that ends before its handlers is told" {
+    provide { temporal.registry_tests.OwnServer, temporal.logs_tests.Lines.From(.Info), temporal.Worker.Live } {
+        let told = "warn temporal.workflow: [TMPRL1102] the workflow ended while updates were being handled, and the clients that sent them get no result: ask (ID u). $HOW_TO\nwarn temporal.workflow: [TMPRL1102] the workflow ended while signals were being handled: slow, slow. $HOW_TO"
+        for (id, end) in [("returns", End.Returns), ("fails", End.Fails), ("continues", End.ContinuesAsNew)] {
+            let h = begun(id, end)?
+            std.test.assert_eq(id, warnings(id), told)
+            // A query runs the code again, and says nothing more.
+            let _ = h.handle.start_query(IDLE, temporal.NoValue {})?
+            temporal.logs_tests.work(counter_workflow)?
+            std.test.assert_eq("$id, asked again", warnings(id), told)
+        }
+        let _ = begun("waits", .Waits)?
+        temporal.logs_tests.finish(counter_workflow, "waits")?
+        std.test.assert_eq("waits", warnings("waits"), "")
+        // The handlers are canceled too, and end first.
+        let h = begun("is canceled", .IsCanceled)?
+        h.cancel("enough")?
+        temporal.logs_tests.work(counter_workflow)?
+        assert temporal.server.describe_run("is canceled")?.status == .Canceled
+        std.test.assert_eq("is canceled", warnings("is canceled"), "")
+    }
+}
+
+/// Asks in a branch.
+@derive(temporal.WorkflowFunction)
+pub fn in_branches(_: temporal.NoValue) -> bool needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let before = temporal.Workflow.all_handlers_finished()
+    let (a, _) = temporal.both({ => temporal.Workflow.all_handlers_finished() }, { => temporal.Workflow.sleep(std.time.seconds(1))? })?
+    before && a
+}
+test "a branch can't ask whether all handlers have finished" {
+    provide { temporal.Worker.Live } {
+        let got = temporal.testing.execute_locally(in_branches_workflow, temporal.NoValue {}) catch { temporal.Failure { message, .. } => { std.test.assert_eq("why", message, "a branch asked whether all handlers have finished: ask before or after temporal.all"); return }, e => fail e }
+        std.test.fail_msg("it got $got")
+    }
+}

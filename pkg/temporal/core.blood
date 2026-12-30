@@ -137,6 +137,13 @@ pub service Workflow {
     /// Whether the server suggests to continue as new, as the run's history
     /// has grown long, or it has taken many updates.
     fn continue_as_new_suggested() -> bool;
+    /// Whether every signal and update handler that has begun has finished. The
+    /// main function can wait for that before it ends:
+    ///
+    ///     state.wait_until { _ => temporal.Workflow.all_handlers_finished() }?
+    ///
+    /// A handler that asks counts itself, and a branch of `temporal.all` can't ask.
+    fn all_handlers_finished() -> bool;
     /// What the run is: its IDs, its type, how it was started.
     fn info() -> WorkflowInfo;
     /// The headers that came with what this code runs for: with the start, or
@@ -329,6 +336,7 @@ pub layer temporal.internal.Workflow.On(engine: internal.Engine): Workflow, std.
     fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
     fn upsert_memo(updates: Vec<(str, Option<Payload>)>) { engine.ctx.with { c => c.upsert_memo(updates.view_of()) } }
     fn headers() -> Headers { engine.ctx.with { c => c.call_headers() } }
+    fn all_handlers_finished() -> bool { engine.ctx.with { c => c.all_handlers_finished() } }
     fn info() -> WorkflowInfo { engine.ctx.with { c => c.info.clone() } }
     fn history_length() -> u64 { engine.ctx.with { c => c.history_length() } }
     fn history_size() -> u64 { engine.ctx.with { c => c.history_size() } }
@@ -1324,9 +1332,11 @@ priv fn temporal.internal.activate_hinted<W: WorkflowSet>(w: W, history: [tempor
     internal.release(move heard)
     // Queries are answered before the workflow's own end is noted.
     c.answering = .None
+    let completion = internal.finished(mut c, exit)
+    if !c.suspended { c.warn_of_unfinished() }
     let logs = std.mem.take(mut c.logs)
     let metrics = std.mem.take(mut c.metrics)
-    match move internal.finished(mut c, exit) {
+    match move completion {
         .Commands(cmds) => {
             // A workflow without handlers takes no updates.
             for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
@@ -1741,6 +1751,8 @@ priv fn temporal.internal.Context.arrive(mut c: internal.Context) fails { Suspen
     Started(Handle)
     Now(std.time.Timestamp)
     Suggested(bool)
+    /// Asked whether all handlers have finished.
+    Finished(bool)
     /// Asked for a number that changes while the run goes on.
     Told(u64)
     /// Drew these random bits.
@@ -1798,6 +1810,8 @@ struct temporal.internal.Handler {
     /// What it waits for. `.None` after branches.
     priv waits_for: Option<Awaited> = .None
     priv done: bool = false
+    /// The workflow may end before it has finished, without a warning.
+    priv may_be_left: bool = false
     /// How far its logs have got at each place, and how far this run is.
     priv logged: Vec<internal.Logging> = []
     priv logging: internal.Logging = internal.Logging {}
@@ -1949,14 +1963,17 @@ pub service temporal.internal.Handlers {
     fn updates() -> Vec<internal.UpdateHandler>;
     /// Runs `signal:NAME`, `update:NAME` or `validator:NAME`.
     fn handle(engine: internal.Engine, key: str, args: Vec<Payload>) fails { Suspend, Failure, Canceled };
+    /// Whether the mark of the handler `key` says `unfinished_policy: .Abandon`.
+    fn may_be_left(key: str) -> bool;
 }
 
 /// Gives each signal that has come by now to its handler, if it has one.
-priv fn temporal.internal.Context.take_signals(mut c: internal.Context, handled: (str) -> bool) {
+priv fn temporal.internal.Context.take_signals(mut c: internal.Context, handled: (str) -> bool, may_be_left: (str) -> bool) {
     for i in 0..c.signals.len() {
         if c.signals[i].taken || c.signals[i].visible_in > c.horizon || !handled(c.signals[i].name) { continue }
         c.signals[i].taken = true
-        c.handlers.push(internal.Handler { name: c.signals[i].name.clone(), key: "signal:${c.signals[i].name}", args: c.signals[i].args.clone(), headers: c.signals[i].headers.clone(), others: Map.new() })
+        let key = "signal:${c.signals[i].name}"
+        c.handlers.push(internal.Handler { name: c.signals[i].name.clone(), may_be_left: may_be_left(key), key, args: c.signals[i].args.clone(), headers: c.signals[i].headers.clone(), others: Map.new() })
     }
 }
 
@@ -2015,14 +2032,14 @@ priv fn temporal.internal.Context.reject(mut c: internal.Context, i: u64, why: F
 priv fn temporal.internal.Context.reject_unknown(mut c: internal.Context, i: u64) { let name = c.updates[i].name(); c.reject(i, Failure.application("No update handler registered for update name $name")) }
 
 /// Accepts update `i`, and makes a handler for it.
-priv fn temporal.internal.Context.accept(mut c: internal.Context, i: u64) {
+priv fn temporal.internal.Context.accept(mut c: internal.Context, i: u64, may_be_left: bool) {
     let u = c.updates[i].clone()
     let id = "${u.message_id}/accept"
     if u.is_new { c.say(i, id, "Acceptance", temporal.api.update.v1.Acceptance {
         accepted_request_message_id: u.message_id.clone(), accepted_request_sequencing_event_id: u.sequencing_id, accepted_request: .Some(u.request.clone()),
     }.encode()) }
     c.record_message(id)
-    c.handlers.push(internal.Handler { name: u.name(), key: "update:${u.name()}", update: .Some(i), args: u.args(), headers: u.headers(), others: Map.new() })
+    c.handlers.push(internal.Handler { name: u.name(), key: "update:${u.name()}", update: .Some(i), may_be_left, args: u.args(), headers: u.headers(), others: Map.new() })
 }
 /// Tells the server how update `i` went.
 priv fn temporal.internal.Context.complete(mut c: internal.Context, i: u64, move outcome: temporal.api.update.v1.Outcome_Value) {
@@ -2072,7 +2089,8 @@ priv fn admit_update(engine: internal.Engine, i: u64, h: internal.UpdateHandler)
         }
         if !engine.ctx.with({ c => c.is_valid(i, verdict) }) { return .None }
     }
-    .Some(engine.ctx.with { c => { c.accept(i); c.handlers.len() - 1 } })
+    let may_be_left = internal.Handlers.may_be_left("update:${h.name}")
+    .Some(engine.ctx.with { c => { c.accept(i, may_be_left); c.handlers.len() - 1 } })
 }
 
 /// Makes handler `i` the one that runs. `.None` if it can't get further.
@@ -2109,6 +2127,8 @@ priv fn temporal.internal.Context.left(mut c: internal.Context, i: u64, returned
             c.complete(u, outcome.clone())
         }
     } else if returned { c.handlers[i].done = true }
+    // The main function may wait for that.
+    if c.handlers[i].done { c.moved = true }
 }
 /// The running handler raised a failure. That is how an update fails, but
 /// nobody would receive a signal's.
@@ -2145,7 +2165,7 @@ priv fn run_handler(engine: internal.Engine, i: u64) needs { internal.Handlers }
 /// As there, an update is validated and accepted in its turn, and a handler
 /// that can't wait runs then. One that can starts once all have had theirs.
 priv fn temporal.internal.run_handlers(engine: internal.Engine) -> bool needs { internal.Handlers } fails { Suspend } {
-    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => internal.Handlers.handles_signal(n) }) } }
+    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => internal.Handlers.handles_signal(n) }, { key => internal.Handlers.may_be_left(key) }) } }
     let n = engine.ctx.with { c => c.handlers.len() }
     for i in 0..n { run_handler(engine, i) }
     let known = internal.Handlers.updates()

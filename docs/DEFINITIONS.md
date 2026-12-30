@@ -446,7 +446,8 @@ that can wait, for an activity or a timer, lists `temporal.Suspend` in its
 When a signal arrives while the main function waits, its handler runs before
 the main function goes on. Handlers run in the order their signals came. If
 the main function returns while a handler is still waiting, the handler is
-dropped, as in the other SDKs.
+dropped, as in the other SDKs. The main function can
+[wait for it](#waiting-for-handlers).
 
 A signal whose input can't be read fails the workflow task, as in Rust: the
 workflow waits for a worker that can read it. A query whose input can't be
@@ -496,8 +497,33 @@ These follow the Rust SDK where the SDKs differ:
 - An update nobody handles is rejected. So is one whose input its validator
   can't read. Without a validator it is accepted, and then fails.
 - If the workflow ends while a handler waits, the client's call fails with type
-  `AcceptedUpdateCompletedWorkflow`. Wait for the handlers in the main function
-  if that matters, by counting them in the state. Nothing warns you.
+  `AcceptedUpdateCompletedWorkflow`. [Wait for the handlers](#waiting-for-handlers)
+  if that matters.
+
+### Waiting for handlers
+
+`temporal.Workflow.all_handlers_finished()` says whether every signal and update
+handler that has begun has finished, with what is around it. The main function
+waits for that before it returns or continues as new:
+
+```blood
+state.wait_until { _ => temporal.Workflow.all_handlers_finished() }?
+```
+
+A handler that asks counts itself, so one that waits for this waits forever. An
+update that its validator rejects never counts. A branch of `temporal.all` can't
+ask.
+
+If a workflow ends in any way while handlers haven't finished, the worker logs a
+warning that names them, once for updates and once for signals. The Rust SDK
+doesn't, while those for Python, TypeScript and others do. If a handler may be left, say so in its mark:
+
+```blood
+@temporal.signal(unfinished_policy: .Abandon) fn tidy_up(state: temporal.State<Cart>) fails { temporal.Suspend };
+```
+
+It works for `@temporal.update` too, whose client then gets the failure above
+without a warning. The default is `.WarnAndAbandon`.
 
 ### State
 
@@ -1079,8 +1105,8 @@ What happens to everything else is Temporal's doing:
   run has received by then is gone unless the input has it, also a signal
   that nothing has taken with `recv`.
 - An update that the workflow hasn't accepted goes to the next run. One it has
-  accepted and not finished fails, so wait for the handlers first:
-  `state.wait_until { s => s.pending == 0 }?`.
+  accepted and not finished fails, so [wait for the handlers](#waiting-for-handlers)
+  first.
 - A request to cancel is for one run. The next wait raises it, so a workflow
   that continues as new without another wait loses it.
 - Timers and activities end with the run too. A running activity finds out at

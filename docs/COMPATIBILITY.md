@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 85 | 0 | 49 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 74 | 10 | 42 | 2 |
-| Rust tests, one by one | 285 | 188 | 28 | 67 | 2 |
+| Rust tests, in groups | 128 | 75 | 10 | 41 | 2 |
+| Rust tests, one by one | 285 | 191 | 28 | 64 | 2 |
 
 ## Blockers
 
@@ -47,7 +47,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
 | built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
 | activity options | both | Priority | 0 | 0 | 1 | 0 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
@@ -300,7 +299,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers across continue-as-new | blocked | event group markers | `event_groups_continue_as_new` |
 | event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
 | event_groups.rs: Event group markers on activities and timers | blocked | event group markers | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_timer_commands` |
-| interceptors.rs: Interceptors that go on after a signal or update handler | blocked | unfinished handlers | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `rejected_update_does_not_leave_a_handler_in_progress` |
+| interceptors.rs: Interceptors that go on after a signal or update handler | works | "a workflow waits for its handlers in every order"; "a handler that changes nothing as it ends still lets the workflow go on, also with a layer's work after it". What such a layer waits for is always the workflow's, as the compiler refuses the rest | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `rejected_update_does_not_leave_a_handler_in_progress` |
 | interceptors.rs: Interceptors of a branch or a handler | works | "a layer in a branch is around that branch alone"; "layers around a workflow with handlers are around each of its calls" | `workflow_context_is_branch_and_handler_local_during_replay` |
 | interceptors.rs: Interceptors that aren't deterministic | works | The compiler refuses an interceptor that reads the real clock: `tools/check-determinism.sh` | `nondeterministic_future_detection_is_respected_for_interceptors`, `nondeterministic_future_detection_is_respected_for_async_signal_interceptors`, `nondeterministic_future_detection_is_respected_for_async_update_interceptors` |
 | interceptors.rs: Interceptors around child workflows | works | "layers around a workflow change what it sends and what it gets, each in its turn" | `workflow_outbound_interceptors_wrap_child_start_and_completion` |
