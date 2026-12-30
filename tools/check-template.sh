@@ -60,6 +60,8 @@ fn also<W: temporal.WorkflowSet + temporal.Registrable, D: temporal.WorkflowSet 
 
 fn with_hello<I, O, H, W, R: temporal.WorkflowSet>(move d: temporal.WorkflowDef<I, O, H, W, R>) -> temporal.WorkflowDef<I, O, H, W, temporal.WithChild<R, temporal.WorkflowDef<str, str, temporal.WorkflowHandle<str, hello.hello_world.Workflow>, hello.hello_world.Workflow, hello.hello_world.Workflow>>> { d.with_child(hello.hello_world_workflow) }
 
+fn rolled_out<I, O, H, W, R: temporal.WorkflowSet, J, X, V: temporal.WorkflowSet + Clone>(move old: temporal.WorkflowDef<I, O, H, W, R>, new: temporal.WorkflowDef<I, O, J, X, V>) -> temporal.WorkflowDef<I, O, H, W, temporal.Upgraded<R, V>> { old.upgraded_to(new, deploy: .Rolling) }
+
 /// A test helper for any workflow.
 fn survives<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, H, W, R>, input: I) -> O
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
@@ -83,6 +85,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
     provide { temporal.testing.Simulated, hello.Greetings.Live, hello.Greetings.Worker } {
         assert survives(mut tape, with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
+        assert survives(mut tape, rolled_out(with_hello(twice_workflow.clone()), twice_workflow), "Ann")? == said()
         let _ = with_client(mut tape, hello.hello_world_workflow, "Ann")?
     }
     let orders = temporal.testing.each_order()
