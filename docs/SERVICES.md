@@ -76,7 +76,7 @@ The range ID is also the upper part of the IDs that tasks get. A new owner's tas
 
 If a write fails in a way that leaves open whether it was made, the owner takes a new range ID before it writes again. Until then the old write could still arrive. After that it is refused.
 
-How far the queues are is saved with the shard [every 5 minutes, or after 1000 tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/context_impl.go#L1336), as each save is a write. A new owner starts there. It finds nothing in the part that was deleted since.
+How far the queues are is saved with the shard [every 5 minutes, or after 1000 tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/context_impl.go#L1336), as each save is a write. A new owner starts there. It finds nothing in the part that was deleted since. A save is refused if another host has taken the shard, so a host saves every 5 minutes even if nothing is new: a shard may have gone away and come back before it heard of either.
 
 Membership says which host has which shard. A host that a request reaches by mistake [names the owner](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/controller_impl.go), and the caller goes there. If that is no help, the caller asks membership and tries once more. Then the client is told `Unavailable`, "shard unavailable, please backoff and retry".
 
