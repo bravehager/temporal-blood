@@ -39,6 +39,8 @@ If it passes, no single fault from the [list below](#the-faults) breaks the work
 
 The last line checks the test itself: `charge` really did run twice in some run. `report()` counts that for each activity type.
 
+To have all your workers go down for ten minutes in every place too, write `each_fault(workers_down: std.time.seconds(600))`. A workflow with a timeout or a deadline can then rightly end another way, so assert [what must hold however it ends](#when-the-workers-are-gone).
+
 Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities takes 83 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
 
 ## Simulate faults at random
@@ -61,7 +63,7 @@ By default anything can go wrong. In half of the runs, each seed picks a few of 
 ```blood
 simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Conditions {
     workers_fail: .Often,
-    outage: std.time.seconds(600),
+    server_down: std.time.seconds(600),
 })?
 ```
 
@@ -70,7 +72,8 @@ simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Condit
 | `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
 | `workers_fail` | Workers crash, or answer after a timeout | Activities that aren't idempotent |
 | `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
-| `outage` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
+| `server_down` | Temporal's server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
+| `workers_down` | All your workers go down once, for that long. The server goes on: timers and timeouts fire, signals and updates arrive, and tasks wait | Timeouts that nobody handles, deadlines that pass while an activity waits, and signals that pile up |
 
 The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differs from seed to seed. Some situations to start from:
 
@@ -79,11 +82,28 @@ The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differ
 | Nothing fails, for mistakes about order alone | `{}` |
 | Temporal is struggling | `{ calls_fail: .Often, timers_late: .Often }` |
 | Workers keep crashing | `{ workers_fail: .Often }` |
-| Temporal is down for ten minutes | `{ outage: std.time.seconds(600) }` |
+| Temporal is down for ten minutes | `{ server_down: std.time.seconds(600) }` |
+| A bad deploy, and nobody polls for ten minutes | `{ workers_down: std.time.seconds(600) }` |
 
-An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
+Both start at a different moment for each seed, and in some runs the workflow finishes before they would. Use a few hundred seeds. Neither is part of "anything can go wrong", since how long they last decides what a workflow should do about it.
 
 `Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+
+### When the workers are gone
+
+Choose a time that is longer than the timeouts and deadlines you want to test. Then the workflow may rightly end in another way, or fail. Assert what must hold in each case:
+
+```blood
+let end = try simulate(mut tape, ship_or_cancel_workflow, "order-1", during: temporal.testing.Conditions {
+    workers_down: std.time.seconds(600),
+})
+assert Shop.paid("order-1") == Shop.shipped("order-1")   // however it ended
+if end is .Ok(how) { assert Shop.shipped("order-1") == (how == "shipped") }
+```
+
+What the workers held is lost, as in a crash. An activity that had run but wasn't reported runs again, or hits its schedule-to-start timeout although it did its work. [workers_down_tests.blood](../pkg/testing/workers_down_tests.blood) has a workflow for each of these mistakes, and one that gets it right.
+
+Two things aren't covered. Workers are all gone or all there, so you can't test what happens when only some are, such as those for activities. And they always go down as in a crash, while workers that are shut down cleanly first report the work they have finished.
 
 ### The faults
 
@@ -269,13 +289,13 @@ If the child's own work isn't what the test is about, give it a fake:
 
 The first two take `after: std.time.seconds(60)`. For a child whose code is in another program: `ApprovalWorkflow.definition().returning(true)`. If the result depends on the input, write a small workflow for the test and give it the child's name: `lenient_charge_workflow.named("charge")`.
 
-Everything that can go wrong for the workflow can go wrong for its children: their workers crash too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). In `each_upgrade` the new workflow can bring new code for its children.
+Everything that can go wrong for the workflow can go wrong for its children: their workers crash and go down too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). In `each_upgrade` the new workflow can bring new code for its children.
 
 A child that the workflow abandons goes on after it, and the simulation goes on until that has closed too, or only waits for something that never comes. So check what it did in the `Ledger`. One that goes on forever needs a fake: `hanging()`.
 
 A child that is terminated along with its workflow stays terminated when the workflow is reset, and the workflow then sees it fail. So a workflow only passes `each_termination_and_reset` if it handles that, or if its children have `parent_close_policy: .Abandon`.
 
-Three things aren't simulated. Nothing terminates or cancels a child alone: use `failing()` for how the workflow takes that. A crash only loses the task of one workflow, never those of a workflow and its child together. And the test's worker polls every task queue that a child is started on, so a child with the wrong `task_queue` still runs.
+Three things aren't simulated. Nothing terminates or cancels a child alone: use `failing()` for how the workflow takes that. A crash only loses the task of one workflow, never those of a workflow and its child together, unless all workers go down (`workers_down`). And the test's worker polls every task queue that a child is started on, so a child with the wrong `task_queue` still runs.
 
 The story of a failed run names the child in each line that is about one:
 
@@ -322,7 +342,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | What a workflow with handlers does in every order of signals and updates | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
 | What must hold when several do, in any order | `simulate` |
-| What must hold when Temporal is slow or down | `simulate` with `during` |
+| What must hold when Temporal is slow or down, or all your workers are | `simulate` with `during` |
 | What must hold wherever the workflow is terminated | `each_termination` |
 | That a canceled workflow cleans up | `each_cancellation` |
 | What must not happen twice when a workflow is reset | `each_reset` |

@@ -150,6 +150,8 @@ struct Story {
     last: str = ""
     /// Whether they say yet that the server is down.
     down: bool = false
+    /// Whether the workers are down, as far as they say.
+    workers_down: bool = false
     /// The lines that are faults.
     faults: Vec<str> = []
     /// Each time an activity ran: its type, and its run and id there.
@@ -191,9 +193,36 @@ fn Story.fault(mut s: Story, what: str) needs { std.sys.Clock } {
 /// prints only its type.
 fn Story.gave_up(mut s: Story, why: temporal.Failure) needs { std.sys.Clock } { s.fault("the simulation stopped with ${why.kind}: ${why.message}") }
 
+/// Says that the workers are down, or back, once they are. True if they are
+/// down. They can go down here if there is `news` since the last time. They
+/// take with them the tasks they held and the answers they had still to send,
+/// a child's too, which the server hears of only by a timeout.
+priv fn workers_are_down(news: bool, mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool needs { Chaos, std.sys.Clock } {
+    let down = Chaos.down_until(.Workers) is .Some(_) || (news && Chaos.workers_leave())
+    if down && !log.workers_down {
+        let after = if log.last.is_empty() { "" } else { ", after ${log.last}" }
+        log.say(if holder.is_free() && late.is_empty() { "the workers went down" } else { "the workers went down with the tasks they held" })
+        // `each_fault` prints the faults alone.
+        log.faults.push("${log.lines[log.lines.len() - 1]}$after")
+    }
+    if down { holder.crash(); late = [] }
+    if !down && log.workers_down { log.say("the workers came back") }
+    log.workers_down = down
+    down
+}
+
+/// Whether the workers go down now, before they report `what` they just did.
+priv fn workers_go_down_with(what: str, mut late: Vec<Late>, mut log: Story) -> bool needs { Chaos, std.sys.Clock } {
+    if Chaos.down_before(.Workers, std.sys.Clock.wall()) is .None { return false }
+    log.fault("$what, then the workers went down before reporting it")
+    log.workers_down = true
+    late = []
+    true
+}
+
 /// Says that `what` failed. While the server is down, only the first time.
 fn Story.unavailable(mut s: Story, what: str, e: temporal.Error) needs { Chaos, std.sys.Clock } {
-    if Chaos.down_until() is .None { s.fault("$what failed (${e.message})"); return }
+    if Chaos.down_until(.Server) is .None { s.fault("$what failed (${e.message})"); return }
     if s.down { return }
     s.down = true
     s.fault("$what failed: the server went down")
@@ -223,7 +252,7 @@ priv fn send(move reply: LateReply, mut late: Vec<Late>, mut log: Story) needs {
         let .Some(e) = sent else { break }
         if e.kind == .Unavailable {
             log.unavailable(match reply { .Activity(_) => "reporting an activity", _ => "reporting a workflow task" }, e)
-            let .Some(back) = Chaos.down_until() else { continue }
+            let .Some(back) = Chaos.down_until(.Server) else { continue }
             late.push(Late { due: temporal.later(back, std.time.millis(Chaos.detail(2_000).to_i64())), reply: move reply })
             return
         }
@@ -250,13 +279,15 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
             .Err(e) => {
                 if e.kind != .Unavailable { fail e }
                 log.unavailable("starting the workflow", e)
-                if Chaos.down_until() is .Some(back) { wait_out(back, mut log)? }
+                if Chaos.down_until(.Server) is .Some(back) { wait_out(back, mut log)? }
             },
         }
     }
     let late: Vec<Late> = []
     let worker = SimulatedWorker {}
     let client = new_client(calls)
+    // Whether anything happened since the workers could last go down.
+    let news = true
     loop (step: u64 = 0) {
         if step == FAULTY_STEPS { Chaos.heal() }
         if step > MAX_STEPS { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $name had not finished $MAX_STEPS steps in, long after the faults stopped${log.family.still_open()}") }
@@ -288,14 +319,19 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
         if may_stop("before the next step", mut log)? { continue(step + 1) }
         may_restart(mut log)
         client.follow_updates(mut log)
-        if !log.family.left_alone && Chaos.down_until() is .None && client.calls_first() { client.make_call(mut log)?; continue(step + 1) }
-        let first = Chaos.pick(2)
-        let acted = if first == 0 {
+        if !log.family.left_alone && Chaos.down_until(.Server) is .None && client.calls_first() { client.make_call(mut log)?; continue(step + 1) }
+        let down = workers_are_down(news, mut worker.holder, mut late, mut log)
+        let before = std.sys.Clock.wall()
+        let acted = if down { false } else if Chaos.pick(2) == 0 {
             simulate_either(w, after, mut worker, mut late, mut log)? || simulate_activity_task(mut late, mut log)?
         } else {
             simulate_activity_task(mut late, mut log)? || simulate_either(w, after, mut worker, mut late, mut log)?
         }
         if !acted {
+            // A poll can miss a task that waits in another partition, in any of
+            // the family's queues. A real worker's next poll comes long before
+            // the next timer.
+            if !down && Chaos.down_until(.Server) is .None && (temporal.server.has_queued_task(.Activity) || (worker.holder.is_free() && temporal.server.has_queued_task(.Workflow))) { news = false; continue(step + 1) }
             if log.family.has_children && worker.holder.is_free() && client.resumes() is .None && nothing_is_left(late) {
                 if log.family.left_alone { break }
                 // The last look may have failed, or been before the answer that closed it.
@@ -303,6 +339,7 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
             }
             if !log.family.left_alone && client.calls_now(nothing_due(late)) { client.make_call(mut log)? } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
         }
+        news = acted || std.sys.Clock.wall() > before
         continue(step + 1)
     }
     Chaos.heal()
@@ -326,9 +363,9 @@ priv fn nothing_due(late: Vec<Late>) -> bool needs { temporal.server.persistence
 }
 
 /// Whether nothing will happen by itself any more, also if a fault hid a task
-/// from the last poll.
+/// from the last poll. Workers that are down will be back.
 priv fn nothing_is_left(late: Vec<Late>) -> bool needs { Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
-    if Chaos.down_until() is .Some(_) || !nothing_due(late) { return false }
+    if Chaos.down_until(.Server) is .Some(_) || Chaos.down_until(.Workers) is .Some(_) || !nothing_due(late) { return false }
     if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(_) { return false }
     nothing_due(late) && no_task_waits()
 }
@@ -386,7 +423,8 @@ priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, mu
         log.fault("the worker crashed holding a workflow task$child")
         return true
     }
-    let _ = Chaos.down_before(std.sys.Clock.wall())
+    if workers_go_down_with("the worker did a workflow task$child", mut late, mut log) { holder.crash(); return true }
+    let _ = Chaos.down_before(.Server, std.sys.Clock.wall())
     if Chaos.strikes(.WorkerSlowWorkflowTask) {
         log.fault("the worker is slow to answer a workflow task$child")
         late.push(Late { due: temporal.later(std.sys.Clock.wall(), std.time.millis(Chaos.detail(25_000).to_i64())), reply: .Workflow(move reply) })
@@ -451,7 +489,8 @@ priv fn simulate_activity_task(mut late: Vec<Late>, mut log: Story) -> bool
         log.fault("the worker ran $name, then crashed before reporting it")
         return true
     }
-    let _ = Chaos.down_before(std.sys.Clock.wall())
+    if workers_go_down_with("the worker ran $name", mut late, mut log) { return true }
+    let _ = Chaos.down_before(.Server, std.sys.Clock.wall())
     if Chaos.strikes(.WorkerSlowActivity) {
         log.fault("the worker ran $name, but is slow to report it")
         // As likely as not, later than its timeout.
@@ -467,7 +506,7 @@ priv fn simulate_activity_task(mut late: Vec<Late>, mut log: Story) -> bool
 
 /// The server may restart, if it would lose anything.
 priv fn may_restart(mut log: Story) needs { temporal.server.Memory, Chaos, std.sys.Clock } {
-    if !temporal.server.has_unstored() || Chaos.down_until() is .Some(_) || !Chaos.strikes(.ServerRestart) { return }
+    if !temporal.server.has_unstored() || Chaos.down_until(.Server) is .Some(_) || !Chaos.strikes(.ServerRestart) { return }
     temporal.server.restart()
     log.fault("the server restarted")
 }
@@ -483,11 +522,11 @@ priv fn wait_out(back: std.time.Timestamp, mut log: Story)
 }
 
 /// Nothing is ready: moves time to the next deadline or late answer, to when
-/// the workflow task that is held goes on (`held`), or to when the client
-/// `resumes` its calls.
+/// the workflow task that is held goes on (`held`), to when the client
+/// `resumes` its calls, or to when the workers are back.
 priv fn simulate_time(mut late: Vec<Late>, held: Option<std.time.Timestamp>, resumes: Option<std.time.Timestamp>, mut log: Story)
     needs { temporal.Frontend, Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
-    if Chaos.down_until() is .Some(back) { wait_out(back, mut log)?; return }
+    if Chaos.down_until(.Server) is .Some(back) { wait_out(back, mut log)?; return }
     let now = std.sys.Clock.wall()
     if late.find_index({ l => l.due <= now }) is .Some(i) {
         if late.try_remove(i) is .Some(l) { send(move l.reply, mut late, mut log)? }
@@ -500,11 +539,13 @@ priv fn simulate_time(mut late: Vec<Late>, held: Option<std.time.Timestamp>, res
         let due = late[i].due
         continue(i + 1, if at is .Some(x) { .Some(std.num.min(x, due)) } else { .Some(due) })
     }
-    for t in [held, resumes] { if t is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) } }
+    for t in [held, resumes, Chaos.down_until(.Workers)] { if t is .Some(at) { next = .Some(if next is .Some(x) { std.num.min(x, at) } else { at }) } }
     let .Some(next) = next else { return }
-    if Chaos.down_before(next) is .Some(from) {
-        std.sys.Clock.Test.advance(std.time.between(now, from))
-        return
+    for who in [Party.Server, Party.Workers] {
+        if Chaos.down_before(who, next) is .Some(from) {
+            std.sys.Clock.Test.advance(std.time.between(now, from))
+            return
+        }
     }
     let to = std.num.max(now, next)
     let delay = if Chaos.strikes(.LateTimers) { std.time.millis(Chaos.detail(30_000).to_i64()) } else { std.time.seconds(0) }
