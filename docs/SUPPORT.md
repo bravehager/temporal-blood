@@ -148,8 +148,8 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | `binary/null` | yes | JSON `null`, and the result of a function that returns nothing. No payload at all also reads as nothing |
 | `binary/plain` | yes | `Vec<u8>` and `Option<Vec<u8>>`. They also read from a JSON array of numbers |
 | `binary/protobuf`, `json/protobuf` | yes | for a message in `temporal.Protobuf` or `temporal.ProtobufJson`. The message's JSON form is written by hand (`temporal.ProtoJson`). We name the message in `messageType`, which Rust leaves out, because Python and TypeScript need it to read one |
-| Other encodings | no | reading one is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
-| Custom payload converters | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Other encodings | partly | with a payload converter. Reading one without is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
+| Custom payload converters | yes | for a type, in `temporal.Converted` ([DEFINITIONS.md](DEFINITIONS.md#activities)), as Rust's `TemporalSerializable`. None that replaces the converter of all values |
 | Payload codecs (encryption, compression) | yes | a layer around the client ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)). They encode headers too, as in Rust |
 | Encoded failure attributes | yes | if the codec asks for them. Those of other SDKs are read with or without a codec |
 | Serialization context | partly | the namespace and the workflow's ID. Nothing about the activity |

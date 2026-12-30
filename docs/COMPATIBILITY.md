@@ -36,9 +36,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 9 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 2 | 2 |
-| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 1 | 4 | 2 |
+| describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 2 | 4 | 2 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
-| payload conversion | SDK | Custom converters, values that can't be converted, storing large payloads elsewhere, and the activity in the serialization context | 6 | 4 | 5 | 5 |
+| payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
@@ -104,7 +104,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/failure | blocked | failure details |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
-| data_converter/transfer_types | blocked | payload conversion, describe and list |
+| data_converter/transfer_types | blocked | describe and list |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | blocked | worker versioning |
 | deployment_versioning/routing_pinned | blocked | worker versioning |
@@ -247,7 +247,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
 | activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
 | activities.rs: An activity type the worker does not serve | works | "a worker runs only the activities registered on it" | `unregistered_activity_type_fails_activity_task_not_worker` |
-| activities.rs: An argument that fails to serialize | blocked | payload conversion. Arguments are encoded with `std.Json`, which can't fail; there is no custom converter | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
+| activities.rs: An argument that fails to serialize | blocked | payload conversion. Arguments are encoded with `std.Json` or a `PayloadConverter`, which can't fail | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
 | activities.rs: Start-to-close timeout reaches the workflow | works | "a timeout keeps saying which timeout it was" | `started_activity_timeout` |
 | activities.rs: A long activity past its timeout | works | "long_activity_timeout_repro: a running worker outlasts start-to-close and carries on" | `long_activity_timeout_repro` |
 | activities.rs: A retry sees the latest heartbeat details | works | "heartbeats are throttled, and the last one reaches the retry" | `activity_failure_includes_latest_heartbeat_on_retry` |

@@ -145,6 +145,25 @@ pub service Orders { fn store(order: temporal.Protobuf<acme.v1.Order>); }
 `acme.v1.Order` needs an `impl` of `temporal.ProtoMessage`, whose comment has
 an example. It must be in the package of the message or of a type that wraps it.
 
+A type can also say itself how it goes on the wire, for an encoding that a
+program in another language made up. It implements `temporal.PayloadConverter`,
+and goes in a `temporal.Converted`:
+
+```blood
+impl temporal.PayloadConverter for Money {
+    fn to_payload(m: Money) -> temporal.api.common.v1.Payload { temporal.Payload.with_encoding("text/money", std.bytes.of_str("${m.cents}")) }
+    fn from_payload(p: temporal.api.common.v1.Payload) -> Money fails { temporal.PayloadConversionError } { .. }
+}
+
+pub service Till { fn charge(amount: temporal.Converted<Money>) -> str; }
+```
+
+This is Rust's `TemporalSerializable`. The other SDKs have one converter for
+all of a client's values, which tries each encoding in turn. There is none here:
+each type says how it is sent, so a value is never sent in another way because of
+a client's options. To change JSON alone, write the type's `std.Json` by hand. To
+encrypt or compress everything, use a [codec](#payload-codecs).
+
 Workflows call activities explicitly, as in Rust:
 
 ```blood
