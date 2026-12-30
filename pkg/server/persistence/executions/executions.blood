@@ -1,12 +1,16 @@
-/// Persistence for the server, modeled on Temporal's execution store: per
-/// run, a mutable-state record plus an append-only history branch. Every
-/// write is conditional (`db_version`, `next_event_id`), like the SQL and
-/// Cassandra backends. `Store` is a service so backends plug in with
-/// `provide`: `Store.Memory` (store/memory.blood) and `Store.Sqlite`
-/// (store/sqlite.blood).
-namespace temporal.server
+/// What history stores, modeled on Temporal's execution store: per run, a
+/// mutable-state record plus an append-only history branch, and the tasks
+/// still to do. Every write is conditional (`db_version`, `next_event_id`),
+/// like the SQL and Cassandra backends. `Executions` is a service so backends
+/// plug in with `provide`: `Executions.Memory` (memory.blood) and
+/// `Executions.Sqlite` (sqlite.blood).
+namespace temporal.server.persistence.executions
 
 @derive(Copy, Eq, Show) pub enum RunStatus { Running, Completed, Failed, Terminated, TimedOut, Canceled, ContinuedAsNew }
+
+pub fn RunStatus.to_wire(s: RunStatus) -> temporal.api.enums.v1.WorkflowExecutionStatus {
+    match s { .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut, .Canceled => .Canceled, .ContinuedAsNew => .ContinuedAsNew }
+}
 
 /// The run's workflow task: at most one exists at a time.
 ///
@@ -99,10 +103,6 @@ pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestam
     pub has_task: bool = false
 }
 
-/// Why an activity that failed or timed out isn't tried again: what it
-/// failed with, its number of attempts, or its schedule-to-close timeout.
-@derive(Copy, Eq, Show) pub enum RetryStop { NotRetryable, AttemptsRanOut, OutOfTime }
-
 /// An event that arrived while a workflow task was in flight. Like Temporal's
 /// history service, we write it to history after `WorkflowTaskCompleted`. Only
 /// then does it get an ID, and an activity's end the ID of its start.
@@ -131,6 +131,13 @@ impl std.Show for BufferedEvent {
 @derive(Eq, Show) pub struct UpdateInfo {
     pub id: str
     pub stage: UpdateStage
+}
+
+/// One of a run's search attributes. `value` is an encoded
+/// `temporal.api.common.v1.Payload`.
+@derive(Eq, Show) pub struct SearchAttribute {
+    pub name: str
+    pub value: Vec<u8>
 }
 
 @derive(Eq, Show) pub struct MutableState {
@@ -204,9 +211,28 @@ impl std.Show for BufferedEvent {
     pub suggest_reasons: Vec<temporal.api.enums.v1.SuggestContinueAsNewReason> = []
 }
 
+/// How long attempt `attempt` of a workflow task may run. From the fourth
+/// attempt on, a task that keeps failing waits longer and longer to time
+/// out, as on Temporal's server (which also adds jitter).
+pub fn MutableState.task_timeout(state: MutableState, attempt: u64) -> std.time.Duration {
+    if attempt <= 3 { return state.workflow_task_timeout }
+    let extra = temporal.RetryPolicy { initial_interval: std.time.seconds(5), maximum_interval: .Some(std.time.seconds(600)) }.backoff(attempt - 3)
+    std.time.nanos((state.workflow_task_timeout.ns + extra.ns).to_u64())
+}
+
+/// One persisted batch's size, as Temporal counts history size. `events` is
+/// `mut` only so it can be lent to a message without a copy.
+pub fn batch_size(mut events: Vec<temporal.api.history.v1.HistoryEvent>) -> u64 {
+    if events.is_empty() { return 0 }
+    let batch = temporal.api.history.v1.History { events: std.mem.take(mut events) }
+    let size = temporal.api.history.v1.History.encoded_len(batch)
+    events = std.mem.take(mut batch.events)
+    size
+}
+
 /// Makes `m` the run's next version, for a write with `events`, which are
 /// `mut` only for `batch_size`.
-fn MutableState.advance(mut m: MutableState, mut events: Vec<temporal.api.history.v1.HistoryEvent>) {
+pub fn MutableState.advance(mut m: MutableState, mut events: Vec<temporal.api.history.v1.HistoryEvent>) {
     m.db_version += 1
     if !(m.workflow_task is .Started { .. }) { m.workflow_task_request_id = "" }
     if events.is_empty() { return }
@@ -221,7 +247,7 @@ pub fn MutableState.backing_off(m: MutableState) -> bool {
     m.execution_time > m.start_time && m.workflow_task == .Idle && m.last_completed_workflow_task_started_event_id == 0
 }
 
-@derive(Eq, Show) pub enum Store.Error {
+@derive(Eq, Show) pub enum Executions.Error {
     NotFound { run_id: str }
     /// Another writer got there first: `db_version` or `next_event_id` didn't match.
     ConditionFailed { message: str }
@@ -265,38 +291,11 @@ pub fn MutableState.backing_off(m: MutableState) -> bool {
 pub fn TimerTask.key(t: TimerTask) -> TimerKey { TimerKey { due: t.due, id: t.id } }
 pub fn TimerKey.before(a: TimerKey, b: TimerKey) -> bool { a.due < b.due || (a.due == b.due && a.id < b.id) }
 
-@derive(Copy, Eq, Show) pub enum TaskKind { Workflow, Activity }
-
-/// The workflow task or activity attempt that a task is about, so that whoever
-/// does it can tell whether it still matters.
-@derive(Eq, Show) pub struct TaskRef {
-    pub run_id: str
-    pub workflow_id: str
-    pub scheduled_id: u64
-    pub attempt: u64
-}
-
 /// History has to give a task to matching, for the task queue `queue`.
 @derive(Eq, Show) pub struct TransferTask {
-    pub kind: TaskKind
+    pub kind: temporal.server.api.TaskKind
     pub queue: str
-    pub task: TaskRef
-    /// The store numbers these too.
-    pub id: u64 = 0
-}
-
-/// One partition of a task queue in matching.
-@derive(Eq, Show) pub struct PartitionKey {
-    pub kind: TaskKind
-    pub queue: str
-    pub partition: u64
-}
-
-/// A task in matching.
-@derive(Eq, Show) pub struct QueuedTask {
-    pub task: TaskRef
-    /// When it reached matching.
-    pub created_at: std.time.Timestamp
+    pub task: temporal.server.api.TaskRef
     /// The store numbers these too.
     pub id: u64 = 0
 }
@@ -309,14 +308,14 @@ pub struct RunWrite {
     pub transfers: Vec<TransferTask> = []
 }
 
-pub service Store {
+pub service Executions {
     /// Creates a run and makes it the workflow ID's current run. Fails
     /// `AlreadyExists` while the current run is still running.
-    fn create(move run: RunWrite) fails { Store.Error };
+    fn create(move run: RunWrite) fails { Executions.Error };
     /// Replaces the run's mutable state, and adds the events and tasks. The
     /// state's `db_version` must be the stored version + 1, and the events must
     /// start at the stored `next_event_id`.
-    fn update(move run: RunWrite) fails { Store.Error };
+    fn update(move run: RunWrite) fails { Executions.Error };
     /// Writes each of `updates` as `update` does, and creates a run, all in
     /// one transaction. The new run's events start its history, or go on from a
     /// branch that `fork_events` made for it.
@@ -324,44 +323,35 @@ pub service Store {
     /// is current until then, and must leave it closed. Temporal's
     /// `ConflictResolveWorkflowExecution`, or `UpdateWorkflowExecution` with
     /// a new run when there is one update.
-    fn update_with_new(updates: Vec<RunWrite>, move run: RunWrite) fails { Store.Error };
+    fn update_with_new(updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error };
     /// Starts a history branch for a run that doesn't exist yet, with
     /// `run_id`'s events up to the batch that begins with event `fork_id`.
     /// The new run's state must name it. Temporal's `ForkHistoryBranch`. A
     /// branch whose run is then never created is left behind, and nothing can
     /// see it.
-    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Store.Error };
-    fn load(run_id: str) -> MutableState fails { Store.Error };
-    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error };
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error };
+    fn load(run_id: str) -> MutableState fails { Executions.Error };
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error };
     /// `history`, in the batches it was written in (see `batches_of`).
     /// Temporal's `ReadHistoryBranchByBatch`.
-    fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Store.Error };
+    fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error };
     /// The events of `branch` in the batches that begin at `from` or later and
     /// before `upto`. Temporal's `ReadHistoryBranch`.
-    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Store.Error };
-    fn current_run(workflow_id: str) -> Option<str> fails { Store.Error };
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error };
+    fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error };
     /// Every run ID, in creation order.
-    fn runs() -> Vec<str> fails { Store.Error };
+    fn runs() -> Vec<str> fails { Executions.Error };
     /// The first `limit` tasks of the timer queue after `after` that are due by
     /// `upto`, in order. Temporal's `GetHistoryTasks`.
-    fn timer_tasks(after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Store.Error };
+    fn timer_tasks(after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error };
     /// Deletes the tasks up to and with `last`, which are done. Temporal's
     /// `RangeCompleteHistoryTasks`.
-    fn complete_timer_tasks(last: TimerKey) fails { Store.Error };
+    fn complete_timer_tasks(last: TimerKey) fails { Executions.Error };
     /// The first `limit` tasks of the transfer queue after number `after`, in
     /// the order they were written.
-    fn transfer_tasks(after: u64, limit: u64) -> Vec<TransferTask> fails { Store.Error };
+    fn transfer_tasks(after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error };
     /// Deletes the tasks up to and with number `last`.
-    fn complete_transfer_tasks(last: u64) fails { Store.Error };
-    /// Adds a task to a task queue partition, and returns its number. Matching's,
-    /// as are the next two. Temporal's `CreateTasks`.
-    fn create_queued_task(to: PartitionKey, task: QueuedTask) -> u64 fails { Store.Error };
-    /// The partition's first `limit` tasks after number `after`, in order.
-    /// Temporal's `GetTasks`.
-    fn queued_tasks(of: PartitionKey, after: u64, limit: u64) -> Vec<QueuedTask> fails { Store.Error };
-    /// Deletes the partition's tasks up to and with number `last`. Temporal's
-    /// `CompleteTasksLessThan`.
-    fn complete_queued_tasks(of: PartitionKey, last: u64) fails { Store.Error };
+    fn complete_transfer_tasks(last: u64) fails { Executions.Error };
 }
 
 /// The IDs of the events that begin a batch, among those of one write. As on
@@ -387,7 +377,7 @@ pub fn cut_batches(move events: Vec<temporal.api.history.v1.HistoryEvent>) -> Ve
 }
 
 /// The checks every backend makes before a conditional write.
-pub fn check_update(stored: MutableState, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) fails { Store.Error } {
+pub fn check_update(stored: MutableState, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) fails { Executions.Error } {
     if state.db_version != stored.db_version + 1 {
         fail .ConditionFailed { message: "db_version: have ${stored.db_version}, update wants ${state.db_version - 1}" }
     }
@@ -398,7 +388,7 @@ pub fn check_update(stored: MutableState, state: MutableState, events: [temporal
 
 /// The checks every backend makes before `update_with_new`. `current` is the
 /// workflow ID's current run.
-pub fn check_new(state: MutableState, updates: Vec<RunWrite>, current: Option<str>) fails { Store.Error } {
+pub fn check_new(state: MutableState, updates: Vec<RunWrite>, current: Option<str>) fails { Executions.Error } {
     let run_id = current.clone() ?? fail .NotFound { run_id: state.workflow_id.clone() }
     let .Some(i) = updates.find_index({ w => w.state.run_id == run_id }) else { fail .ConditionFailed { message: "$run_id is now the current run of ${state.workflow_id}" } }
     if updates[i].state.status == .Running { fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: run_id.clone() } }

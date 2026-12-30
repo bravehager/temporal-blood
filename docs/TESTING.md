@@ -304,7 +304,7 @@ The faults are layers that wrap the real ones. Only calls between history and ma
 
 ```blood
 provide {
-    temporal.server.Store.Memory, temporal.testing.Store.Faulty,
+    temporal.server.Persistence.Memory, temporal.testing.Executions.Faulty, temporal.testing.Tasks.Faulty,
     temporal.testing.Chaos.Swarm, temporal.testing.Dispatch.Chaos,
     temporal.server.Frontend.InProcess, temporal.testing.Frontend.Faulty,
 } { sim.run(..) }
@@ -371,7 +371,7 @@ The simulation doesn't cover a worker that dies in the middle of a task, which t
 
 ### Storage
 
-`Store.Memory` and `Store.Sqlite` run the same simulation from the same tape and must end byte for byte alike. A separate test runs `Store.Sqlite` on a simulated disk that loses power: acknowledged writes must survive, and a failed write must land whole or not at all.
+The stores in memory and those in SQLite run the same simulation from the same tape and must end byte for byte alike. A separate test runs both SQLite stores, in one file, on a simulated disk that loses power: acknowledged writes must survive, and a failed write must land whole or not at all.
 
 ### Conformance
 

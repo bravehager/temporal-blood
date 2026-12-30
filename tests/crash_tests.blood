@@ -4,8 +4,8 @@ namespace temporal.tests.crash
 /// (an I/O error leaves a write in doubt: it may or may not have landed).
 priv struct Known {
     priv run_id: str
-    priv committed: Option<temporal.server.MutableState>
-    priv in_doubt: Option<temporal.server.MutableState>
+    priv committed: Option<temporal.server.persistence.executions.MutableState>
+    priv in_doubt: Option<temporal.server.persistence.executions.MutableState>
 }
 
 priv fn signaled(id: u64) -> temporal.api.history.v1.HistoryEvent {
@@ -20,10 +20,10 @@ priv fn signaled(id: u64) -> temporal.api.history.v1.HistoryEvent {
 
 /// The next state of `k`: a fresh run, or one more event and version, with a
 /// big enough record that writes span pages.
-priv fn next_state(k: Known) -> temporal.server.MutableState needs { std.sim.TapeCtrl } {
+priv fn next_state(k: Known) -> temporal.server.persistence.executions.MutableState needs { std.sim.TapeCtrl } {
     let pad = "x".repeat(std.sim.TapeCtrl.pick(3_000))
     match k.committed {
-        .None => temporal.server.MutableState { workflow_id: "wf-${k.run_id}", run_id: k.run_id.clone(), workflow_type: "t", task_queue: "q", next_event_id: 2, db_version: 1, start_request_id: pad },
+        .None => temporal.server.persistence.executions.MutableState { workflow_id: "wf-${k.run_id}", run_id: k.run_id.clone(), workflow_type: "t", task_queue: "q", next_event_id: 2, db_version: 1, start_request_id: pad },
         .Some(m) => {
             let n = m.clone()
             n.next_event_id = m.next_event_id + 1
@@ -35,12 +35,12 @@ priv fn next_state(k: Known) -> temporal.server.MutableState needs { std.sim.Tap
 }
 
 /// Writes `k`'s next state. True if the store acknowledged it.
-priv fn write(mut k: Known) -> bool needs { temporal.server.Store, std.sim.TapeCtrl } {
+priv fn write(mut k: Known) -> bool needs { temporal.server.persistence.executions.Executions, std.sim.TapeCtrl } {
     let state = next_state(k)
     let event = signaled(state.next_event_id - 1)
     // One for each write, to tell which of them landed.
-    let task = temporal.server.TimerTask { run_id: k.run_id.clone(), workflow_id: state.workflow_id.clone(), due: std.time.Timestamp { ns: state.db_version.to_i64() }, work: .RunTimeout }
-    let r = if k.committed is .None { try temporal.server.Store.create(temporal.server.RunWrite { state: state.clone(), events: [event], tasks: [task] }) } else { try temporal.server.Store.update(temporal.server.RunWrite { state: state.clone(), events: [event], tasks: [task] }) }
+    let task = temporal.server.persistence.executions.TimerTask { run_id: k.run_id.clone(), workflow_id: state.workflow_id.clone(), due: std.time.Timestamp { ns: state.db_version.to_i64() }, work: .RunTimeout }
+    let r = if k.committed is .None { try temporal.server.persistence.executions.Executions.create(temporal.server.persistence.executions.RunWrite { state: state.clone(), events: [event], tasks: [task] }) } else { try temporal.server.persistence.executions.Executions.update(temporal.server.persistence.executions.RunWrite { state: state.clone(), events: [event], tasks: [task] }) }
     match r {
         .Ok(_) => {
             k.committed = .Some(state)
@@ -56,21 +56,21 @@ priv fn write(mut k: Known) -> bool needs { temporal.server.Store, std.sim.TapeC
 /// After a crash, each run must hold its acknowledged state or its in-doubt
 /// one, whole: the history must match the state's `next_event_id`, and the
 /// timer tasks its version.
-priv fn recovered(mut known: Vec<Known>, mut rt: verify.ReachTracker) needs { temporal.server.Store } {
+priv fn recovered(mut known: Vec<Known>, mut rt: verify.ReachTracker) needs { temporal.server.persistence.executions.Executions } {
     for i in 0..known.len() {
         let k = known[i]
-        let loaded: Option<temporal.server.MutableState> = (try temporal.server.Store.load(k.run_id)).ok()
+        let loaded: Option<temporal.server.persistence.executions.MutableState> = (try temporal.server.persistence.executions.Executions.load(k.run_id)).ok()
         let ok_committed = loaded == k.committed
         let ok_doubt = k.in_doubt.is_some() && loaded == k.in_doubt
         let _ = rt.always("acknowledged writes survive a crash, failed ones land whole or not at all", ok_committed || ok_doubt)
         // bsqlite acknowledges only after sync and rolls back on an I/O
         // error, so a failed write is always lost here; "landed but reported
-        // failed" is what `Store.Faulty`'s StoreLostReply covers in the DST.
+        // failed" is what `Executions.Faulty`'s StoreLostReply covers in the DST.
         if k.in_doubt.is_some() { let _ = rt.sometimes("a failed write was lost", ok_committed) }
         if loaded is .Some(m) {
-            let events = (try temporal.server.Store.history(k.run_id)).ok() ?? []
+            let events = (try temporal.server.persistence.executions.Executions.history(k.run_id)).ok() ?? []
             let _ = rt.always("history matches the recovered state", events.len() + 1 == m.next_event_id)
-            let tasks = (try temporal.server.Store.timer_tasks(temporal.server.TimerKey {}, std.time.Timestamp { ns: std.i64.MAX }, 1_000)).ok() ?? []
+            let tasks = (try temporal.server.persistence.executions.Executions.timer_tasks(temporal.server.persistence.executions.TimerKey {}, std.time.Timestamp { ns: std.i64.MAX }, 1_000)).ok() ?? []
             let own: Vec<u64> = [t.due.ns.to_u64() for t in tasks if t.run_id == k.run_id]
             let _ = rt.always("each write that landed has its task", own == [v for v in 1..=m.db_version])
         }
@@ -79,21 +79,72 @@ priv fn recovered(mut known: Vec<Known>, mut rt: verify.ReachTracker) needs { te
     }
 }
 
-/// Four epochs of writes to three runs, each ending in power loss (unsynced
+/// Matching's tasks as the test last knew them, and as they are if the write
+/// that failed landed.
+priv struct KnownTasks {
+    priv committed: Vec<temporal.server.persistence.tasks.QueuedTask> = []
+    priv in_doubt: Option<Vec<u64>> = .None
+    /// How many tasks there have been.
+    priv made: u64 = 0
+}
+
+priv fn numbers(tasks: [temporal.server.persistence.tasks.QueuedTask]) -> Vec<u64> { [t.task.scheduled_id for t in tasks] }
+
+priv fn partition() -> temporal.server.persistence.tasks.PartitionKey { temporal.server.persistence.tasks.PartitionKey { kind: .Workflow, queue: "q", partition: 0 } }
+
+/// Adds a task, or deletes some. True if the store acknowledged it.
+priv fn write_task(mut k: KnownTasks) -> bool needs { temporal.server.persistence.tasks.Tasks, std.sim.TapeCtrl } {
+    if !k.committed.is_empty() && std.sim.TapeCtrl.pick(4) == 3 {
+        let done = 1 + std.sim.TapeCtrl.pick(k.committed.len())
+        let left = [k.committed[i].clone() for i in done..k.committed.len()]
+        if (try temporal.server.persistence.tasks.Tasks.complete_tasks(partition(), k.committed[done - 1].id)).is_err() { k.in_doubt = .Some(numbers(left)); return false }
+        k.committed = left
+        return true
+    }
+    k.made += 1
+    let task = temporal.server.persistence.tasks.QueuedTask { task: temporal.server.api.TaskRef { run_id: "x".repeat(std.sim.TapeCtrl.pick(3_000)), workflow_id: "w", scheduled_id: k.made, attempt: 1 }, created_at: temporal.epoch() }
+    match try temporal.server.persistence.tasks.Tasks.create_task(partition(), task) {
+        .Ok(id) => {
+            k.committed.push(temporal.server.persistence.tasks.QueuedTask { id, ..task })
+            true
+        },
+        .Err(_) => {
+            let all = numbers(k.committed)
+            all.push(k.made)
+            k.in_doubt = .Some(all)
+            false
+        },
+    }
+}
+
+/// The same for matching's tasks as `recovered` checks for runs.
+priv fn recovered_tasks(mut k: KnownTasks, mut rt: verify.ReachTracker) needs { temporal.server.persistence.tasks.Tasks } {
+    let stored = (try temporal.server.persistence.tasks.Tasks.tasks(partition(), 0, 1_000)).ok() ?? []
+    let ok_committed = stored == k.committed
+    let _ = rt.always("acknowledged tasks survive a crash, failed writes land whole or not at all", ok_committed || k.in_doubt == .Some(numbers(stored)))
+    if k.in_doubt.is_some() { let _ = rt.sometimes("a failed write of a task was lost", ok_committed) }
+    k.committed = stored
+    k.in_doubt = .None
+}
+
+/// Four epochs of writes to three runs and to matching's tasks, in one file, each ending in power loss (unsynced
 /// writes are torn or dropped) and a reopen. One write, sync or truncate in
 /// the trial fails with EIO (SimDisk counts them across the whole trial), and
 /// some epochs also cap the disk's space.
-priv fn epochs(mut rt: verify.ReachTracker) needs { std.sys.Fs, std.sim.Disk, std.sim.TapeCtrl } fails { temporal.server.Store.Error } {
+priv fn epochs(mut rt: verify.ReachTracker) needs { std.sys.Fs, std.sim.Disk, std.sim.TapeCtrl } fails { bsqlite.Error, temporal.server.persistence.executions.Executions.Error, temporal.server.persistence.tasks.Tasks.Error } {
     let known: Vec<Known> = [Known { run_id: "a", committed: .None, in_doubt: .None }, Known { run_id: "b", committed: .None, in_doubt: .None }, Known { run_id: "c", committed: .None, in_doubt: .None }]
+    let tasks = KnownTasks {}
     let eio_at = 1 + std.sim.TapeCtrl.pick(1_500)
     for _epoch in 0..4 {
         let space = if std.sim.TapeCtrl.pick(2) == 0 { 0 } else { 8_192 + std.sim.TapeCtrl.pick(65_536) }
-        let failed = provide { temporal.server.Store.Sqlite("/temporal.db") } {
+        let failed = provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.persistence.executions.Executions.Sqlite, temporal.server.persistence.tasks.Tasks.Sqlite } {
             std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at, space })
             let failed = loop (step: u64 = 0) {
                 if step >= 12 { break false }
-                let i = std.sim.TapeCtrl.pick(known.len())
-                if !write(mut known[i]) { break true }
+                // One time in four, it is matching's turn.
+                let i = std.sim.TapeCtrl.pick(known.len() + 1)
+                let went = if i < known.len() { write(mut known[i]) } else { write_task(mut tasks) }
+                if !went { break true }
                 continue(step + 1)
             }
             std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
@@ -101,7 +152,7 @@ priv fn epochs(mut rt: verify.ReachTracker) needs { std.sys.Fs, std.sim.Disk, st
             failed
         }
         let _ = rt.sometimes("a disk fault failed a write", failed)
-        provide { temporal.server.Store.Sqlite("/temporal.db") } { recovered(mut known, mut rt) }
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.persistence.executions.Executions.Sqlite, temporal.server.persistence.tasks.Tasks.Sqlite } { recovered(mut known, mut rt); recovered_tasks(mut tasks, mut rt) }
     }
 }
 
@@ -111,7 +162,8 @@ priv fn crash_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
     provide { std.sim.SimTapeStore } {
         std.sim.TapeCtrl.load_tape(move tape)
         let opened: bool = provide { std.sim.SimDisk, std.sys.SimFs } {
-            (try epochs(mut rt)).is_ok()
+            let done: Option<()> = try epochs(mut rt)
+            done.is_some()
         }
         let (used, token) = std.sim.TapeCtrl.take_tape()
         std.sim.TapeCtrl.put_tape(std.tape.fresh(0), token)
@@ -120,13 +172,14 @@ priv fn crash_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Chec
     }
 }
 
-/// The SQLite store over `std.sim`'s simulated disk (`SimDisk`): acknowledged
+/// The SQLite stores over `std.sim`'s simulated disk (`SimDisk`): acknowledged
 /// writes survive power loss, and a write that failed with an I/O error
 /// lands whole or not at all, across 200 trials.
 @timeout(ms: 120_000)
-test "sqlite store survives disk faults and power loss" {
+test "sqlite stores survive disk faults and power loss" {
     let reach = verify.ReachTracker.new()
     reach.expect(.Sometimes, "a failed write was lost")
+    reach.expect(.Sometimes, "a failed write of a task was lost")
     let proof = verify.simulate_with("sqlite crash", verify.CampaignOptions { seed: 3, trials: 200, shrink_replays: 64 }, mut reach, crash_trial)
     proof.assert_ok()
     reach.assert_all()

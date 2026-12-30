@@ -18,18 +18,18 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
   ┌───────▼────────┐                    any Temporal server,
   │ our server     │ ◄── serve_grpc ─── including ours
   └───────┬────────┘   pkg/server
-          │ Store
+          │ Executions, Tasks
           ▼
-  Store.Memory or Store.Sqlite
+    memory or SQLite
 ```
 
-`Frontend` and `Store` are Blood services. Callers name the service, and `provide` picks the implementation. That is how a test puts a fault-injecting layer around either one without the server or the SDK knowing.
+`Frontend` and the two stores, `Executions` and `Tasks`, are Blood services. Callers name the service, and `provide` picks the implementation. That is how a test puts a fault-injecting layer around any of them without the server or the SDK knowing.
 
 Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
 A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
-Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and a `Store`. Whoever calls them decides when time passes.
+Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
 The wire types in `pkg/api` are generated from Temporal's protos, and the server's own records in `pkg/server/api` too, so both sides speak the exact format of the pinned server. A new event or RPC is a regeneration, not a port.
 
@@ -222,9 +222,11 @@ There is one queue of each kind. Temporal divides them among shards, so that sev
 
 ### Storage
 
-A write names the version of the run it expects, and fails if the stored one differs. Both stores share that check, so they refuse the same writes.
+A write names the version of the run it expects, and fails if the stored one differs. That check is the same in memory and in SQLite, so both refuse the same writes.
 
-`Store.Sqlite` has the tables of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `pkg/server/store/record.blood` turns a run's state into those records and back. It only writes the rows that changed.
+There are two stores: `Executions` for history (`pkg/server/persistence/executions`) and `Tasks` for matching (`pkg/server/persistence/tasks`). Each can be in memory or in SQLite. No write covers both. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do.
+
+The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed.
 
 History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 

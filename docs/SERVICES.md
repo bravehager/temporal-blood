@@ -116,8 +116,9 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 
 | Package | Holds | May use |
 |---|---|---|
-| `temporal.server.api` | The interfaces between services | nothing below |
-| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory and in SQLite | nothing |
+| `temporal.server.api` | The interfaces between services, and Temporal's records | nothing below |
+| `temporal.server.persistence.sqlite` | The connection to a SQLite file, which stores can share | nothing |
+| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory and in SQLite | `api`, `persistence.sqlite` |
 | `temporal.server.history` | Runs, history's queues, queries, updates | `api`, `persistence.executions` |
 | `temporal.server.matching` | Partitions, forwarding, polls, `Dispatch` | `api`, `persistence.tasks` |
 | `temporal.server.visibility` | Records, the search language | `api`, `persistence.visibility` |
@@ -125,6 +126,14 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 | `temporal.server` | All of it in one process | all |
 
 A dependency covers a whole package. With one persistence package per owner, history can't open matching's tables.
+
+`api` and the packages under `persistence` exist, except `.visibility`. The services are still one package, `temporal.server`, which lists both stores. So this is what Blood refuses today:
+
+- One store using the other, or the server.
+- The server using the SQLite connection, and so any table except through a store.
+- A function using a store that its `needs` doesn't name. None in `matching.blood` names history's.
+
+It doesn't refuse a function of history's that names matching's store. Many have to, because they call matching's functions, and those use it.
 
 ### Two halves of matching
 
@@ -194,7 +203,7 @@ Many failures between services look to a worker like a lost reply to its poll, w
 | Here | In the code | What it hides |
 |---|---|---|
 | Events are appended before the state | Both in one write | Events nobody refers to, which no reader sees |
-| Each store has one owner | One `Store` for everything | |
+| Only its owner can use a store | History and matching are one package, which can use both ([Packages](#packages)) | |
 | Frontend checks requests | History's functions do | |
 | Each service is a package, and its interface a service in Blood | One `Queries` value has history's and matching's memory, and whoever serves requests holds it. They call each other's functions, which `Dispatch` can make fail | |
 | Queries belong to history and matching | One list has both kinds, and restarting one service drops what it would lose | A query that matching has and history doesn't hear of |

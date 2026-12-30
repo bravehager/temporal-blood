@@ -11,7 +11,7 @@ What our server models of a Temporal run, feature by feature. Update it in the c
 
 A start option that asks for something not modeled is refused the same way (`unsupported_start_option` in `pkg/server/handlers.blood`). Unset, empty and default values are accepted.
 
-"Ours" names the field in `MutableState` (`pkg/server/store.blood`) or the function that does it. "Temporal" names where Temporal v1.33.0 keeps the same state, in `temporal/server/api/persistence/v1` unless noted.
+"Ours" names the field in `MutableState` (`pkg/server/persistence/executions`) or the function that does it. "Temporal" names where Temporal v1.33.0 keeps the same state, in `temporal/server/api/persistence/v1` unless noted.
 
 ## Run lifecycle
 
@@ -34,7 +34,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Eager start, links | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
 | Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
-| One current run per workflow ID | yes | `Store.current_run` | `current_executions` table |
+| One current run per workflow ID | yes | `Executions.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
 | ID reuse and conflict policies | yes | `IdPolicies` in `pkg/server/start_options.blood` and `pkg/server/runs.blood`. A start with `on_conflict_options` that uses the open run is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
