@@ -37,6 +37,8 @@ fn marker_too_large(a: temporal.api.command.v1.RecordMarkerCommandAttributes) ->
 priv enum Known {
     /// A workflow may set it.
     Settable(ValueType)
+    /// Only the server sets it, and lists show it with the others.
+    Listed(ValueType)
     /// Only the server sets it.
     ServerOnly
     /// The namespace would have to define it, and ours defines none.
@@ -49,13 +51,17 @@ priv fn known(name: str) -> Known {
         "BatcherNamespace" | "BatcherUser" | "TemporalScheduledById" | "TemporalNamespaceDivision" => .Settable(.Keyword),
         "TemporalScheduledStartTime" => .Settable(.Datetime),
         "TemporalSchedulePaused" => .Settable(.Bool),
+        "TemporalWorkerDeploymentVersion" | "TemporalWorkflowVersioningBehavior" | "TemporalWorkerDeployment" => .Listed(.Keyword),
+        "TemporalUsedWorkerDeploymentVersions" => .Listed(.KeywordList),
         "WorkflowId" | "RunId" | "WorkflowType" | "StartTime" | "ExecutionTime" | "CloseTime" | "ExecutionStatus" | "TaskQueue" | "HistoryLength" | "ExecutionDuration"
         | "StateTransitionCount" | "HistorySizeBytes" | "ParentWorkflowId" | "ParentRunId" | "RootWorkflowId" | "RootRunId"
-        | "TemporalWorkerDeploymentVersion" | "TemporalWorkflowVersioningBehavior" | "TemporalWorkerDeployment" | "TemporalUsedWorkerDeploymentVersions"
         | "TemporalExternalPayloadCount" | "TemporalExternalPayloadSizeBytes" => .ServerOnly,
         _ => .Undefined,
     }
 }
+
+/// What values it has, if lists show it with those that workflows set.
+priv fn listed_type(name: str) -> Option<ValueType> { match known(name) { .Settable(ty) | .Listed(ty) => .Some(ty), .ServerOnly | .Undefined => .None } }
 
 /// The first name in `sent` that nothing defines, if any. Names are looked up
 /// before anything else is checked.
@@ -201,7 +207,7 @@ fn to_wire_search_attributes(all: [temporal.server.persistence.executions.Search
 fn recorded_attributes(all: [temporal.server.persistence.executions.SearchAttribute]) -> Vec<temporal.server.persistence.visibility.Attribute> {
     let out: Vec<temporal.server.persistence.visibility.Attribute> = []
     for f in to_wire_search_attributes(all).indexed_fields {
-        let .Settable(ty) = known(f.key) else { continue }
+        let .Some(ty) = listed_type(f.key) else { continue }
         let .Some(p) = f.value else { continue }
         let .Some(v) = json_of(p) else { continue }
         let value = std.json.encode(v)
@@ -248,7 +254,7 @@ fn add_value_types(mut e: temporal.api.history.v1.HistoryEvent) {
 priv fn with_types(sent: temporal.api.common.v1.SearchAttributes) -> temporal.api.common.v1.SearchAttributes {
     let fields: Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
     for f in sent.indexed_fields {
-        let value: Option<temporal.api.common.v1.Payload> = if known(f.key) is .Settable(ty) && f.value is .Some(p) && !p.metadata.any({ m => m.key == "type" }) { .Some(typed_payload(p, ty)) } else { f.value.clone() }
+        let value: Option<temporal.api.common.v1.Payload> = if listed_type(f.key) is .Some(ty) && f.value is .Some(p) && !p.metadata.any({ m => m.key == "type" }) { .Some(typed_payload(p, ty)) } else { f.value.clone() }
         fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: f.key.clone(), value })
     }
     temporal.api.common.v1.SearchAttributes { indexed_fields: fields }
@@ -260,29 +266,65 @@ priv fn typed_payload(p: temporal.api.common.v1.Payload, ty: ValueType) -> tempo
     out
 }
 
-/// `old` once a worker with the version `stamp` has completed a workflow
-/// task. `BuildIds` lists the versions that have, after a word for a run
-/// that no worker versioning applies to.
-fn with_build_id(old: [temporal.server.persistence.executions.SearchAttribute], stamp: Option<temporal.api.common.v1.WorkerVersionStamp>) -> Vec<temporal.server.persistence.executions.SearchAttribute> {
+/// A run's search attributes once a worker has completed a workflow task:
+/// one with `stamp` in its answer, of the deployment `deployment_name` if that
+/// isn't empty, and of `version` if it is versioned.
+///
+/// `BuildIds` lists the versions that have completed one, after a word for a run
+/// that no worker versioning applies to, or the version that it is pinned to.
+fn with_versions(state: temporal.server.persistence.executions.MutableState, stamp: Option<temporal.api.common.v1.WorkerVersionStamp>, deployment_name: str, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> Vec<temporal.server.persistence.executions.SearchAttribute> {
+    let old = state.search_attributes.view_of()
+    let v = versioning_info(state)
     let had = strings_in(old, "BuildIds")
     let ids: Vec<str> = []
-    if !(stamp is .Some(s) && s.use_versioning) { ids.push("unversioned") }
+    if v.behavior is .Unspecified && !(stamp is .Some(s) && s.use_versioning) { ids.push("unversioned") }
+    let on = version_name(v.deployment_version)
+    if v.behavior is .Pinned { ids.push("pinned:$on") }
     for id in had { if id != "unversioned" && !id.starts_with("assigned:") && !id.starts_with("pinned:") { ids.push(id.clone()) } }
     if stamp is .Some(s) {
         let id = if s.build_id.is_empty() { "unversioned" } else if s.use_versioning { "versioned:${s.build_id}" } else { "unversioned:${s.build_id}" }
         if !had.contains(id) { ids.push(id) }
     }
-    if ids == had { return old.to_vec() }
-    // The oldest go if the list gets too long, but the word stays.
-    while !ids.is_empty() && std.json.encode(ids).len() > MAX_SEARCH_ATTRIBUTE_VALUE {
-        let _ = try ids.remove(if ids[0] == "unversioned" && ids.len() > 1 { 1 } else { 0 })
+    let used = strings_in(old, "TemporalUsedWorkerDeploymentVersions")
+    let by = version_name(version)
+    if !by.is_empty() && !used.contains(by) { used.push(by) }
+    let changed: Vec<temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry> = []
+    if ids != had { changed.push(listed_in("BuildIds", shortened(ids))) }
+    if used != strings_in(old, "TemporalUsedWorkerDeploymentVersions") { changed.push(listed_in("TemporalUsedWorkerDeploymentVersions", shortened(used))) }
+    let deployment = if v.deployment_version is .Some(w) { w.deployment_name.clone() } else { deployment_name.clone() }
+    let behavior = match v.behavior { .Pinned => "Pinned", .AutoUpgrade => "AutoUpgrade", .Unspecified | .Unknown(_) => "" }
+    for (name, value) in [("TemporalWorkerDeployment", deployment), ("TemporalWorkerDeploymentVersion", on), ("TemporalWorkflowVersioningBehavior", behavior)] {
+        if value == string_in(old, name) { continue }
+        // Without a value, it goes.
+        let payload: Option<temporal.api.common.v1.Payload> = if value.is_empty() { .None } else { .Some(typed_payload(json_payload(std.json.encode(value)), .Keyword)) }
+        changed.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: name.clone(), value: payload })
     }
-    let value = temporal.api.common.v1.Payload {
-        metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("json/plain") }], data: std.bytes.of_str(std.json.encode(ids)),
+    if changed.is_empty() { return old.to_vec() }
+    merge_search_attributes(old, temporal.api.common.v1.SearchAttributes { indexed_fields: changed })
+}
+
+/// A version as a search attribute has it.
+priv fn version_name(v: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> str { if v is .Some(w) { "${w.deployment_name}:${w.build_id}" } else { "" } }
+
+/// The oldest go if the list gets too long, but the word for no versioning
+/// stays.
+priv fn shortened(ids: Vec<str>) -> Vec<str> {
+    let out = ids.clone()
+    while !out.is_empty() && std.json.encode(out).len() > MAX_SEARCH_ATTRIBUTE_VALUE {
+        let _ = try out.remove(if out[0] == "unversioned" && out.len() > 1 { 1 } else { 0 })
     }
-    merge_search_attributes(old, temporal.api.common.v1.SearchAttributes {
-        indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "BuildIds", value: .Some(typed_payload(value, .KeywordList)) }],
-    })
+    out
+}
+
+priv fn listed_in(name: str, values: Vec<str>) -> temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry {
+    temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: name.clone(), value: .Some(typed_payload(json_payload(std.json.encode(values)), .KeywordList)) }
+}
+
+/// The string called `name`, or an empty one if `all` doesn't have it.
+priv fn string_in(all: [temporal.server.persistence.executions.SearchAttribute], name: str) -> str {
+    let .Some(i) = all.find_index({ a => a.name == name }) else { return "" }
+    let p = (try temporal.api.common.v1.Payload.decode(all[i].value.view_of(), proto.Options {})).ok() ?? temporal.api.common.v1.Payload {}
+    (json_of(p) ?? .Null).as_str() ?? ""
 }
 
 /// The strings in the list called `name`, if `all` has it.

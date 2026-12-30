@@ -1496,9 +1496,9 @@ only. The start of a child and of a schedule's workflow take the same option.
 Without it, the child of a pinned workflow starts on its parent's version, and
 any other goes where the deployment sends new workflows.
 
-Our server doesn't do worker versioning yet. It refuses the polls of a worker
-that asks for it, a start that has an override, and a continue-as-new that has an
-`initial_versioning_behavior`.
+Our server refuses a start that has an override, and a continue-as-new that has
+an `initial_versioning_behavior`. It starts every child, and every run after a
+continue-as-new, where the deployment sends new workflows.
 
 ### Names
 
@@ -1948,9 +1948,7 @@ let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.wor
 ```
 
 `set_worker_deployment_ramping_version` sends a `percentage` of the workflows
-to a version instead. The other calls about deployments aren't there. Our
-server answers these three, but doesn't give tasks to workers with versioning
-yet. So a version is only there once a request with `allow_no_pollers` names it.
+to a version instead. The other calls about deployments aren't there.
 
 ## Payload codecs
 

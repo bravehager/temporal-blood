@@ -56,3 +56,33 @@ To see it, create schedule `s`, call `RequestCancelWorkflowExecution` for the wo
 A client can also start an ordinary workflow with such an ID while there is no schedule by that name. Describing the schedule then waits in the same way, as no worker answers.
 
 **What ours does.** This is an exception: it refuses the request, and a start with such an ID. A client can only terminate the workflow.
+
+## A deployment that was terminated isn't heard at first
+
+Seen on v1.33.0. Not reported yet.
+
+A worker deployment is a workflow too, `temporal-sys-worker-deployment:` and the deployment's name, and a client can terminate it. When a worker polls again, or a client chooses a version, there is a new deployment, whose routing starts again at revision 0. The task queues still have the old routing with its revision, and take only what is newer. So they ignore the new deployment's choices until it has made more of them than the old one had, while describing it says that they count.
+
+To see it, make version 1 current and then version 2, terminate the workflow, and choose again:
+
+```
+choice                  revision  new workflows go to
+2 current, before       2         2
+1 current               1         2
+2 current               2         2
+1 current               3         1
+```
+
+**How we found it.** The test "a real server sends tasks to versions in the same way: terminated" (`tests/version_routing_tests.blood`) shows it.
+
+## A workflow that moves cuts its activities' backoff short
+
+Seen on v1.33.0. Not reported yet.
+
+If an activity waits to be tried again and its workflow moves to another version, the activity is tried at once, whatever its retry policy or the failure's own delay says.
+
+To see it, have a workflow that upgrades on version 1 start an activity, and fail that with a `next_retry_delay` of a minute. Make version 2 current, signal the workflow, and complete its workflow task on version 2. A poll for activities then gets attempt 2, seconds after the first failed.
+
+**Cause.** When a move ends, `reschedulePendingActivities` (`service/history/workflow/mutable_state_impl.go`) gives matching every activity that hasn't started. A comment there says that those in backoff should be left out.
+
+**How we found it.** By reading that comment. The test "a real server sends tasks to versions in the same way: backoff" shows it.

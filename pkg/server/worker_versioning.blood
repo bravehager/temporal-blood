@@ -1,16 +1,156 @@
-/// What a worker or a client asks of worker versioning, which this server
-/// doesn't do yet: it would give a versioned worker the tasks of any version.
-/// So whoever asks is refused.
+/// Which version of the workers runs a workflow, and how it moves to another,
+/// modeled on Temporal v1.33.0's mutable state (service/history/workflow) and
+/// `RecordWorkflowTaskStarted` and `RecordActivityTaskStarted`. Which version a
+/// queue sends a task to is in routing.blood.
+///
+/// A workflow that is pinned stays on its version. Another one moves when a
+/// worker of the version that its queue now routes it to gets its next workflow
+/// task, or would get one of its activities. Until that worker, or another of
+/// its version, has completed a workflow task, the workflow is in transition,
+/// and none of its activities start: they wait for the workflow to know the
+/// version.
 namespace temporal.server
 
-/// Whether a worker with these options asks for the tasks of its version only.
-/// One that only names its version gets every task, as on a real server.
-fn is_versioned(d: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) -> bool { d is .Some(o) && o.worker_versioning_mode is .Versioned }
+/// The version that a worker with these options belongs to, if it asks for the
+/// tasks of its version only. One that just names its version gets every task
+/// that is for no version, as on a real server.
+fn worker_version(d: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion> fails { temporal.Error } {
+    let .Some(o) = d else { return .None }
+    if !(o.worker_versioning_mode is .Versioned) { return .None }
+    if o.deployment_name.is_empty() || o.build_id.is_empty() { fail error(.InvalidArgument, "Deployment name and build id must be set together.") }
+    .Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: o.deployment_name.clone(), build_id: o.build_id.clone() })
+}
 
-/// Refuses a worker that asks for the tasks of its version only, in a poll or
-/// with an answer, by its deployment or by its build ID alone.
-fn check_unversioned(deployment: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>, capabilities: Option<temporal.api.common.v1.WorkerVersionCapabilities>) fails { temporal.Error } {
-    if is_versioned(deployment) || (capabilities is .Some(c) && c.use_versioning) {
-        fail error(.InvalidArgument, "unsupported worker option: worker versioning asks for something the temporal-blood server does not do")
+/// The version of a worker that polls. Its deployment is told if that hasn't
+/// heard of such a worker on this queue. It may be a new one, after someone
+/// terminated the one that had. A worker's own sticky queue isn't one of the
+/// deployment's.
+fn Queries.polling_version(mut qs: Queries, deployment: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>, capabilities: Option<temporal.api.common.v1.WorkerVersionCapabilities>, task_queue: Option<temporal.api.taskqueue.v1.TaskQueue>, kind: temporal.server.api.TaskKind, now: std.time.Timestamp) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion>
+    needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let .Some(version) = worker_version(deployment)? else {
+        if capabilities is .Some(c) && c.use_versioning { fail error(.InvalidArgument, "unsupported worker option: versioning by a build ID alone asks for something the temporal-blood server does not do") }
+        return .None
     }
+    let .Some(q) = task_queue else { return .Some(version) }
+    if q.kind is .Sticky { return .Some(version) }
+    let queue = q.name.clone()
+    qs.at_history({ mut qs => try qs.note_version(version, queue, kind, now) })?
+    // The queue hears of it at once if nothing goes wrong.
+    if !qs.matching.knows_version(queue, kind, version)? { let _ = try qs.hand_over(now) }
+    .Some(version)
+}
+
+fn versioning_info(state: temporal.server.persistence.executions.MutableState) -> temporal.api.workflow.v1.WorkflowExecutionVersioningInfo { if state.versioning is .Some(v) { v.get() } else { temporal.api.workflow.v1.WorkflowExecutionVersioningInfo {} } }
+
+/// How a run is versioned at the moment, moves included.
+fn behavior_of(state: temporal.server.persistence.executions.MutableState) -> temporal.api.enums.v1.VersioningBehavior {
+    let .Some(known) = state.versioning else { return .Unspecified }
+    let v = known.view()
+    if v.version_transition.is_some() { .AutoUpgrade } else { v.behavior }
+}
+
+/// The version that a run is on, or is moving to.
+fn version_of(state: temporal.server.persistence.executions.MutableState) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion> {
+    let .Some(known) = state.versioning else { return .None }
+    let v = known.view()
+    if v.version_transition is .Some(t) { return t.deployment_version.clone() }
+    if v.behavior is .Unspecified { .None } else { v.deployment_version.clone() }
+}
+
+fn is_moving(state: temporal.server.persistence.executions.MutableState) -> bool { state.versioning is .Some(v) && v.view().version_transition.is_some() }
+
+/// What history tells matching about a task of this run.
+fn task_version(state: temporal.server.persistence.executions.MutableState) -> temporal.server.api.TaskVersion {
+    let .Some(known) = state.versioning else { return temporal.server.api.ANY_VERSION }
+    let behavior = behavior_of(state)
+    if behavior is .Unspecified { return temporal.server.api.ANY_VERSION }
+    let version = version_of(state)
+    let revision = known.view().revision_number.to_u64()
+    if behavior is .Pinned && version is .Some(w) { return .Pinned { version: w.clone(), revision } }
+    .Routed { version, revision, use_ramping: false }
+}
+
+/// Whether matching got the task before the run changed its version or how it is
+/// versioned. The change made another task.
+fn is_outdated(task: temporal.server.api.TaskVersion, state: temporal.server.persistence.executions.MutableState) -> bool {
+    match (task, task_version(state)) {
+        (.Pinned { version, .. }, .Pinned { version: now, .. }) => version != now,
+        (.Routed { version, .. }, .Routed { version: now, .. }) => version != now,
+        _ => true,
+    }
+}
+
+/// The run moves to `to`, as revision `revision` of the routing says. A
+/// workflow task that waits goes to matching again.
+fn Transaction.start_moving(mut t: Transaction, to: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, revision: u64) needs { Bugs } {
+    let v = versioning_info(t.state)
+    v.version_transition = .Some(temporal.api.workflow.v1.DeploymentVersionTransition { deployment_version: to.clone() })
+    v.revision_number = if Bugs.planted(.MoveWithoutRevision) { 0 } else { revision.to_i64() }
+    t.state.versioning = .Some(std.Box.new(v))
+    if t.state.workflow_task is .Scheduled { scheduled_id, attempt, .. } && !t.speculative && !Bugs.planted(.MovedTaskForgotten) { t.transfer(.Workflow, t.state.task_queue, scheduled_id, attempt) }
+}
+
+/// What a completed workflow task says about how the run is versioned. `version`
+/// is its worker's. Says whether activities that wait have to go to matching
+/// again: because they could be on their way to another version now, or were
+/// turned away during the move.
+fn complete_version(mut state: temporal.server.persistence.executions.MutableState, behavior: temporal.api.enums.v1.VersioningBehavior, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> bool {
+    if state.versioning.is_none() && behavior is .Unspecified { return false }
+    let before = (behavior_of(state), version_of(state))
+    let v = versioning_info(state)
+    let moved = v.version_transition is .Some(to) && to.deployment_version == version
+    if moved { v.version_transition = .None }
+    v.behavior = behavior
+    v.deployment_version = if behavior is .Unspecified { .None } else { version.clone() }
+    v.version = if v.deployment_version is .Some(w) { "${w.deployment_name}.${w.build_id}" } else { "" }
+    state.versioning = .Some(std.Box.new(v))
+    moved || before != (behavior_of(state), version_of(state))
+}
+
+/// Gives matching the activities that wait for a worker once more. One that
+/// waits to be tried again doesn't wait any longer, as on Temporal's server
+/// (docs/TEMPORAL_BUGS.md). The time since `scheduled_at`, when the workflow
+/// task was due that led to this, doesn't count as waiting for a worker.
+fn Transaction.transfer_activities(mut t: Transaction, scheduled_at: std.time.Timestamp) {
+    let now = t.now
+    let lost = std.num.max(std.time.between(scheduled_at, now), std.time.seconds(0))
+    for i in 0..t.state.activities.len() {
+        let .Scheduled { ready_at, .. } = t.state.activities[i].phase else { continue }
+        let since = std.num.min(temporal.later(ready_at, lost), now)
+        t.state.activities[i].scheduled_at = since
+        t.state.activities[i].phase = .Scheduled { ready_at: since }
+        t.state.activities[i].timeout_tasks &= ~task_bit(.ScheduleToStart)
+        let (queue, id, attempt) = (t.state.activities[i].task_queue.clone(), t.state.activities[i].scheduled_id, t.state.activities[i].attempt)
+        t.transfer(.Activity, queue, id, attempt)
+    }
+}
+
+/// How the worker that completed a workflow task wants the run to be versioned.
+/// Only one that asks for the tasks of its version has a say.
+fn wanted_behavior(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.enums.v1.VersioningBehavior fails { temporal.Error } {
+    let .Some(o) = req.deployment_options else { return .Unspecified }
+    if req.versioning_behavior is .Unspecified { return .Unspecified }
+    match o.worker_versioning_mode {
+        .Versioned => req.versioning_behavior,
+        .Unversioned => .Unspecified,
+        .Unspecified | .Unknown(_) => fail error(.InvalidArgument, "versioning behavior cannot be specified with an unspecified or unknown worker versioning mode"),
+    }
+}
+
+/// Whether an activity that a worker of `version` would get moves its workflow
+/// there first. It does if the workflow's own tasks go to that version now, or
+/// if revision `revision` of the routing, which sent the activity there, is
+/// newer than what the workflow's queue knows. Otherwise the activity is one
+/// that other workers do than the workflow's, and just starts.
+fn Queries.has_to_move(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, revision: u64) -> bool needs { temporal.server.persistence.tasks.Tasks, Dispatch } fails { temporal.Error } {
+    if version == version_of(state) || behavior_of(state) is .Pinned { return false }
+    Dispatch.before_call()?
+    let to = qs.matching.workflow_route(state.task_queue, state.workflow_id, temporal.server.api.ANY_VERSION)?
+    Dispatch.after_call()?
+    to.to == version || (to.to is .Some(w) && version is .Some(v) && w.deployment_name == v.deployment_name && revision > to.revision)
+}
+
+/// The build ID to find a worker's first workflow task by.
+fn build_id_of(version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, stamp: Option<temporal.api.common.v1.WorkerVersionStamp>) -> str {
+    if version is .Some(v) { v.build_id.clone() } else if stamp is .Some(s) { s.build_id.clone() } else { "" }
 }

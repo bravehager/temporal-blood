@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 81 | 0 | 53 | 7 |
+| Features | 141 | 84 | 0 | 50 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
 | Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
 | Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
@@ -35,7 +35,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
-| worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 1 | 1 |
+| worker versioning | both | Routing tasks by a build ID alone, overrides, and what a child or a run after a continue-as-new inherits | 7 | 7 | 1 | 1 |
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
@@ -103,10 +103,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
 | data_converter/transfer_types | blocked | describing workflows |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
-| deployment_versioning/routing_auto_upgrade | blocked | worker versioning |
-| deployment_versioning/routing_pinned | blocked | worker versioning |
+| deployment_versioning/routing_auto_upgrade | works | "workflows stay with their version or move on our server too"; "a workflow that upgrades moves to the current version on a real server" |
+| deployment_versioning/routing_pinned | works | "workflows stay with their version or move on our server too"; "a pinned workflow stays with its version on a real server" |
 | deployment_versioning/routing_with_override | blocked | worker versioning |
-| deployment_versioning/routing_with_ramp | blocked | worker versioning |
+| deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way: ramp" |
 | eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | external_storage (specification only) | blocked | payload conversion |

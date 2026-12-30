@@ -271,13 +271,17 @@ Matching stores the tasks that no worker has taken, and decides which one a poll
 
 So a poll can find nothing while a task waits in another partition.
 
-A task only names a run, an event and an attempt. When a poll gets one, matching asks history to record the start. If history says that the task no longer waits, matching drops it and offers the poll the next one. Each start has its own request ID. If the call fails, matching repeats it once with the same ID, and history gives the same answer again if it had recorded the start. If that fails too, the poll fails and the task stays. Finished tasks are deleted about every 15 seconds, so matching offers some of them again after a restart. What is at the root is only in memory.
+A task only names a run, an event and an attempt, and which version of a worker it is for. When a poll gets one, matching asks history to record the start. If history says that the task no longer waits, matching drops it and offers the poll the next one. Each start has its own request ID. If the call fails, matching repeats it once with the same ID, and history gives the same answer again if it had recorded the start. If that fails too, the poll fails and the task stays. Finished tasks are deleted about every 15 seconds, so matching offers some of them again after a restart. What is at the root is only in memory.
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
 Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits and sticky queues aren't modeled either.
 
-Versioning isn't connected to polls yet, but two parts of it are there. `pkg/server/user_data.blood` holds what each partition knows of the versions whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. `pkg/server/routing.blood` decides from that data which version a task goes to.
+**Versions.** A worker with versioning only gets tasks for its version. `pkg/server/user_data.blood` holds what each partition knows of the deployments whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. A copy catches up when a worker polls its partition, and when a deployment tells the queue something, which it repeats until every copy has it. `pkg/server/routing.blood` decides from that data which version a task goes to, each time that a worker polls. So a task that waits when the current version changes goes to the new one.
+
+A partition that is behind may still send a workflow's first task to the version that was current before, as Temporal's can. It can't send a run back that has moved on: a task says by which revision of the routing its run got to its version, and an older routing doesn't count for it. A pinned workflow's task names its version, and no routing counts.
+
+History decides whether a task starts (`pkg/server/worker_versioning.blood`). A workflow that isn't pinned moves when a worker of another version gets its next workflow task. It is then in transition until a worker of that version completes one. If such a worker would get one of its activities first, that starts the move, and the activity waits: a workflow never has activities on a version that hasn't seen it, unless they are on a queue that its own version doesn't poll. During a move no activity starts, and afterwards history gives matching those that wait once more.
 
 ### gRPC
 

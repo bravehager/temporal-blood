@@ -51,7 +51,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | no | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | no | | `WorkflowExecutionInfo.sticky_task_queue` |
+| Sticky task queues | no | a worker may poll one, and never gets anything from it. All of a workflow's tasks go through its own queue, so they go to the right version | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
@@ -68,7 +68,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
 | Worker build ID, SDK name and flags in history | yes | copied from polls and completed tasks. Our SDK sends the Rust SDK's flag 2 with a run's first patch | same |
-| Worker versioning (tasks sent to a build ID) | no | a worker that asks for it is refused, and so are a versioning override and a continue-as-new with `initial_versioning_behavior`. A worker that only names its version gets any task | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning by deployments | yes | tasks go to the version that the deployment says, and workflows are pinned or move ([DESIGN.md](DESIGN.md#matching)). A versioning override and a continue-as-new with `initial_versioning_behavior` are refused. A run that continues as new and a child workflow start like any new workflow, where Temporal keeps those of a pinned workflow on its version. A query for a workflow pinned to a version without workers waits until the client gives up | `WorkflowExecutionInfo.versioning_info` |
+| Worker versioning by build ID alone | no | Temporal's older form. A worker that asks for it is refused. One that only names its version gets any task that is for no version | `WorkflowExecutionInfo.assigned_build_id` |
 | A worker's version and versioning behavior | SDK only | `WorkerOptions.deployment_options`, with one behavior for all of a worker's workflows, `versioning_override` for one workflow, `initial_versioning_behavior` for the run after a continue-as-new, and `Workflow.current_deployment_version()` ([DEFINITIONS.md](DEFINITIONS.md#versions)). From a worker that names a version without asking for versioning, our server writes the deployment name and the build ID to history, as Temporal's does | `WorkflowTaskCompletedEventAttributes.deployment_version` |
 | Describing a worker deployment, setting its current and ramping version | Yes | `temporal.Frontend.describe_worker_deployment` and the two beside it ([DEFINITIONS.md](DEFINITIONS.md#worker-deployments)). On our server a version that is no longer used says that it is draining, and never that it is drained. There is no limit on how many versions or task queues a deployment has | `service/worker/workerdeployment` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
