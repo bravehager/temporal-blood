@@ -50,7 +50,29 @@ fn start_spread<I: temporal.Spread, O, H: temporal.Opens, W, R>(w: temporal.Work
     temporal.Client.start_workflow_spread(w, inputs, id: "wrapped", task_queue: "wrapped")?
 }
 
-fn attribute<T: temporal.SearchAttributeValue>(w: temporal.WorkflowExecution, key: temporal.SearchAttributeKey<T>) -> Option<T> fails { temporal.Failure } { w.search_attributes().get(key)? }
+@derive(temporal.SearchAttributes)
+pub struct Guest {
+    guest: Option<str> = .None
+    @temporal.SearchAttributes(name: "Visits") visits: Option<i64> = .None
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn visit(name: str) -> i64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    change<Guest> { before => Guest { guest: .Some(name.clone()), visits: .Some((before.visits ?? 0) + 1) } }?
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    temporal.Workflow.search_attributes<Guest>()?.visits ?? 0
+}
+
+fn change<A: temporal.SearchAttributes>(f: A -> A) needs { temporal.Workflow } fails { temporal.Failure } { temporal.Workflow.upsert_search_attributes(f(temporal.Workflow.search_attributes<A>()?)) }
+
+fn attributes<A: temporal.SearchAttributes>(w: temporal.WorkflowExecution) -> A fails { temporal.Failure } { w.search_attributes<A>()? }
+
+fn start_with<I: std.Json, O, H: temporal.Opens, W, R, A: temporal.SearchAttributes>(w: temporal.WorkflowDef<I, O, H, W, R>, input: I, move fields: A) -> H needs { temporal.Client, temporal.Operator } fails { temporal.Error } {
+    temporal.Client.add_search_attributes<A>()?
+    temporal.Client.start_workflow(w, input, id: "wrapped", task_queue: "wrapped", search_attributes: fields)?
+}
+
+fn defining<A: temporal.SearchAttributes, I, O, H, W, R: temporal.WorkflowSet>(move d: temporal.WorkflowDef<I, O, H, W, R>, example: A) -> temporal.WorkflowDef<I, O, H, W, temporal.WithSearchAttributes<R>> { d.with_search_attributes(A.definitions()) }
 
 fn worker() -> temporal.Worker<temporal.Registered<temporal.Registered<temporal.NoWorkflows, temporal.WorkflowDef<str, str, temporal.WorkflowHandle<str, hello.hello_world.Workflow>, hello.hello_world.Workflow, hello.hello_world.Workflow>>, temporal.WorkflowDef<str, str, temporal.WorkflowHandle<str, twice.Workflow>, twice.Workflow, twice.Workflow>>> {
     also(temporal.Worker.new("wrapped").register_workflow(hello.hello_world_workflow), twice_workflow).register_activities(hello.Greetings.activities())
@@ -87,6 +109,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives(mut tape, rolled_out(with_hello(twice_workflow.clone()), twice_workflow), "Ann")? == said()
         let _ = with_client(mut tape, hello.hello_world_workflow, "Ann")?
+        assert survives(mut tape, defining(visit_workflow.clone(), Guest {}), "Ann")? == 1
     }
     let orders = temporal.testing.each_order()
     while orders.next() {
@@ -94,6 +117,15 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
             let h = start(twice_workflow, "Ann")?
             orders.finish(worker(), "wrapped")?
             assert h.result()? == said()
+        }
+    }
+    let visits = temporal.testing.each_order()
+    while visits.next() {
+        provide { temporal.testing.AnyOrder } {
+            let h = start_with(visit_workflow, "Ann", Guest { visits: .Some(4) })?
+            visits.finish(temporal.Worker.new("wrapped").register_workflow(visit_workflow), "wrapped")?
+            assert h.result()? == 5
+            assert h.describe()?.search_attributes<Guest>()?.guest == .Some("Ann")
         }
     }
 }

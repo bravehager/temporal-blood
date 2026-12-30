@@ -12,6 +12,8 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A schedule loses one of two changes that come together](#a-schedule-loses-one-of-two-changes-that-come-together) | [#13538](https://github.com/temporalio/temporal/issues/13538), open; fix in [#13543](https://github.com/temporalio/temporal/pull/13543), open |
 | [A deployment that was terminated isn't heard at first](#a-deployment-that-was-terminated-isnt-heard-at-first) | none found |
 | [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
+| [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
+| [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
 
 ## An update that a reset carried over never ends
 
@@ -115,3 +117,31 @@ To see it, have a workflow that upgrades on version 1 start an activity, and fai
 **Cause.** When a move ends, `reschedulePendingActivities` (`service/history/workflow/mutable_state_impl.go`) gives matching every activity that hasn't started. A comment there says that those in backoff should be left out.
 
 **How we found it.** By reading that comment. The story `backoff` in the same file shows it.
+
+## A time isn't equal to itself in a query
+
+Seen on v1.33.0 with SQLite, as in the development server.
+
+A list doesn't find a workflow by a `Datetime` search attribute whose value has no fraction of a second, or one that ends with 0. `PlacedAt` is an attribute of type `Datetime` here, and a workflow was started with `2026-01-01T00:00:00Z`:
+
+```
+PlacedAt = '2026-01-01T00:00:00Z'   finds nothing
+PlacedAt <= '2026-01-01T00:00:00Z'  finds nothing
+PlacedAt >= '2026-01-01T00:00:00Z'  finds it
+```
+
+With `2026-01-01T00:00:00.123Z`, all three find it. The times of the run itself, such as `StartTime`, are stored in another way.
+
+**Cause.** SQLite compares both as text. The column is made with `STRFTIME('%Y-%m-%d %H:%M:%f+00:00', ..)` (`schema/sqlite/v3/visibility/schema.sql`), which writes three digits after the point: `00:00:00.000+00:00`. The value in the query has the format `15:04:05.999999-07:00` (`GetDatetimeFormat` in `common/persistence/sql/sqlplugin/sqlite/query_converter.go`), which leaves out zeros at the end: `00:00:00+00:00`. Writing three digits there too should fix it. We haven't tried that.
+
+**How we found it.** By asking a real server the same queries as ours. To find such a time, give a range: `PlacedAt >= '2026-01-01T00:00:00Z' AND PlacedAt < '2026-01-01T00:00:00.001Z'`.
+
+## A schedule can't be described once a search attribute is gone
+
+Seen on v1.33.0.
+
+A schedule starts workflows with a search attribute that the namespace defines. Once that attribute is removed, describing the schedule fails with `Internal`, "something went wrong, please retry", every time, until the attribute is defined again.
+
+**Cause.** `DescribeSchedule` looks up the columns of the attributes that the schedule's workflows start with, and fails if one has none (`annotateSearchAttributes` in `service/frontend/workflow_handler.go`). Elsewhere, such an attribute is left out.
+
+**How we found it.** By comparing our server with a real one after an attribute was removed (`tests/custom_attributes_tests.blood`).
