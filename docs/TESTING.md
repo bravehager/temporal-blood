@@ -191,6 +191,8 @@ In `simulate`, half of the attempts that hang outlast the workflow. The others g
 
 A crash of the worker ends the attempts of local activities that hang on it. Other attempts hang on machines of their own, and only go when [all your workers do](#when-the-workers-are-gone). They are lost then, and don't do their work later.
 
+With `activities_fail`, an attempt can also fail once it goes on, before or after its work.
+
 An attempt that hangs has its own number and start time in `Activity.info()`. `Activity.is_canceled()` stays false in it. On a real worker a heartbeat would tell it to stop, but it can also hang after it last asked.
 
 An attempt hangs before its code begins, and then runs in one go. So two attempts never run at the same time, and these tests don't find an activity that looks, waits, and then acts on what it saw.
