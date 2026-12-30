@@ -314,7 +314,24 @@ test "an order is charged once, whatever goes wrong while the code changes" (see
 }
 ```
 
-It takes `during` as well, and with `during: temporal.testing.Conditions {}` only the upgrade happens. In some runs the workflow is over before the new code comes, so use a few hundred seeds.
+In some runs all workers get the new code at once. In the others the deploy takes a while, as a rolling deploy does: for a few workflow tasks, or for many, either an old or a new worker takes each. Half of these runs start while it is under way. An old worker can't go on with a patch that a new one has written, so it fails the task:
+
+```text
+0.000s the new code is being deployed
+0.000s the worker ran pay, attempt 1
+0.000s an old worker couldn't go on with the new code's history, so the task is tried again
+0.000s an old worker couldn't go on with the new code's history, and leaves the task to time out
+70.000s the worker ran ship, attempt 1
+70.000s all workers have the new code
+```
+
+That is normal, and your test doesn't fail for it. The run only loses time: the server tries again at once, but from the second attempt on a worker says nothing, and the task has to time out, after ten seconds by default. That can use up a short deadline.
+
+A change without a patch can be wrong only during such a deploy. Suppose the new code takes a deposit, and after shipping it takes what is still to be paid. It fits every old history, where all was paid at first, so `each_upgrade` passes. But if an old worker takes over a run that has paid a deposit, it ships the order and ends the run. A patch prevents that, since the old worker then can't go on. `simulate_upgrade` finds this in 7 of 200 seeds ([rollouts_tests.blood](../pkg/testing/rollouts_tests.blood)).
+
+Who has a task keeps it until it is done, with its local activities. If all workers go down meanwhile, old and new ones come back, and the deploy goes on. What isn't covered: activities whose arguments or results change, since both versions use the same ones, and [worker versioning](DEFINITIONS.md#versions), which keeps old and new workers apart.
+
+`simulate_upgrade` takes `during` as well, and with `during: temporal.testing.Conditions {}` only the upgrade happens. In some runs the workflow is over before the new code comes, so use a few hundred seeds.
 
 Both only cover the inputs and signals you give them. Replay recorded histories of real runs as well, with `temporal.replay`. Both versions use the same activities. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change.
 

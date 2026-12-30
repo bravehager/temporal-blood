@@ -4,7 +4,8 @@ namespace temporal.testing
 /// An answer a slow worker sends later, or a workflow task the server gave a
 /// worker in return for its last answer.
 priv enum LateReply {
-    Task(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse)
+    /// With the name of that worker.
+    Task(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, str)
     Workflow(temporal.WorkflowReply)
     Activity(temporal.ActivityReply)
 }
@@ -107,8 +108,9 @@ fn recorded_calls<H>(h: H, client: H -> () fails E) -> Vec<ClientCall> needs { R
     Recorder.take()
 }
 
-/// If the workflow `upgrades`, `tape` also decides when its worker has the code
-/// `after` in place of `w`. A short run can be over before that.
+/// If the workflow `upgrades`, `tape` also decides when its workers have the code
+/// `after` in place of `w`, and whether they all get it at once. A short run can
+/// be over before that.
 fn simulate_on_tape<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(mut tape: std.Tape, w: W, after: V, upgrades: bool, name: str, input: Vec<temporal.Payload>, calls: Vec<ClientCall>, options: SimulateOptions) -> Finished
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     let mine = std.mem.replace(mut tape, std.tape.fresh(0))
@@ -116,7 +118,7 @@ fn simulate_on_tape<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(mut tape: 
     std.sys.Clock.Test.reset()
     let result = provide { std.sim.SimTapeStore, temporal.server.Bugs.None } {
         std.sim.TapeCtrl.load_tape(move mine)
-        let upgrade: Option<u64> = if upgrades { .Some(draw_place()) } else { .None }
+        let upgrade: Option<u64> = if upgrades { .Some(draw_deploy(mut log)) } else { .None }
         let r = provide { Stops.At(.Upgrade, upgrade), Chaos.During(options.during), FaultyServer } {
             try history_of_run(w, after, name, input, calls, mut log)
         }
@@ -168,6 +170,8 @@ struct Story {
     /// The run that is open, and the one that was when the worker got it.
     run_id: str = ""
     upgraded_in: str = ""
+    /// How the workers get it, if not all at once.
+    rollout: Rollout = Rollout {}
     /// The children of the workflow.
     family: Family = Family {}
     /// The activities' attempts that hang now: see hung.blood.
@@ -244,10 +248,10 @@ fn Story.unavailable(mut s: Story, what: str, e: temporal.Error) needs { Chaos, 
 priv fn send(move reply: LateReply, mut late: Vec<Late>, mut log: Story) needs { temporal.Frontend, Chaos, std.sys.Clock } fails { temporal.Error } {
     loop {
         let sent: Option<temporal.Error> = match reply {
-            .Task(_) => .None,
+            .Task(_, _) => .None,
             .Workflow(.Completed(r)) => match try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { return_new_workflow_task: true, ..r.clone() }) {
                 .Ok(resp) => {
-                    if resp.workflow_task is .Some(next) { late.push(Late { due: std.sys.Clock.wall(), reply: .Task(next.clone()) }) }
+                    if resp.workflow_task is .Some(next) { late.push(Late { due: std.sys.Clock.wall(), reply: .Task(next.clone(), r.identity.clone()) }) }
                     .None
                 },
                 .Err(e) => .Some(e),
@@ -358,13 +362,17 @@ fn simulate_run<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V
         continue(step + 1)
     }
     Chaos.heal()
-    // Runs that ended before the upgrade never meet the new code.
+    // Runs that ended before the upgrade never meet the new code, unless a new
+    // worker had a part in them.
     let history: Vec<temporal.api.history.v1.HistoryEvent> = []
     let upgraded = false
     for r in move temporal.server.whole_chain("simulated")? {
         upgraded = upgraded || (log.upgraded && r.run_id == log.upgraded_in)
         history = r.events
-        if (if upgraded { temporal.replay(after, history) } else { temporal.replay(w, history) }) is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
+        let touched = is_by_new_worker(history)
+        if (if upgraded || touched { temporal.replay(after, history) } else { temporal.replay(w, history) }) is .Some(why) {
+            fail temporal.Failure.from_kind("NonDeterministicError", if touched && !upgraded { "$why: an old worker ended a run that a new one had worked on" } else { why })
+        }
     }
     if log.replay_children(w, after)? is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
     Finished { history, updates: client.finish(mut log)? }
@@ -388,20 +396,27 @@ priv fn nothing_is_left(late: Vec<Late>) -> bool needs { Chaos, temporal.server.
 /// `simulate_workflow_task`, with the code the worker has now.
 priv fn simulate_either<W: temporal.WorkflowSet, V: temporal.WorkflowSet>(w: W, after: V, mut worker: SimulatedWorker, mut late: Vec<Late>, mut log: Story) -> bool
     needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
-    // The old worker is gone, with the task it held.
-    if log.upgraded && !worker.upgraded { worker.holder.crash(); worker.upgraded = true }
-    if log.upgraded { simulate_workflow_task(after, mut worker.holder, mut late, mut log)? } else { simulate_workflow_task(w, mut worker.holder, mut late, mut log)? }
+    // All at once: the old worker is gone, with the task it held.
+    if log.upgraded && !log.rollout.over && !worker.upgraded { worker.holder.crash(); worker.upgraded = true }
+    // One after another: who has a task keeps it.
+    if (log.rollout.going || log.rollout.over) && worker.holder.is_free() {
+        let answered_by: Option<str> = .None
+        for l in late { if l.reply is .Task(_, who) { answered_by = .Some(who.clone()) } }
+        worker.upgraded = log.next_is_new(answered_by)
+    }
+    if worker.upgraded { simulate_workflow_task(after, true, mut worker.holder, mut late, mut log)? } else { simulate_workflow_task(w, false, mut worker.holder, mut late, mut log)? }
 }
 
 /// A worker polls for a workflow task and answers it, unless a fault
 /// strikes. While the task waits for local activities, it runs one of them
 /// instead. False if there is nothing to do now.
-priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool
+priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, is_new: bool, mut holder: Holder, mut late: Vec<Late>, mut log: Story) -> bool
     needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, Chaos, Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     if !holder.is_free() { return simulate_held_task(w, mut holder, mut late, mut log)? }
-    let with_answer = late.any { l => l.reply is .Task(_) }
-    let polled: Result<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, temporal.Error> = if late.find_index({ l => l.reply is .Task(_) }) is .Some(i) && late.try_remove(i) is .Some(l) && l.reply is .Task(t) { .Ok(.Some(t.clone())) } else {
-        try log.family.polled { queue => temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: "worker" })? }
+    let who = if is_new { NEW_WORKER } else { OLD_WORKER }
+    let with_answer = late.any { l => l.reply is .Task(_, _) }
+    let polled: Result<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, temporal.Error> = if late.find_index({ l => l.reply is .Task(_, _) }) is .Some(i) && late.try_remove(i) is .Some(l) && l.reply is .Task(t, _) { .Ok(.Some(t.clone())) } else {
+        try log.family.polled { queue => temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(queue), identity: who.clone() })? }
     }
     let task = match polled {
         .Ok(.Some(t)) => t,
@@ -410,8 +425,9 @@ priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder
     }
     // Losing a page is losing the task: it times out and is handed out again.
     let .Ok(full) = try temporal.with_full_history(task) else { log.unavailable("reading a page of history", temporal.Error { kind: .Unavailable, message: "injected" }); return true }
-    check_known(w, full)?
-    holder.take(w, full, "worker", with_answer, std.sys.Clock.wall(), .Some(.Debug))
+    log.takes(full, is_new)
+    if log.rollout.excused is .None { check_known(w, full)? }
+    holder.take(w, full, who, with_answer, std.sys.Clock.wall(), .Some(.Debug))
     log.logged(holder.take_logs(), holder.child_suffix())
     simulate_held_task(w, mut holder, mut late, mut log)?
 }
@@ -429,8 +445,11 @@ priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, mut holder: Holder, mu
         .Attempts(n) => { simulate_local_attempt(mut holder, if n > 1 { Chaos.pick(n) } else { 0 }, mut log)?; return true },
         .Answer(reply) => reply,
     }
-    if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
+    if reply is .Failed(_) && log.rollout.excused is .Some(attempt) {
+        if !log.old_worker_failed(attempt, child) { holder.crash(); return true }
+    } else if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
     log.family.note(reply)
+    log.answers(reply)
     let _ = may_stop("while the worker held a workflow task$child", mut log)?
     may_restart(mut log)
     if Chaos.strikes(.WorkerCrashWorkflowTask) {
