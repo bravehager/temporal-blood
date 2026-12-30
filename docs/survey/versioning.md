@@ -8,8 +8,9 @@ versions of the code in one worker and lets each run remember which it uses.
 server send each run to the right one.
 
 Patching is built here ([DEFINITIONS.md](../DEFINITIONS.md#changing-a-workflow)),
-and so is a way to test a change ([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
-Worker versioning isn't.
+and so is worker versioning ([DEFINITIONS.md](../DEFINITIONS.md#versions)). A test
+can deploy a change in each of the usual ways
+([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
 
 Checked against source at the releases below on 2026-12-29. "Seen" marks what
 was also tried on a real 1.33.0 server.
@@ -349,9 +350,7 @@ Names, keys and order are Rust's, flag 2 included, so each side replays the
 other's histories. Both directions are tested ([TESTING.md](../TESTING.md#the-rust-sdk)).
 Go and Java write `Version` markers instead, which our SDK doesn't read.
 
-Two things are left out. Rust's activation callback is experimental. And
-nothing can search for the attribute on our server, which has no visibility. On a
-real server the search works.
+Rust's activation callback is left out, as it is experimental.
 
 ### Blood
 
@@ -366,7 +365,7 @@ instead, as Python and .NET do. They also refuse it in update validators
 
 ## Worker versioning here
 
-What each service would need. [Temporal's division](https://github.com/temporalio/temporal/tree/v1.33.0/service)
+What each service does. [Temporal's division](https://github.com/temporalio/temporal/tree/v1.33.0/service)
 matters here, because its hard parts come from services that hear of a change at
 different times.
 
@@ -378,35 +377,20 @@ different times.
 | Deployments and versions, and changing them | worker | A system workflow for each, whose activities tell matching (`service/worker/workerdeployment/activities.go#L82-L88`) |
 | Drainage | worker, from visibility | A count of open pinned runs, which can be behind (`service/worker/workerdeployment/client.go#L1857-L1900`) |
 
-So none of these is a shortcut worth taking:
+Ours is divided in the same way, but for one thing: a deployment is a state
+machine in history, with all its versions in one record
+([DESIGN.md](../DESIGN.md)). It still tells each queue on its own. So a queue can
+hear of a change late, and the revision number keeps a run from moving back. The
+count for drainage comes from visibility, every three minutes.
 
-- **A deployment as a plain record in the store.** It is a workflow, with
-  updates, queries and a history that people can see.
-- **Changing the version and routing by it in one step.** Partitions hear of a
-  change one by one. The revision number exists because of that, and so does a
-  run that goes to the old version just after the change.
-- **Counting open runs in history's state for drainage.** Only visibility can
-  answer that across runs.
+What isn't there is in [SUPPORT.md](../SUPPORT.md): `UpdateWorkflowExecutionOptions`,
+a reset that moves a run to another version, and the settings for the times
+between counts. A workflow can't see that its target version has changed either,
+which is experimental in Temporal's API and in the Rust SDK.
 
-That puts it after updates, visibility, child workflows and continue-as-new. One
-thing is wrong today: a worker that asks for versioned routing is given any task.
-A real server gives it none until its version is current or ramping.
-
-The SDK's side in Blood, with Rust's names, compiles with Blood 0.0.26:
-
-```blood
-temporal.Worker.new("checkout")
-    .register_workflow(checkout_workflow.versioned(.Pinned))
-    .run(at, identity, stop, deployment_options: .Some(temporal.WorkerDeploymentOptions {
-        version: temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2026-12-29.1" },
-        use_worker_versioning: true,
-        default_versioning_behavior: .Some(.AutoUpgrade),
-    }))?
-```
-
-`versioned` follows `named`, which also returns a changed definition. It isn't
-in Rust. Rust's default build ID, a checksum of the program, has no equivalent
-here, so the ID is required.
+In the SDK, the options have Rust's names, and one behavior is for all of a
+worker's workflows. Rust's default build ID, a checksum of the program, has no
+equivalent here, so the ID is required.
 
 **Sticky execution** touches both features. A transition clears the sticky
 queue. An engine that kept a run in memory between tasks would have to keep the
@@ -468,7 +452,7 @@ Its limits:
   activity the old code scheduled isn't covered.
 - **One switch in each run, for all workers.** In a rolling deployment tasks go
   back and forth, and an old worker that meets a new marker fails its task.
-  Temporal expects that and retries. `temporal.testing.simulate` has rolling
-  deployments, and several one after another
-  ([TESTING.md](../TESTING.md#how-it-is-deployed)).
+  Temporal expects that and retries. In a rainbow deployment a pinned run doesn't
+  switch at all. `temporal.testing.simulate` has both, and several deployments one
+  after another ([TESTING.md](../TESTING.md#how-it-is-deployed)).
 - **Nothing else goes wrong**, as in `each_termination`.
