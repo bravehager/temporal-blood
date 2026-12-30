@@ -1750,6 +1750,9 @@ provide { temporal.Client.Live(options), Encrypted } { .. }
 A test on our server in its own process has no schedules, so there it is
 `temporal.Frontend.Encoded`.
 
+[samples/encryption](../samples/encryption/) is a whole one, with AES-GCM and keys
+that can change.
+
 Workers and clients need the same codec. It never runs in workflow code, which
 sees decoded values. So it may use the clock, the network and random numbers,
 and a workflow replays even if it gives other bytes each time.

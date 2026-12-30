@@ -22,6 +22,7 @@ Run the tests with `blood test samples`. Tests tagged `live` need
 
 | Sample | Ported from | Status |
 |---|---|---|
+| [encryption](encryption/) | Python [encryption](https://github.com/temporalio/samples-python/tree/54c984d4dc8456d29ced8c65304a61e0e4e6b41d/encryption) | Ported without the codec server. It has no tests, so they are ours |
 | [hello_activity_retry](hello_activity_retry/) | Java [HelloActivityRetry](https://github.com/temporalio/samples-java/blob/016353cc6031f57a1c227013b0961f2d8ec45fbe/core/src/main/java/io/temporal/samples/hello/HelloActivityRetry.java) | Both tests ported, and one for the non-retryable failure type the sample sets but never tests |
 | [hello_continue_as_new](hello_continue_as_new/) | Python [hello_continue_as_new](https://github.com/temporalio/samples-python/blob/54c984d4dc8456d29ced8c65304a61e0e4e6b41d/hello/hello_continue_as_new.py) | Ported without its log line. It has no tests, so they are ours |
 | [hello_local_activity](hello_local_activity/) | Python [hello_local_activity](https://github.com/temporalio/samples-python/blob/54c984d4dc8456d29ced8c65304a61e0e4e6b41d/hello/hello_local_activity.py) | Ported. It has no tests, so they are ours |
