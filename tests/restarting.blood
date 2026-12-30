@@ -1,0 +1,253 @@
+/// Prototype (docs/survey/worker-safety.md): a worker program that starts
+/// itself again when it crashes, and reports the tasks that were lost.
+/// tools/check-restarting.sh runs it against a server.
+///
+/// The program runs twice. The first process is the parent: it starts the
+/// second, which is the worker, and waits. It keeps no connection open.
+namespace temporal.tests.restarting
+
+/// How long the parent waits before it starts the next worker.
+@derive(Copy, Eq, Show) pub struct RestartOptions {
+    /// After the first crash. It doubles with each crash that follows soon.
+    pub initial_interval: std.time.Duration = std.time.seconds(1)
+    pub maximum_interval: std.time.Duration = std.time.seconds(300)
+    /// A worker that ran for this long was well: the next wait is the first.
+    pub reset_after: std.time.Duration = std.time.seconds(60)
+}
+
+/// The wait before the next worker, after `crashes` in a row.
+pub fn RestartOptions.wait(o: RestartOptions, crashes: u64) -> std.time.Duration {
+    let ns = o.initial_interval.ns
+    for _ in 1..crashes { if ns < o.maximum_interval.ns { ns *= 2 } }
+    std.time.nanos(std.num.min(ns, o.maximum_interval.ns).to_u64())
+}
+
+/// What the parent uses of the computer.
+priv bundle Computer = { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Random }
+
+/// Says to the child that it is the worker, and where its notes go.
+priv const NOTES: str = "TEMPORAL_WORKER_NOTES"
+
+/// The runs that the worker isn't to touch, with commas between them.
+priv const SUSPECTS: str = "TEMPORAL_WORKER_SUSPECTS"
+
+/// The line in which Blood says where a program trapped, if `text` has one.
+priv fn trap_in(text: str) -> Option<str> {
+    for line in std.text.split(text, "\n") { if line.starts_with("blood trap: ") { return .Some(line.clone()) } }
+    .None
+}
+
+/// How a worker process ended.
+struct Ended { exit: std.sys.Exit, trap: Option<str>, ran: std.time.Duration, told_to_stop: bool }
+
+/// A trap, or a signal that nobody asked for. Any other exit code is the
+/// program's own, and a new worker would only end the same way.
+fn Ended.is_crash(e: Ended) -> bool {
+    match e.exit { .Code { code } => code == 101, .Signal { .. } => !e.told_to_stop, .Unknown => true }
+}
+
+priv fn Ended.why(e: Ended) -> str { if e.trap is .Some(t) { t.clone() } else { "it ended with ${e.exit}" } }
+
+/// Starts this program again as the worker, and waits for it. Passes on what
+/// it writes to stderr, and Ctrl-C and SIGTERM: the second ends it at once.
+priv fn run_child(path: str, suspects: Vec<str>, signals: std.sys.SignalWatcher) -> Ended needs { Computer } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in std.os.args() { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if k != NOTES && k != SUSPECTS { env.push("$k=$v") } }
+    env.push("$NOTES=$path")
+    env.push("$SUSPECTS=${std.text.join(suspects, ",")}")
+    cmd.env = .Some(env)
+    let started = std.sys.Clock.now()
+    // Its own group: a terminal sends Ctrl-C to the whole group, and the child
+    // would take that and the parent's for two. Its stdin closes with the
+    // parent, however that ends.
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let told: u64 = 0
+    let trap: Option<str> = .None
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let exit = loop {
+        chunk.clear()
+        let n = child.read_stderr_within(mut chunk, 50_000_000) catch { std.sys.IoError { .. } => 0 }
+        if n > 0 {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(chunk.view_of()) ?? ()
+            if trap_in(std.sys.decode_utf8_lossy(chunk.view_of().to_vec())) is .Some(t) { trap = .Some(t) }
+        }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+            told += 1
+            (try std.sys.Process.kill(pid, if told == 1 { 15 } else { 9 })).ok() ?? ()
+        }
+        if n > 0 { continue }
+        match try child.try_wait() { .Ok(.Some(e)) => break e, .Ok(.None) => {}, .Err(_) => break .Unknown }
+    }
+    let _ = try child.close_exit()
+    Ended { exit, trap, ran: std.time.nanos(std.sys.Clock.now() - started), told_to_stop: told > 0 }
+}
+
+/// Reports what the notes at `path` say was lost. Tries for a while if the
+/// server can't be reached. What it can't report has to time out.
+priv fn report_lost(left: temporal.tests.crash_notes.Left, why: str) needs { temporal.Frontend, temporal.Connection, std.sys.Stdio, std.tasks.Tasks } {
+    if left.unreadable > 0 { std.sys.Stdio.eprintln("parent: ${left.unreadable} notes can't be read") }
+    for n in left.open {
+        let what = "${if n.is_activity { "activity" } else { "workflow task of" }} ${n.type_name}, attempt ${n.attempt}, workflow ${n.workflow_id}"
+        let r = temporal.tests.crash_notes.Report.of(n, why, temporal.Connection.options().identity ?? "")
+        if r is .Leave { std.sys.Stdio.eprintln("parent: left to time out: $what"); continue }
+        loop (tries: u64 = 1) {
+            match try temporal.tests.crash_notes.Report.send(r) {
+                .Ok(taken) => std.sys.Stdio.eprintln("parent: ${if taken { "reported" } else { "was over already" }}: $what"),
+                .Err(e) => {
+                    if e.is_transient() && tries < 10 { let _ = try std.tasks.sleep(std.time.millis(500)); continue(tries + 1) }
+                    std.sys.Stdio.eprintln("parent: not reported, ${e.message}: $what")
+                },
+            }
+            break
+        }
+    }
+}
+
+/// Runs the worker in a second process until it ends other than by a crash.
+/// Gives its exit code.
+priv fn run_parent(options: RestartOptions, target: str) -> u8 needs { Computer, std.tasks.Tasks, http.HostLookup, temporal.Metrics } fails { std.sys.IoError } {
+    let path = "${std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"}/temporal-worker-${std.sys.Process.pid()}.notes"
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let code = try restart_until_done(path, signals, options, target)
+    std.sys.Signals.close(move signals) ?? ()
+    std.sys.Fs.remove(path) ?? ()
+    code?
+}
+
+priv fn restart_until_done(path: str, signals: std.sys.SignalWatcher, options: RestartOptions, target: str) -> u8 needs { Computer, std.tasks.Tasks, http.HostLookup, temporal.Metrics } fails { std.sys.IoError } {
+    let crashes: u64 = 0
+    let suspects: Vec<str> = []
+    let last = temporal.tests.crash_notes.Left {}
+    loop {
+        std.sys.Fs.write(path, [])?
+        let e = run_child(path, suspects, signals)?
+        if !e.is_crash() && !e.told_to_stop { break if e.exit is .Code { code } { code } else { 1 } }
+        let why = e.why()
+        if e.is_crash() { std.sys.Stdio.eprintln("parent: the worker crashed after ${e.ran.ns / 1_000_000} ms: $why") }
+        let left = temporal.tests.crash_notes.Left.read((try std.sys.Fs.read_text(path)).ok() ?? "")
+        for id in left.suspects(last) { std.sys.Stdio.eprintln("parent: run $id was in two crashes in a row, and isn't run again"); suspects.push(id.clone()) }
+        // A connection for this alone, as a parent rarely needs one.
+        try { provide { temporal.Client.Live(target: target.clone()) } { report_lost(left, why) } } catch { temporal.Error { message, .. } => std.sys.Stdio.eprintln("parent: nothing reported: $message") }
+        if e.told_to_stop { break match e.exit { .Code { code } => code, .Signal { number } => 128 + number, .Unknown => 1 } }
+        last = left
+        crashes = if e.ran > options.reset_after { 1 } else { crashes + 1 }
+        let wait = options.wait(crashes)
+        std.sys.Stdio.eprintln("parent: the next worker starts in ${wait.ns / 1_000_000} ms")
+        if (std.sys.Signals.wait(signals, .Some(wait.ns.to_u64())) ?? .None) is .Some(_) { break 0 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The program
+
+@derive(temporal.ActivityDefinitions)
+pub service Risky {
+    /// Traps on its first `times` attempts, a second in.
+    fn crash(times: u64) -> str;
+    /// Takes three seconds and crashes nothing.
+    fn steady(name: str) -> str;
+}
+
+pub layer Risky.Live: Risky needs { temporal.Activity, std.tasks.Tasks, std.sys.Stdio } {
+    fn crash(times: u64) -> str {
+        let attempt = temporal.Activity.info().attempt
+        std.sys.Stdio.eprintln("worker: crash, attempt $attempt")
+        pause(1000)
+        let xs = [1u64, 2, 3]
+        if attempt <= times { std.sys.Stdio.eprintln("${xs[attempt + 10]}") }
+        "attempt $attempt"
+    }
+    fn steady(name: str) -> str {
+        let attempt = temporal.Activity.info().attempt
+        std.sys.Stdio.eprintln("worker: steady $name, attempt $attempt")
+        pause(3000)
+        "attempt $attempt"
+    }
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+priv fn patient() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(20)), retry: temporal.RetryPolicy { initial_interval: std.time.millis(200) } } }
+
+@derive(temporal.WorkflowFunction)
+pub fn steadily(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Risky.execute_steady(name, patient())? }
+
+@derive(temporal.WorkflowFunction)
+pub fn riskily(times: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Risky.execute_crash(times, patient())? }
+
+/// Traps in the workflow's own code, on every worker that runs it.
+@derive(temporal.WorkflowFunction)
+pub fn doomed(at: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend } { let xs = [1u64, 2, 3]; xs[at] }
+
+/// Whether the parent is gone: our stdin has ended then. It is opened anew, so
+/// that a read which finds nothing doesn't wait. That works on Linux only.
+priv fn parent_is_gone() -> bool needs { std.sys.Fs } {
+    let .Ok(stdin) = try std.sys.Fs.open("/proc/self/fd/0", .ReadNonBlock) else { return false }
+    let some = std.bytes.Bytes.with_capacity(16)
+    let got = try std.sys.Fs.read_some(stdin, mut some)
+    std.sys.Fs.close_quiet(move stdin)
+    got is .Ok(0)
+}
+
+/// `Worker.run`, which also stops the worker once `gone` says so.
+priv fn run_worker(queue: str, supervised: bool) -> u8 needs { Computer, std.Log, temporal.Activity, temporal.Metrics, temporal.Client, temporal.Connection, temporal.Activities } fails { temporal.Error, std.sys.IoError } {
+    let w = temporal.Worker.new(queue).register_workflow(steadily_workflow).register_workflow(riskily_workflow).register_workflow(doomed_workflow).register_activities(Risky.activities())
+    // Its stderr goes to the parent. Without this, the first line after the
+    // parent is gone would end the worker in the middle of its tasks.
+    if supervised { std.sys.Process.ignore_sigpipe() }
+    std.sys.Stdio.eprintln("worker: pid ${std.sys.Process.pid()}")
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    let r = scope {
+        let stop = std.tasks.scope_token()
+        let job = fork { w.run_until(stop)? }
+        while !job.is_finished() && !stop.is_cancelled() {
+            if (std.sys.Signals.wait(signals, .Some(100_000_000)) ?? .None) is .Some(_) { stop.cancel() }
+            if supervised && parent_is_gone() { std.sys.Stdio.eprintln("worker: the parent is gone, stopping"); stop.cancel() }
+        }
+        job.join()
+    }
+    std.sys.Signals.close(move signals) ?? ()
+    let answered = r?.activity.tasks
+    std.sys.Stdio.eprintln("worker: stopped, having answered $answered activities")
+    0
+}
+
+/// Starts one of each workflow with `start QUEUE TIMES`, prints how they end
+/// with `wait QUEUE`, starts one that crashes each worker with `doom QUEUE`, and runs the worker with `work QUEUE` or, without a
+/// parent, `alone QUEUE`.
+pub fn main() -> u8 needs { std.sys.Env } {
+    let target = std.sys.Env.var_non_empty("TEMPORAL_ADDRESS") ?? "127.0.0.1:7233"
+    let what = std.sys.Env.arg(0) ?? ""
+    let queue = std.sys.Env.arg(1) ?? "restarting"
+    provide { temporal.Host, Risky.Live, Risky.Worker } {
+        try {
+            let notes = std.sys.Env.var_non_empty(NOTES)
+            if what == "work" && notes.is_none() {
+                return run_parent(RestartOptions {}, target) catch { std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("parent: $path: $kind"); 1 } }
+            }
+            provide { temporal.Client.Live(target: target.clone()) } {
+                if what == "work" {
+                    provide { temporal.Frontend.Without(std.text.split(std.sys.Env.var_non_empty(SUSPECTS) ?? "", ",")), temporal.tests.crash_notes.Notes.File(notes ?? ""), temporal.Frontend.CrashNoted, temporal.Activities.CrashNoted } { run_worker(queue, true)? }
+                } else if what == "alone" { run_worker(queue, false)? } else if what == "start" {
+                    let _ = temporal.Client.start_workflow(steadily_workflow, "beside", id: "$queue-steady", task_queue: queue.clone())?
+                    let _ = temporal.Client.start_workflow(riskily_workflow, std.text.parse_u64(std.sys.Env.arg(2) ?? "1") ?? 1, id: "$queue-risky", task_queue: queue.clone())?
+                    0
+                } else if what == "doom" {
+                    let _ = temporal.Client.start_workflow(doomed_workflow, 9, id: "$queue-doomed", task_queue: queue.clone())?
+                    0
+                } else if what == "wait" {
+                    for id in ["$queue-steady", "$queue-risky"] {
+                        std.sys.Stdio.eprintln("$id: ${match temporal.internal.wait_closed(id)? { .Completed(p) => p.json, .Failed(f) => "failed: ${f.kind}: ${f.message}", _ => "closed" }}")
+                    }
+                    0
+                } else { std.sys.Stdio.eprintln("usage: restarting work|alone|start|doom|wait QUEUE [TIMES]"); 2 }
+            }
+        } catch {
+            temporal.Error { message, .. } => { std.sys.Stdio.eprintln("$what: $message"); 1 },
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$what: $path: $kind"); 1 },
+        }
+    }
+}

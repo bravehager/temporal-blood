@@ -1,15 +1,18 @@
 # Survey: stopping activities, and surviving a crash
 
-How a worker could tell its activities to stop, and what could be done when code in it crashes. This is an exploration: nothing described here is built.
+How a worker could tell its activities to stop, and what could be done when code in it crashes. This is an exploration, and nothing here is in the SDK yet.
 
-**Status, 2026-12-30: the half that needs running code is missing.** Blood 0.0.26 couldn't be installed where this was written, so no Blood program was compiled or run. There are no prototypes, tests or measurements yet. What is said about Temporal was read in the sources below. The API examples haven't been compiled. [What is still open](#still-open) lists what to run.
+**Status, 2026-12-30.** The parts about crashes have a prototype that runs, with tests: [`crash_notes.blood`](../../tests/crash_notes.blood) and [`restarting.blood`](../../tests/restarting.blood). It isn't part of the SDK. Of stopping activities only the clock has one, [`activity_deadlines.blood`](../../tests/activity_deadlines.blood). The other examples haven't been compiled. Everything was run with Blood 0.0.26 on Linux x86_64, and against Temporal's server v1.33.0 where that is said.
 
 ## Summary
 
-- **Telling activities to stop is ordinary work, and worth doing first.** It needs a reason beside `Activity.is_canceled()`, a clock for each attempt, a grace period and one more RPC. The Rust SDK's behavior carries over, with one gap that we can close: it doesn't watch schedule-to-close.
-- **Whether a trap can be caught, and whether a program can start itself again, is not settled.** This repository says that an activity that trapped ended the test run ([COMPATIBILITY.md](../COMPATIBILITY.md)). That agrees with "a trap ends the program", but isn't a test of it.
-- **Reporting a lost attempt as failed is sound in Temporal**, and the SDKs already do the like for a panic and for a shutdown. The server drops a report for an attempt that is over. There are two traps for us: activities that something else finishes later, and retry policies that don't retry timeouts.
-- **Recommendation, provisional:** build A. For crashes, document a supervisor (Kubernetes, systemd) together with `heartbeat_timeout`. Build a parent process only if the measurements are good and somebody has long activities that can't send heartbeats, because that is where it gains most.
+- **A trap can't be caught in a Blood program.** It ends the whole program at once, with exit code 101, whichever thread it is in. `defer` doesn't run. The one exception is a trap inside a shared library written in Blood.
+- **A Blood program can start itself again**, without FFI, in 1 to 2 ms. The parent sees how the worker ended, and the worker sees at once if the parent is gone.
+- **A parent process works.** After a crash with two activities in progress, both workflows closed after 5 seconds. With a plain restart loop it took 24, because the lost attempts had to time out after 20.
+- **The worst case is a workflow whose own code traps.** It crashes every worker that takes it. In one run, the other workflows on the queue had not closed after 48 seconds, although the parent restarted the worker each time. Once the parent set the culprit aside after two crashes, they closed after 13. Kubernetes or systemd can't do that, as they don't know what ran.
+- **Telling activities to stop is ordinary work.** The Rust SDK's behavior carries over, and we can close one gap in it.
+
+**Recommendation:** build A first. Then build the parent process, off unless asked for, with the rule that sets a workflow aside. The reason is less the time it saves, which a heartbeat timeout mostly saves too, than that one wrong index in one workflow can otherwise stop a whole task queue. Until then, document a supervisor together with `heartbeat_timeout`. I wouldn't build a process for each activity, or ask for a change to the language.
 
 ## Sources
 
@@ -27,7 +30,7 @@ How a worker could tell its activities to stop, and what could be done when code
 | | Rust | Go | Python |
 |---|---|---|---|
 | Grace period | `graceful_shutdown_period`, unset | `WorkerStopTimeout`, 0 | `graceful_shutdown_timeout`, 0 |
-| After it | cancels what runs, and waits for it | stops waiting | cancels what runs |
+| After it | cancels what runs, and waits for it | cancels what runs, and stops waiting | cancels what runs |
 | The activity hears of the shutdown before that | not found | `GetWorkerStopChannel` | `is_worker_shutdown()` |
 | Reason for a cancel | in core: not found, canceled, timed out, shutdown, paused, reset | the context's error | `ActivityCancellationDetails`, the same six |
 | Own clock | start-to-close and heartbeat, each 5 s late | the context's deadline: the earlier of start-to-close and schedule-to-close | Rust's core |
@@ -64,7 +67,7 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 - `cancel_reason() -> Option<ActivityCancelReason>`, with `.Requested`, `.NotFound`, `.TimedOut`, `.WorkerShutdown`, `.Paused` and `.Reset`. The first reason stays, as in Rust and Python. `is_canceled()` is true for all of them, so code written today keeps working and starts to hear of timeouts.
 - `is_worker_shutdown()`, true from the start of the grace period, for an activity that wants to finish early on its own.
 - **The clock.** Start-to-close and heartbeat run from when the task arrived, plus 5 seconds. The heartbeat's starts again when the server has taken one.
-- **Schedule-to-close can be watched without comparing clocks.** The task has `scheduled_time` and `started_time`, both from the server. What is left is the timeout less the difference between them, counted from when the task arrived.
+- **Schedule-to-close can be watched without comparing clocks.** The task has `scheduled_time` and `started_time`, both from the server. What is left is the timeout less the difference between them, counted from when the task arrived. The prototype does this.
 - **Local activities** are already told to stop at start-to-close (`local_jobs.blood`). They only lack the reason. Rust finishes them at shutdown, and so do we.
 - **`temporal.Canceled` at a shutdown** has to become a failure of type `WorkerShutdown`. Today it would be `UnrequestedCancellation`. It carries the heartbeat details that weren't sent.
 - **An activity that ignores all this** still keeps the worker from stopping, since a thread can't be stopped. The worker should then log which activities it waits for.
@@ -73,7 +76,7 @@ The grace period has to be shorter than what the supervisor allows before it kil
 
 ### `ShutdownWorker`
 
-The server answers the worker's open polls with nothing, which is on by default in v1.33.0 (`frontend.enableCancelWorkerPollsOnShutdown`). It finds them by `worker_instance_key`, which our polls don't send yet. So each worker needs a key in all its polls. Our own server already understands both.
+The server answers the worker's open polls with nothing, which is on by default in v1.33.0 (`frontend.enableCancelWorkerPollsOnShutdown`). It finds them by `worker_instance_key`, which our polls don't send yet. So each worker needs a key in all its polls. Our own server already understands both. Tried on v1.33.0, without a sticky task queue: the poll with the key ended at once and empty, one with another key went on waiting, and a new poll with the first key came back empty at once.
 
 The order matters, as Go's source explains: first no poller may start another poll, then the call. Otherwise a poll that ends by itself in between is followed by a new one. Rust doesn't repeat the call, ignores `Unimplemented` and `Unavailable`, and logs other errors. Ours should too.
 
@@ -88,6 +91,14 @@ Rust has `on_shutdown`, once polling has ended and before the last tasks are don
 Rust has `workflow_failure_errors` for the worker and `workflow_types_to_failure_errors` for single types. A mismatch then answers the task with a `FailWorkflow` command. It does so only for the task's first attempt. A later one is left to time out, as other failures are.
 
 ## B. Surviving a crash
+
+### What a trap does
+
+A small program trapped in four ways: an index out of bounds, an overflow, a division by zero and a failed assert. Each was tried in the main thread, in a forked task, and in a forked task that held a `Mutex`.
+
+- All twelve ended the program at once with exit code 101. Other tasks didn't finish, `join` never returned, and no `defer` ran.
+- stderr says where: `blood trap: bounds_check in probe:probe.boom at main.blood:5: index 10 out of bounds for len 3`. That names the function, but not which task ran it.
+- **In a shared library, a trap ends only the call.** An exported function returns 0, and `blood_last_trap_code()` says that it trapped. A Blood program that called one went on afterwards. `defer` didn't run there either. Such a function can't fail or use most services, and needs FFI, so it doesn't suit activities in general.
 
 ### What Temporal makes of a report
 
@@ -106,15 +117,17 @@ An attempt that is reported as failed and one that times out go through the same
 - **The report must be an application failure.** The server refuses any other kind from a worker, so a crash can't be reported as a timeout.
 - **Heartbeat details are kept** if the report has none. What the activity recorded but the worker hadn't sent is lost.
 - **A report for an attempt that is over is refused** with `NotFound`: the token names the attempt.
-- **Workflow tasks have no backoff.** A failed one is given out again at once. Only its timeout grows, from the fourth attempt. So a parent may report a first attempt and must leave later ones to time out, as both SDKs do. Otherwise a workflow that crashes its worker does so again without a pause, and takes the activities beside it along each time.
+- **Workflow tasks have no backoff.** A failed one is given out again at once. Only its timeout grows, from the fourth attempt. So a parent may report a first attempt and must leave later ones to time out, as the Rust SDK and ours do for other failures.
 - **Local activities can't be reported.** They belong to the workflow task, and those that had ended in it run again.
+
+Rust and Go catch a panic in an activity and report it as a failure that can be retried. So a report is what users of other SDKs know.
 
 ### The danger in a report
 
 An attempt may have done its work and crashed before saying so. That is as true for a timeout, and activities have to be safe to run twice in any case. Three things do change:
 
-1. **The workflow sees a failure, not a timeout**, when no attempt is left. Code that takes a timeout as "it may have happened" and a failure as "it did not" is then wrong. The failure needs a type of its own, `WorkerCrashed`, and a sentence in the documentation.
-2. **Some policies don't retry timeouts**, by listing `TemporalTimeout:StartToClose`, because a second run would do harm. A plain report would be retried all the same. The poll's answer has the retry policy, so the parent can see this and mark the report non-retryable.
+1. **The workflow sees a failure, not a timeout**, when no attempt is left. Code that takes a timeout as "it may have happened" and a failure as "it did not" is then wrong. So the failure has a type of its own, `WorkerCrashed`, and its message says that the work may be done.
+2. **Some policies don't retry timeouts**, by listing `TemporalTimeout:StartToClose`, because a second run would do harm. A plain report would be retried all the same. The task has the retry policy, so the parent marks such a report non-retryable.
 3. **An activity that raised `WillCompleteAsync` must not be reported.** Its token is still good, so the server would accept the failure and end or repeat something that is going well. This is the one mistake that the server doesn't stop.
 
 One thing gets better. After a timeout the first attempt may still be running. After a crash that the parent has seen, it isn't, though a request that it sent may still arrive somewhere.
@@ -125,58 +138,73 @@ One thing gets better. After a timeout the first attempt may still be running. A
 |---|---|---|---|
 | Other tasks that ran | lost, each uses an attempt | unharmed | lost, each uses an attempt |
 | The lost work goes on after | the backoff | the backoff | its heartbeat or start-to-close timeout, and the backoff |
-| Which code crashed | one of those that ran | known | not known, unless the logs say |
-| A workflow that crashes | covered | not covered | covered |
-| What it costs | a process, and a note for each task | a start for each attempt, its memory, values passed as bytes | nothing |
-| New code | much | much | none, only documentation |
+| Which code crashed | the function, from stderr, and which tasks ran | known | the function, if the logs are kept |
+| A workflow whose code traps | set aside after two crashes | not covered | crashes the worker again and again |
+| Cost | 6 MB for the parent, about 2.5 µs for each task | 1.5 ms to start and end, its memory, values passed as bytes | nothing |
+| New code | about 350 lines in the prototype | not tried | none, only documentation |
 
-**1. A parent process.** The worker has to tell the parent of a task before it runs any code for it, and again once the server has taken the answer.
-- A pipe suits that best. What was written stays readable after the writer dies. If the parent dies, the worker sees the pipe close and stops, so there is no orphan. A file would outlast both, but somebody has to clean it up. Shared memory would need FFI.
-- A note needs the token, the kind of task, its attempt, its type, the workflow's ID and whether timeouts are retried. It doesn't need the arguments, which may be private.
-- The parent forwards SIGTERM and Ctrl-C, passes on output and the exit code, and does so as process 1 of a container too.
-- It should send `ShutdownWorker` for the dead worker. With sticky task queues this matters more: otherwise tasks wait for a worker that is gone.
-- If two crashes in a row had the same run in progress, that run is the likely cause. The next worker could leave its tasks to time out without running it.
+**1. A parent process.** What the prototype does:
 
-**2. A process for each activity.** Only this one protects the others. But the activity can't share what the program provides, such as a pool of connections: each process has to set up its own. So it suits single, risky activities, not all.
+- The worker is the same program, started with `spawn_io` and told by an environment variable that it is the worker.
+- **It keeps notes in a file**: one line before it runs any code for a task, one once the server has the answer. `spawn_io` only connects the three standard streams, and a file needs no reader while the worker lives. The arguments, which may be private, aren't in it. The parent removes it when it ends, but not if it is killed.
+- The notes are a layer of `temporal.Frontend` and one of `temporal.Activities`. No file of the SDK had to change.
+- After exit code 101 or a signal that nobody asked for, the parent reports what is open and waits 1, 2, 4 seconds and so on, up to 5 minutes. Any other exit code is the program's own, and the parent ends with it.
+- **A run whose workflow task was open in two crashes in a row is set aside.** The next worker takes its tasks and runs nothing, so they time out. That can hit an innocent run by chance. The prototype never tries it again, which a real one has to.
 
-**3. The supervisor.** It restarts the worker and waits longer each time. What is lost against 1 is time, and which tasks ran:
+Checked with real processes against v1.33.0 (`tools/check-restarting.sh`, and by hand):
 
-| Activity | Goes on after, with 3 | With 1 |
+| Case | What happens |
+|---|---|
+| Two crashes, another activity beside them | both finish on their third attempt |
+| SIGTERM to the parent | the worker finishes its tasks, and the parent gives its exit code |
+| Ctrl-C to the whole group | the same. The worker needs a group of its own, or it gets two signals and ends at once |
+| The parent is killed | the worker finishes its tasks and stops. No orphan |
+| The worker is killed with SIGKILL, as when memory runs out | reported and restarted, like a trap |
+| The parent is process 1 | the same as elsewhere |
+
+Two things to know. The worker writes to stderr through the parent, so it has to ignore SIGPIPE. Without that, its first line after the parent is gone ends it in the middle of its work. And a task that the server had given out, but that hadn't reached the worker when it crashed, is in no note. It has to time out.
+
+**2. A process for each activity.** Only this one protects the others. But the activity can't share what the program provides, such as a pool of connections: each process has to set up its own. So it suits single, risky activities, and people can start such a process in an activity themselves.
+
+**3. The supervisor.** What is lost against 1 is time, and knowing what ran. Time is only a strong case for long activities that send no heartbeats:
+
+| Activity | Goes on after, at the latest, with 3 | With 1 |
 |---|---|---|
-| Start-to-close 10 s | up to 10 s | at once |
-| Start-to-close 1 h, heartbeat timeout 30 s | up to 30 s | at once |
-| Start-to-close 1 h, no heartbeats | up to 1 h | at once |
-| A workflow task, default timeout | up to 10 s | at once |
+| Start-to-close 1 h, heartbeat timeout 30 s | 30 s | at once |
+| Start-to-close 1 h, no heartbeats | 1 h | at once |
+| A workflow task, default timeout | 10 s | at once |
 
-These are the timeouts, not measurements, and leave out the backoff and the restart. Only the third row makes a strong case for 1, and a heartbeat timeout turns it into the second.
+These are the timeouts, without the backoff and the restart.
 
-**4. In the language, as a note.** The least that would help is a task whose trap ends only that task and is seen by `join`. Blood has reasons not to want it. A trap skips `defer`, so locks may stay held and values that must be consumed never are. What the task shared with others may be half changed. It would be safe only for a task that shares nothing, and that is close to a process.
+**4. In the language, as a note.** The least that would help is a task whose trap ends only that task and is seen by `join`. Blood can already contain a trap in a call to a shared library. It has reasons not to want it for tasks. A trap skips `defer`, so locks may stay held, and values that must be consumed never are. What the task shared with others may be half changed. It would be safe for a task that shares nothing. **Workflow code is just that:** a history goes in and commands come out. A second process that only runs workflow code would do the same without a change to Blood. That wasn't tried.
 
 ### If 1 is built
 
 `worker.run(WorkerOptions { on_crash: .Restart })?` reads well, but hides that the program runs from its start again in a second process. Whatever `main` did before `run` happens twice. The default has to stay `.Exit`, and the documentation has to say this first.
 
-### Testing it in the simulator
+Workflow threads that sleep between tasks change little here. They are lost in a crash, and the next worker replays. With sticky task queues the parent should send `ShutdownWorker` for the dead worker, or tasks wait for one that is gone.
 
-`simulate` already crashes workers before and after an activity's work, and drops the task. A restart adds one step: the parent's report. What to report should be a pure function, from the notes that came through the pipe to the requests to send, so that the simulator and a real parent use the same one.
+### Testing it
 
-What must hold: every report is for a task that was noted and not answered, there is one for each, and none for `WillCompleteAsync`. **This has to be checked on the calls, not on how the workflow ends.** The server refuses a second report and one for a completed task, so those mistakes don't show in any history. Mistakes to plant:
+[`crash_notes_tests.blood`](../../tests/crash_notes_tests.blood) runs workers on our server in memory and crashes them at random moments: between tasks, before or after an activity's work, and between the server's reply and the note of it. It uses the prototype's own notes and reports. Sixty seeds break no rule, and each planted mistake is found:
 
-| Mistake | Shows in |
+| Mistake | Seen in |
 |---|---|
 | Reports a task twice | the calls only |
 | Reports one that had completed | the calls only |
-| Reports one that something else finishes | the calls, and the workflow |
-| Notes a task after its code has begun | a lost task that nobody reports |
-| Reports every attempt of a workflow task | crashes without a pause |
+| Reports one that something else finishes | the calls, and the work that is thrown away |
+| Notes a task too late | a lost task that nobody reports |
+| Reports every attempt of a workflow task | the calls |
+| Retries what isn't to be retried after a timeout | the calls |
+
+**The first two show in no history**, because the server refuses such a report. So the rules look at the calls. This is a simulation of its own. `simulate`, which users have, already crashes workers and drops their tasks. A restart there would add the report as one more step.
+
+It also found that our server didn't send an activity's retry policy with its task, as Temporal's does. That is fixed on this branch.
 
 ## Still open
 
-To be run once Blood can be installed. The first two decide whether 1 is possible at all.
-
-1. Each trap (index, overflow, division by zero, failed assert), in the main thread and in a forked task: does anything catch it, does `defer` run, what are the exit code and the text on stderr? Does the text name the function?
-2. Can a program start itself with `std.sys.spawn_io`, and which pipes can it give the child besides standard input and output?
-3. Signals, process 1, a parent that is killed, and a worker that crashes while it writes a note.
-4. What a start costs in time and memory, and what a note costs for each task.
-5. Whether v1.33.0 takes `ShutdownWorker` without a sticky task queue: it asks matching to unload that queue, and passes on an error.
-6. The prototypes, the simulator's restart, and the planted mistakes.
+1. `ActivityCancelReason`, the grace period and `ShutdownWorker` in the worker itself, and failing a workflow on nondeterminism.
+2. How a run that was set aside gets another try, and how people see that it was.
+3. macOS. The worker finds out that its parent is gone by way of `/proc`.
+4. Where the notes go if a container's files can't be written.
+5. The restart in `simulate`.
