@@ -106,7 +106,7 @@ A run fails with `temporal.Failure` if the workflow fails, never finishes, or do
 
 A workflow that continues as new goes on in the simulation, in all the tests on this page. You get its last run's result. A signal or update that a client has to send again may have reached the run before, so expect it twice: Temporal knows a repeated one only within a run.
 
-Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows that a client starts, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
 
 ### Attempts that hang
 
@@ -119,7 +119,7 @@ A worker can begin an attempt and stand still, because its machine is paused, sa
 18.388s take, attempt 1, went on and finished after the workflow closed
 ```
 
-The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that. This is seed 263 of [hung_tests.blood](../pkg/testing/hung_tests.blood). About one seed in twenty finds the mistake there, so use a few hundred. `each_fault` always finds it.
+The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that. In [hung_tests.blood](../pkg/testing/hung_tests.blood), about one seed in twenty finds the mistake, so use a few hundred. `each_fault` always finds it.
 
 In `simulate`, half of the attempts that hang outlast the workflow. The others go on within twice their timeout, or between any two steps after it. `each_fault` has each attempt hang until the workflow has closed. Both return only when every attempt has gone on, so your asserts see what it did. Only a crash of the worker ends an attempt that hangs, and only that of a local activity.
 
@@ -242,7 +242,7 @@ A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termina
 ```blood
 test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
     provide { temporal.testing.Simulated, Desk.Live, Desk.Worker } {
-        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, PartyWorkflow.definition(), true, { h =>
+        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, true, { h =>
             h.invite("Cy")?
             h.close()?
         })?
@@ -259,7 +259,7 @@ Send an update with `h.handle.send_update(..)`, which doesn't wait. The simulate
 
 ```blood
 let sent: Vec<temporal.UpdateHandle<str>> = []
-let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, TabWorkflow.definition(), temporal.NoValue {}, { h =>
+let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, temporal.NoValue {}, { h =>
     sent.push(h.handle.send_update(TabWorkflow.updates().buy, "tea")?)
     h.close()?
 })?
@@ -267,6 +267,45 @@ assert sent[0].outcome()? is .Some(_)
 ```
 
 A real client gives up after ten tries or ten seconds of failed calls. `outcome()` then fails as its call did. [client_tests.blood](../pkg/testing/client_tests.blood) has more.
+
+## With child workflows
+
+Tell the test which code a child has, wherever you give it the workflow:
+
+```blood
+let checkout = checkout_workflow.with_child(charge_workflow).with_child(ship_workflow)
+assert temporal.testing.execute_locally(checkout, "order-1")? == "shipped"
+```
+
+This works in every function on this page, and in the forms with a client: `simulate_with_client(mut tape, party_workflow.with_child(letter_workflow), ..)`. Add each kind of child once, however many of them run. A child with children of its own is `buy_workflow.with_child(pay_workflow)`. If you forget one, the test fails and says what to add. `each_order` takes a worker, so register the child, or its fake, there.
+
+If the child's own work isn't what the test is about, give it a fake:
+
+| Fake | The child |
+|---|---|
+| `charge_workflow.returning("paid")` | returns that |
+| `charge_workflow.failing(ChargeError.CardDeclined { code: "expired" })` | fails with that, or with any `temporal.Failure` |
+| `charge_workflow.hanging()` | never ends, unless it is canceled or terminated, or times out |
+
+The first two take `after: std.time.seconds(60)`. For a child whose code is in another program: `ApprovalWorkflow.definition().returning(true)`. If the result depends on the input, write a small workflow for the test and give it the child's name: `lenient_charge_workflow.named("charge")`.
+
+Everything that can go wrong for the workflow can go wrong for its children: their workers crash too, and `each_fault` tries each fault in them as well. Starting a child, and hearing how it ended, can be late. `each_termination`, `each_cancellation` and `each_reset` do that to the workflow under test, at every moment of its children too. What happens to these then is what Temporal does: see `parent_close_policy` and `cancellation` in [DEFINITIONS.md](DEFINITIONS.md#child-workflows). In `each_upgrade` the new workflow can bring new code for its children.
+
+A child that the workflow abandons goes on after it, and the simulation goes on until that has closed too, or only waits for something that never comes. So check what it did in the `Ledger`. One that goes on forever needs a fake: `hanging()`.
+
+A child that is terminated along with its workflow stays terminated when the workflow is reset, and the workflow then sees it fail. So a workflow only passes `each_termination_and_reset` if it handles that, or if its children have `parent_close_policy: .Abandon`.
+
+Three things aren't simulated. Nothing terminates or cancels a child alone: use `failing()` for how the workflow takes that. A crash only loses the task of one workflow, never those of a workflow and its child together. And the test's worker polls every task queue that a child is started on, so a child with the wrong `task_queue` still runs.
+
+The story of a failed run names the child in each line that is about one:
+
+```
+0.000s child deliver-tea (deliver) started
+0.000s the workflow closed, and leaves deliver-tea (deliver)
+60.000s the worker crashed before running ship, attempt 1 of child deliver-tea
+```
+
+[children_tests.blood](../pkg/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
 
 ## Try every order of signals and updates
 
@@ -278,7 +317,7 @@ test "no guest is lost" {
     while orders.next() {
         provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
             let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
-            let h = temporal.Client.start_workflow(PartyWorkflow.definition(), true, id: "p", task_queue: "q")?
+            let h = temporal.Client.start_workflow(party_workflow, true, id: "p", task_queue: "q")?
             orders.meanwhile(w)?      // the worker may do any number of tasks here
             h.invite("Cy")?
             orders.meanwhile(w)?
@@ -308,6 +347,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | That a canceled workflow cleans up | `each_cancellation` |
 | What must not happen twice when a workflow is reset | `each_reset` |
 | That a terminated workflow can be reset | `each_termination_and_reset` |
+| What a workflow does when a child fails or hangs | any of these with a fake child |
 | Any of these for a workflow with handlers | the same with `_with_client` |
 | That a code change is right for runs that are open | `each_upgrade` |
 | That a code change still replays an old history | `temporal.replay(workflow, history)` |
