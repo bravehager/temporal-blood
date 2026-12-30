@@ -273,7 +273,9 @@ A task only names a run, an event and an attempt. When a poll gets one, matching
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
-Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits, sticky queues and versioning aren't modeled either.
+Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits and sticky queues aren't modeled either.
+
+Versioning isn't connected to polls yet, but two parts of it are there. `pkg/server/user_data.blood` holds what each partition knows of the versions whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. `pkg/server/routing.blood` decides from that data which version a task goes to.
 
 ### gRPC
 
