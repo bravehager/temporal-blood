@@ -57,7 +57,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Counts of local activity retries (`metering_metadata`) | no | the SDK doesn't send them, and the server ignores them | `RespondWorkflowTaskCompletedRequest.metering_metadata` |
 | `UnhandledCommand` when buffered events would be skipped | yes | `unseen`; the worker is told, and carries on | same |
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
-| Random numbers, UUIDs and workflow info in workflow code | yes | `pkg/temporal/workflow_random.blood`, `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)). A parent and a root come from a Temporal server only, as ours has no children | in the SDKs |
+| Random numbers, UUIDs and workflow info in workflow code | yes | `pkg/temporal/workflow_random.blood`, `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)). | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | `WorkflowSet.handles`, cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
 | Dynamic workflows (one handler for any type) | no | | |
 
@@ -134,7 +134,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
 | Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
-| Memo, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `user_metadata` |
+| Memo, headers, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `header`, `user_metadata` |
 | The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |
 
 ## Arguments and payloads
@@ -150,6 +150,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Custom payload converters | no | [how other SDKs do it](survey/payload-conversion.md) |
 | Payload codecs (encryption, compression) | no | [how other SDKs do it](survey/payload-conversion.md) |
 | Encoded failure attributes, serialization context | no | [how other SDKs do it](survey/payload-conversion.md) |
+| Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
 | Workflow type names | yes | the name as written; no case changes |
 | Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
 | No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |

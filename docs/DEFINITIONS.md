@@ -32,6 +32,7 @@ The model is ahead of the code.
 | Cancellation in workflow code | built |
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
+| Headers | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
@@ -501,7 +502,8 @@ A signal whose value isn't a `Receipt` is skipped, as Go and Python do.
 `bill.Workflow` is the marker type the derive writes for `bill`, so sending
 `bill.paid` to a shipping workflow is a compile error. For a workflow with
 handlers it is `ApprovalWorkflow.Workflow`.
-`Workflow.recv_signal("paid")` is the untyped form, returning payloads.
+`Workflow.recv_signal("paid")` is the untyped form. It returns the payloads, and
+the signal's [headers](#headers).
 
 ### Queries without a handler
 
@@ -543,6 +545,45 @@ the memo larger than that, terminates the workflow.
 A replay checks that the memo changed at this point, and not to what. A query
 handler can read it but not change it, and a branch of `temporal.all` can
 change it but not read it.
+
+### Headers
+
+Headers are named values that go with a call beside its input, such as a trace
+ID or who is asking. The options of every call have them:
+
+```blood
+let headers = temporal.Headers.new()
+headers.insert("user", "Ann")
+let order = temporal.Client.start_workflow(OrderWorkflow.definition(), 7, id: "order-7", task_queue: "orders", headers: headers.clone())?
+order.handle.signal(OrderWorkflow.signals().pay, 100, headers: headers.clone())?
+```
+
+They are read where the call arrives:
+
+```blood
+let user = temporal.Workflow.headers().get<str>("user")? ?? "nobody"   // in a workflow or a handler
+let user = temporal.Activity.headers().get<str>("user")? ?? "nobody"   // in an activity
+```
+
+| Sent with | In the options of | Read with |
+|---|---|---|
+| a start, also of a schedule's workflows | `StartWorkflowOptions` | `Workflow.headers` in the main function and in `@temporal.init` |
+| a signal | `SignalOptions` | `Workflow.headers` in its handler, or what `Workflow.recv_signal` returns |
+| signal-with-start | `StartWorkflowOptions` | both of these |
+| an update or a query | `UpdateOptions`, `QueryOptions` | `Workflow.headers` in its handler or validator |
+| an activity | `ActivityOptions`, `LocalActivityOptions` | `Activity.headers` |
+| a child workflow | `ChildWorkflowOptions` | `Workflow.headers` in the child |
+| the next run | `ContinueAsNewOptions` | `Workflow.headers` in that run |
+
+A handler that waits still has the headers of its own call when it goes on.
+Every attempt of an activity gets the same ones, and so does every run of a
+workflow that is retried or reset. Nothing is passed on by itself: what a
+workflow starts, and the run it continues as, get only the headers that they
+are given.
+
+A replay doesn't compare headers, so what is sent can change at any time. They
+are in history as they are. A local activity's aren't, as no server has a part
+in it.
 
 ### Summaries
 
