@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 86 | 1 | 47 | 7 |
+| Features | 141 | 87 | 1 | 46 | 7 |
 | Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 77 | 10 | 39 | 2 |
-| Rust tests, one by one | 285 | 193 | 28 | 62 | 2 |
+| Rust tests, in groups | 128 | 78 | 10 | 38 | 2 |
+| Rust tests, one by one | 285 | 194 | 28 | 61 | 2 |
 
 ## Blockers
 
@@ -36,10 +36,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
+| payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 5 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 3 | 4 | 3 |
-| failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
@@ -96,7 +95,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | data_converter/binary_protobuf | works | "binary_protobuf: a message is the same binary/protobuf payload in the argument and the result" |
 | data_converter/codec | works | "with a codec nothing can be read on our server, and everything arrives" |
 | data_converter/empty | works | "empty: an activity's null argument is a binary/null payload" |
-| data_converter/failure | blocked | failure details |
+| data_converter/failure | works | "failures have causes and retry delays, and a codec changes them, on our server"; "failures have causes and retry delays, and a codec changes them, on a real server". The stack traces are empty, as Blood can't tell where a failure is raised |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
 | data_converter/transfer_types | untested | Test a type in `temporal.Converted` as the last failure's details and the heartbeat of an activity that `describe` shows |
@@ -169,7 +168,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | serialization_context/child_workflow_payloads_default_id | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/continue_as_new | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/external_signal | works | "keys change and codecs fail on our server" |
-| serialization_context/failure | blocked | payload conversion, failure details |
+| serialization_context/failure | blocked | payload conversion |
 | serialization_context/local_activity_payloads | blocked | payload conversion |
 | serialization_context/workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
@@ -314,7 +313,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Workflow task heartbeating | works | "a workflow task is answered before it times out, and the next one goes on", "a local activity longer than a workflow task is run once", "the local activities of a lost workflow task run again", "a workflow task that fails keeps no results" | `local_act_two_wfts_before_marker`, `local_act_heartbeat`, `two_las_with_heartbeat`, `resolved_las_not_recorded_if_wft_fails_many_times` |
 | local_activities.rs: Heartbeats around failures and wakeups | untested | A task that fails after a heartbeat, while a local activity runs; and a condition that a heartbeat must not wake | `one_la_heartbeating_wft_failure_still_executes`, `local_activity_with_heartbeat_only_causes_one_wakeup`, `heartbeat_timeout_does_not_overlap_local_activity_resolution_activation`, `wft_failure_cancels_running_las` |
 | local_activities.rs: Retries, backoff timers and timeouts | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long", "an attempt that takes too long is tried again, and one with no more tries fails", "one waits for its next try in a timer, and another in the worker", "after a timer, a local activity has what is left of its time, and all of its time to begin", "the timeouts that end a local activity" | `local_act_retry_timer_backoff`, `local_act_retry_long_backoff_uses_timer`, `local_act_fail_and_retry`, `timer_backoff_concurrent_with_non_timer_backoff`, `x_to_close_timeout`, `schedule_to_close_timeout_across_timer_backoff`, `test_schedule_to_start_timeout`, `test_schedule_to_start_timeout_not_based_on_original_time`, `start_to_close_timeout_allows_retries` |
-| local_activities.rs: A failure that sets its own retry delay | blocked | failure details | `local_act_retry_explicit_delay` |
+| local_activities.rs: A failure that sets its own retry delay | works | "a failure's own retry delay counts before the retry policy's, also for whether there is a timer" | `local_act_retry_explicit_delay` |
 | local_activities.rs: Counting the attempts for metering | not planned | `metering_metadata` is for Temporal Cloud | `local_act_records_nonfirst_attempts_ok` |
 | local_activities.rs: Replay of local activity markers | works | "markers of older versions of the Rust SDK are read as it reads them", "histories of a worker that kept losing the workflow replay" | `weird_la_nondeterminism_repro`, `second_weird_la_nondeterminism_repro`, `third_weird_la_nondeterminism_repro`, `old_batched_local_activity_history_replays` |
 | local_activities.rs: Replay of local activity markers around heartbeats and evictions | untested | Replay these histories: two local activities whose markers are out of order, beside a timer; and a worker that takes over after a heartbeat. We keep no cache, so evictions don't apply | `replay_after_heartbeat_keeps_local_activity_origin`, `repro_nondeterminism_with_timer_bug`, `eviction_while_la_result_held_executes_la_again`, `zero_cache_doesnt_evict_before_wft_is_answered`, `eviction_with_buffered_la_marker_replays_only_completed_la`, `replay_out_of_order_local_activity_markers_is_deterministic` |
