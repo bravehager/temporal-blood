@@ -290,6 +290,16 @@ A write names the version of the run it expects, and fails if the stored one dif
 
 There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do. The file has a write-ahead log, and only one server can have it open.
 
+**When a write is safe.** `serve_grpc` works in passes. Each takes what has come in on every connection, does it, commits all of it at once, and only then answers. `pass` in `pkg/server/commits.blood` is the one place that lets answers out. With 20 clients at a time, a workflow with one activity so takes 0.6 waits for the disk, where a commit for each write took 11.
+
+Temporal commits each write by itself: every request has a goroutine and a transaction of its own ([execution.go](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/sql/execution.go#L351)). Ours is as safe, for these reasons:
+
+- Nobody is told of anything that isn't on the disk, as with Temporal. A crash undoes the last pass, which nobody was told of.
+- A store refuses a write for itself alone. It is undone, and the rest of the pass stays.
+- After a commit that fails, such as on a full disk, what is in memory is ahead of the file. So `serve_grpc` drops all of it, closes its connections without an answer and ends with `Unsaved`. The server program then starts again from the file, as after a crash. Clients see a lost connection and ask again.
+
+`Frontend.InProcess` has no passes. There each write is safe once it returns.
+
 `Executions` also has what the namespace defines, which is its search attributes. As on Temporal's SQL stores, each is a name for one of a fixed number of columns, such as `Int01` (`pkg/server/custom_attributes.blood`). Everything stored has the column's name, and requests and answers are translated where they enter and leave. So a removed attribute disappears from every answer at once, and a new one that gets its column shows the values that are still there.
 
 The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
@@ -326,7 +336,7 @@ History decides whether a task starts (`pkg/server/worker_versioning.blood`). A 
 
 ### gRPC
 
-`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
+`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. It takes up to 64 frames from each in a pass, so that a busy connection doesn't hold up the others' answers. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
 
 It serves plaintext connections on one core. All namespaces share one set of runs.
 
