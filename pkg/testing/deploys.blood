@@ -11,9 +11,21 @@ namespace temporal.testing
     tasks: u64
 }
 
+/// What the versions of a worker have in common, for the server.
+priv const DEPLOYMENT: str = "simulated"
+
+/// A version that has workers beside newer ones, in a rainbow deploy.
+@derive(Copy) struct temporal.testing.internal.OldVersion {
+    version: u64
+    /// When the next version came.
+    since: std.time.Timestamp
+    /// When no run may need it any more.
+    until: Option<std.time.Timestamp>
+}
+
 struct temporal.testing.internal.Fleet {
     /// How each version after the first comes.
-    deploys: Vec<temporal.Deploy> = []
+    deploys: Vec<temporal.UpgradeOptions> = []
     /// When, unless `Stops` decides.
     plans: Vec<internal.DeployPlan> = []
     /// The version that every worker has, at least.
@@ -30,11 +42,15 @@ struct temporal.testing.internal.Fleet {
     excused: Option<u64> = .None
     /// The runs that were open when all workers got a version, and which.
     priv met: Vec<(str, u64)> = []
+    /// The versions before `at` that have workers. Only with worker versioning.
+    priv old: Vec<internal.OldVersion> = []
+    /// How often in a row a task waited, and no worker took one.
+    unclaimed: u64 = 0
 }
 
 /// The workers for `w`. Its deploys that nobody has said more about are `usual`
 /// ones.
-fn temporal.testing.internal.Fleet.of<W: temporal.WorkflowSet>(w: W, usual: temporal.Deploy) -> internal.Fleet { internal.Fleet { deploys: [if d == .Default { usual } else { d } for d in w.deploys()] } }
+fn temporal.testing.internal.Fleet.of<W: temporal.WorkflowSet>(w: W, usual: temporal.Deploy) -> internal.Fleet { internal.Fleet { deploys: [if d.deploy == .Default { temporal.UpgradeOptions { deploy: usual, ..d } } else { d } for d in w.deploys()] } }
 
 /// How a worker with `version` calls itself. History says who did a task, and so
 /// which code a run has met.
@@ -49,6 +65,23 @@ fn temporal.testing.internal.refuse_versions<W: temporal.WorkflowSet>(w: W, what
     if !w.deploys().is_empty() { fail temporal.Failure.from_kind("VersionsNotSupported", "$what doesn't deploy new versions, and would run only the first: give it one version, without upgraded_to, or use simulate or each_upgrade") }
 }
 
+/// Fails if the deploys can't follow each other.
+fn temporal.testing.internal.check_deploys<W: temporal.WorkflowSet>(w: W) fails { temporal.Failure } {
+    let all = w.deploys()
+    if all.any({ d => d.deploy == .Rainbow }) && !all.all({ d => d.deploy == .Rainbow }) { fail temporal.Failure.from_kind("VersionsNotSupported", "workers with worker versioning don't change to another way to deploy: make all of the deploys .Rainbow, or none") }
+    if all.any({ d => d.deploy != .Rainbow && d.drains_within.is_some() }) { fail temporal.Failure.from_kind("VersionsNotSupported", "drains_within is for `deploy: .Rainbow`: otherwise no version keeps workers of its own") }
+}
+
+/// Whether the server sends each run to workers of its version.
+fn temporal.testing.internal.Fleet.is_versioned(f: internal.Fleet) -> bool { f.deploys.any { d => d.deploy == .Rainbow } }
+
+/// What the worker with this name says of its version, if the server routes by it.
+fn temporal.testing.internal.Fleet.options_of(f: internal.Fleet, worker: str) -> Option<temporal.WorkerDeploymentOptions> {
+    if !f.is_versioned() { return .None }
+    let version = temporal.WorkerDeploymentVersion { deployment_name: DEPLOYMENT, build_id: "${internal.version_of(worker)}" }
+    .Some(temporal.WorkerDeploymentOptions { version, use_worker_versioning: true, default_versioning_behavior: .Some(.Pinned) })
+}
+
 /// Draws when each version comes. A rolling deploy is mostly under way when the
 /// workflow starts, or when the deploy before it is over: only then can each
 /// task of a short workflow go to either version. Several deploys are closer
@@ -56,7 +89,7 @@ fn temporal.testing.internal.refuse_versions<W: temporal.WorkflowSet>(w: W, what
 fn temporal.testing.internal.Fleet.draw(mut f: internal.Fleet) needs { std.sim.TapeCtrl } {
     let several = f.deploys.len() > 1
     for d in f.deploys {
-        let tasks = if d == .Rolling { (if several { draw_within([2, 4, 16]) } else { draw_place() }) + 1 } else { 0 }
+        let tasks = if d.deploy == .Rolling { (if several { draw_within([2, 4, 16]) } else { draw_place() }) + 1 } else { 0 }
         let wait = if tasks > 0 && std.sim.TapeCtrl.pick(4) > 0 { 0 } else if several { draw_within([4, 8, 32]) } else { draw_place() }
         f.plans.push(internal.DeployPlan { wait, tasks })
     }
@@ -72,15 +105,24 @@ fn temporal.testing.internal.Fleet.is_due(mut f: internal.Fleet) -> bool {
 }
 
 /// The next version comes. `during` says what is going on.
-fn temporal.testing.internal.Story.deploy(mut s: internal.Story, during: str) needs { std.sys.Clock } {
+fn temporal.testing.internal.Story.deploy(mut s: internal.Story, during: str) needs { temporal.Frontend, std.sys.Clock } fails { temporal.Error } {
     let next = s.fleet.at + 1
-    match s.fleet.deploys[next - 2] {
+    match s.fleet.deploys[next - 2].deploy {
         .AllAtOnce | .Default => {
             s.all_have(next)
             s.fleet.replaced = true
             s.fault("upgraded ${if s.fleet.deploys.len() > 1 { "to version $next " } else { "" }}$during")
         },
         .Rolling => { s.fleet.rolling = true; s.fault("version $next is being deployed") },
+        .Rainbow => {
+            // The next moment is soon enough.
+            if !make_current(next)? { return }
+            let now = std.sys.Clock.wall()
+            let until: Option<std.time.Timestamp> = if s.fleet.deploys[next - 2].drains_within is .Some(d) { .Some(temporal.internal.later(now, d)) } else { .None }
+            s.fleet.old.push(internal.OldVersion { version: s.fleet.at, since: now, until })
+            s.fleet.at = next
+            s.fault("new runs get version $next, and version ${next - 1} keeps those it has")
+        },
     }
 }
 
@@ -99,6 +141,11 @@ fn temporal.testing.internal.Story.next_version(mut s: internal.Story, answered:
         s.all_have(s.fleet.at + 1)
         s.fault("all workers have version ${s.fleet.at}")
     }
+    if !s.fleet.old.is_empty() {
+        if answered is .Some(v) { return v }
+        let which = internal.Chaos.pick(s.fleet.old.len() + 1)
+        return if which < s.fleet.old.len() { s.fleet.old[which].version } else { s.fleet.at }
+    }
     if !s.fleet.rolling { return s.fleet.at }
     if answered is .Some(v) && v >= s.fleet.at { v } else { s.fleet.at + internal.Chaos.pick(2) }
 }
@@ -108,7 +155,8 @@ fn temporal.testing.internal.Story.takes(mut s: internal.Story, task: temporal.a
     if s.fleet.rolling { s.fleet.plans[s.fleet.at - 1].tasks -= 1 }
     let events: [temporal.api.history.v1.HistoryEvent] = if task.history is .Some(h) { h.events.view_of() } else { [] }
     let is_older = version < newest_in(events) || (version < s.fleet.used && is_from_another_run(events))
-    s.fleet.excused = if is_older { .Some(task.attempt.to_u64()) } else { .None }
+    // With worker versioning, a worker only gets what its code has begun.
+    s.fleet.excused = if is_older && !s.fleet.is_versioned() { .Some(task.attempt.to_u64()) } else { .None }
 }
 
 /// Notes who did a task.
@@ -145,4 +193,54 @@ fn temporal.testing.internal.Fleet.replay<W: temporal.WorkflowSet>(f: internal.F
     let last: u64 = 1
     for e in events { if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) { last = internal.version_of(a.identity) } }
     .Some(if last < done_by { "$why: an old worker ended a run that a new one had worked on" } else { why })
+}
+
+// ---------------------------------------------------------------------------
+// Worker versioning
+
+/// Makes `version` the one that new runs get. False if the server can't now.
+priv fn make_current(version: u64) -> bool needs { temporal.Frontend } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: DEPLOYMENT, build_id: "$version", allow_no_pollers: true, ignore_missing_task_queues: true, identity: "operator" }
+    went(match try temporal.Frontend.set_worker_deployment_current_version(req) { .Ok(_) => .Ok(()), .Err(e) => .Err(e.clone()) })?
+}
+
+/// Whether something was done. False if a fault hindered it.
+priv fn went(how: Result<(), temporal.Error>) -> bool fails { temporal.Error } {
+    if how is .Err(e) { if e.kind == .Unavailable { return false }; fail e.clone() }
+    true
+}
+
+/// Version 1 has been there for a while when the workflow starts, and the
+/// server knows the queue of each later one. Faults can only hold that up.
+fn temporal.testing.internal.Story.set_up_versions(mut s: internal.Story) needs { temporal.Frontend, internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    if !s.fleet.is_versioned() { return }
+    // A change at time zero is none, for the server.
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+    for v in 1..s.fleet.deploys.len() + 2 { for kind in [temporal.server.api.TaskKind.Workflow, .Activity] {
+        while !went(try temporal.server.note_version(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: DEPLOYMENT, build_id: "$v" }, "simulated", kind))? {}
+    } }
+    while !make_current(1)? { if internal.Chaos.down_until(.Server) is .Some(back) { wait_out(back, mut s)? } }
+    while !went(try temporal.server.tick(std.sys.Clock.wall()))? {}
+}
+
+/// The workers of an old version leave once it has drained. Fails if a run
+/// needs one for longer than the test allows.
+fn temporal.testing.internal.Story.let_old_workers_go(mut s: internal.Story) needs { temporal.server.persistence.executions.Executions, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Failure } {
+    let now = std.sys.Clock.wall()
+    for o in s.fleet.old.clone() {
+        // Unless a fault hides it. The next step looks again.
+        let .Ok(pinned) = try temporal.server.open_on_version(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: DEPLOYMENT, build_id: "${o.version}" }) else { continue }
+        if o.until is .Some(at) && now >= at && pinned.open.len() > 0 { fail still_needed(o, pinned.open) }
+        // Visibility can miss a run that has just continued as new. Whoever
+        // stops the workers waits a while, so that doesn't strand it.
+        if !pinned.drained || pinned.open.len() > 0 || !((try temporal.server.has_unrecorded()) is .Ok(false)) { continue }
+        s.fleet.old.retain { x => x.version != o.version }
+        s.say("version ${o.version} has drained, and its workers are gone")
+    }
+}
+
+priv fn still_needed(o: internal.OldVersion, open: Vec<temporal.api.workflow.v1.WorkflowExecutionInfo>) -> temporal.Failure {
+    let runs = ["${if r.r#type is .Some(t) { t.name.clone() } else { "" }} (workflow ID ${x.workflow_id}, run ID ${x.run_id})" for r in open if r.execution is .Some(x)]
+    let after = internal.seconds_text(std.time.between(o.since, o.until ?? o.since))
+    temporal.Failure.from_kind("VersionStillNeeded", "$after after version ${o.version + 1} came, version ${o.version} still has open runs: ${std.text.join(runs, ", ")}. Have them continue as new on the new version, with `initial_versioning_behavior: .Some(.AutoUpgrade)`, or keep the old workers longer and raise drains_within")
 }
