@@ -64,17 +64,27 @@ priv fn best(n: u64, f: () -> u64) -> u64 needs { std.sys.Clock } {
     least
 }
 
+priv const PAGE: u64 = 1000
+priv fn decoded(pages: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = 0
+    for p in pages { n += (temporal.api.history.v1.History.decode(p.view_of(), proto.Options {}) ?? temporal.api.history.v1.History {}).events.len() }
+    n
+}
+
 pub fn baseline() needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln("steps events bytes | decode us | engine state us | whole task us")
     for steps in [10u64, 100, 1000, 10_000] {
         let events = chain_history(steps + 1, steps)
         let n = events.len()
-        let wire = temporal.api.history.v1.History { events: events.clone() }.encode()
+        // In pages, as a server sends a long history.
+        let pages: Vec<Vec<u8>> = [temporal.api.history.v1.History { events: events[p * PAGE..std.num.min(n, (p + 1) * PAGE)].to_vec() }.encode() for p in 0..(n + PAGE - 1) / PAGE]
+        let bytes: u64 = 0
+        for p in pages { bytes += p.len() }
         let tries: u64 = if steps >= 10_000 { 2 } else { 20 }
-        let decode = best(tries) { => (temporal.api.history.v1.History.decode(wire.view_of(), proto.Options {}) ?? temporal.api.history.v1.History {}).events.len() }
+        let decode = best(tries) { => decoded(pages) }
         let state = best(tries) { => temporal.internal.Context.from_history(events.view_of()).args.len() }
         let whole = best(tries) { => match temporal.internal.activate(chain_workflow, events.view_of()) { .Commands(c) => c.len(), .Failed { message, .. } => { std.sys.Stdio.eprintln(message); 0 } } }
-        std.sys.Stdio.eprintln("$steps $n ${wire.len()} | ${micros(decode)} | ${micros(state)} | ${micros(whole)}")
+        std.sys.Stdio.eprintln("$steps $n $bytes | ${micros(decode)} | ${micros(state)} | ${micros(whole)}")
     }
 }
 
@@ -84,7 +94,7 @@ pub fn baseline() needs { std.sys.Clock, std.sys.Stdio } {
 /// Goes through the tasks of `chain` with the run kept, up to the one after
 /// `steps` steps. Gives the time each took, what memory the run then has, and
 /// the first answer that isn't what a run from the start gives, if `check`.
-priv fn go_through(first: temporal.internal.KeptEnd, move run: Option<temporal.internal.KeptRun>, all: [temporal.api.history.v1.HistoryEvent], steps: u64, check: bool, before: u64) -> (Vec<u64>, u64, Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn go_through(first: temporal.internal.KeptEnd, move run: Option<temporal.internal.KeptRun>, all: [temporal.api.history.v1.HistoryEvent], steps: u64, check: bool, pause: u64, before: u64) -> (Vec<u64>, u64, Vec<str>) needs { std.sys.Clock, std.sys.Fs } {
     let took: Vec<u64> = []
     let wrong: Vec<str> = []
     let done = first.clone()
@@ -94,6 +104,8 @@ priv fn go_through(first: temporal.internal.KeptEnd, move run: Option<temporal.i
         let events = all[3 + 6 * i..9 + 6 * i].to_vec()
         let now = std.mem.replace(mut at, .None)
         let .Some(k) = move now else { wrong.push("not kept after task ${i + 1}: ${shown(done)}"); break }
+        // So that both threads sleep, as they do on a worker with little to do.
+        if pause > 0 { let nobody = std.sync.WaitFlag.new(); let _ = nobody.wait_timeout(pause); std.sync.WaitFlag.close(move nobody) }
         let t = std.sys.Clock.now()
         let (next, still) = k.go_on(move events, [])
         took.push(std.sys.Clock.now() - t)
@@ -105,11 +117,11 @@ priv fn go_through(first: temporal.internal.KeptEnd, move run: Option<temporal.i
     (took, grew, wrong)
 }
 
-pub fn kept(steps: u64, check: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+pub fn kept(steps: u64, check: bool, pause: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let all = chain_history(steps + 1, steps)
     let before = resident()
     let (took, grew, wrong) = temporal.internal.with_kept(chain_workflow, all[0..3].to_vec()) { first, move run =>
-        go_through(first, move run, all.view_of(), steps, check, before)
+        go_through(first, move run, all.view_of(), steps, check, pause, before)
     }
     for w in wrong { std.sys.Stdio.eprintln("WRONG $w") }
     let lasts = took[took.len() - std.num.min(took.len(), 100)..took.len()].to_vec()
@@ -132,11 +144,39 @@ priv fn resident() -> u64 needs { std.sys.Fs } {
     0
 }
 
+/// What memory `many` runs take, each kept after `steps` steps. Each also has a
+/// thread here that waits with it, which a worker doesn't need: about 18 KiB.
+priv fn keep_many(many: u64, steps: u64) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let history = chain_history(steps + 1, steps)
+    let before = resident()
+    let ready: std.sync.Channel<u64> = std.sync.Channel.new(0)
+    let go_on = std.sync.WaitFlag.new()
+    scope {
+        let all = [fork {
+            temporal.internal.with_kept(chain_workflow, history) { _, move run =>
+                let _ = ready.try_send(1)
+                while !go_on.is_set() { let _ = go_on.wait_timeout(1_000_000_000) }
+                temporal.internal.let_go(move run)
+            }
+        } for _ in 0..many]
+        for _ in 0..many { let _ = try ready.recv() }
+        std.sys.Stdio.eprintln("$many runs kept, each after $steps steps: ${(resident() - before) / many} KiB each")
+        go_on.notify_all()
+        for t in move all { t.join_ok() }
+    }
+    std.sync.Channel.release(move ready)
+    std.sync.WaitFlag.close(move go_on)
+}
+
 pub fn main() needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     baseline()
     std.sys.Stdio.eprintln("kept, steps | time | memory")
     provide { std.tasks.PoolTasks } {
-        kept(300, true)
-        for steps in [10u64, 100, 1000, 10_000] { kept(steps, false) }
+        kept(300, true, 0)
+        for steps in [10u64, 100, 1000, 10_000] { kept(steps, false, 0) }
+        std.sys.Stdio.eprintln("the same after both threads have slept for 2 ms")
+        for steps in [10u64, 100, 1000] { kept(steps, false, 2_000_000) }
+        keep_many(100, 10)
+        keep_many(100, 100)
     }
 }
