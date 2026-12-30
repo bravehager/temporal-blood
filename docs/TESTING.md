@@ -39,7 +39,7 @@ If it passes, no single fault from the [list below](#the-faults) breaks the work
 
 The last line checks the test itself: `charge` really did run twice in some run. `report()` counts that for each activity type.
 
-Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities takes 83 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
+Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities takes 137 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
 
 ## Simulate faults at random
 
@@ -56,7 +56,7 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 
 `blood test` runs the test for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--seeds 0:500`. Faults stop after a while, so a correct workflow always finishes.
 
-By default anything can go wrong. In half of the runs, each seed picks a few of the faults and how often they strike. In the other half only workers fail, but often, because many mistakes show only after several lost attempts in a row. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
+By default anything can go wrong with Temporal and the workers. In half of the runs, each seed picks a few of the faults and how often they strike. In the other half only workers fail, but often, because many mistakes show only after several lost attempts in a row. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
 
 ```blood
 simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Conditions {
@@ -69,16 +69,18 @@ simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Condit
 |---|---|---|
 | `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
 | `workers_fail` | Workers crash, or answer after a timeout | Activities that aren't idempotent |
+| `activities_fail` | Activities fail, before they do anything or after their work ([below](#activities-that-fail)). Not by default | Missing or careless compensation, and activities that aren't idempotent |
 | `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
 | `outage` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
 
-The first three are `.Never`, `.Sometimes` or `.Often`. How often exactly differs from seed to seed. Some situations to start from:
+The first four are `.Never`, `.Sometimes` or `.Often`. How often exactly differs from seed to seed. Some situations to start from:
 
 | Situation | `Conditions` |
 |---|---|
 | Nothing fails, for mistakes about order alone | `{}` |
 | Temporal is struggling | `{ calls_fail: .Often, timers_late: .Often }` |
 | Workers keep crashing | `{ workers_fail: .Often }` |
+| What the activities call is down, or slow to answer | `{ activities_fail: .Often }` |
 | Temporal is down for ten minutes | `{ outage: std.time.seconds(600) }` |
 
 An outage starts at a different moment for each seed, and in some runs the workflow finishes before it would. Use a few hundred seeds.
@@ -91,6 +93,7 @@ An outage starts at a different moment for each seed, and in some runs the workf
 |---|---|
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
+| An activity fails before it does anything, or after its work. `simulate` does this only if asked | The activity runs again after a backoff, or fails for good if it has no attempt left |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
 | The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
@@ -99,13 +102,56 @@ An outage starts at a different moment for each seed, and in some runs the workf
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions, or get there late | Work starts in any order |
 
-Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first three faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
+Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first four faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
 A workflow that continues as new goes on in the simulation, in all the tests on this page. You get its last run's result. A signal or update that a client has to send again may have reached the run before, so expect it twice: Temporal knows a repeated one only within a run.
 
-Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), and several workflows in one run.
+
+### Activities that fail
+
+An activity often fails because of what it calls. The payment provider is down, or it charges the card and its reply is lost. `each_fault` makes each attempt fail once in either way. `simulate` does so if the test asks:
+
+```blood
+test "an order that can't be shipped is refunded" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Records.Memory, Store.Live, Store.Worker } {
+        let _ = temporal.testing.simulate(mut tape, order_workflow, "tea", during: temporal.testing.Conditions { activities_fail: .Often })?
+        assert Records.count("ship", "tea") + Records.count("refund", "tea") == 1
+    }
+}
+```
+
+This workflow gives shipping three attempts, and refunds the order if they all fail. One seed in five catches it, with this story:
+
+```text
+0.000s the worker ran charge, attempt 1
+0.000s ship, attempt 1, failed before it did anything
+1.000s ship, attempt 2, failed before it did anything
+3.000s ship, attempt 3, did its work, then failed
+3.000s ship isn't tried again
+3.000s the worker ran refund, attempt 1
+```
+
+The order was shipped and refunded. A failed activity may have done its work, so the workflow has to recall the parcel before it refunds.
+
+The failure is a retryable `temporal.Failure` whose `kind` is `temporal.testing.SIMULATED_FAILURE`. The simulation never raises the failures that an activity [declares](DEFINITIONS.md#failures), such as `CardDeclined`, since only the test knows when they make sense. Raise those in the layer the test provides. An activity that fails by itself keeps its own failure.
+
+An activity with unlimited attempts, which is the default, always succeeds in the end. One with `maximum_attempts` or a schedule-to-close timeout can fail for good, and then the workflow may rightly fail too. Allow for that, but not for other failures, such as a workflow that is stuck:
+
+```blood
+let result = temporal.testing.simulate(mut tape, order_workflow, "tea", during: during) catch {
+    temporal.Failure { activity: .Some(_), .. } => "failed",
+    _ => ?,
+}
+```
+
+Then assert what must hold either way. A crash can use up an activity's last attempt as well, so by default such a workflow needs this too. The workflow sees a timeout then. Only `activities_fail` finds one that undoes its work after a timeout and trusts every other failure.
+
+Give a compensation unlimited attempts, or it can fail for good like the rest. And don't compensate in local activities: if the worker is lost before it answers the workflow task, all of them run again, and the one that failed may work this time. To find that, add `workers_fail: .Often`.
+
+[failing_activities_tests.blood](../pkg/testing/failing_activities_tests.blood) has right and wrong workflows, and how many of 500 seeds catch each mistake.
 
 ## Stop it at every moment
 
@@ -284,6 +330,7 @@ Local activities that run at once also end in every order, and calls come betwee
 | What must hold when any one thing fails | `each_fault` |
 | What must hold when several do, in any order | `simulate` |
 | What must hold when Temporal is slow or down | `simulate` with `during` |
+| What must hold when activities fail for good | `simulate` with `activities_fail` |
 | What must hold wherever the workflow is terminated | `each_termination` |
 | That a canceled workflow cleans up | `each_cancellation` |
 | What must not happen twice when a workflow is reset | `each_reset` |
