@@ -292,7 +292,7 @@ There are three stores: `Executions` for history (`pkg/server/persistence/execut
 
 `Executions` also has what the namespace defines, which is its search attributes. As on Temporal's SQL stores, each is a name for one of a fixed number of columns, such as `Int01` (`pkg/server/custom_attributes.blood`). Everything stored has the column's name, and requests and answers are translated where they enter and leave. So a removed attribute disappears from every answer at once, and a new one that gets its column shows the values that are still there.
 
-The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed.
+The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
 
 History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
