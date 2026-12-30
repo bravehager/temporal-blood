@@ -75,7 +75,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
 | Graceful shutdown | partial | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
-| Metrics | partial | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)); of the worker and activities, but not from workflow code or of the calls to the server | in the SDKs |
+| Metrics | partial | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)); of the worker, activities and the calls to the server, but not from workflow code | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
 
 ## Commands

@@ -1350,14 +1350,17 @@ failed, and why a heartbeat can't be encoded. A program that provides no logger 
 
 ### Metrics
 
-The worker counts and measures what it does for the layer of
+The worker and the client count and measure what they do for the layer of
 `temporal.Metrics` that is provided. `temporal.Host` brings one that takes
 nothing, and `temporal.Metrics.Memory`, inside it, keeps everything in memory:
 
 ```blood
 provide { temporal.Host } {
-    provide { temporal.Metrics.Memory, Shop.Live, Shop.Worker } {
+    provide { temporal.Metrics.Memory, temporal.Client.Live(options), Shop.Live, Shop.Worker } {
 ```
+
+The client measures for the layer that it is provided after, so
+`temporal.Metrics.Memory` comes before it.
 
 `temporal.Metrics.prometheus()` gives it as the text that Prometheus reads. A
 program serves that itself:
@@ -1367,9 +1370,10 @@ program serves that itself:
 temporal_workflow_completed{namespace="default",task_queue="orders",workflow_type="order"} 2
 ```
 
-To send them elsewhere, write a layer of `temporal.Metrics`. The names, labels
-and buckets are the Rust SDK's, with durations in milliseconds. The labels
-`namespace` and `task_queue` are on all of them:
+To send them elsewhere, write a layer of `temporal.Metrics`. Many threads may
+call it at once. The names, labels and buckets are the Rust SDK's, with
+durations in milliseconds. The labels `namespace` and `task_queue` are on all
+that the worker measures:
 
 | Metric, after `temporal_` | Kind | Labels |
 |---|---|---|
@@ -1388,8 +1392,25 @@ and buckets are the Rust SDK's, with durations in milliseconds. The labels
 | `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
 | `num_pollers` | gauge | `poller_type` |
 
+The client's have the labels `operation`, which is the name of the call, such as
+`StartWorkflowExecution`, and `namespace`. Polls and starts also have
+`task_queue`:
+
+| Metric, after `temporal_` | Kind | Labels |
+|---|---|---|
+| `request`, `long_request` | counter | |
+| `request_latency`, `long_request_latency` | histogram | |
+| `request_failure`, `long_request_failure` | counter | `status_code` |
+
+The long requests are those that the Rust SDK counts as such: a worker's polls,
+`UpdateWorkflowExecution`, and the wait for a workflow's result.
+`PollWorkflowExecutionUpdate`, which waits for an update's result, is a plain
+`request` there and here. A call is counted again when it is sent again.
+`status_code` is gRPC's, such as `NOT_FOUND`, or `TRANSPORT_ERROR` if the
+connection failed.
+
 The layer of an activity can use `temporal.Metrics` for metrics of its own.
-Workflow code can't, and there are none for the calls to the server.
+Workflow code can't.
 
 ### Names
 
