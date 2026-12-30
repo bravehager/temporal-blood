@@ -830,7 +830,8 @@ again:
   second.
 - `current_deployment_version()` is the [version](#versions) of the worker that
   ran this point of the code first, or `.None` if it didn't say one. In a query
-  it is the one that answered the last workflow task.
+  it is the one that answered the last workflow task. The Rust SDK differs in a
+  replay: for a task whose worker said none, it gives the last one before that.
 - `continue_as_new_suggested()` is under
   [Continuing as new](#continuing-as-new).
 
