@@ -164,6 +164,7 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
+| `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
@@ -174,6 +175,14 @@ Each workflow task runs on a thread of its own, so the code of different runs ru
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
 A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
+
+### Tasks without a poll
+
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold.
+
+- A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
+- A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.
+- If the server gives none, the slot is free again.
 
 ### Local activities on the worker
 
@@ -190,7 +199,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poller takes one. The worker takes a few more, one of them to answer for workflows that never end.
+- Each poller takes one. The worker takes a few more, among them one to answer for workflows that never end and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 

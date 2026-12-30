@@ -1587,6 +1587,25 @@ taken. A signal waits with it, and a cancel request or
 end of the delay, `execution_timeout` from the start. Only the first run waits.
 Rust's client has no such option; the name is Python's.
 
+With `enable_eager_workflow_start: true`, a worker in the same program can get
+the first workflow task with the answer to the start, which saves a poll. The
+worker must use the same client, and have the workflow's task queue and a free
+slot. Otherwise, or with a `start_delay`, it is an ordinary start:
+
+```blood
+provide { temporal.Client.Live(temporal.ClientOptions {}) } {
+    scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new("approvals").register_workflow(hello_world_workflow).run_until(stop)? }
+        let said = temporal.Client.execute_workflow(hello_world_workflow, "Ann", id: "hello-1", task_queue: "approvals", enable_eager_workflow_start: true)?
+        ..
+```
+
+Activities do the same without being asked: a worker takes up to three of those
+that a workflow task schedules along with the answer to it, if it has slots.
+`max_eager_activity_reservations_per_workflow_task` changes that number, and 0
+turns it off.
+
 `id_reuse_policy` says whether to start a workflow whose ID a closed run has
 had, and `id_conflict_policy` what to do if a run with the ID is open. A
 start that they don't allow fails with a `temporal.Error` of kind
@@ -1672,8 +1691,10 @@ As in Rust, it takes the workflow and its input, the signal and its value, and
 the options of a start. If the workflow is running, it gets the signal and the
 input is ignored. If not, it is started, and has the signal in its first
 workflow task. `id_conflict_policy` is `.UseExisting` unless you say
-`.TerminateExisting`; the server refuses `.Fail`. A signal that another
-workflow declares is a compile error.
+`.TerminateExisting`; the server refuses `.Fail`. It fails with
+`InvalidArgument` if the options have `enable_eager_workflow_start`, which works
+for a plain start only. A signal that another workflow declares is a compile
+error.
 
 `h.query(.., reject: .NotOpen)` refuses to ask a workflow that has closed, and
 `.NotCompletedCleanly` one that closed other than by completing. A query
@@ -1733,8 +1754,8 @@ workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
 `start_workflow_action` takes the options of `start_workflow`. It fails with
-`InvalidArgument` if they have a `start_delay` or an `id_conflict_policy`, which a
-schedule can't pass on. Temporal's server refuses a schedule with an
+`InvalidArgument` if they have a `start_delay`, an `id_conflict_policy` or
+`enable_eager_workflow_start`, which a schedule can't pass on. Temporal's server refuses a schedule with an
 `id_reuse_policy` other than `AllowDuplicate`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and

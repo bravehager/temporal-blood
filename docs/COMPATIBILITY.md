@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 72 | 0 | 62 | 7 |
+| Features | 141 | 74 | 0 | 60 | 7 |
 | Python hello samples | 22 | 18 | 0 | 3 | 1 |
-| Rust tests, in groups | 128 | 71 | 10 | 45 | 2 |
-| Rust tests, one by one | 285 | 184 | 28 | 71 | 2 |
+| Rust tests, in groups | 128 | 72 | 10 | 44 | 2 |
+| Rust tests, one by one | 285 | 186 | 28 | 69 | 2 |
 
 ## Blockers
 
@@ -41,7 +41,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
-| eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
@@ -110,8 +109,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | deployment_versioning/routing_pinned | blocked | worker versioning |
 | deployment_versioning/routing_with_override | blocked | worker versioning |
 | deployment_versioning/routing_with_ramp | blocked | worker versioning |
-| eager_activity/non_remote_activities_worker | blocked | eager execution |
-| eager_workflow/successful_start | blocked | eager execution |
+| eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
+| eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | external_storage (specification only) | blocked | payload conversion |
 | local_activity/backoff_with_persistent_timer (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/cancel_abandon (specification only) | works | "canceling a local activity" |
@@ -293,7 +292,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-determinism.sh` | `nondeterministic_future_detection_fails_wft` |
-| eager.rs: Eager workflow start | blocked | eager execution | `eager_wf_start`, `eager_wf_start_different_clients` |
+| eager.rs: Eager workflow start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" | `eager_wf_start`, `eager_wf_start_different_clients` |
 | event_groups.rs: Event group markers on child workflow commands | blocked | event group markers | `pass_event_group_markers_on_start_child_workflow`, `event_groups_child_workflow_cancel`, `event_groups_child_workflow_signal`, `event_groups_child_workflow_cancel_handle` |
 | event_groups.rs: Event group markers on local activities | blocked | event group markers | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
 | event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | event group markers | `event_groups_attach_to_timer_activity_la_and_child` |
