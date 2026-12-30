@@ -47,11 +47,11 @@ The whole program, client and activities included, against Temporal's dev server
 | | No cache | Cache | Rust SDK 1.4.0, no cache | Rust SDK, cache |
 |---|---|---|---|---|
 | 1 workflow of 100 steps | 0.42 | 0.12 | 0.88 | 0.31 |
-| 1 workflow of 1,000 steps | 29.1 | 1.4 | not measured | 3.1 |
+| 1 workflow of 1,000 steps | 29.1 | 1.3 to 1.4 | not measured | 3.1 |
 | 40 workflows of 100 steps at once | 14.2 | 3.5 to 3.9 | 29.4 | 6.9 to 7.4 |
 | 300 workflows of 10 steps at once | 3.5 to 3.8 | 3.6 | not measured | 6.2 |
 
-A single number is a single run. The two SDKs ran with their own defaults for metrics and pollers, so read the difference between them as rough. The elapsed time was about the same for all that had a cache: 10 to 12 seconds for 40 workflows of 100 steps. The server sets the pace there.
+A single number is a single run. The two SDKs ran with their own defaults for metrics and pollers, so read the difference between them as rough. The elapsed time was about the same for all that had a cache: 10 to 13 seconds for 40 workflows of 100 steps. The server sets the pace there.
 
 Workflows as short as the last row gain nothing. Nor do they lose.
 
