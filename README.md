@@ -65,6 +65,7 @@ Temporal's own SDKs can mock an activity, skip time and replay a history. None o
 | Skip timers | Yes, except Rust | Yes |
 | Replay a recorded history | Yes | Yes |
 | Worker crashes after an activity's side effect | Script it by hand | Simulated |
+| Activity fails after its side effect | Script it by hand | Simulated |
 | Worker answers after its task timed out | Script it by hand, where possible | Simulated |
 | RPC and database failures | No | Simulated |
 | Timers that fire late | No | Simulated |
