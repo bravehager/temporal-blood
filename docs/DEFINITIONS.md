@@ -39,7 +39,7 @@ The model is ahead of the code.
 | Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
 | Signal-with-start from a client | built |
 | Child workflows | built |
-| Signals and cancels from one workflow to another | not built |
+| Signals and cancels from one workflow to another | built |
 | Dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -569,7 +569,7 @@ let user = temporal.Activity.headers().get<str>("user")? ?? "nobody"   // in an 
 | Sent with | In the options of | Read with |
 |---|---|---|
 | a start, also of a schedule's workflows | `StartWorkflowOptions` | `Workflow.headers` in the main function and in `@temporal.init` |
-| a signal | `SignalOptions` | `Workflow.headers` in its handler, or what `Workflow.recv_signal` returns |
+| a signal, from a client or a workflow | `SignalOptions` | `Workflow.headers` in its handler, or what `Workflow.recv_signal` returns |
 | signal-with-start | `StartWorkflowOptions` | both of these |
 | an update or a query | `UpdateOptions`, `QueryOptions` | `Workflow.headers` in its handler or validator |
 | an activity | `ActivityOptions`, `LocalActivityOptions` | `Activity.headers` |
@@ -899,6 +899,34 @@ which child it was. That goes for one that somebody else canceled, too.
 
 A start is compared with history by the child's ID and workflow type. An ID that
 the engine made can't differ.
+
+## Other workflows
+
+A workflow can signal its child through the child's handle, and any other
+workflow through a handle that it gets by ID:
+
+```blood
+child.signal(ApprovalWorkflow.signals().approve, "Bob")?
+
+let stock = temporal.Workflow.get_external_workflow_handle(StockWorkflow.definition(), "stock")
+stock.signal(StockWorkflow.signals().reserve, order)?
+stock.cancel("sold out")?
+```
+
+A handle is for whichever run is current, or for one run if it has a run ID. It
+doesn't ask whether the workflow exists. `get_external_workflow_handle_untyped("stock")`
+needs no definition, and its signals are `temporal.Signal<temporal.Untyped, T>`.
+
+`signal` returns once the other workflow has the signal in its history, and
+`cancel` once it has been asked to stop, not once it has stopped. If there is no
+such workflow, both raise a `temporal.Failure` whose `kind` is
+`ExternalWorkflowExecutionNotFound`. A signal to one that has closed raises that
+too, and a cancel doesn't.
+
+What has been sent can't be taken back, so a wait for it goes on when this
+workflow is canceled. `cancel` works in cleanup, without
+`temporal.Workflow.Detached`. `child.cancel(reason)` returns at once, and the
+child's [cancellation type](#cancellation) says what a wait for the child does then.
 
 ## Continuing as new
 

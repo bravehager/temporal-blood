@@ -86,8 +86,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
 | `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace, `cron_schedule` or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
-| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for its own children only |
-| `SignalExternalWorkflowExecution` | server only | refused for another namespace, too |
+| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
+| `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |
 | `UpsertWorkflowSearchAttributes` | partial | kept with the run, as `search_attributes`, within Temporal's size limits. Only the attributes every namespace has: none can be added, and nothing can search for them. The SDK sends it for patches only |

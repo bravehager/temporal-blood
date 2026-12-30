@@ -82,11 +82,22 @@ priv fn Server.apply(mut s: Server, c: temporal.api.command.v1.Command) {
         .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(a)) => { s.add(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
             workflow_execution: execution(a.workflow_id, a.run_id), child_workflow_only: a.child_workflow_only, reason: a.reason.clone(),
         })) },
+        .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) => { s.add(.SignalExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.SignalExternalWorkflowExecutionInitiatedEventAttributes {
+            workflow_execution: a.execution.clone(), signal_name: a.signal_name.clone(), input: a.input.clone(), child_workflow_only: a.child_workflow_only,
+        })) },
         .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {})) },
         .Some(.FailWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {})) },
         .Some(.CancelWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionCanceledEventAttributes(temporal.api.history.v1.WorkflowExecutionCanceledEventAttributes {})) },
         _ => {},
     }
+}
+
+/// The server has passed the last signal on, or couldn't.
+priv fn Server.delivers(mut s: Server, found: bool = true) {
+    let id = 0i64
+    for e in s.events { if e.attributes is .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(_)) { id = e.event_id } }
+    if found { s.add(.ExternalWorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.ExternalWorkflowExecutionSignaledEventAttributes { initiated_event_id: id })) }
+    else { s.add(.SignalExternalWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.SignalExternalWorkflowExecutionFailedEventAttributes { initiated_event_id: id, cause: .ExternalWorkflowExecutionNotFound })) }
 }
 
 priv fn execution(id: str, run: str) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run.clone() }) }
@@ -521,4 +532,119 @@ test "a stack trace says which child a workflow waits for" {
 priv fn stack_of(s: Server) -> str {
     let (_, answers) = temporal.activate_with_queries(checkout_workflow, s.events.view_of(), [temporal.AskedQuery { id: "1", name: "__stack_trace", args: [] }])
     match answers[0] { .Answered(p) => p.decode<str>() ?? "?", .Failed { message } => message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Signals and cancels to other workflows
+
+/// Invites a guest to its own party and to somebody else's, then calls both off.
+@derive(temporal.WorkflowFunction)
+pub fn guest(name: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let own = temporal.Workflow.start_child_workflow(Party.definition(), "me", id: "own")?
+    let headers = temporal.Headers.new()
+    headers.insert("with", "Ann")
+    own.signal(Party.signals().invite, name, headers: headers)?
+    let other = temporal.Workflow.get_external_workflow_handle(Party.definition(), "other", "r7")
+    other.signal(Party.signals().invite, name) catch { temporal.Failure { kind, message, .. } => return "$kind: $message", _ => ? }
+    other.cancel("rain")?
+    own.cancel("rain here too")
+    let _ = own.result() catch { temporal.Canceled { .. } => return "all told", _ => ? }
+    "a party in the rain"
+}
+
+/// `guest`, up to where it has signaled its child.
+priv fn invited() -> Server needs { std.test.Asserts } {
+    let s = Server.new("guest", "Cy")
+    let _ = s.task(guest_workflow)
+    s.starts()
+    std.test.assert_eq("child", s.task(guest_workflow), "SignalExternalWorkflowExecution(own, invite-guest)")
+    let .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) = s.sent[0].attributes.clone() else { std.test.fail_msg("no signal"); return s }
+    assert a.child_workflow_only && a.execution == execution("own", "") && temporal.from_wire_args(a.input) == [temporal.text("Cy")]
+    assert temporal.Headers.from_wire(a.header).payload("with") == .Some(temporal.text("Ann"))
+    s
+}
+
+test "a workflow signals its child and another workflow, and cancels both" {
+    let s = invited()
+    s.delivers()
+    std.test.assert_eq("other", s.task(guest_workflow), "SignalExternalWorkflowExecution(other, invite-guest)")
+    let .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) = s.sent[0].attributes.clone() else { std.test.fail_msg("no signal"); return }
+    assert !a.child_workflow_only && a.execution == execution("other", "r7") && a.header.is_none()
+    s.delivers()
+    std.test.assert_eq("cancel", s.task(guest_workflow), "RequestCancelExternalWorkflowExecution(other)")
+    let .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(b)) = s.sent[0].attributes.clone() else { std.test.fail_msg("no cancel"); return }
+    assert !b.child_workflow_only && b.run_id == "r7" && b.reason == "rain"
+    s.passes_on()
+    // The child's cancel is another request, and has an answer of its own.
+    std.test.assert_eq("its own", s.task(guest_workflow), "RequestCancelExternalWorkflowExecution(own)")
+    s.passes_on()
+    s.stops()
+    std.test.assert_eq("end", s.task(guest_workflow), "completes with \"all told\"")
+}
+
+test "a signal or a cancel that can't be passed on fails" {
+    let s = invited()
+    s.delivers()
+    let _ = s.task(guest_workflow)
+    let t = s.clone()
+    s.delivers(false)
+    std.test.assert_eq("signal", s.task(guest_workflow), "completes with \"ExternalWorkflowExecutionNotFound: Unable to signal external workflow because it was not found\"")
+    t.delivers()
+    let _ = t.task(guest_workflow)
+    t.passes_on(false)
+    std.test.assert_eq("cancel", t.task(guest_workflow), "fails with ExternalWorkflowExecutionNotFound: Unable to cancel external workflow because it was not found")
+}
+
+test "canceling a workflow doesn't take back a signal that is on its way" {
+    let s = invited()
+    s.cancel()
+    std.test.assert_eq("canceled", s.task(guest_workflow), "RequestCancelExternalWorkflowExecution(own)")
+    s.delivers()
+    std.test.assert_eq("end", s.task(guest_workflow), "closes as canceled")
+}
+
+/// Tells another workflow to stop when it has to stop itself.
+@derive(temporal.WorkflowFunction)
+pub fn caretaker(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let other = temporal.Workflow.get_external_workflow_handle_untyped("other")
+    temporal.Workflow.sleep(std.time.seconds(60)) catch { temporal.Canceled { reason, .. } => { other.cancel(reason)?; return "told" }, _ => ? }
+    "slept"
+}
+
+test "cleanup can cancel another workflow" {
+    let s = Server.new("caretaker", "")
+    let _ = s.task(caretaker_workflow)
+    s.cancel()
+    std.test.assert_eq("cancel", s.task(caretaker_workflow), "CancelTimer(1), RequestCancelExternalWorkflowExecution(other)")
+    s.passes_on()
+    std.test.assert_eq("end", s.task(caretaker_workflow), "completes with \"told\"")
+}
+
+/// Sends a signal and takes it back before it has gone out.
+@derive(temporal.WorkflowFunction)
+pub fn shy(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let sent = temporal.Workflow.start_request(temporal.WorkflowTarget { workflow_id: "other" }, .Signal { name: "hello", args: [], headers: temporal.Headers.new() })?
+    sent.cancel()
+    let _ = temporal.Workflow.wait(sent) catch { temporal.Canceled { .. } => return "taken back", _ => ? }
+    "sent"
+}
+
+test "a signal canceled in the task that sends it is never sent" {
+    let s = Server.new("shy", "")
+    std.test.assert_eq("only task", s.task(shy_workflow), "completes with \"taken back\"")
+}
+
+test "code that signals another workflow than history has isn't deterministic" {
+    let s = Server.new("guest", "Cy")
+    let _ = s.task(guest_workflow)
+    s.starts()
+    let _ = s.task(guest_workflow)
+    let changed = s.events.clone()
+    for i in 0..changed.len() {
+        if changed[i].attributes.clone() is .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(a)) {
+            changed[i].attributes = .Some(.SignalExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.SignalExternalWorkflowExecutionInitiatedEventAttributes { signal_name: "uninvite", ..a }))
+        }
+    }
+    let said = temporal.replay(guest_workflow, changed.view_of()) ?? "nothing"
+    std.test.assert_eq("replay", said, "workflow issued SignalExternalWorkflowExecution(own, invite-guest) in workflow task 2, but history has SignalExternalWorkflowExecutionInitiated(own, uninvite)")
 }

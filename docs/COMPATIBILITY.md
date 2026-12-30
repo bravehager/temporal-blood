@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 62 | 0 | 72 | 7 |
+| Features | 141 | 65 | 0 | 69 | 7 |
 | Python hello samples | 22 | 17 | 0 | 4 | 1 |
-| Rust tests, in groups | 128 | 64 | 10 | 52 | 2 |
-| Rust tests, one by one | 285 | 172 | 28 | 83 | 2 |
+| Rust tests, in groups | 128 | 70 | 10 | 46 | 2 |
+| Rust tests, one by one | 285 | 183 | 28 | 72 | 2 |
 
 ## Blockers
 
@@ -35,11 +35,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 9 | 7 | 2 |
+| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 10 | 7 | 5 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 2 | 2 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 1 | 4 | 2 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
-| external workflows | SDK | Signaling or canceling another workflow from a workflow. The server does both | 4 | 3 | 15 | 11 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
@@ -86,7 +85,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | child_workflow/handle (specification only) | works | "a parent waits for its child to start and then for its result" |
 | child_workflow/result | works | "children start, end and are canceled on our server" |
 | child_workflow/retry (specification only) | works | "children start, end and are canceled on our server" |
-| child_workflow/signal | blocked | external workflows |
+| child_workflow/signal | works | "children start, end and are canceled on our server" |
 | child_workflow/start (specification only) | works | "a parent waits for its child to start and then for its result" |
 | child_workflow/throws_on_execute | works | "children start, end and are canceled on our server" |
 | child_workflow/throws_on_start (specification only) | works | "a child that doesn't start says why" |
@@ -175,17 +174,17 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | serialization_context/child_workflow_payloads | blocked | payload conversion |
 | serialization_context/child_workflow_payloads_default_id | blocked | payload conversion |
 | serialization_context/continue_as_new | blocked | payload conversion |
-| serialization_context/external_signal | blocked | payload conversion, external workflows |
+| serialization_context/external_signal | blocked | payload conversion |
 | serialization_context/failure | blocked | payload conversion, failure details, activity options |
 | serialization_context/local_activity_payloads | blocked | payload conversion |
 | serialization_context/workflow_payloads | blocked | payload conversion |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
 | signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
-| signal/child_workflow | blocked | external workflows |
+| signal/child_workflow | works | "children start, end and are canceled on our server" |
 | signal/external | works | demo `signals`; "signals are buffered and delivered in order" |
 | signal/prevent_close | works | "seeded runs under faults keep every invariant" covers a signal arriving during the completing task (`UnhandledCommand`) |
 | signal/signal_with_start | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" |
-| signal/workflow_to_workflow (specification only) | blocked | external workflows |
+| signal/workflow_to_workflow (specification only) | works | "children start, end and are canceled on our server" |
 | system_nexus/signal_with_start | blocked | Nexus, start options |
 | telemetry/metrics | blocked | metrics |
 | timer (specification only) | works | demo `timer`; "canceling a scope stops what is in it, and what is in scopes inside it" |
@@ -264,15 +263,15 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: Activity interceptors around panics | blocked | worker execution and options | `activity_interceptor_observes_activity_panic` |
 | activities.rs: Completing an activity later | blocked | async activity completion | `async_activity_completion_workflow` |
 | activities.rs: Activity summary | works | "a summary goes out with the command" | `pass_activity_summary_to_metadata` |
-| cancel_external.rs: Cancel another workflow from a workflow | blocked | external workflows | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
+| cancel_external.rs: Cancel another workflow from a workflow | works | "children start, end and are canceled on our server", "a workflow signals its child and another workflow, and cancels both", "a signal or a cancel that can't be passed on fails" | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
 | cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | untested | Cancel a workflow that waits for one of each at once | `workflow_cancellation_propagates_to_operations` |
 | cancel_wf.rs: Workflow cancellation: details, shielded cleanup, how the run closes | works | "a canceled workflow cleans up, wherever the cancel comes", "a cancel lasts, so the next wait raises it too", "workflow code cancels, is canceled and cleans up, on a real server" | `workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details`, `wf_completing_with_cancelled` |
 | child_workflows.rs: Start a child and get its result | works | "children start, end and are canceled on our server" | `child_workflow_happy_path`, `untyped_child_workflow_happy_path`, `single_child_workflow_until_completion`, `child_workflow_unit_result_none_payload` |
 | child_workflows.rs: A child that fails to start | works | "a child that doesn't start says why" | `single_child_workflow_start_fail` |
-| child_workflows.rs: Child arguments or signals that fail to serialize | blocked | payload conversion, external workflows | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
-| child_workflows.rs: Signal a child | blocked | external workflows | `signal_child_workflow` |
+| child_workflows.rs: Child arguments or signals that fail to serialize | blocked | payload conversion | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
+| child_workflows.rs: Signal a child | works | "a workflow signals its child and another workflow, and cancels both" | `signal_child_workflow` |
 | child_workflows.rs: Cancel after continue-as-new | works | "children start, end and are canceled on our server" | `cancel_child_workflow_after_continue_as_new` |
-| child_workflows.rs: Cancel a child after canceling an external workflow | blocked | external workflows | `cancel_child_after_cancel_external_uses_correct_seq` |
+| child_workflows.rs: Cancel a child after canceling an external workflow | works | "a workflow signals its child and another workflow, and cancels both" | `cancel_child_after_cancel_external_uses_correct_seq` |
 | child_workflows.rs: Child summary | untested | Look for `static_summary` in the child's first event | `pass_child_workflow_summary_to_metadata` |
 | child_workflows.rs: Child cancellation, abandonment and reasons | works | "children start, end and are canceled on our server", "a child canceled in the task that starts it never starts" | `abandoned_child_bug_repro`, `abandoned_child_resolves_post_cancel`, `cancelled_child_gets_reason`, `cancel_child_workflow`, `cancel_child_workflow_runtime_shape`, `child_workflow_cancellation_propigates`, `cancel_child_workflow_lang_thinks_not_started_but_is`, `cancel_already_complete_child_ignored`, `single_child_workflow_cancel_before_sent`, `cancel_child_before_started_event`, `cancel_child_before_started_event_exposes_cancelled_error`, `cancel_child_wf_before_started_event_real_server`, `cancel_child_result_future_does_not_fail_wft` |
 | chunking.rs: Task chunking with local activity heartbeats | untested | Replay a history whose heartbeats left workflow tasks without commands | `workflow_task_chunking_replays_compatible_histories` |
@@ -300,7 +299,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers on local activities | blocked | event group markers | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
 | event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | event group markers | `event_groups_attach_to_timer_activity_la_and_child` |
 | event_groups.rs: Event group markers from signal and update handlers | blocked | event group markers | `event_groups_implicit_signal_and_update_handlers` |
-| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, external workflows, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
 | event_groups.rs: Event group markers on Nexus cancellation | blocked | event group markers, Nexus | `event_groups_nexus_operation_cancel` |
 | event_groups.rs: Event group markers across continue-as-new | blocked | event group markers | `event_groups_continue_as_new` |
 | event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers, payload conversion | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
@@ -351,11 +350,11 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | replay.rs: An older patch marker format | works | "a marker as Core once wrote it" | `replay_old_patch_format` |
 | resets.rs: Reset a workflow | works | "reset_workflow: a reset workflow runs again from its first task" | `reset_workflow` |
 | resets.rs: Random seeds after a reset | works | "after a reset, a workflow draws other numbers" | `reset_randomseed` |
-| signals.rs: Signal another workflow from a workflow | blocked | external workflows | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
+| signals.rs: Signal another workflow from a workflow | works | "children start, end and are canceled on our server", "a workflow signals its child and another workflow, and cancels both", "a signal or a cancel that can't be passed on fails" | `sends_signal_to_missing_wf`, `sends_signal_to_other_wf`, `sends_signal`, `external_workflow_signal` |
 | signals.rs: Signal-with-start from a workflow test | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs"; "headers reach the code they are for on our server" | `sends_signal_with_create_wf` |
-| signals.rs: Signal a child | blocked | external workflows | `sends_signal_to_child` |
-| signals.rs: Cancel a signal before it is sent | blocked | external workflows | `cancels_before_sending` |
-| signals.rs: A signal that fails to serialize | blocked | external workflows, payload conversion | `signal_serialization_failure` |
+| signals.rs: Signal a child | works | "children start, end and are canceled on our server" | `sends_signal_to_child` |
+| signals.rs: Cancel a signal before it is sent | works | "a signal canceled in the task that sends it is never sent" | `cancels_before_sending` |
+| signals.rs: A signal that fails to serialize | blocked | payload conversion | `signal_serialization_failure` |
 | stickyness.rs: A workflow that never sticks, and one replayed after a cache miss | works | "every demo scenario completes with its expected result" (every task replays the whole history here, so each is a cache miss) | `timer_workflow_not_sticky`, `cache_miss_ok` |
 | stickyness.rs: Task timeout on a sticky queue | blocked | sticky execution | `timer_workflow_timeout_on_sticky` |
 | timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |

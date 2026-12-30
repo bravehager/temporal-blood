@@ -133,7 +133,7 @@ A child is one command with two answers: that it started or couldn't, and how it
 
 If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. Here branches can start children in another order when the code runs again, but history's order holds. So the ID is filled in only when the command is compared with history or sent. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
 
-A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too.
+A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too. Signals and cancels to other workflows are the same kind of entry. One that is canceled in the workflow task that made it is never sent, and later nothing can take it back, so a wait for it isn't canceled with the workflow.
 
 ### Arguments
 
