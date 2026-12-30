@@ -251,7 +251,7 @@ Each shard has one queue of each kind ([SERVICES.md](SERVICES.md#shards)). There
 
 A write names the version of the run it expects, and fails if the stored one differs. That check is the same in memory and in SQLite, so both refuse the same writes.
 
-There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`) and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do.
+There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do.
 
 The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed.
 
