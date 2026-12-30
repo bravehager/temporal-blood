@@ -27,9 +27,9 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
-A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.internal.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
-The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. These names are declared in full, as in `pub struct temporal.internal.Engine`, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
+The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. They are declared with their whole name, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
@@ -48,7 +48,7 @@ Most SDKs keep a workflow suspended in memory between tasks. Blood has no async 
 ```blood
 fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(60))?
-    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+    Greetings.execute_greet(name, close_timeouts: .StartToClose(std.time.seconds(10)))?
 }
 ```
 
@@ -83,7 +83,7 @@ Queries run last, on the state as the main function and handlers left it.
 
 ### Logs
 
-`temporal.internal.Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+The layer of `temporal.Workflow` that the engine provides is one of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
 
 It is a layer of `temporal.Metrics` in the same way, and the count covers metrics along with lines. What a workflow measures is kept even if nothing takes metrics, and then dropped by the worker.
 
@@ -174,7 +174,7 @@ The defaults are Rust's. The worker takes a slot before it polls, because a task
 
 ### Workflow tasks at once
 
-Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `temporal.internal.WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
+Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. The code that a worker runs for a workflow has no `needs`, so nothing the worker's activities use can reach a workflow. Only a set of workflows written by hand, without a derive, can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
 
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
@@ -207,11 +207,11 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
-A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
+A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable or answers `Internal`, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
 A connection of `Client.Live` carries one call at a time, because a call has it to itself in Blood's gRPC library. So calls made at once each have their own, which is kept for later calls. A call that the server may hold, such as a poll or the wait for a result, gets one whenever it needs it. The others share ten, and wait if all are busy.
 
-A connection that is lost, as when the server restarts, is closed with those that are idle, and the next call opens another. The call that lost it fails with `Unavailable`, so the worker's retries cover it. A call that only runs out of time leaves the connection in use. The client itself sends nothing again. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `Client.start_workflow` or `signal` a second time is a new request, with a new ID.
+A connection that is lost, as when the server restarts, is closed with those that are idle, and the next call opens another. For the call that lost it, that is `Unavailable`. A call that only runs out of time leaves the connection in use. The client sends most calls again itself ([DEFINITIONS.md](DEFINITIONS.md#clients)). While one waits for that, it has neither a connection nor one of the ten places. The calls of a worker, `result()` and updates are sent once, because the code above the client tries them again, with any `temporal.Frontend`. Otherwise each of its tries would be ten. Sending the same request again is safe: the server recognizes an answer by its task token, and a start, signal or request to cancel by its request ID. Calling `Client.start_workflow` or `signal` a second time is a new request, with a new ID.
 
 `Worker.run` is `Worker.run_until` with a token that it cancels at the first Ctrl-C or SIGTERM. It gives the signals back at once, so the second ends the program. Linux delivers a signal to any thread that doesn't block it, and only threads started later inherit the block, so `run` reads `/proc/self/task` and fails if a thread doesn't block both.
 
@@ -219,7 +219,7 @@ When its token is canceled, the worker stops polling. It then waits for the task
 
 A poll that is waiting when the worker stops is cut short with `run`, and with `run_until` if its token belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
 
-`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A `WorkflowSet` written by hand can be registered too, if it says its `names`. The tests do that.
+`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
 

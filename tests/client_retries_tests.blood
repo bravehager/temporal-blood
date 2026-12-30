@@ -1,0 +1,466 @@
+/// The client sends calls again that failed, against a server that fails as
+/// the test says. The rules alone are in
+/// pkg/temporal/client_retries_tests.blood.
+namespace temporal.client_retries_tests
+
+/// What `Flaky` does with a call.
+enum Does {
+    /// Has the server behind it answer.
+    Pass
+    /// Answers with this, and nothing else happens.
+    Refuse(grpc.Status)
+    /// Has the server do it, and closes the connection instead of answering.
+    Lose
+    /// The same, but answers with this.
+    Mistake(grpc.Status)
+}
+
+/// A call that came, and when.
+struct Came { method: str, at: u64 }
+
+/// A server in front of one of ours. What it does with the calls of a method,
+/// one after the other, is in `script`. After that it does `then`.
+struct Flaky {
+    /// How many connections it closes first, each when it has got a request,
+    /// saying that it won't handle that one.
+    closes: u64 = 0
+    script: Vec<(str, Vec<Does>)> = []
+    then: Does = .Pass
+}
+
+/// What a client got from a `Flaky`, and the calls that came there.
+struct Played {
+    got: Result<Vec<str>, temporal.Error>
+    came: Vec<Came>
+}
+
+priv fn Played.count(p: Played, method: str) -> u64 { p.came.filter({ c => c.method == method }).len() }
+
+/// The times between the calls of `method`, in milliseconds.
+priv fn Played.gaps(p: Played, method: str) -> Vec<u64> {
+    let at = [c.at for c in p.came if c.method == method]
+    [(at[i] - at[i - 1]) / 1_000_000 for i in 1..at.len()]
+}
+
+/// What to do with a call to `method`, after those that `came` before.
+priv fn Flaky.next(f: Flaky, came: Vec<Came>, method: str) -> Does {
+    let before = came.filter({ c => c.method == method }).len()
+    for (m, does) in f.script { if m == method && before < does.len() { return does[before].clone() } }
+    f.then.clone()
+}
+
+/// Sends the request on, as it is, to the server on `port`.
+priv fn forward(port: u16, path: str, payload: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let ch = grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?
+    let got = try ch.unary(path, payload, grpc.CallOptions { deadline: .Timeout { ns: 5_000_000_000 } })
+    grpc.Channel.close(move ch)
+    got?.payload.clone()
+}
+
+priv struct Line { socket: http.H2Socket, headers: Vec<http.H2Field> = [], body: Vec<u8> = [] }
+
+/// Answers what `l` has asked. False if the connection is to be closed.
+priv fn Flaky.answer(f: Flaky, mut came: Vec<Came>, mut l: Line, stream: u32, behind: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status, http.H2Error } {
+    let head = grpc.parse_request_headers(l.headers)?
+    let payloads: Vec<Vec<u8>> = []
+    let d = grpc.Deframer.new(head.encoding, grpc.EnvelopeLimits.default())
+    d.feed(l.body.view_of(), mut payloads)?
+    l.body = []
+    let method = head.path.strip_prefix("/temporal.api.workflowservice.v1.WorkflowService/") ?? head.path
+    let does = f.next(came, method)
+    came.push(Came { method: method.clone(), at: std.sys.Clock.now() })
+    let done: Result<Vec<u8>, grpc.Status> = if does is .Refuse(s) { .Err(s.clone()) } else { try forward(behind, head.path, payloads[0].view_of()) }
+    let (status, body): (grpc.Status, Vec<u8>) = match does {
+        .Lose => return false,
+        .Mistake(s) => (s.clone(), []),
+        _ => match done { .Ok(b) => (grpc.Status.ok(), b.clone()), .Err(s) => (s.clone(), []) },
+    }
+    l.socket.send_headers(stream, grpc.response_headers(.Identity, grpc.Metadata.new()), false)?
+    if status.code is .Ok { l.socket.send_data(stream, grpc.frame_message(body.view_of(), .Identity, grpc.EnvelopeLimits.default())?.view_of(), false)? }
+    l.socket.send_trailers(stream, grpc.response_trailers(status, grpc.Metadata.new()))?
+    true
+}
+
+/// Reads what `l` has ready and answers it. False once it is to be closed.
+priv fn Flaky.serve_line(f: Flaky, mut came: Vec<Came>, mut l: Line, behind: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status, http.H2Error, http.FetchError } {
+    loop {
+        l.socket.flush(std.sys.Clock.now() + 1_000_000_000)?
+        match l.socket.poll_stream(std.sys.Clock.now() + 200_000)? {
+            .Event(.Headers { stream, headers, end_stream }) => {
+                l.headers = headers.clone()
+                if end_stream { return f.answer(mut came, mut l, stream, behind)? }
+            },
+            .Event(.Data { stream, bytes, end_stream }) => {
+                l.body.push_bytes(bytes.view_of())
+                if end_stream && !f.answer(mut came, mut l, stream, behind)? { return false }
+            },
+            .Event(.GoAway { .. }) | .Eof => return false,
+            .Timeout => return true,
+            _ => {},
+        }
+    }
+}
+
+/// Serves on `listener` until `stop`, with the server on port `behind`.
+priv fn Flaky.serve(f: Flaky, listener: std.os.Fd, behind: u16, stop: std.tasks.CancelToken) -> Vec<Came> needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    for _ in 0..f.closes { close_politely(listener)? }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lines: Vec<Line> = []
+    let came: Vec<Came> = []
+    while !stop.is_cancelled() {
+        loop {
+            let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
+            let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config.streaming()) else { continue }
+            lines.push(Line { socket })
+        }
+        let i: u64 = 0
+        while i < lines.len() {
+            let served: Option<bool> = try f.serve_line(mut came, mut lines[i], behind)
+            if served ?? false { i += 1 } else {
+                match try lines.remove(i) { .Ok(l) => { let Line { socket, .. } = move l; socket.close() }, .Err(_) => break }
+            }
+        }
+        if lines.is_empty() { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    for l in move lines { let Line { socket, .. } = move l; socket.close() }
+    came
+}
+
+/// Runs `told` through a client with `options` whose server is `f`.
+priv fn play(f: Flaky, options: temporal.RetryOptions, story: Story) -> Played needs { std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let behind = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move behind) ?? () }
+    let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+    defer { std.sys.Net.close(move front) ?? () }
+    let (port, behind_port) = (std.sys.Net.local_port(front)?, std.sys.Net.local_port(behind)?)
+    let (got, front_end, back_end) = scope {
+        let stop = std.tasks.scope_token()
+        let ours = fork { temporal.tests.serve_on(behind, stop)? }
+        let flaky = fork { f.serve(front, behind_port, stop)? }
+        let got = try { provide { temporal.Metrics.None, temporal.Client.Live(target: "127.0.0.1:$port", retry_options: options) } { told(story)? } }
+        stop.cancel()
+        (got, flaky.join(), ours.join())
+    }
+    back_end?
+    Played { got, came: front_end? }
+}
+
+/// What a test does with its client.
+@derive(Copy) enum Story {
+    /// Counts workflows.
+    Count
+    /// Reads a history.
+    History
+    /// Everything that changes something, and what came of it.
+    Changes
+    /// More calls at once than the client makes, which all wait to be sent
+    /// again, and then one more. Then the calls are given up.
+    Crowd
+}
+
+priv fn told(story: Story) -> Vec<str> needs { temporal.Frontend, temporal.Schedules, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { temporal.Error } {
+    match story {
+        .Count => ["${temporal.Client.count_workflows("")?.count} workflows"],
+        .History => { let _ = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }) })?; [] },
+        .Changes => changes()?,
+        .Crowd => crowd()?,
+    }
+}
+
+priv fn execution(id: str, run_id: str = "") -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run_id.clone() }) }
+
+/// How often the history of a run has the events that a call sent twice could
+/// add twice, and whether it is `run`.
+priv fn seen(id: str, run: Option<temporal.StartedRun> = .None) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let run_id = if run is .Some(r) { r.run_id.clone() } else { "" }
+    let r = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution(id, run_id) })?
+    let kinds = [e.event_type for e in (r.history ?? temporal.api.history.v1.History {}).events]
+    "$id: ${times(kinds, .WorkflowExecutionStarted)} started, ${times(kinds, .WorkflowExecutionSignaled)} signals, ${times(kinds, .WorkflowExecutionCancelRequested)} cancels"
+}
+
+priv fn times(kinds: Vec<temporal.api.enums.v1.EventType>, kind: temporal.api.enums.v1.EventType) -> u64 { kinds.filter({ k => k == kind }).len() }
+
+priv const poke: temporal.Signal<temporal.Untyped, str> = temporal.Signal { name: "poke" }
+priv const nudge: temporal.Signal<temporal.registry_tests.count.Workflow, str> = temporal.Signal { name: "nudge" }
+
+priv fn changes() -> Vec<str> needs { temporal.Frontend, temporal.Schedules, std.sys.Random } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let h = temporal.Client.start_workflow_untyped("job", [], id: "a", task_queue: "q")?
+    h.signal(poke, "one")?
+    h.cancel("enough")?
+    out.push(seen("a", h.run)?)
+
+    let b = temporal.Client.signal_with_start_workflow(temporal.registry_tests.count_workflow, temporal.NoValue {}, nudge, "go", id: "b", task_queue: "r")?
+    out.push(seen("b", b.run)?)
+
+    // A workflow has to have done something before it can be reset.
+    let task = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("r"), identity: "tester" })? ?? fail temporal.Error { kind: .Internal, message: "no task" }
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), identity: "tester" })?
+    let reset = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: execution("b"), workflow_task_finish_event_id: task.started_event_id + 1, reason: "again", request_id: "reset" })?
+    let runs = temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest { query: "WorkflowId = 'b'" })?.executions
+    let open = [if e.execution is .Some(x) { x.run_id.clone() } else { "" } for e in runs if e.status == .Running]
+    out.push("b after the reset: ${runs.len()} runs, open is ${if open == [reset.run_id.clone()] { "the one it answered with" } else { "another" }}")
+
+    let action = temporal.start_workflow_action_untyped("report", [], id: "report", task_queue: "reports")?
+    let s = temporal.Client.create_schedule("s", temporal.CreateScheduleOptions { action, spec: temporal.ScheduleSpec {}, paused: true })?
+    s.trigger()?
+    s.pause("later")?
+    s.update { mut u => u.set_note("changed") }?
+    let d = s.describe()?
+    out.push("s: ${d.action_count()} started, ${d.note() ?? "no note"}")
+    out
+}
+
+/// Makes ten calls that fail for as long as they are tried, which is as many
+/// as the client makes at once, and one that doesn't.
+priv fn crowd() -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let began = std.sys.Clock.now()
+    let (listed, failed) = scope {
+        let stop = std.tasks.scope_token()
+        let stuck = [fork { (try temporal.Client.count_workflows("")).is_err() } for _ in 0..10]
+        let _ = (try std.tasks.sleep(std.time.millis(200))).is_ok()
+        let listed = try temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest {})
+        stop.cancel()
+        let failed: u64 = 0
+        for t in move stuck { if t.join() is .Ok(true) { failed += 1 } }
+        (listed, failed)
+    }
+    let _ = listed?
+    // Each would have waited for a minute.
+    ["$failed failed", "at once: ${std.sys.Clock.now() - began < 20_000_000_000}"]
+}
+
+/// Tries soon and often, for as many attempts as `max_retries`.
+priv fn quickly(max_retries: u64 = 4) -> temporal.RetryOptions { temporal.RetryOptions { initial_interval: std.time.millis(5), max_interval: std.time.millis(5), max_elapsed_time: .None, max_retries } }
+
+priv fn text_of(r: Result<Vec<str>, temporal.Error>) -> str { match r { .Ok(said) => std.text.join(said, "\n"), .Err(e) => "${e.kind}: ${e.message}" } }
+
+priv const COUNT: str = "CountWorkflowExecutions"
+
+priv fn says(code: grpc.Code) -> grpc.Status { grpc.Status.new(code, "no") }
+
+test "a call that failed is sent again if its code says that it may pass" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for code in [grpc.Code.Unknown, .Aborted, .OutOfRange, .Internal, .Unavailable, .DataLoss] {
+            let p = play(Flaky { script: [(COUNT, [.Refuse(says(code)), .Refuse(says(code))])] }, quickly(), .Count)?
+            std.test.assert_eq("$code", text_of(p.got), "0 workflows")
+            std.test.assert_eq("$code, attempts", p.count(COUNT), 3)
+        }
+        for code in [grpc.Code.Cancelled, .InvalidArgument, .DeadlineExceeded, .NotFound, .AlreadyExists, .PermissionDenied, .FailedPrecondition, .Unimplemented, .Unauthenticated] {
+            let p = play(Flaky { script: [(COUNT, [.Refuse(says(code))])] }, quickly(), .Count)?
+            assert p.got is .Err(e) && e.message.starts_with("$code")
+            std.test.assert_eq("$code, attempts", p.count(COUNT), 1)
+        }
+        let large = play(Flaky { then: .Refuse(grpc.Status.new(.ResourceExhausted, "grpc: received message larger than max (5 vs. 4)")) }, quickly(), .Count)?
+        assert large.got is .Err(e) && e.kind == .ResourceExhausted
+        std.test.assert_eq("too large, attempts", large.count(COUNT), 1)
+    }
+}
+
+test "the client stops at the limit of attempts or of time, and gives the last error" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let falling = Flaky { script: [(COUNT, [.Refuse(says(.Unavailable)), .Refuse(says(.Aborted)), .Lose])], then: .Refuse(says(.Internal)) }
+        let four = play(falling, temporal.RetryOptions { initial_interval: std.time.millis(40), max_elapsed_time: .None, max_retries: 4 }, .Count)?
+        std.test.assert_eq("error", text_of(four.got), "Kind.Internal: Code.Internal: no")
+        let gaps = four.gaps(COUNT)
+        std.test.assert_eq("attempts", four.count(COUNT), 4)
+        // 40, 68 and 116, up to a fifth less.
+        assert gaps[0] >= 31 && gaps[1] >= 53 && gaps[2] >= 91
+
+        let away = Flaky { then: .Refuse(says(.Unavailable)) }
+        let brief = play(away, temporal.RetryOptions { max_elapsed_time: .Some(std.time.millis(200)) }, .Count)?
+        assert brief.got.is_err() && brief.count(COUNT) <= 2
+
+        let off = play(away, temporal.RetryOptions.no_retries(), .Count)?
+        assert off.got.is_err()
+        std.test.assert_eq("off, attempts", off.count(COUNT), 1)
+    }
+}
+
+/// `read_page` and `wait_closed` send these again themselves.
+test "a call that is tried again elsewhere is sent once" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = play(Flaky { then: .Refuse(says(.Unavailable)) }, quickly(), .History)?
+        assert p.got.is_err()
+        std.test.assert_eq("attempts", p.count("GetWorkflowExecutionHistory"), 1)
+    }
+}
+
+priv const CHANGES: [str; 9] = ["StartWorkflowExecution", "SignalWorkflowExecution", "RequestCancelWorkflowExecution", "SignalWithStartWorkflowExecution", "ResetWorkflowExecution", "CreateSchedule", "PatchSchedule", "UpdateSchedule", "DescribeSchedule"]
+
+test "a call whose answer was lost doesn't act twice" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let want = text_of(play(Flaky {}, quickly(), .Changes)?.got)
+        if want != "a: 1 started, 1 signals, 1 cancels\nb: 1 started, 1 signals, 0 cancels\nb after the reset: 2 runs, open is the one it answered with\ns: 1 started, changed" { std.test.fail_msg(want) }
+        let lossy = Flaky { script: [(m.clone(), [.Lose, .Mistake(says(.Unavailable))]) for m in CHANGES] }
+        let p = play(lossy, quickly(), .Changes)?
+        std.test.assert_eq("lost", text_of(p.got), want)
+        for m in CHANGES { assert p.count(m) >= 3 }
+    }
+}
+
+test "calls that wait to be sent again keep no others from being made, and end when canceled" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let f = Flaky { script: [(COUNT, [.Refuse(says(.Unavailable)) for _ in 0..10])] }
+        let minute = temporal.RetryOptions { initial_interval: std.time.seconds(60), max_interval: std.time.seconds(60), max_elapsed_time: .None }
+        let p = play(f, minute, .Crowd)?
+        std.test.assert_eq("all", text_of(p.got), "10 failed\nat once: true")
+        std.test.assert_eq("attempts", p.count(COUNT), 10)
+    }
+}
+
+/// Serves on `port` until `enough` is notified, or the scope is canceled.
+/// Notifies `ready` first.
+priv fn serve_until(port: u16, ready: std.sync.WaitFlag, enough: std.sync.WaitFlag) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    ready.notify_all()
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { temporal.tests.serve_on(listener, stop)? }
+        let _ = enough.wait_cancel(.None)
+        stop.cancel()
+        let _ = server.join()
+    }
+}
+
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.local_port(listener)?
+}
+
+/// Counts workflows on a server that goes away once the client has connected,
+/// and is back after `away`.
+priv fn count_later(away: std.time.Duration, options: temporal.RetryOptions) -> Result<Vec<str>, temporal.Error> needs { std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let port = free_port()?
+    let up = std.sync.WaitFlag.new()
+    let connected = std.sync.WaitFlag.new()
+    let gone = std.sync.WaitFlag.new()
+    let counted = std.sync.WaitFlag.new()
+    defer { std.sync.WaitFlag.close(move up); std.sync.WaitFlag.close(move connected); std.sync.WaitFlag.close(move gone); std.sync.WaitFlag.close(move counted) }
+    scope {
+        let ours = fork {
+            let _ = try serve_until(port, up, connected)
+            up.notify_all()
+            gone.notify_all()
+            if !counted.wait_cancel(.Some(away.ns.to_u64())) { let _ = try serve_until(port, up, counted) }
+        }
+        let _ = up.wait_cancel(.None)
+        let got = try { provide { temporal.Metrics.None, temporal.Client.Live(target: "127.0.0.1:$port", retry_options: options) } {
+            connected.notify_all()
+            let _ = gone.wait_cancel(.None)
+            told(.Count)?
+        } }
+        connected.notify_all()
+        counted.notify_all()
+        let _ = ours.join()
+        got
+    }
+}
+
+test "a call waits for a server that comes back" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.assert_eq("back", text_of(count_later(std.time.millis(300), temporal.RetryOptions {})?), "0 workflows")
+        let gone = count_later(std.time.millis(1_500), temporal.RetryOptions { max_elapsed_time: .Some(std.time.millis(300)) })?
+        assert gone is .Err(e) && e.kind == .Unavailable && e.message.starts_with("can't connect")
+    }
+}
+
+/// With the defaults: ten seconds for a server that is away, and longer waits
+/// for one that has too much to do.
+@tag("slow")
+@timeout(ms: 90_000)
+test "the client gives a server ten seconds" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.test.assert_eq("back in four", text_of(count_later(std.time.seconds(4), temporal.RetryOptions {})?), "0 workflows")
+        let began = std.sys.Clock.now()
+        assert count_later(std.time.seconds(14), temporal.RetryOptions {})?.is_err()
+        let took = (std.sys.Clock.now() - began) / 1_000_000_000
+        assert took >= 4 && took < 25
+
+        let busy = play(Flaky { script: [(COUNT, [.Refuse(says(.ResourceExhausted)), .Refuse(says(.ResourceExhausted))])] }, temporal.RetryOptions {}, .Count)?
+        std.test.assert_eq("busy", text_of(busy.got), "0 workflows")
+        let gaps = busy.gaps(COUNT)
+        assert gaps[0] >= 799 && gaps[1] >= 1_599
+    }
+}
+
+/// Reads frames until a request's headers have come.
+priv fn read_headers(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    // The preface is 24 bytes, and a frame's header 9: its length in 3, and its type.
+    let at: u64 = 24
+    loop {
+        let b = got.view_of()
+        while b.len() >= at + 9 {
+            if b[at + 3] == 1 { return }
+            at += 9 + b[at].to_u64() * 65_536 + b[at + 1].to_u64() * 256 + b[at + 2].to_u64()
+        }
+        if std.sys.Net.recv_upto(fd, mut got, 4_096)? == 0 { return }
+    }
+}
+
+/// Closes a connection as a server does that restarts.
+priv fn close_politely(listener: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer { std.sys.Net.close(move peer) ?? () }
+    // SETTINGS, and then GOAWAY with 0 as the last stream it handles.
+    let settings: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0]
+    std.sys.Net.send(peer, settings)?
+    read_headers(peer)?
+    let goaway: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    std.sys.Net.send(peer, goaway)?
+    let rest = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(peer, mut rest, 4_096) ?? 0) > 0 {}
+}
+
+test "a request that a closing server didn't take is sent again, also without retries" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let p = play(Flaky { closes: 3 }, temporal.RetryOptions.no_retries(), .Count)?
+        std.test.assert_eq("answer", text_of(p.got), "0 workflows")
+        std.test.assert_eq("attempts that it took", p.count(COUNT), 1)
+    }
+}
+
+/// Connecting isn't tried again: a wrong address is named at once.
+test "the client is told at once that there is no server" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let bad = try { provide { temporal.Metrics.None, temporal.Client.Live(target: "127.0.0.1:1", retry_options: temporal.RetryOptions { multiplier: 0.5 }) } {} }
+        assert bad is .Err(e) && e.kind == .InvalidArgument && e.message.contains("multiplier")
+    }
+}
+
+/// More lists at once than the server answers in a second, for several
+/// seconds.
+@tag("live")
+@timeout(ms: 120_000)
+test "a real server that turns lists away for being too many answers them all in the end" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !temporal.tests.reachable(temporal.ClientOptions {}) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let left = lists_refused(temporal.RetryOptions {}) catch { e => { std.test.fail_msg("${e.kind}: ${e.message}"); return } }
+        if !left.is_empty() { std.test.fail_msg("${left.len()} failed: ${left[0]}") }
+        // Without retries, as many are too many.
+        let refused = lists_refused(temporal.RetryOptions.no_retries()) catch { e => { std.test.fail_msg("${e.kind}: ${e.message}"); return } }
+        assert !refused.is_empty()
+        for why in refused { if !why.starts_with("Kind.ResourceExhausted") { std.test.fail_msg(why) } }
+    }
+}
+
+/// Lists workflows 400 times, ten at once. The errors.
+priv fn lists_refused(options: temporal.RetryOptions) -> Vec<str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(temporal.ClientOptions { retry_options: options }) } {
+        scope {
+            let all = [fork {
+                let out: Vec<str> = []
+                for _ in 0..40 {
+                    if (try temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest { page_size: 1 })) is .Err(e) { out.push("${e.kind}: ${e.message}") }
+                }
+                out
+            } for _ in 0..10]
+            let out: Vec<str> = []
+            for t in move all { if t.join() is .Ok(errors) { out.append_move(errors.clone()) } }
+            out
+        }
+    }
+}

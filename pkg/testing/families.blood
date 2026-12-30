@@ -1,0 +1,137 @@
+/// The workflow under test and the children it starts, which `simulate` and
+/// its like run together.
+namespace temporal.testing
+
+/// What is known of a child's run.
+struct temporal.testing.internal.Relative {
+    run_id: str
+    workflow_id: str
+    workflow_type: str
+    open: bool = true
+}
+
+/// The runs of a simulation beside those of the workflow under test, which
+/// has the ID "simulated".
+struct temporal.testing.internal.Family {
+    /// Whether a worker has asked for a child, so that there can be any.
+    /// Until then, a simulation is of one workflow, and nothing here costs
+    /// time or draws from the tape.
+    has_children: bool = false
+    /// The task queue of the workflow under test.
+    own_queue: str = "simulated"
+    /// Those that its children are on beside that one.
+    queues: Vec<str> = []
+    /// Every run of a child so far.
+    priv known: Vec<internal.Relative> = []
+    /// Where each is in `known`, by its run ID.
+    priv places: Map<str, u64> = Map.new()
+    /// Whether the workflow under test has closed, and its children go on.
+    left_alone: bool = false
+    /// The step in which it closed.
+    alone_since: u64 = 0
+    /// The runs that ended before the worker got new code.
+    priv ended_before_upgrade: Vec<str> = []
+}
+
+/// That of a workflow on task queue `queue`.
+fn temporal.testing.internal.Family.on(queue: str) -> internal.Family { internal.Family { own_queue: queue.clone() } }
+
+/// Whether no run has a task for a worker. Matching may have forgotten one that
+/// it still has to read, so this asks the runs. False if a fault hides one.
+priv fn no_task_waits() -> bool needs { temporal.server.persistence.executions.Executions } {
+    let .Ok(all) = try temporal.server.persistence.executions.Executions.runs() else { return false }
+    for run_id in all {
+        let .Ok(state) = try temporal.server.persistence.executions.Executions.load(run_id) else { return false }
+        if state.status == .Running && !(state.workflow_task is .Idle && state.activities.is_empty()) { return false }
+    }
+    true
+}
+
+/// Whom a line of the story is about: nothing for the workflow under test.
+priv fn child_suffix(execution: Option<temporal.api.common.v1.WorkflowExecution>) -> str {
+    let .Some(x) = execution else { return "" }
+    if x.workflow_id == "simulated" { "" } else { " of child ${x.workflow_id}" }
+}
+
+/// Notes the children that `reply` starts, if it does.
+fn temporal.testing.internal.Family.note(mut f: internal.Family, reply: temporal.internal.WorkflowReply) {
+    let .Completed(r) = reply else { return }
+    for c in r.commands {
+        let .Some(.StartChildWorkflowExecutionCommandAttributes(a)) = c.attributes else { continue }
+        f.has_children = true
+        let queue = if a.task_queue is .Some(q) { q.name.clone() } else { "" }
+        if !queue.is_empty() && queue != f.own_queue && !f.queues.contains(queue) { f.queues.push(queue) }
+    }
+}
+
+/// What `poll` finds first in one of the family's task queues.
+fn temporal.testing.internal.Family.polled<T>(f: internal.Family, poll: str -> Option<T> fails E) -> Option<T> fails { E } {
+    let first = poll(f.own_queue)?
+    if first.is_some() { return first }
+    for q in f.queues {
+        let next = poll(q)?
+        if next.is_some() { return next }
+    }
+    .None
+}
+
+/// Tells which children have started or closed since the last time. A fault
+/// can hide that until the next.
+fn temporal.testing.internal.Story.watch_children(mut log: internal.Story) needs { temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    if !log.family.has_children { return }
+    let .Ok(all) = try temporal.server.persistence.executions.Executions.runs() else { return }
+    for run_id in all {
+        let at = log.family.places.get_cloned(run_id)
+        if at is .Some(i) && !log.family.known[i].open { continue }
+        let .Ok(state) = try temporal.server.persistence.executions.Executions.load(run_id) else { continue }
+        if state.workflow_id == "simulated" { continue }
+        let i = at ?? log.family.known.len()
+        if at.is_none() {
+            let again = log.family.known.any { r => r.workflow_id == state.workflow_id }
+            log.family.places.insert(run_id.clone(), i)
+            log.family.known.push(internal.Relative { run_id: run_id.clone(), workflow_id: state.workflow_id.clone(), workflow_type: state.workflow_type.clone() })
+            log.say("child ${state.workflow_id} (${state.workflow_type}) started${if again { " another run" } else { "" }}")
+        }
+        if state.status == .Running { continue }
+        log.family.known[i].open = false
+        log.say("child ${state.workflow_id} ${match state.status {
+            .Running => "", .Completed => "completed", .Failed => "failed", .Terminated => "was terminated", .TimedOut => "timed out",
+            .Canceled => "closed as canceled", .ContinuedAsNew => "continued as new",
+        }}")
+    }
+}
+
+/// The children that are open, for a person to read.
+fn temporal.testing.internal.Family.open(f: internal.Family) -> Vec<str> { ["${r.workflow_id} (${r.workflow_type})" for r in f.known if r.open] }
+
+/// The worker gets new code: the runs that have ended don't meet it.
+fn temporal.testing.internal.Family.upgrade(mut f: internal.Family) { f.ended_before_upgrade = [r.run_id.clone() for r in f.known if !r.open] }
+
+/// Why the code of a child doesn't replay to its history, if one doesn't.
+/// `after` is the code since the upgrade, if there was one.
+fn temporal.testing.internal.Story.replay_children<W: temporal.internal.WorkflowSet, V: temporal.internal.WorkflowSet>(log: internal.Story, w: W, after: V) -> Option<str> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if !log.family.has_children { return .None }
+    for r in temporal.server.every_run()? {
+        let .Some(e) = r.events.get_view(0) else { continue }
+        let .Some(.WorkflowExecutionStartedEventAttributes(a)) = e.attributes else { continue }
+        if a.workflow_id == "simulated" { continue }
+        let is_new = log.upgraded && !log.family.ended_before_upgrade.contains(r.run_id)
+        if (if is_new { temporal.replay(after, r.events) } else { temporal.replay(w, r.events) }) is .Some(why) { return .Some("child ${a.workflow_id}: $why") }
+    }
+    .None
+}
+
+/// Checks that a test says what `task`'s workflow runs. A real worker fails
+/// the task, and the workflow waits for one that has the workflow.
+priv fn check_known<W: temporal.internal.WorkflowSet>(w: W, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) fails { temporal.Failure } {
+    let name = if task.workflow_type is .Some(t) { t.name.clone() } else { "" }
+    if w.handles(name) { return }
+    let id = if task.workflow_execution is .Some(x) { x.workflow_id.clone() } else { "" }
+    fail temporal.Failure.from_kind("UnknownWorkflow", "workflow $id is a $name, which this test has no code for: add .with_child(${name}_workflow) to the workflow under test, or a fake: .with_child(${name}_workflow.returning(..))")
+}
+
+/// What to add to the message of a run that doesn't end.
+fn temporal.testing.internal.Family.still_open(f: internal.Family) -> str {
+    let open = f.open()
+    if open.is_empty() { "" } else { "; still open: ${std.text.join(open, ", ")}" }
+}

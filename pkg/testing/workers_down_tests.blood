@@ -1,0 +1,305 @@
+/// Workflows that go wrong only because no worker was there for a while, and
+/// how to write them so that they don't.
+namespace temporal.testing.workers_down_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Store {
+    fn charge(order: str) -> str;
+    fn ship(order: str) -> str;
+    /// Gives the money back.
+    fn refund(order: str) -> str;
+    /// The same, and calls the parcel back if it has left.
+    fn cancel_order(order: str) -> str;
+}
+
+/// Which orders are paid, and which have left.
+pub service Orders { fn set(what: str, order: str, to: bool); fn is(what: str, order: str) -> bool; }
+priv fn none_yet() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+layer Orders.Memory: Orders {
+    let true_of: std.sync.Mutex<Vec<str>> = none_yet()
+    fn set(what: str, order: str, to: bool) {
+        true_of.with { mut t => t.retain { x => x != "$what $order" }; if to { t.push("$what $order") } }
+    }
+    fn is(what: str, order: str) -> bool { true_of.with { t => t.contains("$what $order") } }
+}
+layer Store.Live: Store needs { Orders } {
+    fn charge(order: str) -> str { Orders.set("paid", order, true); "paid" }
+    fn ship(order: str) -> str { Orders.set("shipped", order, true); "shipped" }
+    fn refund(order: str) -> str { Orders.set("paid", order, false); "refunded" }
+    fn cancel_order(order: str) -> str { Orders.set("paid", order, false); Orders.set("shipped", order, false); "canceled" }
+}
+layer OpenStore = { temporal.testing.Simulated, Orders.Memory, Store.Live, Store.Worker }
+
+priv fn minutes(n: i64) -> std.time.Duration { std.time.seconds(n * 60) }
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+/// Gives up if no worker takes it within a minute.
+priv fn promptly() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)), schedule_to_start_timeout: .Some(minutes(1)) } }
+
+priv fn gone_for(m: i64) -> temporal.testing.SimulateOptions { temporal.testing.SimulateOptions { during: temporal.testing.Conditions { workers_down: minutes(m) } } }
+priv fn all_well() -> temporal.testing.SimulateOptions { temporal.testing.SimulateOptions { during: temporal.testing.Conditions {} } }
+
+/// Whether what was shipped is paid for, and what is paid for was shipped.
+priv fn is_square(order: str) -> bool needs { Orders } { Orders.is("paid", order) == Orders.is("shipped", order) }
+
+/// In how many of `seeds` runs the store ends up wrong.
+priv fn wrong_in<H, W, R: temporal.internal.WorkflowSet>(seeds: u64, def: temporal.WorkflowDef<str, str, H, W, R>, options: temporal.testing.SimulateOptions) -> u64 needs { Orders, temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } {
+    let wrong: u64 = 0
+    for seed in 0..seeds {
+        let tape = std.tape.fresh(seed)
+        let order = "${def.name} ${options.during} $seed"
+        // The workflow may fail: what counts is what it leaves behind.
+        let _ = try temporal.testing.simulate(mut tape, def, order, options)
+        if !is_square(order) { wrong += 1 }
+    }
+    wrong
+}
+
+// ---------------------------------------------------------------------------
+// Work that waits, and is done
+
+@derive(temporal.WorkflowFunction)
+pub fn sell(order: str) -> i64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let from = temporal.Workflow.now()
+    let _ = Store.execute_charge(order, quick())?
+    temporal.Workflow.sleep(minutes(1))?
+    let _ = Store.execute_ship(order, quick())?
+    std.time.between(from, temporal.Workflow.now()).ns / 1_000_000_000
+}
+
+test "an order without a deadline waits for the workers" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } {
+        assert temporal.testing.simulate(mut tape, sell_workflow, "tea", gone_for(10))? >= 60
+        assert Orders.is("paid", "tea") && Orders.is("shipped", "tea")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A schedule-to-start timeout
+
+/// Takes the money, and fails if no worker ships in time.
+@derive(temporal.WorkflowFunction)
+pub fn ship_or_fail(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    Store.execute_ship(order, promptly())?
+}
+/// Looks right. But the attempt that timed out can be the second: the first
+/// shipped, on a worker that went down before it said so.
+@derive(temporal.WorkflowFunction)
+pub fn ship_or_refund(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    Store.execute_ship(order, promptly()) catch { temporal.Failure { .. } => Store.execute_refund(order, quick())?, _ => ? }
+}
+@derive(temporal.WorkflowFunction)
+pub fn ship_or_cancel(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    Store.execute_ship(order, promptly()) catch { temporal.Failure { .. } => Store.execute_cancel_order(order, quick())?, _ => ? }
+}
+
+test "an order that no worker ships in time is canceled" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } {
+        let end = temporal.testing.simulate(mut tape, ship_or_cancel_workflow, "tea", gone_for(10))?
+        assert is_square("tea")
+        assert Orders.is("shipped", "tea") == (end == "shipped")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A deadline that is a timer
+
+/// The order is off if it hasn't shipped after five minutes. But the activity
+/// still waits in its queue then, and ships it later.
+@derive(temporal.WorkflowFunction)
+pub fn ship_by(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    let ship = Store.start_ship(order, quick())?
+    let deadline = temporal.Workflow.start_timer(minutes(5))?
+    if temporal.Workflow.wait_any([ship.handle, deadline])? == 0 { return ship.wait()? }
+    Store.execute_cancel_order(order, quick())?
+}
+/// Takes the activity back first, and waits until it can't run anymore.
+@derive(temporal.WorkflowFunction)
+pub fn ship_by_or_stop(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    let ship = Store.start_ship(order, temporal.ActivityOptions { cancellation: .WaitCompleted, ..quick() })?
+    let deadline = temporal.Workflow.start_timer(minutes(5))?
+    if temporal.Workflow.wait_any([ship.handle, deadline])? == 0 { return ship.wait()? }
+    ship.cancel()
+    ship.wait() catch { temporal.Canceled { .. } | temporal.Failure { .. } => Store.execute_cancel_order(order, quick())?, _ => ? }
+}
+
+test "an order that is late is stopped, then canceled" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } {
+        let _ = temporal.testing.simulate(mut tape, ship_by_or_stop_workflow, "tea", gone_for(10))?
+        assert is_square("tea")
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// What a client sends meanwhile
+
+@derive(Copy) pub struct Offer { pub accepted: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service OfferWorkflow {
+    @temporal.run    fn run(state: temporal.State<Offer>, careful: bool) -> i64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn accept(mut o: Offer);
+}
+priv const EXPIRED: i64 = -1
+
+/// A price that is good for five minutes. Gives the second in which it sold.
+/// A careful shop also turns down who accepted in time, if no worker looked
+/// until it was too late.
+pub layer OfferWorkflow.Live: OfferWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Offer>, careful: bool) -> i64 fails { temporal.Suspend, temporal.Canceled } {
+        let from = temporal.Workflow.now()
+        // If the time is up and the client has accepted, both by the time a
+        // worker looks, this says that it was accepted in time.
+        let accepted = state.wait_until_within(minutes(5)) { o => o.accepted }?
+        let took = std.time.between(from, temporal.Workflow.now())
+        if !accepted || (careful && took > minutes(5)) { return EXPIRED }
+        took.ns / 1_000_000_000
+    }
+    fn accept(mut o: Offer) { o.accepted = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn offer(state: temporal.State<Offer>) -> OfferWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { OfferWorkflow.Live } { OfferWorkflow.serve(state)? } }
+
+pub struct Inbox { pub waiting: Vec<str> = [], pub closed: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service InboxWorkflow {
+    @temporal.run    fn run(state: temporal.State<Inbox>, careful: bool) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn order(mut i: Inbox, item: str);
+    @temporal.signal fn close(mut i: Inbox);
+}
+/// Ships what it is sent. Unless it is careful it looks only at the latest
+/// order, which is enough while a worker sees to each at once.
+pub layer InboxWorkflow.Live: InboxWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Inbox>, careful: bool) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let done: Vec<str> = []
+        loop {
+            state.wait_until { i => i.closed || !i.waiting.is_empty() }?
+            let batch = state.update { mut i => std.mem.replace(mut i.waiting, []) }
+            if !careful { while batch.len() > 1 { let _ = batch.try_remove(0) } }
+            if batch.is_empty() { break std.text.join(done, " ") }
+            for item in batch { let _ = Store.execute_ship(item, quick())?; done.push(item.clone()) }
+        }
+    }
+    fn order(mut i: Inbox, item: str) { i.waiting.push(item.clone()) }
+    fn close(mut i: Inbox) { i.closed = true }
+}
+@derive(temporal.WorkflowWorker)
+pub fn inbox(state: temporal.State<Inbox>) -> InboxWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { InboxWorkflow.Live } { InboxWorkflow.serve(state)? } }
+
+/// The shop's client accepts the offer.
+priv fn sell_by_offer(mut tape: std.Tape, careful: bool, options: temporal.testing.SimulateOptions) -> i64 needs { temporal.Activities, temporal.Activity, temporal.testing.Recorder, temporal.Frontend, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Error, temporal.Canceled } {
+    temporal.testing.simulate_with_client(mut tape, offer_workflow, careful, { h => h.accept()? }, options)?.result()?
+}
+/// The client orders three things.
+priv fn order_three(mut tape: std.Tape, careful: bool, options: temporal.testing.SimulateOptions) -> str needs { temporal.Activities, temporal.Activity, temporal.testing.Recorder, temporal.Frontend, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Error, temporal.Canceled } {
+    temporal.testing.simulate_with_client(mut tape, inbox_workflow, careful, { h => for x in ["tea", "cup", "pot"] { h.order(x)? }; h.close()? }, options)?.result()?
+}
+
+test "an offer isn't sold once it has expired" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } { assert sell_by_offer(mut tape, true, gone_for(10))? <= 300 }
+}
+
+test "orders that pile up are all shipped" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } { std.test.assert_eq("shipped", order_three(mut tape, true, gone_for(10))?, "tea cup pot") }
+}
+
+// ---------------------------------------------------------------------------
+// A child that is late
+
+@derive(temporal.WorkflowFunction)
+pub fn courier(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Store.execute_ship(order, quick())? }
+
+/// Gives a courier, who has a task queue of its own, five minutes. Then gives
+/// the money back. The parcel may have left all the same, on a worker that
+/// never said so: `recall` sees to that.
+priv fn send_courier(order: str, recall: bool) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Store.execute_charge(order, quick())?
+    courier.execute_child(order, id: "courier-$order", task_queue: .Some("couriers"), execution_timeout: .Some(minutes(5))) catch {
+        temporal.Failure { .. } => if recall { Store.execute_cancel_order(order, quick())? } else { Store.execute_refund(order, quick())? },
+        _ => ?,
+    }
+}
+@derive(temporal.WorkflowFunction)
+pub fn courier_or_refund(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } { send_courier(order, false)? }
+@derive(temporal.WorkflowFunction)
+pub fn courier_or_cancel(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } { send_courier(order, true)? }
+
+test "a courier is never late while there are workers" {
+    provide { OpenStore } {
+        for during in [all_well(), temporal.testing.SimulateOptions { during: temporal.testing.Conditions { workers_fail: .Sometimes } }] {
+            std.test.assert_eq("wrong", wrong_in(200, courier_or_refund_workflow.with_child(courier_workflow), during), 0)
+        }
+    }
+}
+
+test "an order whose courier is late is canceled" (seed: u64, mut tape: std.Tape) {
+    provide { OpenStore } {
+        let end = temporal.testing.simulate(mut tape, courier_or_cancel_workflow.with_child(courier_workflow), "tea", gone_for(10))?
+        assert is_square("tea")
+        assert Orders.is("shipped", "tea") == (end == "shipped")
+    }
+}
+
+test "workers that go down at each place in turn make a courier late, and show a refund that isn't enough" {
+    let faults = temporal.testing.each_fault(workers_down: minutes(10))
+    let late: u64 = 0
+    let wrong: u64 = 0
+    while faults.next()? {
+        provide { OpenStore } {
+            if faults.simulate(courier_or_refund_workflow.with_child(courier_workflow), "tea")? == "refunded" { late += 1 }
+            if !is_square("tea") { wrong += 1 }
+        }
+    }
+    // When it had shipped, and nobody could say so.
+    std.test.assert_eq("shipped and refunded", wrong, 3)
+    assert late > wrong
+}
+
+// ---------------------------------------------------------------------------
+// What finds the ones that aren't ready
+
+test "some seeds catch each shop that isn't ready for its workers to be gone" {
+    provide { OpenStore } {
+        for (name, during) in [("workers there", all_well()), ("workers gone", gone_for(10))] {
+            let gone = name == "workers gone"
+            let found = [
+                wrong_in(200, ship_or_fail_workflow, during) > 0, wrong_in(200, ship_or_refund_workflow, during) > 0, wrong_in(200, ship_by_workflow, during) > 0,
+                [seed for seed in 0..200 if { let tape = std.tape.fresh(seed); sell_by_offer(mut tape, false, during)? > 300 }].len() > 0,
+            ]
+            std.test.assert_eq(name, found, [gone, gone, gone, gone])
+        }
+    }
+}
+
+test "workers that go down at each place in turn find an unhandled timeout for sure" {
+    let faults = temporal.testing.each_fault(workers_down: minutes(10))
+    let failed: u64 = 0
+    let unpaid: u64 = 0
+    while faults.next()? {
+        provide { OpenStore } {
+            if (try faults.simulate(ship_or_fail_workflow, "tea")) is .Err(_) { failed += 1 }
+            if !is_square("tea") { unpaid += 1 }
+        }
+    }
+    // Before a worker ships it, and once it did but hasn't said so.
+    std.test.assert_eq("failed, and paid but not shipped", (failed, unpaid), (2, 1))
+    let refunds = temporal.testing.each_fault(workers_down: minutes(10))
+    let wrong: u64 = 0
+    while refunds.next()? { provide { OpenStore } { let _ = refunds.simulate(ship_or_refund_workflow, "tea")?; if !is_square("tea") { wrong += 1 } } }
+    std.test.assert_eq("shipped and refunded", wrong, 1)
+}
+
+test "an order that no worker ships in time is canceled, whichever fault strikes" {
+    let faults = temporal.testing.each_fault(workers_down: minutes(10))
+    while faults.next()? { provide { OpenStore } { let _ = faults.simulate(ship_or_cancel_workflow, "tea")?; assert is_square("tea") } }
+    let without = temporal.testing.each_fault()
+    while without.next()? { provide { OpenStore } { let _ = without.simulate(ship_or_cancel_workflow, "tea")? } }
+    // One more for each place: five steps and five tasks held.
+    std.test.assert_eq("more runs", faults.report().runs - without.report().runs, 10)
+}
