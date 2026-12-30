@@ -99,6 +99,28 @@ In the other half they keep none, because kept histories make some mistakes rare
 
 Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK or its test server.
 
+### Code that crashes its worker
+
+A trap in your code ends the [worker's program](DEFINITIONS.md#when-a-worker-crashes), and it would end a test too. So raise `temporal.testing.crash()` where the trap would be, in a fake activity or in a workflow:
+
+```blood
+fn charge(order: str) -> str fails { temporal.Failure } {
+    Ledger.charge(order)
+    if temporal.Activity.info().attempt == 1 { fail temporal.testing.crash() }
+    order
+}
+```
+
+The worker crashes there, in `simulate` and in `each_fault`. If your worker runs in `temporal.with_restarts`, say so:
+
+```blood
+simulate(mut tape, checkout_workflow, "order-1", with_restarts: true)?
+```
+
+Then every task that a crash ends is reported as failed, those of the simulation's own crashes too. The next attempt starts after the backoff, and an activity without attempts left fails with `WorkerCrashed`. Without it, both happen only at the timeout.
+
+A workflow that crashes the worker twice itself, or by a local activity, is set aside. A new version runs it again, so `broken_workflow.upgraded_to(checkout_workflow)` tests how it gets over a bad deploy. If no newer version comes, the simulation fails with `WorkflowSetAside`. The simulation's own crashes don't count. On a real worker they do, so a workflow can be set aside by chance there, which isn't simulated. Nor is the wait before the next worker, or that other activities on the same worker lose an attempt.
+
 ### When the workers are gone
 
 Choose a time that is longer than the timeouts and deadlines you want to test. Then the workflow may rightly end in another way, or fail. Assert what must hold in each case:

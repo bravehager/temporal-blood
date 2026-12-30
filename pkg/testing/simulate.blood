@@ -38,6 +38,11 @@ priv layer FaultyServer = { temporal.server.Persistence.Memory, temporal.testing
     /// that keep histories also lose some, when the tape says so, and in half
     /// of the runs they keep none.
     pub max_cached_workflows: u64 = temporal.internal.CACHED_WORKFLOWS
+    /// Whether your worker runs in `temporal.with_restarts`. The tasks that a
+    /// crash ends are then reported as failed, instead of timing out. A workflow
+    /// whose own code crashes the worker twice (`crash`) is set aside until a new
+    /// version comes.
+    pub with_restarts: bool = false
 }
 
 /// Runs workflow `def` with `input` to completion on an in-memory server
@@ -125,7 +130,7 @@ priv fn simulate_on_tape<W: temporal.WorkflowSet>(mut tape: std.Tape, w: W, name
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     internal.check_deploys(w)?
     let mine = std.mem.replace(mut tape, std.tape.fresh(0))
-    let log = internal.Story { keeping: keeping.clone() }
+    let log = internal.Story { keeping: keeping.clone(), parents: internal.Parents.new(options.with_restarts) }
     std.sys.Clock.Test.reset()
     let result = provide { std.sim.SimTapeStore, temporal.server.Bugs.None, internal.Stops.None } {
         std.sim.TapeCtrl.load_tape(move mine)
@@ -187,6 +192,8 @@ struct temporal.testing.internal.Story {
     hung: Vec<internal.HungAttempt> = []
     /// What the workers keep between tasks.
     keeping: internal.Keeping = internal.Keeping {}
+    /// What starts them again after a crash, if anything does.
+    parents: internal.Parents = internal.Parents {}
 }
 
 /// The worker that does workflow tasks.
@@ -460,6 +467,7 @@ priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, version: u64, mut 
         .Ok(.None) => return false,
         .Err(e) => if e.kind == .Unavailable { log.unavailable("polling for a workflow task", e); return false } else { fail e },
     }
+    if task.query.is_none() && log.parents.has_set_aside(run_id_of(task), version) { return true }
     // Losing a page is losing the task: it times out and is handed out again.
     let before = log.keeping.take(version, task)
     let had_some = !before.is_empty()
@@ -506,13 +514,21 @@ priv fn temporal.testing.internal.Story.keeps_after(mut log: internal.Story, rep
 priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, version: u64, mut holder: internal.Holder, mut late: Vec<Late>, mut log: internal.Story) -> bool
     needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     let child = holder.child_suffix()
+    let noted: Option<temporal.internal.NotedTask> = .None
     // An attempt that has ended may be heard of before the others begin.
     let has_slot = !holder.has_news(std.sys.Clock.wall()) || internal.Chaos.pick(2) == 0
     let reply = match holder.step(w, std.sys.Clock.wall(), has_slot) {
         .Free | .Waits(_) => return false,
         .Went => { log.logged(holder.take_logs(), holder.child_suffix()); return true },
         .Attempts(n) => { simulate_local_attempt(version, mut holder, if n > 1 { internal.Chaos.pick(n) } else { 0 }, mut log)?; return true },
-        .Answer(reply) => log.keeps_after(reply, version, mut holder),
+        .Answer(reply) => { noted = holder.noted(); log.keeps_after(reply, version, mut holder) },
+    }
+    if is_workflow_crash(reply) && noted is .Some(t) {
+        holder.crash()
+        log.keeping.crashed(version)
+        log.lose_local_attempts()
+        workflow_crashed(t, version, child, mut log)?
+        return true
     }
     if reply is .Failed(_) && log.fleet.excused is .Some(attempt) {
         if !log.old_worker_failed(attempt, child) { holder.crash(); return true }
@@ -526,6 +542,7 @@ priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, version: u64, mut hold
         log.keeping.crashed(version)
         log.lose_local_attempts()
         log.fault("the worker crashed holding a workflow task$child")
+        if !(reply is .Query(_)) && noted is .Some(t) { report_crash(t, mut log)? }
         return true
     }
     if workers_go_down_with("the worker did a workflow task$child", mut late, mut log) { holder.crash(); log.keeping.all_crashed(); return true }
@@ -549,9 +566,11 @@ priv fn simulate_local_attempt(version: u64, mut holder: internal.Holder, which:
     let crashes = internal.Chaos.strikes(.WorkerCrashActivity)
     if crashes && internal.Chaos.detail(2) == 1 {
         log.fault("the worker crashed before running $name")
+        let noted = holder.noted()
         holder.crash()
         log.keeping.crashed(version)
         log.lose_local_attempts()
+        if noted is .Some(t) { report_crash(t, mut log)? }
         return
     }
     let fails = if crashes { internal.FailsWhen.Never } else { fails_when() }
@@ -560,11 +579,15 @@ priv fn simulate_local_attempt(version: u64, mut holder: internal.Holder, which:
     if fails != .Before { log.ran.push((a.info.activity_type.clone(), a.info.activity_id.clone())) }
     let end = provide { temporal.testing.internal.Activities.MadeToFail(fails) } { temporal.internal.run_local_attempt(a) }
     let now = std.sys.Clock.wall()
-    if crashes {
-        log.fault("the worker ran $name, then crashed")
+    let traps = end is .Failed(f) && f.kind == CRASH
+    if crashes || traps {
+        log.fault(if traps { "$name, crashed the worker" } else { "the worker ran $name, then crashed" })
+        let noted = holder.noted()
         holder.crash()
         log.keeping.crashed(version)
         log.lose_local_attempts()
+        // Its workflow task is lost with it. So it counts as the workflow's crash.
+        if noted is .Some(t) { if traps { workflow_crashed(t, version, holder.child_suffix(), mut log)? } else { report_crash(t, mut log)? } }
     } else if fails != .Never {
         log.fault(fails.story(name, if end is .Failed(f) { f.kind.clone() } else { "" }))
         if end is .Failed(_) && holder.is_last(a.id) { log.fault("${a.info.activity_type}${holder.child_suffix()} isn't tried again") }
@@ -599,6 +622,7 @@ priv fn simulate_activity_task(mut late: Vec<Late>, mut log: internal.Story) -> 
     let crashes = internal.Chaos.strikes(.WorkerCrashActivity)
     if crashes && internal.Chaos.detail(2) == 1 {
         log.fault("the worker crashed before running $name")
+        report_crash(temporal.internal.noted_activity(task), mut log)?
         return true
     }
     let run_id = if task.workflow_execution is .Some(x) { x.run_id.clone() } else { "" }
@@ -610,8 +634,9 @@ priv fn simulate_activity_task(mut late: Vec<Late>, mut log: internal.Story) -> 
     let shuts_down: Option<u64> = if !crashes && fails == .Never && !slow && internal.Chaos.strikes(.WorkerShutsDown) { .Some(1 + internal.Chaos.detail(LATEST_LOOK)) } else { .None }
     let (reply, looks, shut_down) = provide { temporal.testing.internal.Activities.MadeToFail(fails) } { temporal.internal.handle_during_shutdown(task, queue, worker, shuts_down) }
     if looks > 0 && !crashes && fails == .Never && !slow { internal.Chaos.asked(looks) }
-    if crashes {
-        log.fault("the worker ran $name, then crashed before reporting it")
+    if crashes || is_crash_of(reply) {
+        log.fault(if crashes { "the worker ran $name, then crashed before reporting it" } else { "$name, crashed the worker" })
+        report_crash(temporal.internal.noted_activity(task), mut log)?
         return true
     }
     let did = match reply { .Failed(r) => fails.story(name, temporal.Failure.from_wire(r.failure).kind), _ => fails.story(name, "") }
