@@ -1,0 +1,198 @@
+/// The search attributes that the namespace defines, as Temporal has them on
+/// SQL: there is a fixed number of columns for each type, and a definition
+/// gives one of them a name. Runs, events and visibility have the values under
+/// the columns' names, which nobody outside the server sees. So whatever comes
+/// in is translated once it is checked, and whatever goes out is translated
+/// back. The rules are from service/frontend/operator_handler.go and
+/// common/searchattribute/mapper.go.
+namespace temporal.server
+
+/// The columns for each type.
+priv const COLUMNS: [(str, ValueType, u64); 7] = [("Bool", .Bool, 3), ("Datetime", .Datetime, 3), ("Double", .Double, 3), ("Int", .Int, 3), ("Keyword", .Keyword, 10), ("KeywordList", .KeywordList, 3), ("Text", .Text, 3)]
+
+priv fn column(kind: str, n: u64) -> str { if n < 10 { "${kind}0$n" } else { "$kind$n" } }
+
+/// What values column `name` has. `.None` if there is no such column.
+fn column_type(name: str) -> Option<ValueType> {
+    if name.len() < 5 { return .None }
+    let digits = name.len() - 2
+    for (kind, ty, count) in COLUMNS {
+        if digits != kind.len() || !name.starts_with(kind) { continue }
+        for n in 1..=count { if column(kind, n) == name { return .Some(ty) } }
+    }
+    .None
+}
+
+/// What the namespace defines.
+@derive(Eq, Show) struct Definitions { priv all: Vec<temporal.server.persistence.executions.SearchAttributeAlias> = [] }
+
+priv fn namespace_record() -> temporal.server.persistence.executions.NamespaceRecord needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    temporal.server.persistence.executions.Executions.namespace_record() catch { e => fail error_from_executions(e) }
+}
+
+fn definitions() -> Definitions needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } { Definitions { all: namespace_record()?.search_attributes } }
+
+/// The same, as a description of the namespace has it.
+fn Definitions.config(d: Definitions) -> temporal.api.namespace.v1.NamespaceConfig {
+    temporal.api.namespace.v1.NamespaceConfig { custom_search_attribute_aliases: [temporal.api.namespace.v1.NamespaceConfig_CustomSearchAttributeAliasesEntry { key: a.column.clone(), value: a.alias.clone() } for a in d.all] }
+}
+
+/// The definitions, read only if `all` has a name that needs them.
+fn definitions_for(all: temporal.api.common.v1.SearchAttributes) -> Definitions needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if all.indexed_fields.any({ f => needs_definition(f.key) }) { definitions()? } else { Definitions {} }
+}
+
+priv fn needs_definition(name: str) -> bool { column_type(name).is_some() || known(name) is .Undefined }
+
+/// The definitions, if one of `commands` has search attributes that need them.
+fn definitions_for_commands(commands: [temporal.api.command.v1.Command]) -> Definitions needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    for c in commands {
+        let sent: Option<temporal.api.common.v1.SearchAttributes> = match c.attributes {
+            .Some(.UpsertWorkflowSearchAttributesCommandAttributes(a)) => a.search_attributes.clone(),
+            .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => a.search_attributes.clone(),
+            .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(a)) => a.search_attributes.clone(),
+            _ => .None,
+        }
+        if sent is .Some(all) && all.indexed_fields.any({ f => needs_definition(f.key) }) { return definitions()? }
+    }
+    Definitions {}
+}
+
+/// The column of attribute `alias`.
+fn Definitions.column_of(d: Definitions, alias: str) -> Option<str> { if d.all.find_index({ a => a.alias == alias }) is .Some(i) { .Some(d.all[i].column.clone()) } else { .None } }
+
+/// The attribute in `column`. `.None` if it was removed.
+priv fn Definitions.alias_of(d: Definitions, column: str) -> Option<str> { if d.all.find_index({ a => a.column == column }) is .Some(i) { .Some(d.all[i].alias.clone()) } else { .None } }
+
+/// What an error calls the attribute that is stored as `name`.
+fn Definitions.name_of(d: Definitions, name: str) -> str { d.alias_of(name) ?? name.clone() }
+
+/// `sent` as it is stored, or what is wrong with it: a name that nothing
+/// defines. Names are looked up before anything else is checked.
+fn Definitions.to_columns(d: Definitions, sent: temporal.api.common.v1.SearchAttributes) -> Result<temporal.api.common.v1.SearchAttributes, str> {
+    let out = temporal.api.common.v1.SearchAttributes {}
+    for f in sent.indexed_fields {
+        let key = if needs_definition(f.key) { d.column_of(f.key) ?? return .Err("Namespace default has no mapping defined for search attribute ${f.key}") } else { f.key.clone() }
+        out.indexed_fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key, value: f.value.clone() })
+    }
+    .Ok(out)
+}
+
+/// What is stored as `all`, as clients and workers get it: under the names
+/// that the namespace gives, and with types. A value whose attribute was
+/// removed is left out. It is still there, and shows again if a new attribute
+/// gets its column.
+fn Definitions.to_aliases(d: Definitions, all: temporal.api.common.v1.SearchAttributes) -> temporal.api.common.v1.SearchAttributes {
+    let out = temporal.api.common.v1.SearchAttributes {}
+    for f in with_types(all).indexed_fields {
+        let key = if column_type(f.key).is_some() { d.alias_of(f.key) ?? continue } else { f.key.clone() }
+        out.indexed_fields.push(temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key, value: f.value.clone() })
+    }
+    out
+}
+
+/// `Definitions.to_aliases`, with the definitions as they are now.
+fn shown_search_attributes(all: temporal.api.common.v1.SearchAttributes) -> temporal.api.common.v1.SearchAttributes needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } { definitions_for(all)?.to_aliases(all) }
+
+/// Makes `events` what clients and workers get. The stored ones keep their
+/// search attributes as they are stored.
+fn show_search_attributes(mut events: Vec<temporal.api.history.v1.HistoryEvent>) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let defined: Option<Definitions> = .None
+    for i in 0..events.len() {
+        let .Some(all) = attributes_in(events[i]) else { continue }
+        if defined.is_none() && all.indexed_fields.any({ f => needs_definition(f.key) }) { defined = .Some(definitions()?) }
+        set_attributes(mut events[i], (defined.clone() ?? Definitions {}).to_aliases(all))
+    }
+}
+
+priv fn attributes_in(e: temporal.api.history.v1.HistoryEvent) -> Option<temporal.api.common.v1.SearchAttributes> {
+    match e.attributes {
+        .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) => a.search_attributes.clone(),
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => a.search_attributes.clone(),
+        .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) => a.search_attributes.clone(),
+        .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => a.search_attributes.clone(),
+        _ => .None,
+    }
+}
+
+priv fn set_attributes(mut e: temporal.api.history.v1.HistoryEvent, all: temporal.api.common.v1.SearchAttributes) {
+    match e.attributes {
+        .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) => { e.attributes = .Some(.UpsertWorkflowSearchAttributesEventAttributes(temporal.api.history.v1.UpsertWorkflowSearchAttributesEventAttributes { search_attributes: .Some(all.clone()), ..a.clone() })) },
+        .Some(.WorkflowExecutionStartedEventAttributes(a)) => { e.attributes = .Some(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { search_attributes: .Some(all.clone()), ..a.clone() })) },
+        .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) => { e.attributes = .Some(.WorkflowExecutionContinuedAsNewEventAttributes(temporal.api.history.v1.WorkflowExecutionContinuedAsNewEventAttributes { search_attributes: .Some(all.clone()), ..a.clone() })) },
+        .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => { e.attributes = .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes { search_attributes: .Some(all.clone()), ..a.clone() })) },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The operator service
+
+/// The attributes every namespace has.
+priv const SYSTEM_ATTRIBUTES: [str; 33] = ["BatcherNamespace", "BatcherUser", "BinaryChecksums", "BuildIds", "CloseTime", "ExecutionDuration", "ExecutionStatus", "ExecutionTime", "HistoryLength", "HistorySizeBytes", "ParentRunId",
+    "ParentWorkflowId", "RootRunId", "RootWorkflowId", "RunId", "StartTime", "StateTransitionCount", "TaskQueue", "TemporalChangeVersion", "TemporalExternalPayloadCount", "TemporalExternalPayloadSizeBytes",
+    "TemporalNamespaceDivision", "TemporalPauseInfo", "TemporalReportedProblems", "TemporalSchedulePaused", "TemporalScheduledById", "TemporalScheduledStartTime", "TemporalUsedWorkerDeploymentVersions",
+    "TemporalWorkerDeployment", "TemporalWorkerDeploymentVersion", "TemporalWorkflowVersioningBehavior", "WorkflowId", "WorkflowType"]
+
+/// Whether the namespace can't define an attribute called `name`.
+priv fn is_reserved(name: str) -> bool { SYSTEM_ATTRIBUTES.any({ s => s == name }) || ["NamespaceId", "MemoEncoding", "Memo", "VisibilityTaskKey"].any({ s => s == name }) || name.starts_with("Temporal") }
+
+priv fn ValueType.to_wire(ty: ValueType) -> temporal.api.enums.v1.IndexedValueType { match ty { .Text => .Text, .Keyword => .Keyword, .Int => .Int, .Double => .Double, .Bool => .Bool, .Datetime => .Datetime, .KeywordList => .KeywordList } }
+
+priv fn no_attributes() -> temporal.Error { error(.InvalidArgument, "SearchAttributes are not set on request.") }
+priv fn no_namespace() -> temporal.Error { error(.InvalidArgument, "Namespace is not set on request.") }
+
+/// Writes what the namespace defines from now on, after `record`.
+priv fn define(record: temporal.server.persistence.executions.NamespaceRecord, all: Vec<temporal.server.persistence.executions.SearchAttributeAlias>) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    temporal.server.persistence.executions.Executions.update_namespace(temporal.server.persistence.executions.NamespaceRecord { version: record.version + 1, search_attributes: all.clone() }) catch { e => fail error_from_executions(e) }
+}
+
+/// Defines search attributes. One that is there already stays as it is, also if
+/// its type is another. Temporal takes any free column, and we take the first.
+pub fn add_search_attributes(req: temporal.api.operatorservice.v1.AddSearchAttributesRequest) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if req.search_attributes.is_empty() { fail no_attributes() }
+    for a in req.search_attributes {
+        if is_reserved(a.key) { fail error(.InvalidArgument, "Search attribute ${a.key} is reserved by system.") }
+        if a.value is .Unknown(n) { fail error(.InvalidArgument, "Unknown search attribute type: $n.") }
+    }
+    if req.r#namespace.is_empty() { fail no_namespace() }
+    let record = namespace_record()?
+    let all = record.search_attributes.clone()
+    for a in req.search_attributes {
+        if all.any({ x => x.alias == a.key }) { continue }
+        let (kind, count) = match COLUMNS.find_index({ c => c.1.to_wire() == a.value }) { .Some(i) => (COLUMNS[i].0, COLUMNS[i].2), .None => ("Unspecified", 0u64) }
+        let free: Option<str> = .None
+        for n in 1..=count { if free.is_none() && !all.any({ x => x.column == column(kind, n) }) { free = .Some(column(kind, n)) } }
+        let .Some(there) = free else { fail error(.InvalidArgument, "Unable to create search attributes: cannot have more than $count search attribute of type $kind.") }
+        all.push(temporal.server.persistence.executions.SearchAttributeAlias { column: there, alias: a.key.clone() })
+    }
+    if all.len() == record.search_attributes.len() { return }
+    define(record, all)?
+}
+
+/// Removes search attributes. A name that nothing defines is no error.
+pub fn remove_search_attributes(req: temporal.api.operatorservice.v1.RemoveSearchAttributesRequest) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if req.search_attributes.is_empty() { fail no_attributes() }
+    if req.r#namespace.is_empty() { fail no_namespace() }
+    let record = namespace_record()?
+    let all = record.search_attributes.clone()
+    for name in req.search_attributes {
+        let there = all.len()
+        all.retain { a => a.alias != name }
+        if all.len() == there && (!needs_definition(name) || column_type(name).is_some()) { fail error(.InvalidArgument, "Unable to remove non-custom search attributes: $name.") }
+    }
+    if all.len() == record.search_attributes.len() { return }
+    define(record, all)?
+}
+
+pub fn list_search_attributes(req: temporal.api.operatorservice.v1.ListSearchAttributesRequest) -> temporal.api.operatorservice.v1.ListSearchAttributesResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if req.r#namespace.is_empty() { fail no_namespace() }
+    let out = temporal.api.operatorservice.v1.ListSearchAttributesResponse {}
+    for a in definitions()?.all {
+        if column_type(a.column) is .Some(ty) { out.custom_attributes.push(temporal.api.operatorservice.v1.ListSearchAttributesResponse_CustomAttributesEntry { key: a.alias.clone(), value: ty.to_wire() }) }
+    }
+    for name in SYSTEM_ATTRIBUTES {
+        if known(name) is .Settable(ty) | .Listed(ty) | .ServerOnly(ty) { out.system_attributes.push(temporal.api.operatorservice.v1.ListSearchAttributesResponse_SystemAttributesEntry { key: name.clone(), value: ty.to_wire() }) }
+    }
+    out
+}
