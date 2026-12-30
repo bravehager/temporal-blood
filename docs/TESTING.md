@@ -68,7 +68,7 @@ simulate(mut tape, checkout_workflow, "order-1", during: temporal.testing.Condit
 | Setting | What happens | What it finds |
 |---|---|---|
 | `calls_fail` | Calls to the server fail, or succeed and lose their reply | Deadlines that are too tight |
-| `workers_fail` | Workers crash, or answer after a timeout | Activities that aren't idempotent |
+| `workers_fail` | Workers crash, hang, or answer after a timeout | Activities that aren't idempotent, and ones that do harm when they run late |
 | `timers_late` | Timers and timeouts fire late | Deadlines that are too tight |
 | `outage` | The server goes down once, for that long. No timer fires until it is back | Overdue timers, and finished work that couldn't be reported and runs again |
 
@@ -91,6 +91,7 @@ An outage starts at a different moment for each seed, and in some runs the workf
 |---|---|
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
+| A worker begins an activity and [hangs](#attempts-that-hang) | The activity runs again, and later the first attempt does its work too, perhaps after the workflow has closed |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
 | The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
@@ -99,13 +100,32 @@ An outage starts at a different moment for each seed, and in some runs the workf
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions, or get there late | Work starts in any order |
 
-Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first three faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
+Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first four faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
 A workflow that continues as new goes on in the simulation, in all the tests on this page. You get its last run's result. A signal or update that a client has to send again may have reached the run before, so expect it twice: Temporal knows a repeated one only within a run.
 
 Not simulated yet: queries from a client, heartbeats sent while an activity runs (the next attempt gets them only if this one fails), several workflows in one run, and faults outside Temporal, such as your payment provider timing out. Put that last one in the layer the test provides.
+
+### Attempts that hang
+
+A worker can begin an attempt and stand still, because its machine is paused, say. The attempt times out, the next one runs, and the workflow goes on. Then the first attempt wakes up and does its work. Suppose an activity looks whether the order is charged, and charges it if not:
+
+```text
+0.000s the worker began take, attempt 1, and hung
+11.000s the worker ran take, attempt 2
+11.000s the worker ran give_back, attempt 1
+11.000s take, attempt 1, went on and finished after the workflow closed
+```
+
+The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that.
+
+`simulate` lets an attempt hang for up to twice its timeout, or for as long as it takes. Once it has timed out, it can go on between any two steps of the others. `each_fault` has each attempt hang until the workflow has closed. Both return only when every attempt has gone on, so your asserts see what it did. Only a crash of the worker ends an attempt that hangs, and only that of a local activity.
+
+An attempt that hangs has its own number and start time in `Activity.info()`. `Activity.is_canceled()` stays false in it. On a real worker a heartbeat would tell it to stop, but it can also hang after it last asked.
+
+An attempt hangs before its code begins, and then runs in one go. So two attempts never run at the same time, and these tests don't find an activity that looks, waits, and then acts on what it saw.
 
 ## Stop it at every moment
 
