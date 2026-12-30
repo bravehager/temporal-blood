@@ -1,0 +1,129 @@
+/// Workers that the code they run crashes, with and without
+/// `temporal.with_restarts`.
+namespace temporal.testing
+
+/// How long an attempt may take. Nobody waits that long after a crash that is
+/// reported.
+priv const LONG: std.time.Duration = std.time.seconds(3600)
+
+priv shareable service Till { fn charge(); fn charges() -> u64; }
+priv fn no_charges() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+priv layer Till.Memory: Till {
+    let made: std.sync.Atomic<u64> = no_charges()
+    fn charge() { let _ = made.fetch_add(1, .Relaxed) }
+    fn charges() -> u64 { made.load(.Relaxed) }
+}
+
+@derive(temporal.ActivityDefinitions)
+service Cashier {
+    /// Charges, and crashes the worker in its first `crashes` attempts.
+    fn charge(crashes: u64) -> u64 fails { temporal.Failure };
+}
+layer Cashier.Live: Cashier needs { Till, temporal.Activity } {
+    fn charge(crashes: u64) -> u64 fails { temporal.Failure } {
+        Till.charge()
+        let attempt = temporal.Activity.info().attempt
+        if attempt <= crashes { fail crash() }
+        attempt
+    }
+}
+
+/// What the workflow sees, and how long it took.
+priv fn paid(crashes: u64, move retry: temporal.RetryPolicy) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let began = temporal.Workflow.now()
+    let end = try { Cashier.execute_charge(crashes, temporal.ActivityOptions { close_timeouts: .StartToClose(LONG), retry })? } catch {
+        temporal.Failure { kind, .. } => { return "$kind, ${if std.time.between(began, temporal.Workflow.now()) >= LONG { "late" } else { "soon" }}" },
+        _ => ?,
+    }
+    "attempt $end, ${if std.time.between(began, temporal.Workflow.now()) >= LONG { "late" } else { "soon" }}"
+}
+
+@derive(temporal.WorkflowFunction)
+fn paying(crashes: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { paid(crashes, temporal.RetryPolicy {})? }
+@derive(temporal.WorkflowFunction)
+fn paying_once(crashes: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { paid(crashes, temporal.RetryPolicy { maximum_attempts: .Some(1) })? }
+/// Its retry policy says that nobody knows what a lost attempt did.
+@derive(temporal.WorkflowFunction)
+fn paying_warily(crashes: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { paid(crashes, temporal.RetryPolicy { non_retryable_error_types: ["TemporalTimeout:StartToClose"] })? }
+
+priv fn calm(with_restarts: bool) -> SimulateOptions { SimulateOptions { during: Conditions {}, with_restarts } }
+
+/// How `def` ends if its activity crashes the worker twice, and the charges.
+priv fn ends<H, W, R: temporal.WorkflowSet>(def: temporal.WorkflowDef<u64, str, H, W, R>, with_restarts: bool) -> str needs { std.sys.Stdio } fails { temporal.Failure } {
+    provide { Simulated, Till.Memory, Cashier.Live, Cashier.Worker } {
+        let tape = std.tape.fresh(1)
+        let end = simulate(mut tape, def, 2, calm(with_restarts))?
+        "$end, ${Till.charges()} charges"
+    }
+}
+
+test "an activity crashes its worker, and goes on at once only if the crash is reported" {
+    provide { std.sys.SystemStdio } {
+        std.test.assert_eq("with", ends(paying_workflow, true)?, "attempt 3, soon, 3 charges")
+        std.test.assert_eq("without", ends(paying_workflow, false)?, "attempt 3, late, 3 charges")
+        std.test.assert_eq("the last attempt", ends(paying_once_workflow, true)?, "WorkerCrashed, soon, 1 charges")
+        std.test.assert_eq("no retry after a timeout", ends(paying_warily_workflow, true)?, "WorkerCrashed, soon, 1 charges")
+    }
+}
+
+/// Its own code crashes the worker, after a second.
+@derive(temporal.WorkflowFunction)
+fn doomed(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    fail crash()
+}
+@derive(temporal.WorkflowFunction)
+fn mended(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(1))?
+    "mended"
+}
+/// A local activity belongs to its workflow's task, so this is no better.
+@derive(temporal.WorkflowFunction)
+fn doomed_by_local(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    "${Cashier.execute_local_charge(9, temporal.LocalActivityOptions { close_timeouts: .StartToClose(LONG) })?}"
+}
+
+/// How a workflow ends that crashes its workers, and how often.
+priv fn fate<H, W, R: temporal.WorkflowSet>(def: temporal.WorkflowDef<temporal.NoValue, str, H, W, R>, seed: u64, with_restarts: bool) -> str needs { std.sys.Stdio } {
+    provide { Simulated, Till.Memory, Cashier.Live, Cashier.Worker } {
+        let tape = std.tape.fresh(seed)
+        match try simulate(mut tape, def, temporal.NoValue {}, calm(with_restarts)) { .Ok(s) => s.clone(), .Err(f) => "${f.kind}: ${f.message}" }
+    }
+}
+
+test "a workflow that crashes two workers is set aside" {
+    provide { std.sys.SystemStdio } {
+        std.test.assert_eq("set aside", fate(doomed_workflow, 1, true), "WorkflowSetAside: the workflow's code crashed two workers, so no other runs it, and no newer version comes")
+        std.test.assert_eq("by a local activity", fate(doomed_by_local_workflow, 1, true), "WorkflowSetAside: the workflow's code crashed two workers, so no other runs it, and no newer version comes")
+        std.test.assert_eq("nobody stops it", fate(doomed_workflow, 1, false), "WorkflowStuck: the workflow's code crashed 20 workers, and would go on to")
+    }
+}
+
+test "a new version runs a workflow that was set aside" (seed: u64) {
+    provide { std.sys.SystemStdio } {
+        for i in 0..10u64 { std.test.assert_eq("seed ${seed * 10 + i}", fate(doomed_workflow.upgraded_to(mended_workflow), seed * 10 + i, true), "mended") }
+    }
+}
+
+test "workers that restart lose nothing, whatever else goes wrong" (seed: u64) {
+    for i in 0..20u64 {
+        let tape = std.tape.fresh(seed * 20 + i)
+        provide { Simulated, Till.Memory, Cashier.Live, Cashier.Worker } {
+            let end = simulate(mut tape, paying_workflow, 2, SimulateOptions { during: Conditions { calls_fail: .Sometimes, workers_fail: .Often }, with_restarts: true })?
+            assert end.starts_with("attempt ")
+            assert Till.charges() >= 1
+        }
+    }
+}
+
+test "each_fault reports the crashes too" {
+    for with_restarts in [true, false] {
+        let faults = each_fault(with_restarts: with_restarts)
+        let late: u64 = 0
+        while faults.next()? {
+            provide { Simulated, Till.Memory, Cashier.Live, Cashier.Worker } { if faults.simulate(paying_workflow, 1)?.ends_with("late") { late += 1 } }
+        }
+        // Without a report, the healthy run is late already.
+        if with_restarts { assert late < faults.report().runs / 2 } else { assert late > faults.report().runs / 2 }
+    }
+}
