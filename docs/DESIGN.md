@@ -60,14 +60,14 @@ A worker reports only the first failure of a workflow task. The server sends a f
 
 The hard part is timing. When the workflow first ran, a wait may have blocked for several tasks before its answer came. The rerun has every answer already, but must behave as if it didn't. So the engine tracks which workflow task the original run had reached:
 
-- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it.
+- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it (`pkg/temporal/read_history.blood`).
 - Waiting for something tagged later than the current task moves the current task forward to it.
 - `wait_any` moves to the earliest task at which any of its handles was ready, then picks the first ready one in argument order.
 - `Workflow.now()` is the start time of the current task.
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return every task is also a replay test. A worker can keep the history between tasks ([Kept histories](#kept-histories)), but not the code.
 
 ### Handlers
 
@@ -179,6 +179,7 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
+| `max_cached_workflows` | 0, where Rust has 1,000 | Rust's core |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
@@ -189,6 +190,19 @@ Each workflow task runs on a thread of its own, so the code of different runs ru
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
 A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
+
+### Kept histories
+
+With `max_cached_workflows`, a worker keeps the histories of that many runs between their tasks, decoded (`pkg/temporal/kept_histories.blood`). It asks for each run's next task on a [sticky queue](#matching) of its own, and gets only the new events. The code still runs from its start, on the same history as without the cache, so the cache can't change what a workflow does as long as the events are the right ones.
+
+- A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
+- If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
+- A query uses what is there, and changes nothing.
+- The history that has waited longest leaves first. There is no limit by size, so the option has to fit the memory: an event takes about 3 KB once decoded, so a history of 1,000 events takes 3 MB.
+- One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
+- As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
+
+It is off by default.
 
 ### Tasks without a poll
 
@@ -232,7 +246,7 @@ When its token is canceled, the worker stops polling. It then waits for the task
 The worker oversees its activities while the pollers run beside it ([`attempts.blood`](../pkg/temporal/attempts.blood)). It sleeps until a deadline or until there is news, and:
 
 - **It tells an activity that its time is up.** The server's timeouts are counted from when the task came, plus five seconds, as in Rust. The heartbeat timeout starts again whenever the server has taken a heartbeat. Rust leaves out schedule-to-close, since the clocks of worker and server may differ. Ours compares no clocks: how much of that timeout was gone when the attempt started is the difference between two times in the task, both the server's.
-- **It tells the server that the worker stops,** with `ShutdownWorker`. Every poll has the worker's key (`worker_instance_key`), so the server ends those that wait. The order matters: first the token is canceled, after which no poller starts another poll, and then the call is made. A poll that was just about to start comes back empty at once.
+- **It tells the server that the worker stops,** with `ShutdownWorker`. Every poll has the worker's key (`worker_instance_key`), so the server ends those that wait. The order matters: first the token is canceled, after which no poller starts another poll, and then the call is made. A poll that was just about to start comes back empty at once. The same call names the worker's sticky queue, if it has one. Answers that it sends after that no longer ask for that queue.
 - **It tells activities to stop** once the worker's grace period is over, and logs which ones it still waits for.
 
 An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
@@ -299,7 +313,7 @@ A task only names a run, an event and an attempt, and which version of a worker 
 
 Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Fairness and rate limits aren't modeled either.
 
-**Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once.
+**Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. A query goes to the sticky queue first too. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once.
 
 **Versions.** A worker with versioning only gets tasks for its version. `pkg/server/user_data.blood` holds what each partition knows of the deployments whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. A copy catches up when a worker polls its partition, and when a deployment tells the queue something, which it repeats until every copy has it. `pkg/server/routing.blood` decides from that data which version a task goes to, each time that a worker polls. So a task that waits when the current version changes goes to the new one.
 
