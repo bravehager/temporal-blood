@@ -669,6 +669,23 @@ A replay checks that the memo changed at this point, and not to what. A query
 handler can read it but not change it, and a branch of `temporal.all` can
 change it but not read it.
 
+### Current details
+
+A workflow can say how far it has got, in a text that can have Markdown:
+
+```blood
+temporal.Workflow.set_current_details("Waiting for **Ann** to approve")
+```
+
+Temporal's UI and `temporal workflow metadata` get it with the query
+`__temporal_workflow_metadata`. It isn't in the history, so it can only be seen
+while a worker is there to answer. The answer has nothing else: the other SDKs
+also list the workflow's handlers, and the Rust SDK doesn't.
+
+`current_details()` gives what was set up to that point, or an empty string. As
+with the memo, a query handler can read the details but not set them, and a
+branch of `temporal.all` can set them but not read them.
+
 ### Headers
 
 Headers are named values that go with a call beside its input, such as a trace
@@ -1895,9 +1912,8 @@ let h = temporal.Client.start_workflow(hello_world_workflow, "Ann", id: "hello-1
 
 `static_summary` and `static_details` say what the workflow is for, to people
 who look at it in Temporal's UI: the first in one line, the second in as many
-as it takes. They can't be changed later. A workflow can't set the current
-details that other SDKs have, as they can only be seen with a query that ours
-doesn't answer.
+as it takes. They can't be changed later. What the workflow says of itself while
+it runs are its [current details](#current-details).
 
 The workflow is given by the name its derive writes, with handlers or without.
 The other SDKs pass the class or its main function, but a Blood function can't
