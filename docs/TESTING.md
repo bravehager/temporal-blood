@@ -342,15 +342,16 @@ blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 
 ### Parents and children
 
-`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be canceled, and two may want the same workflow ID. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
+`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be stopped, and two may want the same workflow ID. Some parents close or continue as new before their children end. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
 
-- Every workflow closes once the faults stop, so no parent waits for an end it never hears of.
+- Every workflow closes once the faults stop, so no parent waits for an end it never hears of, and no child that its parent's close should stop goes on. The few that Temporal's server also leaves waiting are excepted (`is_stranded` and `waits_in_vain`).
 - A run is told once that a child started or couldn't, and once how it ended.
 - What it is told is how the child's last run closed.
 - Asking for a child starts one, and none if the parent is told that it couldn't start.
 - No child starts after its parent has closed.
 - A child's first workflow task waits until its parent knows of it.
 - Every run of a child names its parent and the root of the family.
+- A child is stopped for its parent only after that has closed, and as its parent close policy says.
 
 It has the same two tests of the checks, with the planted bugs in `child_bugs`.
 
