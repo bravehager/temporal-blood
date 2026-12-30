@@ -7,7 +7,7 @@ The server runs inside your test. That puts everything around a workflow under t
 > [!WARNING]
 > This is early, and the API will change. The server is for testing. Don't run production workflows on it.
 
-- **Simulation.** Run your workflow through crashes, lost replies, late timers and a server outage, in virtual time.
+- **Simulation.** Run your workflow through crashes, lost replies, late timers, and a time when the server or all workers are down, in virtual time.
 - **A Temporal server.** It implements the workflow, activity, timer, signal and query parts of Temporal's API, in memory or on SQLite, called directly or over gRPC.
 - **An SDK.** Workflows and activities are plain Blood functions. Workers and clients also run against a real Temporal server.
 - **Checked against Temporal.** The server's histories are compared, event by event, with histories recorded from Temporal v1.33.0.
