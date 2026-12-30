@@ -27,9 +27,9 @@ from pathlib import Path
 BUILD = Path(__file__).resolve().parents[2] / "build"
 RUST = str(BUILD / "perf-rust/release/temporal-perf-rust")
 BLOOD = str(BUILD / "temporal-perf-worker")
-# What follows the address and the queue: how many histories ours keeps, off by
-# default. 1000 is Rust's default.
-WORKERS = {"blood": ([BLOOD], []), "blood kept": ([BLOOD], ["1000"]), "rust": ([RUST, "worker"], [])}
+# What follows the address and the queue: how many histories ours keeps. 1000 is
+# the default, as it is for Rust.
+WORKERS = {"blood": ([BLOOD], []), "no history": ([BLOOD], ["0"]), "rust": ([RUST, "worker"], [])}
 OURS = str(BUILD / "temporal-blood-server")
 SERVERS = {
     "ours": lambda port, file: [OURS, port],

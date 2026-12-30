@@ -36,11 +36,11 @@ Two fifths of the CPU that our worker uses for `throughput_stress` goes to readi
 
 ## Beside the Rust SDK
 
-`compare.py` runs our worker (`worker.blood`) and a Rust one (`rust/`) with the same workflows, server and client. Its first lines say what to build. Rust uses its default settings, which keep up to 1000 workflows between their tasks. Ours runs with its defaults, and again with `max_cached_workflows: 1000`, which keeps their histories.
+`compare.py` runs our worker (`worker.blood`) and a Rust one (`rust/`) with the same workflows, server and client. Its first lines say what to build. Both use their default settings. Rust's keep up to 1000 workflows between their tasks, and ours the histories of 1000. Ours also runs with `max_cached_workflows: 0`, which keeps none.
 
-Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon, with the worker on a core of its own and our server in memory. The least and the most of three runs. Histories are only kept on one core since the commit "Keep histories on a machine with one CPU too".
+Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon, with the worker on a core of its own and our server in memory. The least and the most of three runs. That was before keeping histories became the default, with `max_cached_workflows: 1000`.
 
-| Median time of a workflow | Ours | Ours, histories kept | Rust |
+| Median time of a workflow | Ours, no histories kept | Ours, histories kept | Rust |
 |---|---|---|---|
 | 1 activity, 20 at once | 6.0 to 6.4 ms | 6.5 to 7.0 ms | 19 to 21 ms |
 | 10 activities in turn, 20 at once | 43 to 60 ms | 35 to 44 ms | 95 to 100 ms |
@@ -50,7 +50,7 @@ Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon,
 | 5 activities with 100 KB each, 10 at once | 71 to 74 ms | 52 to 63 ms | 57 to 59 ms |
 | 500 activities in turn, alone | 3.0 to 3.3 s | 0.59 to 0.60 s | 0.32 to 0.39 s |
 
-| Worker's CPU for one, and its peak memory | Ours | Ours, histories kept | Rust |
+| Worker's CPU for one, and its peak memory | Ours, no histories kept | Ours, histories kept | Rust |
 |---|---|---|---|
 | 1 activity, 20 at once | 0.27 to 0.30 ms, 17 MB | 0.24 to 0.26 ms, 15 MB | 1.0 ms, 19 MB |
 | 10 activities in turn, 20 at once | 2.3 to 2.9 ms, 29 MB | 1.8 to 2.1 ms, 31 MB | 4.7 to 5.1 ms, 21 MB |
@@ -83,14 +83,18 @@ So with histories kept, some 70% of the time is still spent on going through the
 
 ## Beside Temporal's dev server
 
-Both keep their data in a new SQLite file (`compare.py --server ours-file` and `temporal-file`), with our worker. Two runs of each, with Temporal CLI's server 1.33.0.
+`compare.py --server` says where the server keeps its data. With `ours` it is in memory, as in the tables above. With `ours-file` and `temporal-file` it is in a new SQLite file with a write-ahead log.
 
-| | Workflows a second, our server | Temporal's | Server's CPU for one, ours | Temporal's | Server's peak memory, ours | Temporal's |
-|---|---|---|---|---|---|---|
-| 1 activity, 20 at once | 39 | 33 | 13 ms | 27 ms | 32 MB | 190 MB |
-| 10 activities, 20 at once | 8.5 to 8.7 | 9.7 to 10.5 | 62 ms | 90 to 98 ms | 32 MB | 189 MB |
-| 100 signals, 5 at once | 2.6 to 2.8 | 3.3 to 4.0 | 209 to 221 ms | 280 to 330 ms | 33 MB | 178 MB |
-| 50 updates, 5 at once | 3.3 | 2.6 | 194 ms | 327 to 353 ms | 33 MB | 182 MB |
-| 5 x 100 KB, 10 at once | 9.4 to 10.2 | 12.4 to 13.6 | 66 to 70 ms | 88 to 100 ms | 45 MB | 321 MB |
+Both servers with a file, our worker (histories kept) and the Rust client. The least and the most of three runs of four seconds, on December 30, 2026, with Temporal CLI's server 1.33.0. Peak memory is from one run.
 
-Ours uses less CPU and memory in all of them, but gets less done in three of the five. In memory, the same server does 3500 a second of the first.
+| | Workflows a second, our server | Temporal's | Median time of one, ours | Temporal's | Server's CPU for one, ours | Temporal's | Server's peak memory, ours | Temporal's |
+|---|---|---|---|---|---|---|---|---|
+| 1 activity, 20 at once | 280 to 306 | 57 to 68 | 65 to 71 ms | 230 to 271 ms | 2.6 to 2.8 ms | 20 to 24 ms | 31 MB | 201 MB |
+| 10 activities, 20 at once | 88 to 109 | 20 to 24 | 184 to 227 ms | 787 to 951 ms | 7.3 to 9.3 ms | 62 to 77 ms | 32 MB | 198 MB |
+| 100 signals, 5 at once | 15 to 20 | 4.2 to 5.1 | 243 to 335 ms | 1.0 to 1.2 s | 38 to 52 ms | 300 to 379 ms | 34 MB | 182 MB |
+| 50 updates, 5 at once | 17 to 22 | 9.3 to 12 | 225 to 298 ms | 423 to 535 ms | 31 to 42 ms | 154 to 191 ms | 33 MB | 215 MB |
+| 5 x 100 KB, 10 at once | 34 to 46 | 18 to 22 | 219 to 294 ms | 427 to 545 ms | 16 to 22 ms | 63 to 84 ms | 38 MB | 344 MB |
+
+- **Waits for the disk.** For a workflow with one activity Temporal has 16 to 17, counted with `strace`. Ours has 0.6 with 20 clients and 6 with one, as it commits all that came in together at once ([DESIGN.md](../../docs/DESIGN.md#storage)).
+- **What is left for ours.** By profile, two thirds of the server's CPU goes to SQLite itself. Up to 15% is reading the same SQL again for every call.
+- In memory, our server does some 3000 a second of the first.
