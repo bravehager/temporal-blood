@@ -46,7 +46,7 @@ Most SDKs keep a workflow suspended in memory between tasks. Blood has no async 
 ```blood
 fn greet(name: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
     temporal.Workflow.sleep(std.time.seconds(60))?
-    Greetings.execute_greet(name, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+    Greetings.execute_greet(name, close_timeouts: .StartToClose(std.time.seconds(10)))?
 }
 ```
 
