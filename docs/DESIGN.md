@@ -121,7 +121,7 @@ A result comes in the middle of a workflow task, and what the code does next dep
 
 The code runs again from its start for each step, also while the worker holds the task. It gives a list of the local activities it waits for, and the caller runs them and calls the engine again with the results. The engine itself runs nothing.
 
-Local and other activities share one sequence of numbers, and a marker names its activity by number alone. A branch that runs ahead can't know its number yet, because the next branch may have started an activity in an earlier step. Then the engine finishes the pass, sees what all branches started, and runs it again with the numbers.
+Local and other activities share one sequence of numbers, and a marker names its activity by number alone. A branch that runs ahead can't know its number yet, because the next branch may have started an activity in an earlier step. If history may have its result, no branch goes further than that step, because without the result the code could do something it never did. The engine then sees what all branches have started up to there, and starts the pass again with the numbers.
 
 If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
 
