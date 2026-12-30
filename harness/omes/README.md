@@ -27,6 +27,14 @@ Two things differ from the other workers, because a branch of `temporal.all` can
 - In a concurrent set, actions that set the state go first, and those that wait for it go last, one by one.
 - When one action of a concurrent set ends the workflow, the others still finish first.
 
+## A bug it found
+
+With local activities turned on, the fuzzer found a workflow that can't be replayed: a local activity runs in a branch of `temporal.all` or `temporal.both` beside an ordinary activity, and an update's handler runs one of its own at the same time. Both are canceled after a timer, once they have ended. The next replay fails with `history has a result of local activity .., but the workflow code did not start it`, each time. `repro.blood` does the same without omes, and prints `failed` for as long as the bug is there:
+
+```sh
+blood run temporal.omes.repro.main 7233
+```
+
 ## Files
 
 | | |
@@ -34,4 +42,5 @@ Two things differ from the other workers, because a branch of `temporal.all` can
 | `kitchen_sink.blood` | the workflow |
 | `activities.blood` | the activities, and what a client does from one |
 | `wire.blood` | reads omes' messages, which come as JSON or as binary protobuf |
+| `repro.blood` | the bug above, by itself |
 | `gen/fields.blood` | the messages' fields, for the binary form. `gen-fields.py` says how it is made |
