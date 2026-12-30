@@ -726,7 +726,6 @@ the state are thrown away. However the code leaves, by returning, failing or
 suspending, it is still waiting. So these mean what they say:
 
 ```blood
-let label = Shop.execute_print_label(order, options()) ?? "no label"   // the default only if it fails
 defer    { let _ = Shop.execute_unlock(order, options())? }            // once, when the workflow really leaves
 errdefer { let _ = Shop.execute_refund(order, options()) ?? "" }       // once, and only if it fails
 ```
@@ -736,20 +735,20 @@ fails needs an answer there, and `?? ""` hides that it failed.
 
 There are a few things to know:
 
-**A default is used for a moment while the code waits.** Here `n` is 0 until
-the count is known, and dividing by it stops the whole worker, not only this
-workflow:
-
-```blood
-let n = Shop.execute_count(order, options()) ?? 0
-"${100 / n}"
-```
-
-If the code after it can't take the default, catch only what you mean:
+**Give a default by catching the failure.** Name what you mean, and let
+everything else through:
 
 ```blood
 let n = Shop.execute_count(order, options()) catch { temporal.Failure { .. } => 1, _ => ? }
+"${100 / n}"
 ```
+
+`?? 0` catches everything, so also the wait and a cancel. With it, `n` is 0 each
+time the code gets here before the count is known, which is at least once for
+every run. The code goes on with that 0, and dividing by it stops the whole
+worker, not only this workflow. The compiler doesn't refuse it, but any test
+with `temporal.testing.simulate` meets it in its first run, and ends with
+`blood trap: division_by_zero`. Keep `??` for an `errdefer`, which can't use `?`.
 
 **A loop has to let a wait through.** This one catches every wait, so it never
 leaves:
