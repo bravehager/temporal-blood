@@ -60,7 +60,7 @@ A worker reports only the first failure of a workflow task. The server sends a f
 
 The hard part is timing. When the workflow first ran, a wait may have blocked for several tasks before its answer came. The rerun has every answer already, but must behave as if it didn't. So the engine tracks which workflow task the original run had reached:
 
-- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it.
+- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it (`pkg/temporal/read_history.blood`).
 - Waiting for something tagged later than the current task moves the current task forward to it.
 - `wait_any` moves to the earliest task at which any of its handles was ready, then picks the first ready one in argument order.
 - `Workflow.now()` is the start time of the current task.

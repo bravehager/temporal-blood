@@ -1,0 +1,159 @@
+/// How the engine's state comes from history, an event after the other.
+///
+/// The code sees an event from the first step of the next workflow task that
+/// has an answer, or is in flight. So what comes between two such tasks is
+/// noted when the second begins, and what comes after the last one isn't seen.
+namespace temporal
+
+/// Reads `history`. `apart` are the numbers of the local activities whose
+/// results begin a step, though their markers don't say so.
+fn temporal.internal.Context.read(mut c: internal.Context, history: [temporal.api.history.v1.HistoryEvent], apart: [u64]) {
+    // The task that has started, and the place of that event.
+    let started: Option<(u64, internal.Task)> = .None
+    // Where the events begin that no task has seen.
+    let unseen: u64 = 0
+    let collecting = false
+    // The last `activation_index` in the task.
+    let activation: u64 = 0
+    for at in 0..history.len() {
+        let e = history[at]
+        c.child_ids.note(e)
+        if e.attributes is .Some(.TimerFiredEventAttributes(a)) && !fires_what_started(history, a) && c.error.is_none() {
+            c.error = .Some("history has TimerFired(${a.timer_id}), but event ${a.started_event_id} didn't start that timer")
+        }
+        if collecting {
+            if internal.is_command_event(e) {
+                if local_end_in(e) is .Some((end, index)) && end.complete_time.is_some() {
+                    let last = c.tasks.len() - 1
+                    // Without an index, results that follow each other came at once.
+                    let begins = match index { .Some(i) => i > activation, .None => c.tasks[last].results.is_empty() || !c.tasks[last].commands.is_empty() || apart.any({ n => n == end.seq }) }
+                    if begins { internal.next_step(mut c.tasks) }
+                    activation = std.num.max(activation, index ?? 0)
+                    c.add_local_end(end.clone(), index.is_some())
+                } else { c.note_command(e) }
+                continue
+            }
+            // An activity no worker has ends as soon as it is asked to stop,
+            // among the events of the commands.
+            if e.attributes is .Some(.ActivityTaskCanceledEventAttributes(_)) { continue }
+            collecting = false
+        }
+        match e.attributes {
+            .Some(.WorkflowExecutionStartedEventAttributes(a)) => c.note_start(a),
+            .Some(.WorkflowTaskStartedEventAttributes(a)) => { started = .Some((at, internal.Task {
+                number: 0, started_time: internal.from_wire_timestamp(e.event_time) ?? internal.epoch(), suggests: a.suggest_continue_as_new,
+                started_id: e.event_id.to_u64(), history_size: std.num.max(a.history_size_bytes, 0).to_u64(), commands: [],
+            })) },
+            .Some(.WorkflowTaskCompletedEventAttributes(a)) => {
+                if std.mem.take(mut started) is .Some((place, task)) {
+                    c.answered_by.push(version_in(a))
+                    c.begin_task(task.clone(), history[unseen..place])
+                    unseen = place
+                }
+                activation = 0
+                collecting = true
+            },
+            .Some(.WorkflowTaskTimedOutEventAttributes(_)) | .Some(.WorkflowTaskFailedEventAttributes(_)) => started = .None,
+            _ => {},
+        }
+    }
+    c.completed = c.tasks.len()
+    if started is .Some((place, task)) {
+        c.begin_task(task.clone(), history[unseen..place])
+        for e in history[unseen..place] { c.note_admitted(e) }
+    }
+}
+
+/// Adds what local activities have had as results since the task in flight
+/// began, a list for each time that some came in.
+fn temporal.internal.Context.settle(mut c: internal.Context, settled: [Vec<internal.LocalEnd>]) {
+    if c.completed == c.tasks.len() { return }
+    for ends in settled {
+        internal.next_step(mut c.tasks)
+        for end in ends { c.add_local_end(end.clone(), true) }
+    }
+}
+
+priv fn temporal.internal.Context.note_start(mut c: internal.Context, a: temporal.api.history.v1.WorkflowExecutionStartedEventAttributes) {
+    if a.workflow_type is .Some(t) { c.workflow_type = t.name.clone() }
+    if a.task_queue is .Some(q) { c.task_queue = q.name.clone() }
+    c.args = internal.from_wire_args(a.input)
+    c.memo = internal.MemoState { started: Memo.from_wire(a.memo) }
+    c.headers = Headers.from_wire(a.header)
+    c.continuing = internal.Continuing { retry_policy: a.retry_policy.clone() }
+    c.attributes.note_start(a.search_attributes)
+}
+
+/// Begins `task`, which is the first to see `events`.
+priv fn temporal.internal.Context.begin_task(mut c: internal.Context, move task: internal.Task, events: [temporal.api.history.v1.HistoryEvent]) {
+    task.number = if c.tasks.is_empty() { 1 } else { c.tasks[c.tasks.len() - 1].number + 1 }
+    c.tasks.push(move task)
+    let step = c.tasks.len()
+    for e in events { c.note_event(e, step) }
+}
+
+/// Notes a command of the last step.
+priv fn temporal.internal.Context.note_command(mut c: internal.Context, e: temporal.api.history.v1.HistoryEvent) {
+    let step = c.tasks.len()
+    match e.attributes {
+        .Some(.TimerStartedEventAttributes(a)) => if number_of(a.timer_id) is .Some(n) { c.timers = std.num.max(c.timers, n) },
+        .Some(.ActivityTaskScheduledEventAttributes(a)) => { c.scheduled.insert(e.event_id, internal.Scheduled { activity_id: a.activity_id.clone(), activity_type: if a.activity_type is .Some(t) { t.name.clone() } else { "" } }) },
+        .Some(.MarkerRecordedEventAttributes(_)) => c.patches.note(e, step),
+        .Some(.UpsertWorkflowSearchAttributesEventAttributes(_)) => c.attributes.note(e, step),
+        .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
+            let request = a.accepted_request.clone() ?? temporal.api.update.v1.Request {}
+            if c.admitted.get_view(a.protocol_instance_id) is .Some(r) { request = r.to_owned() }
+            c.updates.push(internal.ReceivedUpdate { id: a.protocol_instance_id.clone(), message_id: a.accepted_request_message_id.clone(), sequencing_id: a.accepted_request_sequencing_event_id, request, visible_in: step, is_new: false })
+        },
+        _ => {},
+    }
+    c.tasks[step - 1].commands.push(e.clone())
+}
+
+/// Adds the result of a local activity to the last step.
+priv fn temporal.internal.Context.add_local_end(mut c: internal.Context, move end: internal.LocalEnd, placed: bool) {
+    c.local_results.insert(end.seq, c.locals.len())
+    internal.add_local_result(mut c.tasks, mut c.locals, move end, placed)
+}
+
+/// Notes what isn't a command, which `step` is the first to see.
+priv fn temporal.internal.Context.note_event(mut c: internal.Context, e: temporal.api.history.v1.HistoryEvent, step: u64) {
+    let seed = seed_in(e)
+    if !seed.is_empty() { c.seeds.push(internal.Seed { from_step: step, text: seed }) }
+    if answer_in(e) is .Some((h, outcome)) { resolve_in(mut c.resolutions, step, .Some(h), outcome) }
+    match e.attributes {
+        .Some(.TimerFiredEventAttributes(a)) => resolve_in(mut c.resolutions, step, timer_named(a.timer_id), .Fired),
+        .Some(.ActivityTaskCompletedEventAttributes(a)) =>
+            resolve_in(mut c.resolutions, step, .Some(placed(.Activity, a.scheduled_event_id)), .Completed(internal.Payload.from_wire_result(a.result))),
+        .Some(.ActivityTaskFailedEventAttributes(a)) =>
+            resolve_in(mut c.resolutions, step, .Some(placed(.Activity, a.scheduled_event_id)), .Failed(activity_failure(c.scheduled, "Activity task failed", a.failure, temporal.api.failure.v1.ActivityFailureInfo {
+                scheduled_event_id: a.scheduled_event_id, started_event_id: a.started_event_id, identity: a.identity.clone(), retry_state: a.retry_state,
+            }))),
+        .Some(.ActivityTaskTimedOutEventAttributes(a)) =>
+            resolve_in(mut c.resolutions, step, .Some(placed(.Activity, a.scheduled_event_id)), .Failed(activity_failure(c.scheduled, "Activity task timed out", a.failure, temporal.api.failure.v1.ActivityFailureInfo {
+                scheduled_event_id: a.scheduled_event_id, started_event_id: a.started_event_id, retry_state: a.retry_state,
+            }))),
+        .Some(.ActivityTaskCanceledEventAttributes(a)) =>
+            resolve_in(mut c.resolutions, step, .Some(placed(.Activity, a.scheduled_event_id)), .Canceled(Canceled { details: internal.from_wire_args(a.details) })),
+        // The server keeps the first request only.
+        .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => if c.scopes[0].canceled_in.is_none() { c.scopes[0] = internal.Scope { canceled_in: .Some(step), reason: a.cause.clone() } },
+        .Some(.WorkflowExecutionSignaledEventAttributes(a)) =>
+            c.signals.push(internal.Received { name: a.signal_name.clone(), args: internal.from_wire_args(a.input), headers: Headers.from_wire(a.header), visible_in: step, taken: false }),
+        .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) => {
+            let request = a.request ?? temporal.api.update.v1.Request {}
+            if request.meta is .Some(m) { c.admitted.insert(m.update_id.clone(), request.clone()) }
+        },
+        _ => {},
+    }
+}
+
+/// A reset sends the new run the updates of the old one as events. The task in
+/// flight takes them as it does those that come as messages. One of an earlier
+/// task that history doesn't accept was rejected.
+priv fn temporal.internal.Context.note_admitted(mut c: internal.Context, e: temporal.api.history.v1.HistoryEvent) {
+    let .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) = e.attributes else { return }
+    let request = a.request ?? temporal.api.update.v1.Request {}
+    let id = if request.meta is .Some(m) { m.update_id.clone() } else { "" }
+    if c.updates.any({ u => u.id == id }) { return }
+    c.updates.push(internal.ReceivedUpdate { message_id: "$id/request", id, sequencing_id: e.event_id, request: request.clone(), visible_in: c.completed + 1, is_new: true })
+}
