@@ -1194,6 +1194,11 @@ For a child workflow it is one of these:
 
 A child that finishes all the same gives its result.
 
+With `TryCancel`, a workflow that lets the cancel through closes in the same
+workflow task. Temporal passes nothing on for a workflow that has closed, so
+only the `parent_close_policy` reaches the child. With `Abandon` there, the
+child is never asked to stop.
+
 `stoppable()` in the example uses `WaitCompleted`. With the default, it could
 refund an order that ships anyway. An activity finds out from its
 heartbeats, so one that doesn't send any never does.
