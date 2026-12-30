@@ -232,7 +232,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Timer queue.** A timer, a timeout, a retry's backoff and a run's delayed start are tasks in the store, written together with the run's state. As in Temporal, only the next of a run's timers has a task, and only the next of its activities' timeouts. A task says where to look, and the run's state decides what is due. Finished tasks are deleted about every 30 seconds, so a restart does some of them again, which changes nothing. A speculative workflow task's timeout is only in memory, like the task. See `pkg/server/timer_queue.blood`.
 - **Task tokens.** They hold the run, the event and the attempt. An answer for an attempt that is over gets `NotFound`.
 
-There is one queue of each kind. Temporal divides them among shards, so that several hosts can share the work.
+Each shard has one queue of each kind ([SERVICES.md](SERVICES.md#shards)). There is one shard unless the program that runs the server asks for more.
 
 ### Storage
 

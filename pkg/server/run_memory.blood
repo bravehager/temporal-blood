@@ -76,23 +76,24 @@ priv const SUGGEST_UPDATES: u64 = 1800
 // Transactions
 
 /// Begins a transaction, with the run's memory if there is any.
-fn Queries.load(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    qs.take(temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }, now)
+fn Queries.load(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    qs.take(temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }, now)?
 }
 
 /// `load` with the run's stored state at hand.
-fn Queries.take(mut qs: Queries, move state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) -> Transaction {
+fn Queries.take(mut qs: Queries, move state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let run_id = state.run_id.clone()
-    qs.runs.retain { m => temporal.later(m.since, MEMORY_TTL) > now }
+    let s = qs.shard_with(state.workflow_id)?
+    qs.shards[s].runs.retain { m => temporal.later(m.since, MEMORY_TTL) > now }
     let memory: Option<RunMemory> = .None
-    if qs.runs.find_index({ m => m.run_id == run_id }) is .Some(i) {
-        if qs.runs.try_remove(i) is .Some(m) && m.version == state.db_version { memory = .Some(m.clone()) }
+    if qs.shards[s].runs.find_index({ m => m.run_id == run_id }) is .Some(i) {
+        if qs.shards[s].runs.try_remove(i) is .Some(m) && m.version == state.db_version { memory = .Some(m.clone()) }
     }
     let m = memory ?? RunMemory {
         run_id: run_id.clone(), id: qs.fresh_id(), version: state.db_version, since: now,
         updates: [HeldUpdate { id: u.id.clone(), request: .None } for u in state.updates if u.stage is .Admitted { .. }],
     }
-    let t = Transaction { stored_task: state.workflow_task, state, events: [], now }
+    let t = Transaction { shard: s, stored_task: state.workflow_task, state, events: [], now }
     if std.mem.replace(mut m.speculative, .None) is .Some(s) {
         t.state.workflow_task = s.task
         t.start_by = s.start_by
@@ -106,7 +107,7 @@ fn Queries.take(mut qs: Queries, move state: temporal.server.persistence.executi
 
 /// `load` for a transaction that writes events. A speculative workflow task's
 /// events go before them, as nothing else can have their IDs.
-fn Queries.begin(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+fn Queries.begin(mut qs: Queries, run_id: str, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let t = qs.load(run_id, now)?
     t.settle("")
     t
@@ -148,48 +149,50 @@ fn Transaction.finished(move t: Transaction) -> (temporal.server.persistence.exe
 fn Queries.commit(mut qs: Queries, move t: Transaction) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let next = std.mem.replace(mut t.new_workflow, .None)
     let continued = next.is_some() && !(t.state.status is .Running | .Terminated)
+    let s = t.shard
     let (write, memory) = t.finished()
-    qs.keep_in_sight(mut write)
+    qs.prepare(s, mut write)?
     if move next is .Some(n) {
-        qs.keep_in_sight(mut n)
-        temporal.server.persistence.executions.Executions.update_with_new([write], move n) catch { e => fail error_from_executions(e) }
+        qs.prepare(s, mut n)?
+        temporal.server.persistence.executions.Executions.update_with_new(qs.shards[s].info.at(), [write], move n) catch { e => fail qs.write_failed(s, e) }
     } else {
-        temporal.server.persistence.executions.Executions.update(move write) catch { e => fail error_from_executions(e) }
+        temporal.server.persistence.executions.Executions.update(qs.shards[s].info.at(), move write) catch { e => fail qs.write_failed(s, e) }
     }
-    if !continued || Bugs.planted(.ContinuedWithoutUpdates) { qs.hold(move memory) }
+    if !continued || Bugs.planted(.ContinuedWithoutUpdates) { qs.hold(s, move memory) }
 }
 
 /// Ends a transaction that changed nothing but the run's memory.
 fn Queries.keep(mut qs: Queries, move t: Transaction) {
     t.set_apart()
-    let Transaction { memory, .. } = t
-    qs.hold(move memory)
+    let Transaction { shard, memory, .. } = t
+    qs.hold(shard, move memory)
 }
 
 /// `keep` for a client that is about to wait for one of the run's updates.
 fn Queries.keep_for_wait(mut qs: Queries, move t: Transaction) {
     t.set_apart()
-    let Transaction { memory, .. } = t
-    qs.runs.push(move memory)
+    let Transaction { shard, memory, .. } = t
+    if qs.shards[shard].open { qs.shards[shard].runs.push(move memory) }
 }
 
 /// Keeps `m` if there is anything in it, or a client waits for an update of
 /// the run and has to notice when it is gone.
-fn Queries.hold(mut qs: Queries, move m: RunMemory) {
+fn Queries.hold(mut qs: Queries, s: u64, move m: RunMemory) {
     let id = m.id
     if m.updates.is_empty() && m.speculative.is_none() && !m.close_attempted && !qs.updates.any({ w => w.memory == id }) { return }
-    qs.runs.push(move m)
+    if qs.shards[s].open { qs.shards[s].runs.push(move m) }
 }
 
 /// What is in memory for the run with this stored state, if it still is.
 fn Queries.held_run(qs: Queries, state: temporal.server.persistence.executions.MutableState) -> Option<RunMemory> {
-    let .Some(i) = qs.runs.find_index({ m => m.run_id == state.run_id && m.version == state.db_version }) else { return .None }
-    .Some(qs.runs[i].clone())
+    let s = qs.open_with(state.workflow_id)?
+    let .Some(i) = qs.shards[s].runs.find_index({ m => m.run_id == state.run_id && m.version == state.db_version }) else { return .None }
+    .Some(qs.shards[s].runs[i].clone())
 }
 
 /// The run's state with its speculative workflow task, if it has one.
 fn Queries.with_speculative(qs: Queries, move state: temporal.server.persistence.executions.MutableState) -> temporal.server.persistence.executions.MutableState {
-    if qs.runs.is_empty() { return state }
+    if qs.shards.all({ s => s.runs.is_empty() }) { return state }
     if qs.held_run(state) is .Some(m) && m.speculative is .Some(s) {
         state.workflow_task = s.task
         state.workflow_task_request_id = s.request_id.clone()
@@ -199,7 +202,7 @@ fn Queries.with_speculative(qs: Queries, move state: temporal.server.persistence
 }
 
 /// Whether there is anything a restart would lose.
-fn Queries.has_unstored(qs: Queries) -> bool { !qs.held.is_empty() || !qs.updates.is_empty() || !qs.runs.is_empty() }
+fn Queries.has_unstored(qs: Queries) -> bool { !qs.held.is_empty() || !qs.updates.is_empty() || qs.shards.any({ s => !s.runs.is_empty() }) }
 
 /// History and matching restart: everything they have in memory is gone.
 /// Clients that were waiting lose their connection.

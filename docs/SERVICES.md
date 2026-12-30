@@ -47,7 +47,8 @@ Persistence is a separate interface for each owner, as in [Temporal's](https://g
 | `load`, `current_run` | Reads a run's state, or the current run of a workflow ID | `GetWorkflowExecution`, `GetCurrentExecution` |
 | `append_events`, `read_events` | Writes and reads events | `AppendHistoryNodes`, `ReadHistoryBranch` |
 | `fork_events` | Starts a new history from part of an old one, for a reset | `ForkHistoryBranch` |
-| `tasks`, `complete_tasks` | Reads the tasks due in one queue, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
+| `tasks`, `complete_tasks` | Reads the tasks due in one queue of a shard, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
+| `shard`, `update_shard` | Reads what is stored of a [shard](#shards), and replaces it | `GetOrCreateShard`, `UpdateShard` |
 
 A run's state and its tasks are written together. That is what makes the rest safe: once a workflow task is scheduled, the task that brings it to matching exists too, whatever crashes next.
 
@@ -61,9 +62,23 @@ The tasks are in queues by kind:
 - **Timer:** to be done at a set time. Fire a timer, time out a workflow task, an activity or a run, and start an activity's next attempt.
 - **Visibility:** copy the run's start, changes or close to visibility.
 
-A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. Temporal also notes in the shard's record how far each queue has got. We don't: the first task left in the store says it.
+A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. The shard's record also says how far each queue has got.
 
 A task that no longer matters usually stays until its turn comes. Temporal deletes the timeouts of a finished workflow task early [when it can](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/workflow/workflow_task_state_machine.go#L1027), but nothing depends on it.
+
+### Shards
+
+History's runs are divided into shards, so that several hosts can share them. A workflow ID's hash says which shard it is in, and all its runs and their tasks are there too. Each shard has its own queues, and one owner.
+
+Whoever takes a shard raises its **range ID**. A write names the shard and the range ID it was made under, and the store refuses it if the shard has another one by now. So an owner that has lost its shard without knowing can't change anything. It learns it from the refusal, and forgets all it had in memory of the shard.
+
+The range ID is also the upper part of the IDs that tasks get. A new owner's tasks therefore come after all of the old one's, and a queue that goes on from a stored place misses none.
+
+If a write fails in a way that leaves open whether it was made, the owner takes a new range ID before it writes again. Until then the old write could still arrive. After that it is refused.
+
+How far the queues are is saved with the shard [every 5 minutes, or after 1000 tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/shard/context_impl.go#L1336), as each save is a write. A new owner starts there. It finds nothing in the part that was deleted since.
+
+How many shards there are is decided once, when the database is new. Temporal keeps the number with its cluster metadata, and so do we.
 
 ### Tasks, for matching
 
@@ -201,7 +216,7 @@ The queues are functions outside the service, and reach other workflows through 
 
 **In one process.** The services are layers, and a call between them is a function call. After each request the server runs the queues until nothing is due, so a task is ready for the next poll at once. Whoever drives the server still decides when time passes.
 
-**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. History also needs sharding once there is more than one of it: Temporal gives each workflow ID to a shard and each shard to one host, and a write fails if the host has lost its shard. We have one history service and no shards.
+**As separate services.** Each interface gets a second layer that calls it over gRPC. The services don't change. With more than one history service, each has some of the [shards](#shards). We have one, which takes them all.
 
 ## Testing
 

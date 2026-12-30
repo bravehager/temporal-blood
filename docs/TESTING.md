@@ -298,7 +298,7 @@ Local activities that run at once also end in every order, and calls come betwee
 
 `tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
-A restart is of the whole server, or of its history or matching service alone.
+A restart is of the whole server, or of its history or matching service alone. History has one to three shards.
 
 The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
 
