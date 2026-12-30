@@ -57,6 +57,24 @@ A client can also start an ordinary workflow with such an ID while there is no s
 
 **What ours does.** This is an exception: it refuses the request, and a start with such an ID. A client can only terminate the workflow.
 
+## A schedule loses one of two changes that come together
+
+Seen on v1.33.0. v1.34.0-170.0 has the same code. Not reported yet. Our server keeps both changes.
+
+If a client patches a schedule twice, and the second patch comes before the schedule has taken in the first, the first never happens. Both calls succeed. A patch is what triggers, backfills, pauses and resumes a schedule, so a trigger or a backfill can be lost.
+
+To see it, trigger a schedule twice in a row with the overlap policy `AllowAll`, wait, and look at how many workflows it has started. We did so with 100 schedules on each server:
+
+```
+             both started  only the second
+Temporal     17            83
+our server   100           0
+```
+
+**Cause.** A schedule is a workflow, and a patch is a signal to it. `sleep` (`service/worker/scheduler/workflow.go`) receives all signals that have come, and puts each patch in the one field `pendingPatch`. Only after that does `processSignals` look at the field, which has the last patch by then. `pendingUpdate` works the same way, so an update can be lost too. We haven't tried that. A list of patches should fix it.
+
+**How we found it.** A test that triggers a schedule twice (`tests/schedule_server_tests.blood`) failed once in a while on the real server. It waits in between now.
+
 ## A deployment that was terminated isn't heard at first
 
 Seen on v1.33.0. Not reported yet.
