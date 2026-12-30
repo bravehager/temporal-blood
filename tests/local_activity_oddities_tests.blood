@@ -1,0 +1,166 @@
+/// Local activities beside failed tasks, timers and conditions, as in tests of
+/// the Rust SDK, which the comments name.
+namespace temporal.local_activity_tests
+
+/// Races a local activity with a timer, cancels the timer and waits a little.
+@derive(temporal.WorkflowFunction)
+pub fn beats_timer(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let limit = temporal.Workflow.start_timer(secs(30))?
+    let price = Shop.start_local_price(1, quick())?
+    let first = temporal.Workflow.wait_any([limit, price.handle])?
+    if first == 1 { temporal.Workflow.cancel(limit) }
+    temporal.Workflow.sleep(secs(1))?
+    "$first"
+}
+// repro_nondeterminism_with_timer_bug
+test "a local activity that beats a timer cancels it, and replays" {
+    let p = play(beats_timer_workflow, "beats_timer", 0, Script { takes: [2_000] })
+    // The timer was never sent.
+    std.test.assert_eq("short", p.commands(), "| la1@1 timer2 | done(\"1\")")
+    // It ends after two tasks that had no commands.
+    let long = play(beats_timer_workflow, "beats_timer", 0, Script { takes: [20_000] })
+    std.test.assert_eq("long", long.commands(), "| timer1 | | la1@1 canceltimer1 timer2 | done(\"1\")")
+}
+
+/// The first local activity is slow, so a timer starts the second.
+@derive(temporal.WorkflowFunction)
+pub fn overtaken(n: u64) -> str needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let slow = Shop.start_local_price(1, quick())?
+    let timer = temporal.Workflow.start_timer(std.time.millis(100))?
+    if temporal.Workflow.wait_any([slow.handle, timer])? == 0 { return "no timer" }
+    let quick_one = Shop.execute_local_price(2, quick())?
+    "$quick_one ${Shop.wait_price(slow)?}"
+}
+// replay_out_of_order_local_activity_markers_is_deterministic
+test "markers that come in another order than their local activities began replay" {
+    let p = play(overtaken_workflow, "overtaken", 0, Script { takes: [30_000, 100] })
+    std.test.assert_eq("commands", p.commands(), "| timer1 | | la2@1 | la1@1 done(\"20 10\")")
+}
+
+/// Waits for what a local activity of a handler gives.
+@derive(Copy) pub struct Priced { pub price: u64 = 0 }
+@derive(temporal.WorkflowDefinition)
+pub service Patient {
+    @temporal.run    fn run(state: temporal.State<Priced>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn go(state: temporal.State<Priced>) fails { temporal.Suspend };
+}
+pub layer Patient.Live: Patient needs { temporal.Workflow } {
+    fn run(state: temporal.State<Priced>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.wait_until { s => s.price > 0 }?
+        state.read { s => s.price } + n
+    }
+    fn go(state: temporal.State<Priced>) fails { temporal.Suspend } {
+        let price = Shop.execute_local_flaky(1, quick()) catch { temporal.Failure { .. } | temporal.Canceled { .. } => 0u64, _ => ? }
+        state.update { mut s => s.price = price }
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn patiently(state: temporal.State<Priced>) -> Patient.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Patient.Live } { Patient.serve(state)? } }
+// local_activity_with_heartbeat_only_causes_one_wakeup
+test "tasks that only keep the workflow don't wake a condition" {
+    std.test.assert_eq("short", play(patiently_workflow, "Patient", 1, Script { takes: [10], signals: [100] }).commands(), "| | la1@1 done(2)")
+    std.test.assert_eq("long", play(patiently_workflow, "Patient", 1, Script { takes: [30_000], signals: [100] }).commands(), "| | | | | la1@1 done(2)")
+}
+
+/// A history that a worker left behind, up to a task that it is given.
+priv fn left_behind(kinds: [str]) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+    let events: Vec<temporal.api.history.v1.HistoryEvent> = []
+    for kind in kinds {
+        let last = events.len().to_i64()
+        let says: temporal.api.history.v1.HistoryEvent_Attributes = match kind {
+            "start" => .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "one" }), task_queue: queue(), input: temporal.internal.to_wire_args([temporal.Payload.encode(4u64)]), workflow_task_timeout: .Some(google.protobuf.Duration { seconds: 10 }) }),
+            "scheduled" => .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes { task_queue: queue() }),
+            "started" => .WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes { scheduled_event_id: last }),
+            "failed" => .WorkflowTaskFailedEventAttributes(temporal.api.history.v1.WorkflowTaskFailedEventAttributes { scheduled_event_id: last - 1, started_event_id: last, cause: .NonDeterministicError }),
+            _ => .WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes { scheduled_event_id: last - 1, started_event_id: last }),
+        }
+        events.push(temporal.api.history.v1.HistoryEvent { event_id: last + 1, event_time: .Some(temporal.internal.to_wire_timestamp(at(0))), attributes: .Some(says) })
+    }
+    temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: [1], workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w", run_id: "r" }), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "one" }), attempt: 1,
+        started_event_id: events.len().to_i64(), history: .Some(temporal.api.history.v1.History { events }),
+    }
+}
+/// What a worker that is given `task` answers, and what it ran for that.
+priv fn answered(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> str {
+    provide { Ran.Memory, temporal.testing.internal.SeededRandom, temporal.Worker.Live, Shop.Noted, Shop.Worker } {
+        let holder = temporal.testing.internal.Holder.new()
+        holder.take(one_workflow, task.clone(), "w", false, at(0))
+        loop (steps: u64 = 0) {
+            if steps > 100 { break "never answered" }
+            match holder.step(one_workflow, at(0), true) {
+                .Went => continue(steps + 1),
+                .Attempts(_) => { if holder.begin(0, "q", at(0)) is .Some(a) { holder.ended(a.id, temporal.internal.run_local_attempt(a), at(0)) }; continue(steps + 1) },
+                .Answer(reply) => break match reply {
+                    .Completed(r) => "${std.text.join([temporal.internal.describe_command(c) for c in r.commands], ", ")} after ${std.text.join(Ran.all(), ", ")}",
+                    .Failed(r) => "failed: ${temporal.Failure.from_wire(r.failure).message}",
+                    .Query(q) => "query answered: ${q.error_message}, after ${std.text.join(Ran.all(), ", ")}",
+                },
+                .Free => break "nothing held",
+                .Waits(_) => break "waits",
+            }
+        }
+    }
+}
+// one_la_heartbeating_wft_failure_still_executes
+test "a local activity runs again after a task that failed, though an earlier one kept it" {
+    let failed_once = answered(left_behind(["start", "scheduled", "started", "completed", "scheduled", "started", "failed", "scheduled", "started"]))
+    std.test.assert_eq("answer", failed_once, answered(left_behind(["start", "scheduled", "started"])))
+    assert failed_once.ends_with(" after local price 4 #1")
+}
+// legacy_query_must_not_execute_local_activity
+test "a query on its own doesn't run a local activity that the workflow would start next" {
+    let task = left_behind(["start", "scheduled"])
+    task.query = .Some(temporal.api.query.v1.WorkflowQuery { query_type: "__stack_trace" })
+    task.started_event_id = 0
+    std.test.assert_eq("answer", answered(task), "query answered: , after ")
+}
+
+/// Tries one again after a timer, with what the first try left behind.
+@derive(temporal.WorkflowFunction)
+pub fn tries_later(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Shop.execute_local_flaky(2, temporal.LocalActivityOptions { retry: temporal.RetryPolicy { initial_interval: secs(20) }, local_retry_threshold: secs(1), ..quick() })?
+}
+// replay_after_heartbeat_keeps_local_activity_origin
+test "a worker that takes over gives a local activity the same origin" {
+    let calm = play(tries_later_workflow, "tries_later", 0, Script { takes: [12_000] })
+    let lost = play(tries_later_workflow, "tries_later", 0, Script { takes: [12_000, 12_000], crash: .Some(2) })
+    std.test.assert_eq("attempts", lost.ran.len(), calm.ran.len() + 1)
+    assert calm.markers()[0].local_activity_origin == .Some(Origin { seq: 1, activity_id: "1" })
+    assert lost.markers()[0].local_activity_origin == calm.markers()[0].local_activity_origin
+}
+
+/// Runs two at once, and another after the first. Then all markers are in the
+/// one answer.
+@derive(temporal.WorkflowFunction)
+pub fn chained(n: u64) -> u64 needs { temporal.Workflow } fails { PriceError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let b = Shop.start_local_price(2, quick())?
+    let a = Shop.execute_local_price(1, quick())?
+    let c = Shop.execute_local_price(3, quick())?
+    a + Shop.wait_price(b)? + c
+}
+// zero_cache_doesnt_evict_before_wft_is_answered
+test "local activities that start others in the same task leave all their markers in its answer" {
+    std.test.assert_eq("commands", play(chained_workflow, "chained", 0, Script { takes: [1_000, 1_000, 1_000] }).commands(), "| la1@1 la2@1 la3@2 done(60)")
+}
+
+/// Waits for a local activity, and for workflow time to go on.
+@derive(temporal.WorkflowDefinition)
+pub service Chunked { @temporal.run fn run(state: temporal.State<Priced>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled }; }
+pub layer Chunked.Live: Chunked needs { temporal.Workflow } {
+    fn run(state: temporal.State<Priced>, n: u64) -> u64 fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        temporal.Workflow.sleep(std.time.millis(1))?
+        temporal.Workflow.sleep(std.time.millis(1))?
+        let from = temporal.Workflow.now()
+        let price = Shop.execute_local_flaky(n, quick())?
+        state.wait_until { _ => temporal.Workflow.now() > from }?
+        price
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn chunked(state: temporal.State<Priced>) -> Chunked.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Chunked.Live } { Chunked.serve(state)? } }
+// workflow_task_chunking_replays_compatible_histories
+test "a history with two tasks that had no commands before a marker replays" {
+    // `play` replays it.
+    std.test.assert_eq("commands", play(chunked_workflow, "Chunked", 1, Script { takes: [20_000] }).commands(), "| timer1 | timer2 | | | la1@1 done(1)")
+}
