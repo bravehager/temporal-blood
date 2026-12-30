@@ -544,15 +544,35 @@ const MAX_PAGE: u64 = 256
 /// Where the next page of a history starts, and where the history ended
 /// when the first page was read. `unwritten` is set if the last page is to
 /// end with the events of the pending workflow task that aren't in history.
+/// The store reads whole batches, so a page is read from `batch`, an event that
+/// begins one, at or before the page's first. As in Temporal's token, `branch`
+/// says where the history is. It is empty for a run that shares no history.
 @derive(Eq, Show, std.Json) priv struct PageToken {
     run_id: str
     from: u64
     end: u64
     unwritten: bool
+    batch: u64 = 1
+    branch: Vec<u8> = []
+}
+
+/// The first page of `state`'s events after `from`, up to `end`. A batch has to
+/// begin after `from`, as one does after a workflow task has started.
+fn first_page(state: temporal.server.persistence.executions.MutableState, from: u64, end: u64, unwritten: bool) -> PageToken {
+    let branch: Vec<u8> = if state.branch is .Some(b) { temporal.server.api.persistence.v1.HistoryBranch.encode(b) } else { [] }
+    PageToken { run_id: state.run_id.clone(), from, end, unwritten, batch: from + 1, branch }
+}
+
+/// Where that history is.
+priv fn PageToken.history_branch(at: PageToken) -> temporal.server.api.persistence.v1.HistoryBranch fails { temporal.Error } {
+    if at.branch.is_empty() { return temporal.server.persistence.executions.new_branch(at.run_id) }
+    temporal.server.api.persistence.v1.HistoryBranch.decode(at.branch.view_of(), proto.Options.standard()) catch { proto.Error { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
 }
 
 priv fn PageToken.decode(b: [u8]) -> PageToken fails { temporal.Error } {
-    std.json.decode<PageToken>(std.text.from_utf8_slice(b) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
+    let at = std.json.decode<PageToken>(std.text.from_utf8_slice(b) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
+    if at.batch == 0 || at.batch > at.from + 1 || at.from > at.end || at.end >= std.i64.MAX.to_u64() { fail error(.InvalidArgument, "malformed next_page_token") }
+    at
 }
 
 /// The scheduled event, and the started one if it has started, of a retry or
@@ -588,21 +608,39 @@ priv fn unwritten_scheduled(state: temporal.server.persistence.executions.Mutabl
     }
 }
 
+/// The last event among `events`, up to `to`, that surely begins a batch: a
+/// workflow task's started event ends one (see `batches_of`).
+priv fn last_batch(events: [temporal.api.history.v1.HistoryEvent], to: u64) -> Option<u64> {
+    let i = events.len()
+    while i > 0 {
+        i -= 1
+        let id = events[i].event_id.to_u64()
+        if id < to && events[i].event_type == .WorkflowTaskStarted { return .Some(id + 1) }
+    }
+    .None
+}
+
 /// The page of history at `at`, of at most `limit` events.
 fn Queries.history_page(qs: Queries, at: PageToken, limit: u64) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let all = temporal.server.persistence.executions.Executions.history(at.run_id) catch { e => fail error_from_executions(e) }
-    let end = std.num.min(at.end, all.len())
+    let branch = at.history_branch()?
+    let is_last = at.end <= at.from + limit
+    // Events may have been written since the first page was read.
+    let upto = if !is_last { at.from + limit + 1 } else if at.unwritten { std.i64.MAX.to_u64() } else { at.end + 1 }
+    let read = temporal.server.persistence.executions.Executions.read_events(branch, at.batch, upto) catch { e => fail error_from_executions(e) }
+    // How many events come before those that were read, and with them.
+    let before = at.batch - 1
+    let known = before + read.len()
+    let end = std.num.min(at.end, known)
     let to = std.num.min(at.from + limit, end)
     let pending: Vec<temporal.api.history.v1.HistoryEvent> = []
     let next_page_token: Vec<u8> = []
-    if to < end { next_page_token = std.bytes.of_str(std.json.encode(PageToken { run_id: at.run_id.clone(), from: to, end, unwritten: at.unwritten })) }
+    if !is_last && to == at.from + limit { next_page_token = std.bytes.of_str(std.json.encode(PageToken { from: to, batch: if known == to { to + 1 } else { last_batch(read, to) ?? at.batch }, ..at.clone() })) }
     else if at.unwritten {
         let state = temporal.server.persistence.executions.Executions.load(at.run_id) catch { e => fail error_from_executions(e) }
-        // Events may have been written since the first page was read.
-        to = std.num.max(to, std.num.min(state.next_event_id - 1, all.len()))
+        to = std.num.max(to, std.num.min(state.next_event_id - 1, known))
         if state.next_event_id == to + 1 { pending = qs.pending_events(state) }
     }
-    let events = part_of(move all, at.from, to)
+    let events = part_of(move read, at.from - before, to - before)
     for i in 0..events.len() { add_value_types(mut events[i]) }
     for e in move pending { events.push(e) }
     temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }), next_page_token }
@@ -624,7 +662,7 @@ pub fn Queries.get_workflow_execution_history(qs: Queries, req: temporal.api.wor
     if !req.next_page_token.is_empty() && !close_only { return qs.history_page(PageToken.decode(req.next_page_token.view_of())?, limit)? }
     if !close_only {
         let state = load_named(req.execution)?
-        return qs.history_page(PageToken { run_id: state.run_id, from: 0, end: state.next_event_id - 1, unwritten: shows_pending }, limit)?
+        return qs.history_page(first_page(state, 0, state.next_event_id - 1, shows_pending), limit)?
     }
     // Whoever waits for a run to close goes on waiting for the same one, even
     // if the workflow has another by now.
@@ -749,9 +787,9 @@ priv fn Queries.record_workflow_task_started(mut qs: Queries, picked: Picked, re
     }
     let messages = if t.state.workflow_task is .Started { started_id, .. } { t.send_updates(started_id, again || !Bugs.planted(.UpdateSentOnce)) } else { [] }
     let resp = t.started_response(messages)
-    let written = t.state.next_event_id - 1
+    let first = first_page(t.state, 0, t.state.next_event_id - 1, true)
     if again || t.speculative { qs.keep(move t) } else { qs.commit(move t)? }
-    let page = qs.history_page(PageToken { run_id: task.run_id.clone(), from: 0, end: written, unwritten: true }, MAX_PAGE)?
+    let page = qs.history_page(first, MAX_PAGE)?
     .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: page.history, next_page_token: page.next_page_token, ..resp })
 }
 
@@ -1159,12 +1197,12 @@ fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.R
         inline = .Some(t.started_response(messages))
     }
     let rejected = std.mem.take(mut t.rejected)
-    let end = t.state.next_event_id - 1
+    // The worker has the workflow up to the task it has just answered.
+    let from = previous ?? task.started_id
+    let first = first_page(t.state, from, t.state.next_event_id - 1, true)
     if previous is .Some(_) && next != .Ordinary { qs.keep(move t) } else { qs.commit(move t)? }
     if std.mem.replace(mut inline, .None) is .Some(resp) {
-        // The worker has the workflow up to the task it has just answered.
-        let from = previous ?? task.started_id
-        let page = qs.history_page(PageToken { run_id: token.run_id.clone(), from, end, unwritten: true }, MAX_PAGE)?
+        let page = qs.history_page(first, MAX_PAGE)?
         inline = .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { previous_started_event_id: from.to_i64(), history: page.history, next_page_token: page.next_page_token, ..resp })
     }
     (temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse { workflow_task: inline, activity_tasks, reset_history_event_id: (previous ?? 0).to_i64() }, rejected)
