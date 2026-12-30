@@ -124,7 +124,7 @@ fn Transaction.add_at(mut t: Transaction, at: std.time.Timestamp, ty: temporal.a
 
 fn scheduled_attributes(state: temporal.server.persistence.executions.MutableState, attempt: u64) -> temporal.api.history.v1.HistoryEvent_Attributes {
     .WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {
-        task_queue: temporal.internal.task_queue(state.task_queue),
+        task_queue: next_queue_on_wire(state),
         start_to_close_timeout: .Some(temporal.internal.to_wire_duration(state.task_timeout(attempt))),
         attempt: attempt.to_i32(),
     })
@@ -142,17 +142,20 @@ fn started_attributes(state: temporal.server.persistence.executions.MutableState
 pub fn Transaction.schedule_workflow_task(mut t: Transaction, attempt: u64) {
     let id = if attempt > 1 { t.state.next_event_id } else { t.add(.WorkflowTaskScheduled, scheduled_attributes(t.state, attempt)) }
     t.state.workflow_task = .Scheduled { scheduled_id: id, attempt, scheduled_at: t.now }
-    t.transfer(.Workflow, t.state.task_queue, id, attempt)
+    t.transfer(.Workflow, next_queue(t.state), id, attempt)
     t.state.suggest_reasons = []
     t.speculative = false
-    t.start_by = .None
+    t.start_by = t.sticky_deadline()
 }
 
 /// Ends the started workflow task, attempt `attempt`, and schedules the
 /// next: a retry, or a first attempt if events arrived meanwhile.
 fn Transaction.retry_workflow_task(mut t: Transaction, attempt: u64) {
     t.state.workflow_task = .Idle
-    let next = if t.flush() { 1 } else { attempt + 1 }
+    // The worker that had the run is left out before the task counts as tried.
+    let was_sticky = !t.state.sticky_task_queue.is_empty()
+    t.clear_sticky()
+    let next = if t.flush() || was_sticky { 1 } else { attempt + 1 }
     t.schedule_workflow_task(next)
 }
 
@@ -781,8 +784,10 @@ pub fn Queries.poll_workflow_task_queue(mut qs: Queries, req: temporal.api.workf
 fn Queries.poll_workflow_tasks(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let _ = try qs.hand_over(now)
     let poll = qs.matching.poll(.Workflow, if req.task_queue is .Some(q) { q.name.clone() } else { "" })
+    // A sticky queue has no versions.
+    let lane: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = if is_sticky(req.task_queue) { .None } else { version.clone() }
     loop {
-        let .Some(picked) = qs.matching.pick(poll, version, now) else { return .None }
+        let .Some(picked) = qs.matching.pick(poll, lane, now) else { return .None }
         let request_id = new_id()?
         let started = loop (tries: u64 = 1) {
             let got = try qs.ask_workflow_task_started(picked, request_id, req, version, now)
@@ -809,7 +814,8 @@ priv fn Queries.record_workflow_task_started(mut qs: Queries, picked: Picked, re
     let again = t.state.status == .Running && t.state.workflow_task is .Started { scheduled_id, .. }
         && (t.state.workflow_task_request_id == request_id || (scheduled_id == task.scheduled_id && Bugs.planted(.AttemptStartsTwice)))
     if !again {
-        if !is_waiting(task, .Workflow, t.state) || is_outdated(picked.task.version, t.state) && !Bugs.planted(.OutdatedTaskStarts) { qs.keep(move t); return .None }
+        if !is_waiting(task, .Workflow, t.state) || !is_sticky(req.task_queue) && is_outdated(picked.task.version, t.state) && !Bugs.planted(.OutdatedTaskStarts) { qs.keep(move t); return .None }
+        if !t.polled_from(req.task_queue) { qs.keep(move t); return .None }
         t.start_workflow_task(request_id, req)
         // One that isn't written yet moves nothing. The run is on the worker's
         // version once the worker has completed it.
@@ -817,7 +823,9 @@ priv fn Queries.record_workflow_task_started(mut qs: Queries, picked: Picked, re
     }
     let messages = if t.state.workflow_task is .Started { started_id, .. } { t.send_updates(started_id, again || !Bugs.planted(.UpdateSentOnce)) } else { [] }
     let resp = t.started_response(messages)
-    let first = first_page(t.state, 0, t.state.next_event_id - 1, true)
+    // The worker has the rest.
+    let from = if t.state.sticky_task_queue.is_empty() { 0 } else { t.state.last_completed_workflow_task_started_event_id }
+    let first = first_page(t.state, from, t.state.next_event_id - 1, true)
     if again || t.speculative { qs.keep(move t) } else { qs.commit(move t)? }
     let page = qs.history_page(first, MAX_PAGE)?
     .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: page.history, next_page_token: page.next_page_token, ..resp })
@@ -1205,6 +1213,7 @@ fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.R
             worker_deployment_name: deployment_name.clone(), deployment_version: version.clone(), versioning_behavior: behavior,
         }))
         t.end_workflow_task()
+        t.set_sticky(req.sticky_attributes)
         let held: Option<temporal.api.workflow.v1.VersioningOverride> = if Bugs.planted(.OnceForGood) { versioning_info(t.state).versioning_override } else { .None }
         if complete_version(mut t.state, if behavior is .Pinned && Bugs.planted(.PinIgnored) { .AutoUpgrade } else { behavior }, version) && !Bugs.planted(.HeldActivitiesForgotten) { t.transfer_activities(scheduled_at) }
         if held.is_some() { let v = versioning_info(t.state); v.versioning_override = held; t.state.versioning = .Some(std.Box.new(v)) }
@@ -1216,7 +1225,7 @@ fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.R
         add_reset_point(mut t.state, build_id_of(version, req.worker_version_stamp), req.binary_checksum, completed, now)
         t.successor_shares_version = qs.successor_shares_version(t.state, req.commands.view_of())?
         if t.run_commands(completed, req)? is .Some(wrong) { qs.fail_workflow_task(failing, token.run_id, wrong, req.identity, now)? }
-    } else { t.end_workflow_task() }
+    } else { t.end_workflow_task(); t.set_sticky(req.sticky_attributes) }
     if t.take_other_messages()? is .Err(e) { qs.fail_workflow_task(failing, token.run_id, wrong_message(e), req.identity, now)? }
 
     let activity_tasks = t.start_eager_activities(req)?
