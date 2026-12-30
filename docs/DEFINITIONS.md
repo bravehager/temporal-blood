@@ -1661,6 +1661,41 @@ process's ID and the computer's name, `pid@computer`, as in the other SDKs.
 One client is enough for a program, and for its worker too: calls made at once
 each have a connection of their own.
 
+A call that fails in a way that may pass is sent again, by the rules of the Rust
+SDK's client: when the connection is lost, the server is away or has too much to
+do, or it answers `Aborted`, `OutOfRange`, `Internal`, `Unknown` or `DataLoss`.
+`retry_options` says how often:
+
+```blood
+provide { temporal.Client.Live(target: "temporal:7233", retry_options: temporal.RetryOptions { max_elapsed_time: .Some(std.time.seconds(30)), max_retries: 0 }), .. } {
+```
+
+| Option | Default | |
+|---|---|---|
+| `initial_interval` | 100 ms | The wait before the second attempt |
+| `multiplier` | 1.7 | How much longer each wait is than the last |
+| `max_interval` | 5 s | The longest wait |
+| `randomization_factor` | 0.2 | Up to how much of a wait is added or taken away at random |
+| `max_elapsed_time` | 10 s | No attempt begins later than this after the first. `.None` for no limit |
+| `max_retries` | 10 | How many attempts there are, with the first. 0 for no limit |
+
+- After `ResourceExhausted` the waits are longer: 1 s, 2 s and so on up to 10 s.
+  The limit of time doesn't count what they add, so such a call can take longer
+  than 10 s. A message that is too large isn't sent again.
+- The last error is what the call fails with. So with the defaults, a call to a
+  server that is away takes up to 10 s to fail.
+- The server knows a request that it gets twice by its ID. A start whose answer
+  was lost gives the run that it started. Two calls have no ID: a workflow that
+  was already terminated, or a schedule that was already deleted, can be
+  `NotFound`.
+- Canceling the scope ends the wait.
+- `temporal.RetryOptions.no_retries()` turns it off. A request that the server
+  never took, because it was closing the connection, is still sent again.
+- Connecting isn't tried again: `Client.Live` fails at once if there is no
+  server.
+- `result()`, updates and workers have retries of their own, which these options
+  don't change. A worker keeps sending an answer for about a minute.
+
 `Client.start_workflow` takes the workflow, its input, and an ID and task
 queue, as in Rust and Python:
 
