@@ -91,18 +91,6 @@ Both start at a different moment for each seed, and in some runs the workflow fi
 
 `Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
-### Workers that keep histories
-
-If your workers run with `max_cached_workflows`, pass it to `simulate` too:
-
-```blood
-let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1", max_cached_workflows: 10)?
-```
-
-The simulated workers then keep the histories of their runs, each with a task queue of its own, and lose them when they crash. The tape also has them drop some. A task that waits in the queue of a worker that is gone goes to another after ten seconds, as on a real server, so a workflow with a short deadline can miss it. A run's tasks mostly stay with one worker, so a rolling deploy shows fewer mistakes: test that without the option too.
-
-Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK. A run takes about half as long again.
-
 ### When the workers are gone
 
 Choose a time that is longer than the timeouts and deadlines you want to test. Then the workflow may rightly end in another way, or fail. Assert what must hold in each case:
@@ -468,6 +456,25 @@ The story of a failed run names the child in each line that is about one:
 ```
 
 [children_tests.blood](../pkg/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
+
+## With search attributes
+
+A test's namespace defines no search attributes of its own. If the workflow sets some, say which there are, with the struct that the program uses:
+
+```blood
+temporal.testing.simulate(mut tape, order_workflow.with_search_attributes(OrderFields.definitions()), "tea")?
+```
+
+Without it, the test fails with a message that names the attribute. It works in every function on this page that takes a workflow, and in `temporal.testing.execute_locally`. Call it once for each struct. A workflow's children are in the same namespace.
+
+A test with [`each_order`](#try-every-order-of-signals-and-updates) has a client of its own, and defines them as a program does:
+
+```blood
+provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+    temporal.Client.add_search_attributes<OrderFields>()?
+    ..
+}
+```
 
 ## Try every order of signals and updates
 
