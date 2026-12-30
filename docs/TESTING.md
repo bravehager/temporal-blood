@@ -577,6 +577,10 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 - An activity on its workflow's queue goes to a worker of the version that last completed one of the workflow's tasks.
 - In the end every workflow has completed.
 
+```sh
+blood test tests -k 'worker deployment under faults' --seeds 0:250   # 2000 runs
+```
+
 It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
 
 ### The worker's loops

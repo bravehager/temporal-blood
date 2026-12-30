@@ -7,9 +7,9 @@ versions of the code in one worker and lets each run remember which it uses.
 **Worker versioning** keeps both versions of the worker running and lets the
 server send each run to the right one.
 
-Patching is built here ([DEFINITIONS.md](../DEFINITIONS.md#changing-a-workflow)),
-and so is a way to test a change ([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
-Worker versioning isn't.
+Both are built here ([Changing a workflow](../DEFINITIONS.md#changing-a-workflow),
+[Versions](../DEFINITIONS.md#versions)), and so is a way to test a change
+([TESTING.md](../TESTING.md#change-the-code-of-open-runs)).
 
 Checked against source at the releases below on 2026-12-29. "Seen" marks what
 was also tried on a real 1.33.0 server.
@@ -219,7 +219,7 @@ What follows a run inherits this:
 | Continue-as-new of a pinned run | The same version, unless the command asks to upgrade (experimental) | `service/history/workflow/mutable_state_impl.go#L2826-L2843` |
 | Child or continue-as-new of an auto-upgrade run | The current version, and never one older than the run it came from | same |
 | Retry of a pinned run | The version, only if the failed run had inherited it itself | `service/history/workflow/retry.go#L205-L245` |
-| Cron | Nothing | same |
+| Cron | Nothing, except an override that pins it | same |
 
 ### What the server stores
 
@@ -295,20 +295,14 @@ Common mistakes:
 
 ## Which to have here
 
-**Patching came first, and worker versioning can wait.**
+Both. They answer different needs:
 
-- Patching works with any server and any way of deploying. It is needed even
-  with worker versioning, for each workflow that auto-upgrades.
-- It needs two commands from the server, and neither has behavior of its own.
-- It is what the engine and the simulator can check. Worker versioning mostly
-  keeps the question from coming up.
-- Worker versioning is a feature of several services: matching, history,
-  visibility and the internal worker. Half of its rules are about children
-  and continue-as-new, which have to exist first.
-
-The SDK's half of worker versioning is worth having earlier than the server's.
-It is a few fields, and lets a Blood worker take part in a versioned deployment
-on a real server.
+- Patching works with any server and any way of deploying. It needs two commands
+  from the server, and neither has behavior of its own. Worker versioning doesn't
+  replace it: each workflow that auto-upgrades needs patches.
+- Worker versioning keeps the question from coming up for pinned workflows. It
+  is a feature of several services, and half of its rules are about children and
+  continue-as-new.
 
 ## Patching here
 
@@ -349,9 +343,7 @@ Names, keys and order are Rust's, flag 2 included, so each side replays the
 other's histories. Both directions are tested ([TESTING.md](../TESTING.md#the-rust-sdk)).
 Go and Java write `Version` markers instead, which our SDK doesn't read.
 
-Two things are left out. Rust's activation callback is experimental. And
-nothing can search for the attribute on our server, which has no visibility. On a
-real server the search works.
+Rust's activation callback is left out, because it is experimental.
 
 ### Blood
 
@@ -366,47 +358,22 @@ instead, as Python and .NET do. They also refuse it in update validators
 
 ## Worker versioning here
 
-What each service would need. [Temporal's division](https://github.com/temporalio/temporal/tree/v1.33.0/service)
-matters here, because its hard parts come from services that hear of a change at
-different times.
+Our server divides the work as
+[Temporal's services](https://github.com/temporalio/temporal/tree/v1.33.0/service)
+do, because the hard parts come from services that hear of a change at different
+times. [DESIGN.md](../DESIGN.md#matching) says how it works.
 
-| Part | Owner | In Temporal |
-|---|---|---|
-| Behavior, version, override, transition and revision number of a run | history | `WorkflowExecutionInfo.versioning_info`, stored with the run and recorded in its events |
-| No activity attempts during a transition | history | It refuses to record the start (`service/history/api/recordactivitytaskstarted/api.go#L203-L250`) |
-| Current and ramping version of each queue, and routing by them | matching | The queue's user data (`common/persistence/data_interfaces.go#L550-L570`), which each partition has a copy of |
-| Deployments and versions, and changing them | worker | A system workflow for each, whose activities tell matching (`service/worker/workerdeployment/activities.go#L82-L88`) |
-| Drainage | worker, from visibility | A count of open pinned runs, which can be behind (`service/worker/workerdeployment/client.go#L1857-L1900`) |
+| Part | Owner | In Temporal | Here |
+|---|---|---|---|
+| Behavior, version, override, transition and revision number of a run | history | `WorkflowExecutionInfo.versioning_info`, stored with the run and recorded in its events | `worker_versioning.blood`, `overrides.blood` |
+| No activity attempts during a transition | history | It refuses to record the start (`service/history/api/recordactivitytaskstarted/api.go#L203-L250`) | `worker_versioning.blood` |
+| Current and ramping version of each queue, and routing by them | matching | The queue's user data (`common/persistence/data_interfaces.go#L550-L570`), which each partition has a copy of | `user_data.blood`, `routing.blood` |
+| Deployments and versions, and changing them | worker | A system workflow for each, whose activities tell matching (`service/worker/workerdeployment/activities.go#L82-L88`) | `deployments.blood`, one state machine for a deployment and its versions |
+| Drainage | worker, from visibility | A count of open pinned runs, which can be behind (`service/worker/workerdeployment/client.go#L1857-L1900`) | not built: a version stays draining |
 
-So none of these is a shortcut worth taking:
-
-- **A deployment as a plain record in the store.** It is a workflow, with
-  updates, queries and a history that people can see.
-- **Changing the version and routing by it in one step.** Partitions hear of a
-  change one by one. The revision number exists because of that, and so does a
-  run that goes to the old version just after the change.
-- **Counting open runs in history's state for drainage.** Only visibility can
-  answer that across runs.
-
-That puts it after updates, visibility, child workflows and continue-as-new. One
-thing is wrong today: a worker that asks for versioned routing is given any task.
-A real server gives it none until its version is current or ramping.
-
-The SDK's side in Blood, with Rust's names, compiles with Blood 0.0.26:
-
-```blood
-temporal.Worker.new("checkout")
-    .register_workflow(checkout_workflow.versioned(.Pinned))
-    .run(at, identity, stop, deployment_options: .Some(temporal.WorkerDeploymentOptions {
-        version: temporal.WorkerDeploymentVersion { deployment_name: "checkout", build_id: "2026-12-29.1" },
-        use_worker_versioning: true,
-        default_versioning_behavior: .Some(.AutoUpgrade),
-    }))?
-```
-
-`versioned` follows `named`, which also returns a changed definition. It isn't
-in Rust. Rust's default build ID, a checksum of the program, has no equivalent
-here, so the ID is required.
+[SUPPORT.md](../SUPPORT.md) lists what else is missing. In the SDK the behavior
+is for all of a worker's workflows. Rust's default build ID, a checksum of the
+program, has no equivalent here, so the ID is required.
 
 **Sticky execution** touches both features. A transition clears the sticky
 queue. An engine that kept a run in memory between tasks would have to keep the
