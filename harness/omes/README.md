@@ -19,7 +19,7 @@ The SDK has no way to do these. The worker logs a warning and goes on, as omes' 
 
 - Changing search attributes, or setting them on a child or on the next run
 - An activity's priority, fairness key and task queue
-- Describing a workflow, updating with a start, and waiting for one run to end
+- Updating with a start, and waiting for one run to end
 - Nexus and standalone activities, which are out of scope
 
 Two things differ from the other workers, because a branch of `temporal.all` can't use the workflow's state and always runs to its end:
