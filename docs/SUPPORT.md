@@ -22,10 +22,10 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Complete, fail | yes | close events | close events and `WorkflowExecutionState` |
 | Terminate | yes | `terminate_workflow_execution` | same |
 | Cancel requests | yes | `request_cancel_workflow_execution`, `cancel_requested`; the first request is kept. Clients ask with `WorkflowHandle.cancel`, waits in the workflow raise `temporal.Canceled`, and `result` says if the workflow closed as Canceled | `WorkflowExecutionInfo.cancel_requested` |
-| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `cron_schedule` or `initial_versioning_behavior` is refused | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
+| Continue-as-new | yes | `pkg/server/continue_as_new.blood`; both runs are written together, and the next one starts at least a second after this one did ([DEFINITIONS.md](DEFINITIONS.md#continuing-as-new)). One that sets `initial_versioning_behavior` is refused. The next run has the cron schedule that the command sets, or none | `new_execution_run_id`, `WorkflowExecutionState.first_execution_run_id` |
 | Workflow retry policy | yes | `retry_policy`, `attempt`, `first_execution_run_id`; the run that failed or timed out and the next one are written together, and the next one's first workflow task waits for the backoff (`backing_off`) | `WorkflowExecutionInfo.retry_*`, `attempt`, `execution_time`; `WorkflowExecutionState.first_execution_run_id` |
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all runs of a workflow together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
-| Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
+| Cron | server only | `cron_schedule`, `cron_backoff`: after a run completes, times out or fails without a retry left, the next one waits for the next time of the schedule. Nothing follows one that was canceled or terminated. `Cron` (`pkg/server/scheduler/cron.blood`) finds the same times as Temporal, also when clocks change. The SDK has no way to set it | `WorkflowExecutionInfo.cron_schedule`, `common/backoff/cron.go` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded, also those of runs that this one continued as. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of the run that follows | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
 | Memo | yes | set by the start or the workflow, within Temporal's size limits. Lists show it. There is no describe | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
@@ -90,7 +90,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace, `cron_schedule` or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
+| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
 | `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
 | `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
@@ -138,7 +138,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 |---|---|---|---|
 | Creating, describing, updating, deleting and listing schedules, triggering, backfilling and pausing | SDK only | `temporal.Client.create_schedule` ([DEFINITIONS.md](DEFINITIONS.md#schedules)) | a workflow in the worker service, `service/worker/scheduler` |
 | Specs: intervals, calendars, cron strings, exclusions, start and end times, jitter | not used yet | `compile_spec`: the same times, jitter and error messages as a real server | `spec.go`, `calendar.go` |
-| Time zones | not used yet | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
+| Time zones | only for cron on a start | `TimeZones.System` reads the system's time zone database, in the directories Go looks in. Without one only UTC works, as Blood has no copy to fall back on | Go's `time/tzdata`, and the system's |
 | Overlap policies, catchup window, pausing on failure, limited actions, backfills, conflict tokens | not used yet | `Scheduler`, which decides and starts nothing | `workflow.go`, `buffer.go` |
 | Memo, headers, summary and details for the workflows it starts | SDK only | `StartWorkflowOptions`, in the action | `NewWorkflowExecutionInfo.memo`, `header`, `user_metadata` |
 | The schedule's own memo, search attributes, keeping a workflow's ID | no | the client doesn't set the first two | `CreateScheduleRequest`, `UpdateScheduleRequest`, `SchedulePolicies` |

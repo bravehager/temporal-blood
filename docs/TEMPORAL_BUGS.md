@@ -1,6 +1,6 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that our simulator found, each confirmed on a real server. Our server copies them, because it does what Temporal does.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does.
 
 ## An update that a reset carried over never ends
 
@@ -24,3 +24,23 @@ again:              Admitted, no outcome, after 20.0 s
 **Cause.** When Temporal loads a run, `NewRegistry` (`service/history/workflow/update/registry.go`) rebuilds its updates from the stored state. If the run has closed, it aborts those that were accepted, but not those that were only admitted. Such an update then waits for a workflow task that never comes. Aborting it too, with `AbortReasonWorkflowCompleted`, should fix it. We haven't tried that.
 
 **How we found it.** In the simulation of our server, a client was still asking after 20,000 steps. Now the simulated client gives up in this case (`Sim.change_went` in `tests/sim.blood`).
+
+## A retry of a cron run forgets the last result
+
+Seen on v1.33.0. Not reported yet.
+
+A run with a cron schedule is told the result of the last run that completed (`last_completion_result`). If a run fails and its retry policy gives it another attempt, that attempt isn't told, and neither are the runs after it, until one completes again. If a run times out and is retried, or fails without a retry, the result is kept.
+
+To see it, start a workflow with the cron schedule `@every 2s` and a retry policy of two attempts. Complete the first run with `1`, and fail the next two:
+
+```
+run  initiator     last result  ends
+1    CronSchedule  none         completes with 1
+2    CronSchedule  1            fails
+3    Retry         none         fails
+4    CronSchedule  none
+```
+
+**Cause.** `handleRetry` (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go`) gives the new run no last result, and `handleCron` later copies that from the run's start event. The same step for a run that timed out, in `timer_queue_active_task_executor.go`, passes the result on.
+
+**How we found it.** The test "a cron schedule's runs are what they should be on a real server" (`tests/cron_tests.blood`) shows both.

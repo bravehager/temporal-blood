@@ -357,7 +357,6 @@ fn Transaction.refuses(t: Transaction, first_run_id: str, by: Option<Caller>) ->
 /// do, if any. An unset, empty or default value asks for nothing, and hints
 /// that don't change how the run goes (links, priority) are accepted.
 priv fn unsupported_start_option(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> Option<str> {
-    if !req.cron_schedule.is_empty() { return .Some("cron_schedule") }
     // Only a start that finds an open run and uses it looks at these.
     if req.workflow_id_conflict_policy is .UseExisting && req.on_conflict_options.is_some() { return .Some("on_conflict_options") }
     if req.search_attributes is .Some(a) && !a.indexed_fields.is_empty() { return .Some("search_attributes") }
@@ -379,12 +378,13 @@ fn unsupported_start(option: str) -> temporal.Error {
     error(.InvalidArgument, "unsupported start option: $option asks for something the temporal-blood server does not do")
 }
 
-pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     if req.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
     check_request_id(req.request_id)?
     let policies = id_policies(req, .Fail)
     if bad_retry_policy(req.retry_policy) is .Some(why) { fail error(.InvalidArgument, why) }
     check_start_delay(req)?
+    check_cron(req.cron_schedule, now)?
     if unsupported_start_option(req) is .Some(option) { fail unsupported_start(option) }
     let timeouts = start_timeouts(req)?
     policies.check()?
@@ -394,7 +394,7 @@ pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workf
 
 /// Starts a run as `req` asks, once that is found to be well-formed, or finds
 /// the one that is there already. `parent` is the run it is a child of.
-fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, parent: Option<temporal.server.persistence.executions.Parent>, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, parent: Option<temporal.server.persistence.executions.Parent>, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
     let replaced: Option<temporal.server.persistence.executions.MutableState> = .None
     if cur is .Some(current) {
@@ -421,7 +421,7 @@ fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.S
 
 /// Starts run `run_id` as `req` asks, as a child of `parent` if there is one,
 /// and with `signal` in its first workflow task if there is one. `replaced` is the open run it takes the place of.
-fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, parent: Option<temporal.server.persistence.executions.Parent>, signal: Option<temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes>, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, parent: Option<temporal.server.persistence.executions.Parent>, signal: Option<temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes>, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let start = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
         workflow_type: req.workflow_type.clone(),
         task_queue: temporal.task_queue(if req.task_queue is .Some(q) { q.name.clone() } else { "" }),
@@ -435,7 +435,8 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         original_execution_run_id: run_id.clone(),
         first_execution_run_id: run_id.clone(),
         attempt: 1,
-        first_workflow_task_backoff: .Some(temporal.to_wire_duration(capped(req.workflow_start_delay))),
+        initiator: if req.cron_schedule.is_empty() { .Unspecified } else { .CronSchedule }, cron_schedule: req.cron_schedule.clone(),
+        first_workflow_task_backoff: .Some(temporal.to_wire_duration(if req.cron_schedule.is_empty() { capped(req.workflow_start_delay) } else { first_cron_backoff(req.cron_schedule, now) })),
         workflow_id: req.workflow_id.clone(),
         header: req.header.clone(),
         priority: req.priority.clone(),
@@ -666,7 +667,7 @@ pub fn describe_run(workflow_id: str) -> temporal.server.persistence.executions.
 // ---------------------------------------------------------------------------
 // Worker-facing RPCs. Polls never block: `.None` is an empty long poll.
 
-pub fn Queries.poll_workflow_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+pub fn Queries.poll_workflow_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let _ = try qs.hand_over(now)
     let poll = qs.matching.poll(.Workflow, if req.task_queue is .Some(q) { q.name.clone() } else { "" })
     loop {
@@ -859,7 +860,7 @@ priv fn check_activity(a: temporal.api.command.v1.ScheduleActivityTaskCommandAtt
 /// `WorkflowTaskCompleted` event. Returns what is wrong with the first bad
 /// one, if any: then the task fails, and none of this may be committed.
 /// Fails for a command this server doesn't implement.
-priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> Option<BadCommands> needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> Option<BadCommands> needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let now = t.now
     let identity = req.identity.clone()
     let cmds = req.commands.view_of()
@@ -945,10 +946,7 @@ priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: tempor
                 return bad(.BadSignalWorkflowExecutionAttributes, "SignalExternalWorkflowExecutionCommandAttributes is not set on SignalExternalWorkflowExecutionCommand."),
             .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => {
                 if t.unseen { return unhandled() }
-                let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
-                    result: a.result.clone(), workflow_task_completed_event_id: completed.to_i64(),
-                }))
-                t.close(.Completed)
+                t.complete_run(a.result, completed)?
             },
             .Some(.FailWorkflowExecutionCommandAttributes(a)) => {
                 if t.unseen { return unhandled() }
@@ -1062,7 +1060,7 @@ priv fn Transaction.cancel_activity(mut t: Transaction, scheduled_id: u64, compl
 
 /// Takes a worker's answer to a workflow task. Also returns the updates it
 /// rejected.
-fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> (temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, Vec<Rejected>) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> (temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse, Vec<Rejected>) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
     let t = qs.load(token.run_id, now)?
     // Nothing has changed yet, so what is in memory stays.
@@ -1185,7 +1183,7 @@ pub fn Queries.respond_workflow_task_failed(mut qs: Queries, req: temporal.api.w
     qs.commit(move t)?
 }
 
-pub fn Queries.poll_activity_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random } fails { temporal.Error } {
+pub fn Queries.poll_activity_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     check_unversioned(req.deployment_options, req.worker_version_capabilities)?
     let _ = try qs.hand_over(now)
     let poll = qs.matching.poll(.Activity, if req.task_queue is .Some(q) { q.name.clone() } else { "" })

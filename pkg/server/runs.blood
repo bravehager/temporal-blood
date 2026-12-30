@@ -87,10 +87,16 @@ fn starting_state(workflow_id: str, run_id: str, request_id: str, a: temporal.ap
         branch: .Some(temporal.server.persistence.executions.new_branch(run_id)),
         attempt: a.attempt.to_u64(), first_execution_run_id: a.first_execution_run_id.clone(), original_execution_run_id: a.original_execution_run_id.clone(),
         search_attributes: merge_search_attributes([], a.search_attributes ?? temporal.api.common.v1.SearchAttributes {}),
-        retry_policy: a.retry_policy.clone(),
+        retry_policy: a.retry_policy.clone(), cron_schedule: a.cron_schedule.clone(),
         parent: parent_in(a),
         auto_reset_points: if a.prev_auto_reset_points is .Some(r) { r.points.clone() } else { [] },
     }
+}
+
+/// Whether a new run gets its first workflow task, or the wait for that, only
+/// once its parent knows that it has started.
+fn waits_for_parent(state: temporal.server.persistence.executions.MutableState) -> bool needs { Bugs } {
+    state.parent.is_some() && state.first_execution_run_id == state.run_id && !Bugs.planted(.FirstTaskTooEarly)
 }
 
 /// A run that begins at `now` with the start event `a`. If `a` has a
@@ -106,8 +112,7 @@ priv fn new_workflow(workflow_id: str, run_id: str, request_id: str, move a: tem
         if !Bugs.planted(.StartForgetsRequest) { t.state.signal_request_ids.push(s.request_id.clone()) }
         let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(s.clone()))
     }
-    let waits = t.state.parent.is_some() && t.state.first_execution_run_id == t.state.run_id && !Bugs.planted(.FirstTaskTooEarly)
-    if !waits && !t.state.backing_off() { if eager { t.start_first_task(request_id, identity) } else { t.schedule_workflow_task(1) } }
+    if !waits_for_parent(t.state) && !t.state.backing_off() { if eager { t.start_first_task(request_id, identity) } else { t.schedule_workflow_task(1) } }
     let (write, _) = t.finished()
     write
 }
@@ -141,34 +146,51 @@ fn Transaction.add_terminated(mut t: Transaction, reason: str, details: Option<t
     t.close(.Terminated)
 }
 
+/// Completes the run for a workflow task's command. With a cron schedule, it is
+/// followed by a new run.
+fn Transaction.complete_run(mut t: Transaction, result: Option<temporal.api.common.v1.Payloads>, completed: u64) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones, Bugs, std.sys.Random } fails { temporal.Error } {
+    let cron = cron_backoff(t.state, t.now)
+    let next = if cron.is_some() { new_id()? } else { "" }
+    let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
+        result: result.clone(), workflow_task_completed_event_id: completed.to_i64(), new_execution_run_id: next.clone(),
+    }))
+    t.close(.Completed)
+    if cron is .Some(backoff) { t.run_again(.CronSchedule, next, backoff, .None, result)? }
+}
+
 /// Fails the run for a workflow task's command. If its retry policy allows
-/// another attempt, that is a new run.
-pub fn Transaction.fail_run(mut t: Transaction, failure: Option<temporal.api.failure.v1.Failure>, completed: u64) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+/// another attempt, that is a new run. If not, a cron schedule makes one.
+pub fn Transaction.fail_run(mut t: Transaction, failure: Option<temporal.api.failure.v1.Failure>, completed: u64) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones, Bugs, std.sys.Random } fails { temporal.Error } {
     let retry = next_retry(t.state, failure, t.now)
-    let next = if retry.again() { new_id()? } else { "" }
+    let cron: Option<std.time.Duration> = if retry.again() || Bugs.planted(.CronForgotten) { .None } else { cron_backoff(t.state, t.now) }
+    let next = if retry.again() || cron.is_some() { new_id()? } else { "" }
     let _ = t.add(.WorkflowExecutionFailed, .WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {
         failure: failure.clone(), retry_state: retry.state, workflow_task_completed_event_id: completed.to_i64(), new_execution_run_id: next.clone(),
     }))
     t.close(.Failed)
-    if retry.again() { t.retry_run(next, retry.backoff, failure, .None)? }
+    if retry.again() { t.run_again(.Retry, next, retry.backoff, failure, .None)? }
+    if cron is .Some(backoff) {
+        let last_result = t.start_event()?.last_completion_result
+        t.run_again(.CronSchedule, next, backoff, failure, last_result)?
+    }
 }
 
-/// Times the run out. If its retry policy allows another attempt, and the
-/// workflow as a whole still has time, that is a new run.
-pub fn Transaction.time_out_run(mut t: Transaction) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+/// Times the run out. While the workflow as a whole still has time, its retry
+/// policy or else its cron schedule may give it a new run.
+pub fn Transaction.time_out_run(mut t: Transaction) needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones, Bugs, std.sys.Random } fails { temporal.Error } {
     let failure = Option.Some(timeout_failure("workflow timeout", .StartToClose))
     let over = t.state.workflow_execution_expiration_time is .Some(at) && at <= t.now
     let retry = if over { Retry { state: .Timeout } } else { next_retry(t.state, failure, t.now) }
-    let next = if retry.again() { new_id()? } else { "" }
+    let cron: Option<std.time.Duration> = if over || retry.again() { .None } else { cron_backoff(t.state, t.now) }
+    let next = if retry.again() || cron.is_some() { new_id()? } else { "" }
     t.cut_workflow_task()
     let _ = t.add(.WorkflowExecutionTimedOut, .WorkflowExecutionTimedOutEventAttributes(temporal.api.history.v1.WorkflowExecutionTimedOutEventAttributes {
         retry_state: retry.state, new_execution_run_id: next.clone(),
     }))
     t.close(.TimedOut)
-    if retry.again() {
-        let last_result = t.start_event()?.last_completion_result
-        t.retry_run(next, retry.backoff, failure, last_result)?
-    }
+    if next.is_empty() { return }
+    let last_result = t.start_event()?.last_completion_result
+    if cron is .Some(backoff) { t.run_again(.CronSchedule, next, backoff, failure, last_result)? } else { t.run_again(.Retry, next, retry.backoff, failure, last_result)? }
 }
 
 // ---------------------------------------------------------------------------
@@ -286,11 +308,21 @@ priv fn next_retry(state: temporal.server.persistence.executions.MutableState, f
     Retry { state: .InProgress, backoff }
 }
 
-/// Starts the next attempt, `run_id`, after this one ended with `failure`.
-priv fn Transaction.retry_run(mut t: Transaction, run_id: str, backoff: std.time.Duration, failure: Option<temporal.api.failure.v1.Failure>, last_result: Option<temporal.api.common.v1.Payloads>) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+/// How long the next run waits by the cron schedule of this one, which ended at
+/// `now`. `.None` if there is none.
+priv fn cron_backoff(state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) -> Option<std.time.Duration> needs { temporal.server.scheduler.TimeZones, Bugs } {
+    if state.cron_schedule.is_empty() { return .None }
+    if Bugs.planted(.CronTooSoon) { return .Some(std.time.seconds(0)) }
+    let cron = temporal.server.scheduler.Cron.parse(state.cron_schedule) catch { temporal.server.scheduler.SpecError { .. } => return .None }
+    cron.backoff(state.execution_time, now)
+}
+
+/// Continues the workflow in run `run_id` after this one ended, with `failure`
+/// if it didn't complete: another attempt, or the next time of a cron schedule.
+priv fn Transaction.run_again(mut t: Transaction, initiator: temporal.api.enums.v1.ContinueAsNewInitiator, run_id: str, backoff: std.time.Duration, failure: Option<temporal.api.failure.v1.Failure>, last_result: Option<temporal.api.common.v1.Payloads>) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
     let start = t.start_event()?
-    start.attempt = (t.state.attempt + 1).to_i32()
-    start.initiator = .Retry
+    start.attempt = if initiator is .Retry { (t.state.attempt + 1).to_i32() } else { 1 }
+    start.initiator = initiator
     start.first_workflow_task_backoff = .Some(temporal.to_wire_duration(backoff))
     start.continued_failure = failure.clone()
     start.last_completion_result = last_result.clone()
