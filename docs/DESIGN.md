@@ -113,6 +113,16 @@ Branches don't ask in the order of time. One that runs first may ask in the task
 
 A marker is compared with history like any other command, by its ID. A deprecated one that nobody issues is skipped, with its search attribute. The attribute's value isn't compared.
 
+### Search attributes
+
+An upsert is a command only if it changes something, so `Workflow.upsert_search_attributes` also reads. What a run has at a point of the code is what it started with, and the changes made before that point in time.
+
+Branches don't run in the order of time. One that runs first may already be in a later step than a change that the next branch is about to make. For the steps that history has, the engine takes the changes from history. In the task in flight it notes which code has looked at an attribute. If a change comes in an earlier step than such a look, the whole pass starts again, and is told what the code changed the last time. What a step changes depends only on the steps before it, so each pass gets at least one more step right.
+
+A handler runs again from its start when it waits. What it read and changed is kept with its other steps, so it gets the same answers.
+
+In a replay, an upsert is compared with history only by its kind, as in Temporal's Core. The values aren't compared.
+
 ### Local activities
 
 A local activity ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) leaves one thing in history: a `RecordMarker` command with its result, in the workflow task in which it ended. The marker is the Rust SDK's, so each SDK can replay the other's histories.
