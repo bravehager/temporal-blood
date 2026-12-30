@@ -35,7 +35,9 @@ The model is ahead of the code.
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Signal-with-start from a client | built |
-| Child workflows, dynamic handlers | not part of the model yet |
+| Child workflows | built. They need a Temporal server, as ours doesn't run them yet |
+| Signals and cancels from one workflow to another | not built |
+| Dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
 and more workflows with handlers.
@@ -712,6 +714,71 @@ These are the Rust SDK's patches, in name, behavior and history. That SDK's
 experimental callback, which holds a new patch back during a rolling deployment,
 isn't built. [versioning.md](survey/versioning.md) compares the SDKs.
 
+## Child workflows
+
+A workflow can run another as its child. It takes the same definitions as a
+client does. A function that a derive writes for each workflow waits for the
+result, and raises the failures that the child declares as themselves:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn charge(order: str) -> str needs { temporal.Workflow } fails { ChargeError, temporal.Suspend, temporal.Failure } { ... }
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    charge.execute_child(order, id: "charge-$order") catch {
+        ChargeError.CardDeclined { code } => "declined: $code",
+        ChargeError.PaymentsDown => "try later",
+        _ => ?,
+    }
+}
+```
+
+A workflow with handlers has the same function: `ApprovalWorkflow.execute_child("Ann", ..)`.
+If nothing about the child needs saying, pass `temporal.ChildWorkflowOptions {}`.
+
+To do something else in the meantime, start it and keep the handle:
+
+```blood
+let child = temporal.Workflow.start_child_workflow(charge_workflow, order, id: "charge-$order", parent_close_policy: .Abandon)?
+let timer = temporal.Workflow.start_timer(std.time.seconds(60))?
+if temporal.Workflow.wait_any([child.handle, timer])? == 1 { child.cancel("too slow") }
+let receipt = charge.child_result(child)?
+```
+
+`start_child_workflow` returns once the child has started. For a workflow with
+handlers, it takes `ApprovalWorkflow.definition()`. `child.result()?` also gives
+the result, but a failure the child declares is then a `temporal.Failure`, as it
+is for `temporal.Workflow.execute_child_workflow(charge_workflow, order, ..)`,
+which does both steps for any definition.
+
+Without a definition, `start_child_workflow_untyped("Ship", [payload], ..)` starts
+a workflow by name, and its result is JSON. `start_child_workflow_spread` sends a
+tuple as one payload per element.
+
+The options are those of the other SDKs:
+
+- `id`: without one, the child gets a UUID. It is the same each time the code
+  runs again, and another one after a reset.
+- `parent_close_policy`: what happens to the child when this workflow closes:
+  `Terminate` (default), `Abandon` or `RequestCancel`. A child that this workflow
+  starts in its last workflow task never runs, whatever the policy is. So wait for
+  `start_child_workflow` before you end.
+- `cancellation`: see [Cancellation](#cancellation).
+- `task_queue`: this workflow's by default.
+- `id_reuse_policy`, `execution_timeout`, `run_timeout`, `task_timeout`,
+  `retry_policy`, `memo`, `static_summary` and `static_details`, as for a client.
+  A child isn't retried unless it has a retry policy.
+
+A child that doesn't start raises `temporal.ChildWorkflowStartError`:
+`AlreadyStarted` if a workflow with its ID is running, and otherwise `Failed` with
+the server's cause. Any other bad end is a `temporal.Failure`, whose `child` says
+which child it was. That goes for one that somebody else canceled, too.
+`temporal.Canceled` means that this workflow canceled it.
+
+A start is compared with history by the child's ID and workflow type. An ID that
+the engine made can't differ.
+
 ## Continuing as new
 
 A run's history can't grow forever, and a long one is slow to replay. So a
@@ -834,7 +901,8 @@ wasn't retried, with the original failure as its cause.
 
 `temporal.Failure` puts the two together: `kind`, `message` and `details` are
 the original's, and `activity` says which activity it was. It is `.None` for a
-failure the workflow raised itself.
+failure the workflow raised itself. In the same way, `child` says which child
+workflow failed.
 
 A declared failure is a plain value, so it can't carry that. When a workflow
 ends with one, the engine takes it to be an activity's if an activity gave the
@@ -894,12 +962,23 @@ Shop.execute_ship(order, stoppable())?
 | `WaitCompleted` | yes | waits to see how the activity ends |
 | `Abandon` | no | goes on at once |
 
+For a child workflow it is one of these:
+
+| | Asks the child to stop | The workflow |
+|---|---|---|
+| `WaitCancellationCompleted` (default) | yes | waits to see how the child ends |
+| `WaitCancellationRequested` | yes | goes on once the server has passed that on |
+| `TryCancel` | yes | goes on at once |
+| `Abandon` | no | goes on at once |
+
+A child that finishes all the same gives its result.
+
 `stoppable()` in the example uses `WaitCompleted`. With the default, it could
 refund an order that ships anyway. An activity finds out from its
 heartbeats, so one that doesn't send any never does.
 
 A workflow can also cancel part of its own work. `cancel` on a handle stops
-one timer or activity:
+one timer, activity or child workflow:
 
 ```blood
 let ship = Shop.start_ship(order, quick())?
@@ -1116,7 +1195,7 @@ differently, or that Blood couldn't say, give it a name:
 | Query | `@temporal.query(name: "getStatus")` |
 | Update | `@temporal.update(name: "addItem")` |
 | Activity | `@temporal.ActivityDefinitions(name: "Greet")` on the operation |
-| Workflow that is a plain function | `.named("Hello")`, both where it is registered and where it is started |
+| Workflow that is a plain function | `.named("Hello")`, where it is registered, and where a client or a parent starts it |
 
 In Blood nothing changes its name: `handle.add(..)` sends `addItem`, and a
 validator is still `of: "add"`. Names have to differ among a workflow's signals,

@@ -35,7 +35,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| child workflows | both | Starting, awaiting and canceling a child | 18 | 13 | 34 | 22 |
+| child workflows | server | Starting a child, passing a cancel on to it, and telling its parent how it ended. The SDK works with a Temporal server | 18 | 13 | 34 | 22 |
 | payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 5 | 7 | 2 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 9 | 2 | 1 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 0 | 4 | 2 |

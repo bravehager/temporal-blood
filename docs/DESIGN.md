@@ -121,6 +121,14 @@ Local and other activities share one sequence of numbers, and a marker names its
 
 If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
 
+### Child workflows
+
+A child is one command with two answers: that it started or couldn't, and how it closed. So the engine keeps two entries for it, one after the other. History names both answers by the ID of the event that the command became, so a child has no number of its own, unlike a timer or an activity. That event is compared by the child's workflow ID and type.
+
+If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. Here branches can start children in another order when the code runs again, but history's order holds. So the ID is filled in only when the command is compared with history or sent. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
+
+A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too.
+
 ### Arguments
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.

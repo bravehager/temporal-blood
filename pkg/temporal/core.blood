@@ -138,7 +138,13 @@ pub service Workflow {
     /// Has the worker that runs this workflow task run `activity_type` too,
     /// without waiting for it. See `LocalActivityOptions`.
     fn start_local_activity(activity_type: str, args: Vec<Payload>, options: LocalActivityOptions) -> Handle fails { Suspend, Canceled };
-    /// Waits for a timer or activity. Activity failures raise `Failure`, and
+    /// Starts a child workflow without waiting for that: `wait` for `started`
+    /// says if it did, and for `closed` how it ended.
+    /// `Workflow.start_child_workflow` uses it.
+    fn start_child(workflow_type: str, args: Vec<Payload>, options: ChildWorkflowOptions) -> ChildStarting fails { Suspend, Canceled };
+    /// Cancels child `h`, if it hasn't closed. See `ChildWorkflowHandle.cancel`.
+    fn cancel_child(h: Handle, reason: str);
+    /// Waits for a timer, an activity or a child. Failures raise `Failure`, and
     /// one that was canceled raises `Canceled`.
     fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled };
     /// Waits until one of `hs` resolves and returns its index. Among handles
@@ -252,6 +258,8 @@ pub layer Workflow.On(engine: Engine): Workflow, std.Log {
     fn start_local_activity(activity_type: str, args: Vec<Payload>, options: LocalActivityOptions) -> Handle fails { Suspend, Canceled } {
         engine.check_ends(); engine.ctx.with { c => c.start_local_activity(activity_type, args.view_of(), options)? }
     }
+    fn start_child(workflow_type: str, args: Vec<Payload>, options: ChildWorkflowOptions) -> ChildStarting fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.start_child(workflow_type, args.view_of(), options)? } }
+    fn cancel_child(h: Handle, reason: str) { engine.ctx.with { c => c.cancel(h, reason) } }
     fn wait(h: Handle) -> Payload fails { Suspend, Failure, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait(h)? } }
     fn wait_any(hs: Vec<Handle>) -> u64 fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.wait_any(hs.view_of())? } }
     fn recv_signal(name: str) -> Vec<Payload> fails { Suspend, Canceled } { engine.check_ends(); engine.ctx.with { c => c.recv_signal(name)? } }
@@ -270,7 +278,7 @@ pub layer Workflow.On(engine: Engine): Workflow, std.Log {
     fn was_in_time() -> Option<bool> fails { Canceled } { engine.ctx.with { c => { c.canceled_before()?; match c.recall() { .Some(.InTime(yes)) => .Some(yes), _ => .None } } } }
     fn now_in_time(yes: bool) { engine.ctx.with { c => c.record(.InTime(yes)) } }
     fn has_fired(h: Handle) -> bool { engine.ctx.with { c => !c.has_stopped() && c.has_ended(h) } }
-    fn cancel(h: Handle) { engine.ctx.with { c => c.cancel(h) } }
+    fn cancel(h: Handle) { engine.ctx.with { c => c.cancel(h, "") } }
     fn patched(id: str) -> bool { engine.ctx.with { c => c.patched(id, false) } }
     fn deprecate_patch(id: str) -> bool { engine.ctx.with { c => c.patched(id, true) } }
     fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
@@ -287,9 +295,18 @@ pub layer Workflow.On(engine: Engine): Workflow, std.Log {
     fn delivered() -> Vec<Failure> { engine.ctx.with { c => if c.running is .Some(i) { c.handlers[i].delivered.clone() } else { c.delivered.clone() } } }
 }
 
-@derive(Copy, Eq, Hash, Show) pub enum Handle.Kind { Timer, Activity }
+@derive(Copy, Eq, Hash, Show) pub enum Handle.Kind {
+    Timer
+    Activity
+    /// A child workflow, until it has started or failed to.
+    ChildStart
+    /// A child workflow, until it has closed.
+    Child
+    /// Something asked of another workflow, until the server has passed it on.
+    Request
+}
 
-/// A started timer or activity. They are numbered as the code starts them,
+/// A started timer, activity or child workflow. They are numbered as the code starts them,
 /// which needn't be the ID that history has: a later run of the same code can
 /// start them in another order, if it has branches.
 @derive(Copy, Eq, Hash) pub struct Handle {
@@ -308,6 +325,9 @@ priv fn Handle.from_id(kind: Handle.Kind, id: str) -> Option<Handle> {
     Completed(Payload)
     Failed(Failure)
     Canceled(Canceled)
+    /// A child workflow closed as canceled. That is a failure for a workflow
+    /// that didn't cancel it.
+    ChildCanceled { details: Vec<Payload>, failure: Failure }
 }
 
 @derive(Eq, Show) pub struct Resolution {
@@ -437,6 +457,7 @@ pub struct Context {
     priv main_entered: u64 = 0
     /// The event that scheduled each activity, by the number history gives it.
     priv scheduled_ids: Map<Handle, i64>
+    priv child_ids: ChildIds
     /// Why each canceled wait of a handler was canceled.
     priv cancellations: Vec<Canceled> = []
     /// The branch the main function is in, and how many groups it has begun.
@@ -587,9 +608,12 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
     }) } } }
     let scheduled: Map<i64, Scheduled> = Map.new()
     let scheduled_ids: Map<Handle, i64> = Map.new()
+    let child_ids = ChildIds { by_event: Map.new() }
     let whole = Scope {}
     for e in history {
         let visible = visibility(started_ids.view_of(), first_steps.view_of(), e.event_id.to_u64())
+        child_ids.note(e)
+        if answer_in(e) is .Some((h, outcome)) { resolve_in(mut resolutions, visible, .Some(h), outcome) }
         match e.attributes {
             .Some(.ActivityTaskScheduledEventAttributes(a)) => {
                 if Handle.from_id(.Activity, a.activity_id) is .Some(h) { scheduled_ids.insert(h, e.event_id) }
@@ -630,7 +654,7 @@ priv fn context_of(history: [temporal.api.history.v1.HistoryEvent], settled: [Ve
     Context {
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks,
-        resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids,
+        resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids, child_ids,
         call: Call { key: "", args: [] }, result: Payload.empty(), patches: Patches.of(tasks.view_of(), hints.denied.view_of()),
         memo: MemoState { started: memo }, continuing, updates,
         locals, local_results, local_starts: Map.new(), numbers: hints.numbers.clone(),
@@ -698,6 +722,7 @@ pub fn is_command_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
         | .Some(.MarkerRecordedEventAttributes(_)) | .Some(.UpsertWorkflowSearchAttributesEventAttributes(_))
         | .Some(.WorkflowPropertiesModifiedEventAttributes(_)) | .Some(.WorkflowExecutionContinuedAsNewEventAttributes(_))
         | .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(_)) | .Some(.WorkflowExecutionUpdateCompletedEventAttributes(_))
+        | .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(_)) | .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_))
 }
 
 /// Whether `cmd` is what wrote `e`, judged like Core: command type plus key fields.
@@ -709,6 +734,9 @@ pub fn command_matches(cmd: temporal.api.command.v1.Command, e: temporal.api.his
         (.Some(.ScheduleActivityTaskCommandAttributes(c)), .Some(.ActivityTaskScheduledEventAttributes(a))) =>
             c.activity_id == a.activity_id
                 && (c.activity_type ?? temporal.api.common.v1.ActivityType {}).name == (a.activity_type ?? temporal.api.common.v1.ActivityType {}).name,
+        (.Some(.StartChildWorkflowExecutionCommandAttributes(c)), .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a))) => c.workflow_id == a.workflow_id && workflow_name(c.workflow_type) == workflow_name(a.workflow_type),
+        (.Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(c)), .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a))) =>
+            c.child_workflow_only == a.child_workflow_only && a.workflow_execution is .Some(ex) && ex.workflow_id == c.workflow_id && ex.run_id == c.run_id,
         (.Some(.CompleteWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCompletedEventAttributes(_))) => true,
         (.Some(.FailWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionFailedEventAttributes(_))) => true,
         (.Some(.CancelWorkflowExecutionCommandAttributes(_)), .Some(.WorkflowExecutionCanceledEventAttributes(_))) => true,
@@ -728,6 +756,8 @@ pub fn describe_command(cmd: temporal.api.command.v1.Command) -> str {
         .Some(.CancelTimerCommandAttributes(c)) => "CancelTimer(${c.timer_id})",
         .Some(.RequestCancelActivityTaskCommandAttributes(c)) => "RequestCancelActivityTask(event ${c.scheduled_event_id})",
         .Some(.ScheduleActivityTaskCommandAttributes(c)) => "ScheduleActivityTask(${c.activity_id}, ${(c.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
+        .Some(.StartChildWorkflowExecutionCommandAttributes(c)) => "StartChildWorkflowExecution(${if c.workflow_id.is_empty() { "a new ID" } else { c.workflow_id }}, ${workflow_name(c.workflow_type)})",
+        .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(c)) => "RequestCancelExternalWorkflowExecution(${c.workflow_id})",
         .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => "CompleteWorkflowExecution",
         .Some(.FailWorkflowExecutionCommandAttributes(_)) => "FailWorkflowExecution",
         .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "CancelWorkflowExecution",
@@ -746,6 +776,8 @@ pub fn describe_event(e: temporal.api.history.v1.HistoryEvent) -> str {
         .Some(.TimerCanceledEventAttributes(a)) => "TimerCanceled(${a.timer_id})",
         .Some(.ActivityTaskCancelRequestedEventAttributes(a)) => "ActivityTaskCancelRequested(event ${a.scheduled_event_id})",
         .Some(.ActivityTaskScheduledEventAttributes(a)) => "ActivityTaskScheduled(${a.activity_id}, ${(a.activity_type ?? temporal.api.common.v1.ActivityType {}).name})",
+        .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => "StartChildWorkflowExecutionInitiated(${a.workflow_id}, ${workflow_name(a.workflow_type)})",
+        .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(a)) => "RequestCancelExternalWorkflowExecutionInitiated(${if a.workflow_execution is .Some(ex) { ex.workflow_id.clone() } else { "" }})",
         .Some(.WorkflowExecutionCompletedEventAttributes(_)) => "WorkflowExecutionCompleted",
         .Some(.WorkflowExecutionFailedEventAttributes(_)) => "WorkflowExecutionFailed",
         .Some(.WorkflowExecutionCanceledEventAttributes(_)) => "WorkflowExecutionCanceled",
@@ -816,13 +848,13 @@ priv fn Context.slept(mut c: Context, h: Handle) fails { Suspend, Canceled } {
     if c.resolve(h)? is .Canceled(why) { fail why }
 }
 
-/// Waits for a timer or activity. Activity failures raise `Failure`.
+/// Waits for a timer, an activity or a child. Failures raise `Failure`.
 priv fn Context.wait(mut c: Context, h: Handle) -> Payload fails { Suspend, Failure, Canceled } {
     c.reach(.Work(h))?
     match c.resolve(h)? {
         .Fired => Payload.empty(),
         .Completed(p) => p,
-        .Failed(f) => {
+        .Failed(f) | .ChildCanceled { failure: f, .. } => {
             if c.running is .Some(i) { c.handlers[i].delivered.push(f.clone()) } else { c.delivered.push(f.clone()) }
             fail f
         },
@@ -915,11 +947,16 @@ priv fn Context.resolve(mut c: Context, h: Handle) -> Outcome fails { Suspend } 
     if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) && t <= c.horizon { return .Canceled(Canceled { reason: c.work[i].reason.clone() }) }
     if c.running.is_some() && !c.has_ended(h) { c.stop_handler(.Some(.Work(h)))? }
     let found: Option<Resolution> = if c.recorded(c.latest(h)) is .Some(k) { c.resolutions.get_cloned(k) } else { .None }
+    if c.asked_in(h) is .Some(t) && c.work_of(h) is .Some(i) && !(found is .Some(r) && r.visible_in <= t) {
+        c.advance(t)?
+        return .Canceled(Canceled { reason: c.work[i].reason.clone() })
+    }
     let .Some(r) = found else {
         c.block(.Some(.Work(h)))?
         return .Fired
     }
     c.advance(r.visible_in)?
+    if r.outcome is .ChildCanceled { details, .. } && c.work_of(h) is .Some(i) && c.work[i].canceled_in.is_some() { return .Canceled(Canceled { reason: c.work[i].reason.clone(), details: details.clone() }) }
     if r.outcome is .Canceled(why) && c.work_of(h) is .Some(i) { return .Canceled(Canceled { reason: c.work[i].reason.clone(), details: why.details.clone() }) }
     r.outcome
 }
@@ -1033,9 +1070,11 @@ priv fn Context.check_step(mut c: Context, k: u64) fails { Suspend } {
             // It has the number the original run gave it. Branches took turns
             // there and don't here, so counting would differ.
             let kind = c.work[w].handle.kind
-            let number = match c.number_in(kind, event) { .Some(n) => n, .None => c.count(kind) }
-            c.work[w].recorded = .Some(Handle { kind, seq: number })
-            cmd = numbered(move cmd, number)
+            if kind == .Timer || kind == .Activity {
+                let number = match c.number_in(kind, event) { .Some(n) => n, .None => c.count(kind) }
+                c.work[w].recorded = .Some(Handle { kind, seq: number })
+                cmd = numbered(move cmd, number)
+            } else { cmd = c.place_in_history(w, move cmd, event) }
         }
         let .Some(e) = event else {
             c.nondeterminism("workflow issued ${describe_command(cmd)} in workflow task $task, which history does not have")?
@@ -1077,7 +1116,7 @@ fn numbered(move cmd: temporal.api.command.v1.Command, n: u64) -> temporal.api.c
 /// What goes to the server.
 priv fn Context.to_send(mut c: Context) -> Vec<temporal.api.command.v1.Command> {
     let taken = std.mem.take(mut c.new_commands)
-    let issued = c.in_order(move taken)
+    let issued = c.name_children(c.in_order(move taken))
     c.with_change_versions(move issued)
 }
 
@@ -1190,7 +1229,7 @@ priv fn activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.
     let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
         Suspend { .. } => .Suspended,
         Canceled { reason, details } => .Canceled(Canceled { reason: reason.clone(), details: details.clone() }),
-        Failure { message, kind, non_retryable, details, activity } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
+        Failure { message, kind, non_retryable, details, activity, child } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone(), child: child.clone() }),
     }
     let Engine { ctx, listener: who } = move engine
     let heard = std.sync.Mutex.into_inner(move who)
@@ -1305,7 +1344,8 @@ priv struct Owner {
     priv place: str = ""
 }
 
-/// A timer or activity the workflow has started.
+/// A timer or activity the workflow has started, or a child workflow, which has
+/// two: its start and its close.
 struct Work {
     priv handle: Handle
     /// The same, with the number history gives it. `.None` until the code has
@@ -1328,6 +1368,8 @@ struct Work {
     priv next: Option<u64> = .None
     /// For such a timer: the try before it.
     priv tries_again: Option<u64> = .None
+    /// For the start of a child workflow. Its close comes after it.
+    priv child: Option<ChildWork> = .None
 }
 
 priv struct Scope {
@@ -1364,13 +1406,13 @@ fn Work.ends_when_canceled(w: Work) -> bool { w.withdrawn || w.cancellation != .
 fn Context.work_of(c: Context, h: Handle) -> Option<u64> { if h.seq >= 1 && h.seq <= c.work.len() { .Some(h.seq - 1) } else { .None } }
 
 /// `h` with the number history gives it, once that is known.
-priv fn Context.recorded(c: Context, h: Handle) -> Option<Handle> { if c.work_of(h) is .Some(i) { c.work[i].recorded } else { .None } }
+fn Context.recorded(c: Context, h: Handle) -> Option<Handle> { if c.work_of(h) is .Some(i) { c.work[i].recorded } else { .None } }
 
 /// The step in which waiting for `h` ends, as far as is known.
 priv fn Context.end_of(c: Context, h: Handle) -> Option<u64> {
     if c.work_of(h) is .Some(i) && c.work[i].ends_when_canceled() && c.work[i].canceled_in is .Some(t) { return .Some(t) }
     if c.work_of(h) is .Some(i) && c.work[i].local.is_some() && c.work[c.latest_try(i)].local.is_none() { return .None }
-    c.visible_in(c.latest(h))
+    sooner(c.visible_in(c.latest(h)), c.asked_in(h))
 }
 
 priv fn Context.end_of_wait(c: Context, what: Awaited) -> Option<u64> {
@@ -1405,8 +1447,8 @@ priv fn Context.turn(c: Context, what: Awaited) -> Turn {
     // What was started in this task ends in a later one. Which is known once
     // the code has left this one.
     let started_now = c.horizon < c.tasks.len() && match what {
-        .Work(h) => c.recorded(c.latest(h)).is_none(),
-        .Any(hs) => hs.any { h => c.recorded(c.latest(h)).is_none() },
+        .Work(h) => c.is_unplaced(h),
+        .Any(hs) => hs.any { h => c.is_unplaced(h) },
         _ => false,
     }
     if started_now { return .GoesOn(.Some(c.horizon + 1)) }
@@ -1493,11 +1535,11 @@ priv fn Context.may_cancel(mut c: Context, owner: Owner) -> bool {
     false
 }
 
-priv fn Context.cancel(mut c: Context, h: Handle) {
+priv fn Context.cancel(mut c: Context, h: Handle, reason: str) {
     if c.has_stopped() || c.error.is_some() || c.recall() is .Some(.Stopped) { return }
     if c.work_of(h) is .Some(i) && c.may_cancel(c.work[i].owner.clone()) {
         // `c.error` has why, if history doesn't have it.
-        if (try c.stop(i, "")).is_err() { return }
+        if (try c.stop(i, reason)).is_err() { return }
     }
     c.moved = true
     c.record(.Stopped)
@@ -1540,6 +1582,7 @@ priv fn Context.stop_all(mut c: Context, id: u64) fails { Suspend } {
 /// Cancels work `i`, unless it has ended or was canceled before.
 fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
     if c.work[i].local.is_some() { c.stop_local(i, reason)?; return }
+    if c.child_start(i) is .Some(s) { c.stop_child(s, reason)?; return }
     let h = c.work[i].handle
     if c.work[i].canceled_in.is_some() || (c.visible_in(h) is .Some(v) && v <= c.horizon) { return }
     c.work[i].canceled_in = .Some(c.horizon)
@@ -1564,7 +1607,7 @@ fn Context.stop(mut c: Context, i: u64, reason: str) fails { Suspend } {
 /// Takes back the command that starts work `i`, which the server hasn't been
 /// sent, or in a replay hadn't. All SDKs do this, whatever the cancellation
 /// type is.
-priv fn Context.withdraw(mut c: Context, i: u64) -> bool {
+fn Context.withdraw(mut c: Context, i: u64) -> bool {
     let k = c.work[i].started_in - 1
     if k != c.horizon - 1 && c.tasks[k].number != c.tasks[c.horizon - 1].number { return false }
     let sent = c.horizon <= c.completed
@@ -1908,7 +1951,7 @@ priv fn admit_update(engine: Engine, i: u64, h: UpdateHandler) -> Option<u64> ne
     if h.has_validator && engine.ctx.with({ c => c.updates[i].is_new }) {
         let args = engine.ctx.with { c => { c.validating = true; c.updates[i].args() } }
         let verdict: Option<Failure> = try { Handlers.handle(engine, "validator:${h.name}", args)?; .None } catch {
-            Failure { message, kind, non_retryable, details, activity } => .Some(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }),
+            Failure { message, kind, non_retryable, details, activity, child } => .Some(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone(), child: child.clone() }),
             // `Context` has why.
             Suspend { .. } | Canceled { .. } => .None,
         }
@@ -1970,8 +2013,8 @@ priv fn run_handler(engine: Engine, i: u64) needs { Handlers } {
             engine.ctx.with { c => c.handler_failed(why, "raised temporal.Canceled") }
             false
         },
-        Failure { message, kind, non_retryable, details, activity } => {
-            let why = Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone() }
+        Failure { message, kind, non_retryable, details, activity, child } => {
+            let why = Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone(), child: child.clone() }
             engine.ctx.with { c => c.handler_failed(why.to_wire(), "failed: $message") }
             false
         },

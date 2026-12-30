@@ -1,0 +1,190 @@
+/// Child workflows on a real server, with a worker beside the client. Our own
+/// server doesn't run them. Each history is then replayed.
+namespace temporal.tests
+
+@derive(Copy, Eq, Show, std.Json) pub enum ChildCase {
+    Result, Declared, Undeclared, Handlers, ByName, AlreadyRunning, Retried, RunTimeout, Terminated, Side
+    ByScope, Requested, TryCancel, Abandon, BeforeStart, Stubborn, Continued, FromClient, Closed
+}
+priv const CHILD_CASES: [ChildCase; 19] = [.Result, .Declared, .Undeclared, .Handlers, .ByName, .AlreadyRunning, .Retried, .RunTimeout, .Terminated, .Side, .ByScope, .Requested, .TryCancel, .Abandon, .BeforeStart, .Stubborn, .Continued, .FromClient, .Closed]
+@derive(Eq, Show, std.Json) pub struct Family { case: ChildCase, id: str }
+
+priv fn ms(n: i64) -> std.time.Duration { std.time.millis(n) }
+
+/// Sleeps for a minute. When canceled, it takes a moment to clean up.
+@derive(temporal.WorkflowFunction)
+pub fn sleeper(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(60)) catch {
+        temporal.Canceled { reason, .. } => {
+            provide { temporal.Workflow.Detached } { temporal.Workflow.sleep(ms(100))? }
+            fail temporal.Canceled { reason: reason.clone(), details: [temporal.text("tidied")] }
+        },
+        _ => ?,
+    }
+    "slept"
+}
+
+/// Finishes even if it is canceled.
+@derive(temporal.WorkflowFunction)
+pub fn stubborn(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    temporal.Workflow.sleep(std.time.seconds(60)) catch { temporal.Canceled { .. } => return "done anyway", _ => ? }
+    "slept"
+}
+
+/// Goes on in a new run, and then sleeps.
+@derive(temporal.WorkflowFunction)
+pub fn renewed(run: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    if run == 1 { fail temporal.Workflow.continue_as_new(renewed_workflow, 2u64) }
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    "slept"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn burns(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } { fail temporal.Failure.from_kind("Fire", "the shop burns") }
+
+@derive(temporal.WorkflowDefinition)
+pub service Greeter {
+    @temporal.run(name: "greeter") fn run(state: temporal.State<temporal.NoValue>, name: str) -> str fails { temporal.Suspend };
+}
+pub layer Greeter.Live: Greeter needs { temporal.Workflow } {
+    fn run(state: temporal.State<temporal.NoValue>, name: str) -> str fails { temporal.Suspend } { "hello $name" }
+}
+@derive(temporal.WorkflowWorker)
+pub fn greeter(state: temporal.State<temporal.NoValue>) -> temporal.Served<Greeter.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Greeter.Live } { Greeter.serve(state)? } }
+
+/// Runs a child the way the case says, and tells how it ended.
+@derive(temporal.WorkflowFunction)
+pub fn parent(f: Family) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    let told = try { in_family(f)? } catch {
+        temporal.Suspend { reason } => fail temporal.Suspend { reason: reason.clone() },
+        temporal.children_tests.ChargeError.Declined { code } => "declined $code",
+        temporal.children_tests.ChargeError.Closed => "closed",
+        temporal.ChildWorkflowStartError.AlreadyStarted { workflow_id, workflow_type } => "$workflow_type ${workflow_id.replace(f.id, "")} is running",
+        temporal.ChildWorkflowStartError.Failed { cause, .. } => "not started: $cause",
+        temporal.Canceled { reason, details } => "canceled: $reason${if details.is_empty() { "" } else { " ${details[0].json}" }}",
+        temporal.Failure { message, kind, child, .. } => "$kind: $message${if child is .Some(c) { ", ${c.workflow_type} ${c.retry_state}" } else { "" }}",
+    }
+    told
+}
+
+priv fn in_family(f: Family) -> str needs { temporal.Workflow } fails { temporal.children_tests.ChargeError, temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let id = "${f.id}-child"
+    let none = temporal.NoValue {}
+    match f.case {
+        // Without an ID.
+        .Result => temporal.children_tests.charge.execute_child("tea", static_summary: .Some("Charge for tea"))?,
+        .Declared => temporal.children_tests.charge.execute_child("gold", id: id)?,
+        .Undeclared => temporal.Workflow.execute_child_workflow(burns_workflow, none, id: id)?,
+        .Handlers => Greeter.execute_child("Ann", id: id)?,
+        .ByName => {
+            let child = temporal.Workflow.start_child_workflow_untyped("greeter", [temporal.text("Bob")], id: id)?
+            "${child.result()?}"
+        },
+        .AlreadyRunning => {
+            let _ = temporal.Workflow.start_child_workflow(sleeper_workflow, none, id: id.clone())?
+            temporal.Workflow.execute_child_workflow(sleeper_workflow, none, id: id)?
+        },
+        .Retried => temporal.Workflow.execute_child_workflow(burns_workflow, none, id: id, retry_policy: .Some(temporal.RetryPolicy { initial_interval: ms(100), maximum_attempts: .Some(2) }))?,
+        .RunTimeout => temporal.Workflow.execute_child_workflow(sleeper_workflow, none, id: id, run_timeout: .Some(std.time.seconds(1)))?,
+        .Terminated => temporal.Workflow.execute_child_workflow(sleeper_workflow, none, id: id)?,
+        .Side => std.text.join(temporal.all(["a", "b", "c"]) { x => temporal.children_tests.charge.execute_child(x, temporal.ChildWorkflowOptions {})? }?, ", "),
+        .ByScope | .Requested | .TryCancel | .Abandon | .Stubborn => {
+            let scope = temporal.CancellationScope.new()
+            let cancellation: temporal.ChildWorkflowCancellationType = match f.case { .Requested => .WaitCancellationRequested, .TryCancel => .TryCancel, .Abandon => .Abandon, _ => .WaitCancellationCompleted }
+            let options = temporal.ChildWorkflowOptions { id: id.clone(), cancellation, parent_close_policy: .Abandon }
+            let child = provide { temporal.Workflow.In(scope) } { if f.case == .Stubborn { temporal.Workflow.start_child_workflow(stubborn_workflow, none, options)?.handle } else { temporal.Workflow.start_child_workflow(sleeper_workflow, none, options)?.handle } }
+            temporal.Workflow.sleep(ms(500))?
+            scope.cancel("enough")
+            temporal.Workflow.wait(child)?.decode<str>()?
+        },
+        // The cancel goes out in the task after the start, whether or not the
+        // child has started by then.
+        .BeforeStart => {
+            let child = temporal.Workflow.start_child("sleeper", [temporal.Payload.encode(none)], temporal.ChildWorkflowOptions { id })?
+            temporal.Workflow.sleep(ms(1))?
+            temporal.Workflow.cancel_child(child.closed, "at once")
+            temporal.Workflow.wait(child.closed)?.decode<str>()?
+        },
+        .Continued => {
+            let child = temporal.Workflow.start_child_workflow(renewed_workflow, 1u64, id: id)?
+            temporal.Workflow.sleep(std.time.seconds(1))?
+            child.cancel("both runs")
+            child.result()?
+        },
+        .FromClient => temporal.Workflow.execute_child_workflow(sleeper_workflow, none, id: id)?,
+        // It has closed by the time it is canceled.
+        .Closed => {
+            let child = temporal.Workflow.start_child_workflow(temporal.children_tests.charge_workflow, "tea", id: id)?
+            temporal.Workflow.sleep(ms(500))?
+            child.cancel("too late")
+            child.result()?
+        },
+    }
+}
+
+/// Runs every case, and gives how each ended.
+priv fn families(at: temporal.ClientOptions, suffix: str) -> Vec<str> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let queue = "families-$suffix"
+    provide { temporal.Client.Live(at) } { scope {
+        let stop = std.tasks.scope_token()
+        let w = temporal.Worker.new(queue).register_workflow(parent_workflow).register_workflow(sleeper_workflow).register_workflow(stubborn_workflow)
+            .register_workflow(renewed_workflow).register_workflow(burns_workflow).register_workflow(greeter_workflow).register_workflow(temporal.children_tests.charge_workflow)
+        let worker = fork { w.run_until(stop)? }
+        let got = try {
+            let handles = [(case, temporal.Client.start_workflow(parent_workflow, Family { case, id: "$case-$suffix" }, id: "$case-$suffix", task_queue: queue.clone())?) for case in CHILD_CASES]
+            await_child("${ChildCase.Terminated}-$suffix")?
+            let _ = temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "${ChildCase.Terminated}-$suffix-child" }) })?
+            await_child("${ChildCase.FromClient}-$suffix")?
+            for (case, h) in handles { if case == .FromClient { h.cancel("changed my mind")? } }
+            let out: Vec<str> = []
+            for (case, h) in handles {
+                let ended = h.result() catch { temporal.Failure { kind, message, .. } => "failed: $kind $message", temporal.Canceled { reason, .. } => "canceled as a whole: $reason", _ => ? }
+                let differs = if temporal.replay(parent_workflow, final_history("$case-$suffix")?) is .Some(why) { " BUT $why" } else { "" }
+                out.push("$case: $ended$differs".replace("ChildCase.", "").replace("RetryState.", ""))
+            }
+            out
+        }
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        got?
+    } }
+}
+
+/// Waits until the child of workflow `id` has started.
+priv fn await_child(id: str) needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for _ in 0..200 {
+        if (final_history(id)?.any { e => e.attributes is .Some(.ChildWorkflowExecutionStartedEventAttributes(_)) }) { return }
+        let _ = std.tasks.sleep(ms(50)) ?? ()
+    }
+}
+
+@tag("live")
+test "children start, end and are canceled on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let want: Vec<str> = [
+            "Result: charged tea",
+            "Declared: declined no",
+            "Undeclared: Fire: the shop burns, burns RetryPolicyNotSet",
+            "Handlers: hello Ann",
+            "ByName: \"hello Bob\"",
+            "AlreadyRunning: sleeper -child is running",
+            "Retried: Fire: the shop burns, burns MaximumAttemptsReached",
+            "RunTimeout: TimeoutFailure: Timed out, sleeper RetryPolicyNotSet",
+            "Terminated: TerminatedFailure: Terminated, sleeper NonRetryableFailure",
+            "Side: charged a, charged b, charged c",
+            "ByScope: canceled: enough \"tidied\"",
+            "Requested: canceled: enough",
+            "TryCancel: canceled: enough",
+            "Abandon: canceled: enough",
+            "BeforeStart: canceled: at once \"tidied\"",
+            "Stubborn: done anyway",
+            "Continued: canceled: both runs",
+            "FromClient: canceled: changed my mind \"tidied\"",
+            "Closed: charged tea",
+        ]
+        let got = families(at, fresh_suffix())?
+        if got != want { std.test.fail_msg(std.text.join(got, "\n")) }
+    }
+}

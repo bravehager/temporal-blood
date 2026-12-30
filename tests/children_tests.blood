@@ -1,0 +1,524 @@
+/// Child workflows in the replay engine, against histories written here as the
+/// server would. tests/children_live_tests.blood runs some on a real one.
+namespace temporal.children_tests
+
+@derive(Eq, Show, temporal.FailureType) pub enum ChargeError {
+    Declined { code: str }
+    Closed
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn charge(order: str) -> str needs { temporal.Workflow } fails { ChargeError, temporal.Suspend, temporal.Failure } {
+    if order == "gold" { fail ChargeError.Declined { code: "no" } }
+    "charged $order"
+}
+
+@derive(temporal.WorkflowDefinition)
+pub service Party {
+    @temporal.run(name: "Party.v2") fn run(host: str) -> u64 fails { ChargeError, temporal.Suspend, temporal.Canceled };
+    @temporal.signal(name: "invite-guest") fn invite(name: str);
+}
+
+priv fn why(f: temporal.Failure) -> str {
+    let of = if f.child is .Some(c) { " in ${c.workflow_type} ${c.workflow_id}/${c.run_id}, ${c.retry_state}" } else { "" }
+    "${f.kind}: ${f.message}$of"
+}
+
+// ---------------------------------------------------------------------------
+// A server in a few lines: it turns commands into events, and the test says what
+// happens in between.
+
+priv struct Server {
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+    /// What the last task sent.
+    sent: Vec<temporal.api.command.v1.Command> = []
+    error: str = ""
+}
+
+priv fn Server.new(workflow_type: str, input: str, run_id: str = "run-1") -> Server {
+    let s = Server { events: [] }
+    s.add(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+        workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: workflow_type.clone() }), task_queue: temporal.task_queue("q"),
+        input: temporal.to_wire_args([temporal.text(input)]), original_execution_run_id: run_id.clone(),
+    }))
+    s
+}
+
+priv fn Server.add(mut s: Server, move a: temporal.api.history.v1.HistoryEvent_Attributes) {
+    let id = s.events.len().to_i64() + 1
+    s.events.push(temporal.api.history.v1.HistoryEvent { event_id: id, event_time: .Some(temporal.to_wire_timestamp(temporal.later(temporal.epoch(), std.time.seconds(id)))), attributes: .Some(move a) })
+}
+
+/// Runs a workflow task and gives the commands it sent, or why it failed. Then
+/// replays what came of it.
+priv fn Server.task<W: temporal.WorkflowSet>(mut s: Server, w: W) -> str {
+    s.add(.WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {}))
+    s.add(.WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes {}))
+    match temporal.activate(w, s.events.view_of()) {
+        .Failed { message, .. } => { s.error = message.clone(); return "failed: $message" },
+        .Commands(cmds) => { s.sent = cmds.clone() },
+    }
+    s.add(.WorkflowTaskCompletedEventAttributes(temporal.api.history.v1.WorkflowTaskCompletedEventAttributes {}))
+    let sent = s.sent.clone()
+    for c in sent { s.apply(c) }
+    let replayed = if temporal.replay(w, s.events.view_of()) is .Some(e) { " but replay: $e" } else { "" }
+    "${std.text.join([describe(c) for c in sent], ", ")}$replayed"
+}
+
+priv fn describe(c: temporal.api.command.v1.Command) -> str {
+    match c.attributes {
+        .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => "completes with ${temporal.Payload.from_wire_result(a.result).json}",
+        .Some(.FailWorkflowExecutionCommandAttributes(a)) => "fails with ${why(temporal.Failure.from_wire(a.failure))}",
+        .Some(.CancelWorkflowExecutionCommandAttributes(_)) => "closes as canceled",
+        _ => temporal.describe_command(c),
+    }
+}
+
+priv fn Server.apply(mut s: Server, c: temporal.api.command.v1.Command) {
+    match c.attributes {
+        .Some(.StartTimerCommandAttributes(a)) => { s.add(.TimerStartedEventAttributes(temporal.api.history.v1.TimerStartedEventAttributes { timer_id: a.timer_id.clone(), start_to_fire_timeout: a.start_to_fire_timeout.clone() })) },
+        .Some(.CancelTimerCommandAttributes(a)) => { s.add(.TimerCanceledEventAttributes(temporal.api.history.v1.TimerCanceledEventAttributes { timer_id: a.timer_id.clone() })) },
+        .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => { s.add(.StartChildWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes { workflow_id: a.workflow_id.clone(), workflow_type: a.workflow_type.clone() })) },
+        .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(a)) => { s.add(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+            workflow_execution: execution(a.workflow_id, a.run_id), child_workflow_only: a.child_workflow_only, reason: a.reason.clone(),
+        })) },
+        .Some(.CompleteWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {})) },
+        .Some(.FailWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes {})) },
+        .Some(.CancelWorkflowExecutionCommandAttributes(_)) => { s.add(.WorkflowExecutionCanceledEventAttributes(temporal.api.history.v1.WorkflowExecutionCanceledEventAttributes {})) },
+        _ => {},
+    }
+}
+
+priv fn execution(id: str, run: str) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run.clone() }) }
+
+/// The event of the `n`th child, counted from 0, and its ID and type.
+priv fn Server.child(s: Server, n: u64) -> (i64, str, temporal.api.common.v1.WorkflowType) {
+    let left = n
+    for e in s.events {
+        if e.attributes is .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) {
+            if left == 0 { return (e.event_id, a.workflow_id.clone(), (a.workflow_type ?? temporal.api.common.v1.WorkflowType {}).clone()) }
+            left -= 1
+        }
+    }
+    (0, "", temporal.api.common.v1.WorkflowType {})
+}
+priv fn Server.starts(mut s: Server, n: u64 = 0) { let (id, name, ty) = s.child(n); s.add(.ChildWorkflowExecutionStartedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionStartedEventAttributes { initiated_event_id: id, workflow_execution: execution(name, "r$n"), workflow_type: .Some(ty) })) }
+priv fn Server.refuses(mut s: Server, cause: temporal.api.enums.v1.StartChildWorkflowExecutionFailedCause = .WorkflowAlreadyExists) { let (id, name, ty) = s.child(0); s.add(.StartChildWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionFailedEventAttributes { initiated_event_id: id, workflow_id: name, workflow_type: .Some(ty), cause })) }
+priv fn Server.completes(mut s: Server, result: temporal.Payload, n: u64 = 0) { let (id, name, ty) = s.child(n); s.add(.ChildWorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionCompletedEventAttributes { initiated_event_id: id, workflow_execution: execution(name, "r$n"), workflow_type: .Some(ty), result: result.to_wire_result() })) }
+priv fn Server.fails(mut s: Server, f: temporal.Failure) { let (id, name, ty) = s.child(0); s.add(.ChildWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionFailedEventAttributes { initiated_event_id: id, workflow_execution: execution(name, "r0"), workflow_type: .Some(ty), failure: .Some(f.to_wire()), retry_state: .RetryPolicyNotSet })) }
+priv fn Server.stops(mut s: Server) { let (id, name, ty) = s.child(0); s.add(.ChildWorkflowExecutionCanceledEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionCanceledEventAttributes { initiated_event_id: id, workflow_execution: execution(name, "r0"), workflow_type: .Some(ty), details: temporal.to_wire_args([temporal.text("tidied")]) })) }
+priv fn Server.fires(mut s: Server, id: str = "1") { s.add(.TimerFiredEventAttributes(temporal.api.history.v1.TimerFiredEventAttributes { timer_id: id.clone() })) }
+/// A client cancels the workflow.
+priv fn Server.cancel(mut s: Server) { s.add(.WorkflowExecutionCancelRequestedEventAttributes(temporal.api.history.v1.WorkflowExecutionCancelRequestedEventAttributes { cause: "enough" })) }
+/// The server has passed the request to cancel the child on, or couldn't.
+priv fn Server.passes_on(mut s: Server, found: bool = true) {
+    let id = 0i64
+    for e in s.events { if e.attributes is .Some(.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(_)) { id = e.event_id } }
+    if found { s.add(.ExternalWorkflowExecutionCancelRequestedEventAttributes(temporal.api.history.v1.ExternalWorkflowExecutionCancelRequestedEventAttributes { initiated_event_id: id })) }
+    else { s.add(.RequestCancelExternalWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.RequestCancelExternalWorkflowExecutionFailedEventAttributes { initiated_event_id: id, cause: .ExternalWorkflowExecutionNotFound })) }
+}
+
+// ---------------------------------------------------------------------------
+// Starting and waiting
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    charge.execute_child(order, id: "charge-$order") catch {
+        ChargeError.Declined { code } => "declined: $code",
+        ChargeError.Closed => "closed",
+        temporal.ChildWorkflowStartError.AlreadyStarted { workflow_id, workflow_type } => "$workflow_type $workflow_id is running",
+        temporal.ChildWorkflowStartError.Failed { cause, .. } => "not started: $cause",
+        temporal.Failure { message, kind, child, .. } => why(temporal.Failure { message: message.clone(), kind: kind.clone(), child: child.clone() }),
+        _ => ?,
+    }
+}
+
+/// `checkout` up to where its child has started.
+priv fn started() -> Server needs { std.test.Asserts } {
+    let s = Server.new("checkout", "tea")
+    std.test.assert_eq("start", s.task(checkout_workflow), "StartChildWorkflowExecution(charge-tea, charge)")
+    s.starts()
+    std.test.assert_eq("started", s.task(checkout_workflow), "")
+    s
+}
+
+test "a parent waits for its child to start and then for its result" {
+    let s = started()
+    s.completes(temporal.text("charged tea"))
+    std.test.assert_eq("end", s.task(checkout_workflow), "completes with \"charged tea\"")
+}
+
+test "a child can start and close before the parent's next task" {
+    let s = Server.new("checkout", "tea")
+    let _ = s.task(checkout_workflow)
+    s.starts()
+    s.completes(temporal.text("charged tea"))
+    std.test.assert_eq("end", s.task(checkout_workflow), "completes with \"charged tea\"")
+}
+
+test "a failure that the child declares arrives as itself" {
+    let s = started()
+    s.fails(ChargeError.Declined { code: "no" }.to_failure())
+    std.test.assert_eq("end", s.task(checkout_workflow), "completes with \"declined: no\"")
+}
+
+test "a failure that the child doesn't declare says which child it was" {
+    let s = started()
+    s.fails(temporal.Failure.from_kind("Fire", "the shop burns"))
+    std.test.assert_eq("end", s.task(checkout_workflow), "completes with \"Fire: the shop burns in charge charge-tea/r0, RetryState.RetryPolicyNotSet\"")
+}
+
+test "a child that doesn't start says why" {
+    let s = Server.new("checkout", "tea")
+    let _ = s.task(checkout_workflow)
+    s.refuses()
+    std.test.assert_eq("exists", s.task(checkout_workflow), "completes with \"charge charge-tea is running\"")
+    let t = Server.new("checkout", "tea")
+    let _ = t.task(checkout_workflow)
+    t.refuses(.NamespaceNotFound)
+    std.test.assert_eq("other", t.task(checkout_workflow), "completes with \"not started: StartChildWorkflowExecutionFailedCause.NamespaceNotFound\"")
+}
+
+test "a parent that lets a child's failure through keeps what it was" {
+    let s = Server.new("relay", "tea")
+    let _ = s.task(relay_workflow)
+    s.starts()
+    let _ = s.task(relay_workflow)
+    s.fails(temporal.Failure.from_kind("Fire", "the shop burns"))
+    std.test.assert_eq("end", s.task(relay_workflow), "fails with Fire: the shop burns in charge charge-tea/r0, RetryState.RetryPolicyNotSet")
+    let sent = s.sent[0].clone()
+    let .Some(.FailWorkflowExecutionCommandAttributes(a)) = sent.attributes else { std.test.fail_msg("no failure"); return }
+    let f = a.failure ?? temporal.api.failure.v1.Failure {}
+    std.test.assert_eq("message", f.message, "Child Workflow execution failed")
+    assert f.failure_info is .Some(.ChildWorkflowExecutionFailureInfo(_))
+}
+
+test "a parent that lets a failed start through fails with it" {
+    let s = Server.new("relay", "tea")
+    let _ = s.task(relay_workflow)
+    s.refuses()
+    std.test.assert_eq("end", s.task(relay_workflow), "fails with WorkflowExecutionAlreadyStarted: a workflow with ID charge-tea has already started in charge charge-tea/, RetryState.NonRetryableFailure")
+}
+
+/// Runs `charge` with the calls that take any workflow.
+@derive(temporal.WorkflowFunction)
+pub fn relay(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.execute_child_workflow(charge_workflow, order, id: "charge-$order")?
+}
+
+/// Starts a party under its wire name, one by name alone, and one without an ID.
+@derive(temporal.WorkflowFunction)
+pub fn host(name: str) -> str needs { temporal.Workflow } fails { ChargeError, temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let party = temporal.Workflow.start_child_workflow(Party.definition(), name, id: "party")?
+    let ship = temporal.Workflow.start_child_workflow_untyped("Ship", [temporal.text(name)], id: "ship")?
+    let guests = Party.child_result(party)?
+    let shipped = match ship.result()? { .Str(x) => x.clone(), _ => "?" }
+    "${party.workflow_id} ${party.run_id}: $guests, $shipped"
+}
+
+test "a workflow with handlers and one without a definition can be children" {
+    let s = Server.new("host", "Ann")
+    std.test.assert_eq("party", s.task(host_workflow), "StartChildWorkflowExecution(party, Party.v2)")
+    s.starts()
+    std.test.assert_eq("ship", s.task(host_workflow), "StartChildWorkflowExecution(ship, Ship)")
+    s.starts(1)
+    // The second closes first.
+    s.completes(temporal.text("sent"), 1)
+    std.test.assert_eq("waits", s.task(host_workflow), "")
+    s.completes(temporal.Payload.encode(3u64))
+    std.test.assert_eq("end", s.task(host_workflow), "completes with \"party r0: 3, sent\"")
+}
+
+test "a failure that the child declares still says which child it was when the parent lets it through" {
+    let s = Server.new("host", "Ann")
+    let _ = s.task(host_workflow)
+    s.starts()
+    let _ = s.task(host_workflow)
+    s.starts(1)
+    s.fails(ChargeError.Declined { code: "no" }.to_failure())
+    std.test.assert_eq("end", s.task(host_workflow), "fails with Declined: Declined in Party.v2 party/r0, RetryState.RetryPolicyNotSet")
+}
+
+// ---------------------------------------------------------------------------
+// IDs
+
+/// Two children without IDs, the first after a while. So the second is first in
+/// history, and the first when the code runs again.
+@derive(temporal.WorkflowFunction)
+pub fn pair(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { ChargeError, temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let got = temporal.all(["late", "early"]) { order =>
+        if order == "late" { temporal.Workflow.sleep(std.time.seconds(5))? }
+        let child = temporal.Workflow.start_child_workflow(charge_workflow, order)?
+        "${charge.child_result(child)?} in ${child.workflow_id}"
+    }?
+    std.text.join(got, ", ")
+}
+
+priv fn pair_ids(run_id: str) -> (str, str) needs { std.test.Asserts } {
+    let s = Server.new("pair", "", run_id)
+    assert s.task(pair_workflow).starts_with("StartTimer(1), StartChildWorkflowExecution(")
+    s.starts()
+    s.fires()
+    assert s.task(pair_workflow).starts_with("StartChildWorkflowExecution(")
+    let (first, second) = (s.child(0).1, s.child(1).1)
+    s.completes(temporal.text("a"))
+    s.starts(1)
+    std.test.assert_eq("waits", s.task(pair_workflow), "")
+    s.completes(temporal.text("b"), 1)
+    std.test.assert_eq("end", s.task(pair_workflow), "completes with \"b in $second, a in $first\"")
+    (first, second)
+}
+
+test "a child without an ID gets a UUID that is the same on every rerun" {
+    let (a, b) = pair_ids("run-1")
+    assert a != b
+    for id in [a.clone(), b.clone()] { assert std.Uuid.parse(id)?.version() == 4 }
+    let (c, _) = pair_ids("run-2")
+    assert a != c
+    assert pair_ids("run-1").0 == a
+}
+
+/// Otherwise it could get the ID of a child that the old run left running.
+test "after a reset, a child without an ID gets another one" {
+    let s = Server.new("anonymous", "tea")
+    let _ = s.task(anonymous_workflow)
+    let r = Server.new("anonymous", "tea")
+    r.add(.WorkflowTaskScheduledEventAttributes(temporal.api.history.v1.WorkflowTaskScheduledEventAttributes {}))
+    r.add(.WorkflowTaskStartedEventAttributes(temporal.api.history.v1.WorkflowTaskStartedEventAttributes {}))
+    r.add(.WorkflowTaskFailedEventAttributes(temporal.api.history.v1.WorkflowTaskFailedEventAttributes { cause: .ResetWorkflow, base_run_id: "run-1", new_run_id: "run-9" }))
+    let _ = r.task(anonymous_workflow)
+    assert s.child(0).1 != r.child(0).1
+}
+@derive(temporal.WorkflowFunction)
+pub fn anonymous(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } { temporal.Workflow.execute_child_workflow(charge_workflow, order)? }
+
+@derive(temporal.WorkflowFunction)
+pub fn renamed(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } { temporal.Workflow.execute_child_workflow(charge_workflow.named("bill"), order, id: "charge-$order")? }
+
+test "code that starts another child than history has isn't deterministic" {
+    let s = Server.new("anonymous", "tea")
+    let _ = s.task(checkout_workflow.named("anonymous"))
+    s.starts()
+    let (other, id) = (s.clone(), "StartChildWorkflowExecutionInitiated(charge-tea, charge)")
+    let made = s.task(anonymous_workflow)
+    assert made.starts_with("failed: workflow issued StartChildWorkflowExecution(") && made.ends_with(", charge) in workflow task 1, but history has $id")
+    std.test.assert_eq("type", other.task(renamed_workflow.named("anonymous")), "failed: workflow issued StartChildWorkflowExecution(charge-tea, bill) in workflow task 1, but history has $id")
+}
+
+// ---------------------------------------------------------------------------
+// Canceling
+
+@derive(Copy, Eq, Show, std.Json) pub enum Way { Completed, Requested, Try, Abandon }
+@derive(Eq, Show, std.Json) pub struct Plan {
+    way: Way
+    /// When the workflow itself cancels the child.
+    by_handle: bool = false
+}
+
+/// Runs a child, and says how that ended.
+@derive(temporal.WorkflowFunction)
+pub fn patient(plan: Plan) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    let cancellation: temporal.ChildWorkflowCancellationType = match plan.way { .Completed => .WaitCancellationCompleted, .Requested => .WaitCancellationRequested, .Try => .TryCancel, .Abandon => .Abandon }
+    let got = try {
+        let child = temporal.Workflow.start_child_workflow(charge_workflow, "tea", id: "c", cancellation: cancellation)?
+        if plan.by_handle {
+            temporal.Workflow.sleep(std.time.seconds(5))?
+            child.cancel("too slow")
+        }
+        child.result()?
+    } catch {
+        temporal.Canceled { reason, details } => "canceled: $reason${if details.is_empty() { "" } else { " ${details[0].json}" }}",
+        temporal.ChildWorkflowStartError.AlreadyStarted { .. } | temporal.ChildWorkflowStartError.Failed { .. } => "not started",
+        temporal.Failure { message, kind, child, .. } => why(temporal.Failure { message: message.clone(), kind: kind.clone(), child: child.clone() }),
+        temporal.Suspend { reason } => fail temporal.Suspend { reason: reason.clone() },
+    }
+    got
+}
+
+/// `patient`, up to where its child runs and the client cancels the workflow.
+priv fn canceled(way: Way) -> Server {
+    let s = patient_server(Plan { way })
+    let _ = s.task(patient_workflow)
+    s.starts()
+    let _ = s.task(patient_workflow)
+    s.cancel()
+    s
+}
+priv fn patient_server(plan: Plan) -> Server {
+    let s = Server.new("patient", "")
+    let .Some(.WorkflowExecutionStartedEventAttributes(a)) = s.events[0].attributes.clone() else { return s }
+    s.events[0].attributes = .Some(.WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes { input: temporal.to_wire_args([temporal.Payload.encode(plan)]), ..a }))
+    s
+}
+priv const ASKS: str = "RequestCancelExternalWorkflowExecution(c)"
+
+test "by default a canceled child is waited for, however it closes" {
+    let s = canceled(.Completed)
+    std.test.assert_eq("asks", s.task(patient_workflow), ASKS)
+    let .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(a)) = s.sent[0].attributes.clone() else { std.test.fail_msg("no request"); return }
+    assert a.child_workflow_only && a.run_id.is_empty() && a.reason == "enough"
+    s.passes_on()
+    std.test.assert_eq("passed on", s.task(patient_workflow), "")
+    let other = s.clone()
+    s.stops()
+    std.test.assert_eq("stops", s.task(patient_workflow), "completes with \"canceled: enough \\\"tidied\\\"\"")
+    other.completes(temporal.text("done anyway"))
+    std.test.assert_eq("completes", other.task(patient_workflow), "completes with \"done anyway\"")
+}
+
+test "a wait can end once the server has passed the cancel on" {
+    let s = canceled(.Requested)
+    std.test.assert_eq("asks", s.task(patient_workflow), ASKS)
+    let (lost, first) = (s.clone(), s.clone())
+    s.passes_on()
+    std.test.assert_eq("passed on", s.task(patient_workflow), "completes with \"canceled: enough\"")
+    // It closed before the request got there.
+    lost.passes_on(false)
+    std.test.assert_eq("lost", lost.task(patient_workflow), "")
+    lost.completes(temporal.text("done"))
+    std.test.assert_eq("done", lost.task(patient_workflow), "completes with \"done\"")
+    first.completes(temporal.text("done"))
+    first.passes_on()
+    std.test.assert_eq("first", first.task(patient_workflow), "completes with \"done\"")
+}
+
+test "a workflow that tries to cancel a child or abandons it goes on at once" {
+    let (tries, abandons) = (canceled(.Try), canceled(.Abandon))
+    std.test.assert_eq("try", tries.task(patient_workflow), "$ASKS, completes with \"canceled: enough\"")
+    std.test.assert_eq("abandon", abandons.task(patient_workflow), "completes with \"canceled: enough\"")
+}
+
+test "a child canceled by its handle" {
+    let s = patient_server(Plan { way: .Completed, by_handle: true })
+    let _ = s.task(patient_workflow)
+    s.starts()
+    std.test.assert_eq("sleeps", s.task(patient_workflow), "StartTimer(1)")
+    let early = s.clone()
+    s.fires()
+    std.test.assert_eq("asks", s.task(patient_workflow), ASKS)
+    s.stops()
+    std.test.assert_eq("stops", s.task(patient_workflow), "completes with \"canceled: too slow \\\"tidied\\\"\"")
+    // One that has closed isn't asked any more.
+    early.completes(temporal.text("done"))
+    early.fires()
+    std.test.assert_eq("early", early.task(patient_workflow), "completes with \"done\"")
+}
+
+test "a child that somebody else canceled is a failure" {
+    let s = patient_server(Plan { way: .Completed })
+    let _ = s.task(patient_workflow)
+    s.starts()
+    s.stops()
+    std.test.assert_eq("stops", s.task(patient_workflow), "completes with \"CanceledFailure: Canceled in charge c/r0, RetryState.NonRetryableFailure\"")
+}
+
+test "a child canceled before it has started still starts, and is waited for" {
+    let s = patient_server(Plan { way: .Completed })
+    let _ = s.task(patient_workflow)
+    s.cancel()
+    std.test.assert_eq("asks", s.task(patient_workflow), ASKS)
+    s.starts()
+    std.test.assert_eq("starts", s.task(patient_workflow), "")
+    s.stops()
+    std.test.assert_eq("stops", s.task(patient_workflow), "completes with \"canceled: enough \\\"tidied\\\"\"")
+    let t = patient_server(Plan { way: .Try })
+    let _ = t.task(patient_workflow)
+    t.cancel()
+    std.test.assert_eq("try", t.task(patient_workflow), "$ASKS, completes with \"canceled: enough\"")
+}
+
+/// Starts a child and cancels it before anything of that has reached the server,
+/// then runs another.
+@derive(temporal.WorkflowFunction)
+pub fn hasty(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let child = temporal.Workflow.start_child("charge", [temporal.text("tea")], temporal.ChildWorkflowOptions {})?
+    temporal.Workflow.cancel_child(child.closed, "never mind")
+    let got = try { let _ = temporal.Workflow.wait(child.started)?; "started" } catch {
+        temporal.Canceled { reason, .. } => "canceled: $reason",
+        _ => ?,
+    }
+    "$got, ${temporal.Workflow.execute_child_workflow(charge_workflow, "milk")?}"
+}
+
+test "a child canceled in the task that starts it never starts" {
+    let s = Server.new("hasty", "")
+    assert s.task(hasty_workflow).starts_with("StartChildWorkflowExecution(")
+    std.test.assert_eq("commands", s.sent.len(), 1u64)
+    s.starts()
+    s.completes(temporal.text("charged milk"))
+    std.test.assert_eq("end", s.task(hasty_workflow), "completes with \"canceled: never mind, charged milk\"")
+    // The one that never started has no part in the ID of the other.
+    let t = Server.new("anonymous", "milk")
+    let _ = t.task(anonymous_workflow)
+    std.test.assert_eq("ID", s.child(0).1, t.child(0).1)
+}
+
+// ---------------------------------------------------------------------------
+// With the rest of a workflow
+
+/// Gives up on a child after a while.
+@derive(temporal.WorkflowFunction)
+pub fn race(order: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let child = temporal.Workflow.start_child_workflow(charge_workflow, order, id: "c", cancellation: .TryCancel)?
+    let timer = temporal.Workflow.start_timer(std.time.seconds(5))?
+    if temporal.Workflow.wait_any([child.handle, timer])? == 0 { temporal.Workflow.cancel(timer); return child.result()? }
+    child.cancel("too slow")
+    "gave up"
+}
+
+test "a child races a timer" {
+    let s = Server.new("race", "tea")
+    let _ = s.task(race_workflow)
+    s.starts()
+    std.test.assert_eq("timer", s.task(race_workflow), "StartTimer(1)")
+    let slow = s.clone()
+    s.completes(temporal.text("charged tea"))
+    std.test.assert_eq("wins", s.task(race_workflow), "CancelTimer(1), completes with \"charged tea\"")
+    slow.fires()
+    std.test.assert_eq("loses", slow.task(race_workflow), "$ASKS, completes with \"gave up\"")
+}
+
+/// Charges two orders, each in the handler of its signal.
+@derive(temporal.WorkflowDefinition)
+pub service Till {
+    @temporal.run    fn run(state: temporal.State<Bills>, _: temporal.NoValue) -> str fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn order(state: temporal.State<Bills>, what: str) fails { temporal.Suspend };
+}
+pub struct Bills { pub paid: Vec<str> = [] }
+pub layer Till.Live: Till needs { temporal.Workflow } {
+    fn run(state: temporal.State<Bills>, _: temporal.NoValue) -> str fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { s => s.paid.len() == 2 }?
+        state.read { s => std.text.join(s.paid, ", ") }
+    }
+    fn order(state: temporal.State<Bills>, what: str) fails { temporal.Suspend } {
+        let got = charge.execute_child(what, id: "charge-$what") catch { temporal.Failure { .. } | temporal.Canceled { .. } | ChargeError.Declined { .. } | ChargeError.Closed | temporal.ChildWorkflowStartError.AlreadyStarted { .. } | temporal.ChildWorkflowStartError.Failed { .. } => return, _ => ? }
+        state.update { mut s => s.paid.push(got) }
+    }
+}
+@derive(temporal.WorkflowWorker)
+pub fn till(state: temporal.State<Bills>) -> temporal.Served<Till.Workflow> needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Till.Live } { Till.serve(state)? } }
+
+test "signal handlers run children" {
+    let s = Server.new("Till", "")
+    for x in ["tea", "milk"] { s.add(.WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { signal_name: "order", input: temporal.to_wire_args([temporal.text(x)]) })) }
+    std.test.assert_eq("start", s.task(till_workflow), "StartChildWorkflowExecution(charge-tea, charge), StartChildWorkflowExecution(charge-milk, charge)")
+    s.starts(1)
+    s.starts()
+    s.completes(temporal.text("milk"), 1)
+    std.test.assert_eq("milk", s.task(till_workflow), "")
+    s.completes(temporal.text("tea"))
+    std.test.assert_eq("end", s.task(till_workflow), "completes with \"milk, tea\"")
+}
+
+test "a stack trace says which child a workflow waits for" {
+    let s = Server.new("checkout", "tea")
+    let _ = s.task(checkout_workflow)
+    std.test.assert_eq("start", stack_of(s), "checkout: waits for the start of a child workflow charge (ID charge-tea), asked for at 1970-01-01T00:00:05Z")
+    s.starts()
+    let _ = s.task(checkout_workflow)
+    std.test.assert_eq("result", stack_of(s), "checkout: waits for child workflow charge (ID charge-tea), asked for at 1970-01-01T00:00:05Z")
+}
+priv fn stack_of(s: Server) -> str {
+    let (_, answers) = temporal.activate_with_queries(checkout_workflow, s.events.view_of(), [temporal.AskedQuery { id: "1", name: "__stack_trace", args: [] }])
+    match answers[0] { .Answered(p) => p.decode<str>() ?? "?", .Failed { message } => message.clone() }
+}
