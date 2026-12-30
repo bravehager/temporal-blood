@@ -1,0 +1,164 @@
+/// A shard in its owner's memory, for `Executions.Objects`. It is what the
+/// log says so far, so another owner can make the same from the objects.
+namespace temporal.server.persistence.executions
+
+/// Batches of one branch that follow each other in one object.
+struct Piece {
+    object: str
+    from: u64
+    len: u64
+    first_node: i64
+    last_node: i64
+}
+
+struct ShardView {
+    id: u64
+    /// The shard's runs and tasks. For it, this is shard 1 of 1. Its branches
+    /// have only the batches that no piece has.
+    runs: MemoryExecutions
+    /// How many changes it has seen.
+    changes: u64 = 0
+    /// History that is in objects of its own, by branch.
+    pieces: Map<str, Vec<Piece>>
+}
+
+fn ShardView.new(id: u64) -> ShardView {
+    ShardView { id, runs: MemoryExecutions { runs: [], current: Map.new(), shards: [MemoryShard { info: ShardInfo { id } }], decided: true }, pieces: Map.new() }
+}
+
+fn ShardView.info(v: ShardView) -> ShardInfo { v.runs.shards[0].info.clone() }
+
+/// Checks a change and makes it. Changes nothing if it fails.
+fn ShardView.apply(mut v: ShardView, change: Change) fails { Executions.Error } {
+    let at = ShardRef { id: 1, range_id: v.runs.shards[0].info.range_id }
+    match change {
+        .Create(w) => MemoryExecutions.create(mut v.runs, at, w.clone())?,
+        .Update(w) => MemoryExecutions.update(mut v.runs, at, w.clone())?,
+        .UpdateWithNew { updates, run } => {
+            // `fork_events` writes nothing. The branch starts here.
+            let id = run.state.history_branch().branch_id
+            if !begins_history(run.events) && !v.runs.branches.any({ b => b.id == id }) { v.runs.branches.push(MemoryBranch { id }) }
+            MemoryExecutions.update_with_new(mut v.runs, at, updates, run.clone())?
+        },
+        .Info(info) => { v.runs.shards[0].info = info.clone() },
+        .TimersDone(last) => v.runs.shards[0].timer_tasks.retain { t => last.before(t.key()) },
+        .TransfersDone(last) => v.runs.shards[0].transfer_tasks.retain { t => t.id > last },
+        .VisibilityDone(last) => v.runs.shards[0].visibility_tasks.retain { t => t.id > last },
+    }
+    v.changes += 1
+}
+
+/// Makes a change that a log has, unless it is in already. One that was made
+/// under an older range ID says nothing about the shard itself.
+fn ShardView.replay(mut v: ShardView, e: Entry) fails { Executions.Error } {
+    if e.number <= v.changes { return }
+    if e.number != v.changes + 1 { fail corrupt("shard ${v.id} has change ${v.changes} and then ${e.number}") }
+    if e.change is .Info(_) && e.range_id < v.runs.shards[0].info.range_id { v.changes += 1; return }
+    v.apply(e.change)?
+}
+
+/// Whether the shard has this branch.
+fn ShardView.has_branch(v: ShardView, id: str) -> bool { v.runs.branches.any { b => b.id == id } }
+
+/// The batches of `branch` that begin at `from` or later and before `upto`.
+fn ShardView.batches(v: ShardView, branch: temporal.server.api.persistence.v1.HistoryBranch, from: i64, upto: i64) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> needs { temporal.server.persistence.objects.Objects } fails { Executions.Error } {
+    let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
+    for r in branch_ranges(branch) {
+        let lo = std.num.max(from, r.begin_node_id)
+        let hi = std.num.min(upto, r.end_node_id)
+        for p in v.pieces.get_cloned(r.branch_id) ?? [] {
+            if p.last_node < lo || p.first_node >= hi { continue }
+            let d = Decoder { data: read_range(p.object, p.from, p.len)? }
+            while !d.at_end() {
+                let events = d.events()?
+                if !events.is_empty() && events[0].event_id >= lo && events[0].event_id < hi { out.push(move events) }
+            }
+        }
+        let .Some(i) = v.runs.branches.find_index { b => b.id == r.branch_id } else { continue }
+        for b in v.runs.branches[i].batches { if b[0].event_id >= lo && b[0].event_id < hi { out.push(b.clone()) } }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoints
+
+/// History to move out of memory: how many batches of each branch.
+struct Moved {
+    branch: str
+    batches: u64
+    piece: Piece
+}
+
+/// All history in memory as the object `key`, and where in it each branch's is.
+fn ShardView.history_out(v: ShardView, key: str) -> (Vec<u8>, Vec<Moved>) {
+    let out = std.bytes.Bytes.new()
+    let moved: Vec<Moved> = []
+    for b in v.runs.branches {
+        if b.batches.is_empty() { continue }
+        let from = out.len()
+        for batch in b.batches { put_events(mut out, batch.view_of()) }
+        let first_node = b.batches[0][0].event_id
+        let last_node = b.batches[b.batches.len() - 1][0].event_id
+        moved.push(Moved { branch: b.id.clone(), batches: b.batches.len(), piece: Piece { object: key.clone(), from, len: out.len() - from, first_node, last_node } })
+    }
+    (std.bytes.Bytes.into_vec(move out), moved)
+}
+
+/// The history in `moved` is in its object now.
+fn ShardView.move_out(mut v: ShardView, moved: Vec<Moved>) {
+    for m in moved {
+        let .Some(i) = v.runs.branches.find_index { b => b.id == m.branch } else { continue }
+        let rest = [v.runs.branches[i].batches[j].clone() for j in m.batches..v.runs.branches[i].batches.len()]
+        v.runs.branches[i].batches = rest
+        v.pieces.push_entry(m.branch.clone(), m.piece.clone())
+    }
+}
+
+/// Everything but the history that is in memory, which has to be moved out
+/// first.
+fn ShardView.encode(v: ShardView) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(v.changes)
+    put_info(mut out, v.runs.shards[0].info)
+    out.push_u64_le(v.runs.runs.len())
+    for m in v.runs.runs { put_state(mut out, m) }
+    out.push_u64_le(v.runs.current.len())
+    for id in v.runs.current.keys_view() { put_text(mut out, id); put_text(mut out, v.runs.current.get_cloned(id) ?? "") }
+    out.push_u64_le(v.runs.branches.len())
+    for b in v.runs.branches {
+        put_text(mut out, b.id)
+        let pieces = v.pieces.get_cloned(b.id) ?? []
+        out.push_u64_le(pieces.len())
+        for p in pieces { put_text(mut out, p.object); out.push_u64_le(p.from); out.push_u64_le(p.len); out.push_u64_le(p.first_node.to_u64()); out.push_u64_le(p.last_node.to_u64()) }
+    }
+    put_timers(mut out, v.runs.shards[0].timer_tasks.view_of())
+    put_transfers(mut out, v.runs.shards[0].transfer_tasks.view_of())
+    put_visibility(mut out, v.runs.shards[0].visibility_tasks.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn ShardView.decode(id: u64, data: Vec<u8>) -> ShardView fails { Executions.Error } {
+    let v = ShardView.new(id)
+    let d = Decoder { data: data.clone() }
+    v.changes = d.number()?
+    v.runs.shards[0].info = d.info()?
+    for _ in 0..d.number()? { v.runs.runs.push(d.state()?) }
+    for _ in 0..d.number()? { let k = d.text()?; v.runs.current.insert(k, d.text()?) }
+    for _ in 0..d.number()? {
+        let branch = d.text()?
+        v.runs.branches.push(MemoryBranch { id: branch.clone() })
+        for _ in 0..d.number()? {
+            let object = d.text()?
+            let from = d.number()?
+            let len = d.number()?
+            let first_node = d.number()?.to_i64()
+            let last_node = d.number()?.to_i64()
+            v.pieces.push_entry(branch.clone(), Piece { object, from, len, first_node, last_node })
+        }
+    }
+    v.runs.shards[0].timer_tasks = d.timers()?
+    v.runs.shards[0].transfer_tasks = d.transfers()?
+    v.runs.shards[0].visibility_tasks = d.visibility()?
+    v
+}

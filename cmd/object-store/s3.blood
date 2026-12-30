@@ -1,0 +1,100 @@
+/// `Objects` on a server that speaks S3, with requests signed as AWS's
+/// Signature Version 4 says. For tests against a local server: it opens a
+/// connection for each request.
+namespace temporal.server.object_store
+
+pub struct S3Config {
+    /// Such as `127.0.0.1:9100`.
+    pub host: str
+    pub bucket: str
+    pub access_key: str
+    pub secret_key: str
+    pub zone: str = "us-east-1"
+}
+
+/// Lowercase hex digits of the SHA-256 of `data`.
+priv fn sha256_hex(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    std.text.to_hex(h.finish()[0..32].to_vec())
+}
+
+priv fn mac(key: [u8], text: str) -> Vec<u8> { std.crypto.hmac_sha256(key, std.bytes.of_str(text).view_of())[0..32].to_vec() }
+
+/// The request's `Authorization` header. `time` is like `20261230T120000Z`.
+priv fn signature(c: S3Config, method: str, path: str, query: str, hash: str, time: str) -> str {
+    let day: str = time[0..8]
+    let names = "host;x-amz-content-sha256;x-amz-date"
+    let canonical = "$method\n$path\n$query\nhost:${c.host}\nx-amz-content-sha256:$hash\nx-amz-date:$time\n\n$names\n$hash"
+    let scope_of = "$day/${c.zone}/s3/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$time\n$scope_of\n${sha256_hex(std.bytes.of_str(canonical).view_of())}"
+    let key = mac(std.bytes.of_str("AWS4${c.secret_key}").view_of(), day)
+    key = mac(key.view_of(), c.zone)
+    key = mac(key.view_of(), "s3")
+    key = mac(key.view_of(), "aws4_request")
+    "AWS4-HMAC-SHA256 Credential=${c.access_key}/$scope_of,SignedHeaders=$names,Signature=${std.text.to_hex(mac(key.view_of(), to_sign))}"
+}
+
+priv fn unavailable(what: str) -> temporal.server.persistence.objects.Objects.Error { temporal.server.persistence.objects.Objects.Error.Unavailable { message: what.clone() } }
+
+/// Sends a request. `query` is in the order of its names, and encoded.
+priv fn call(c: S3Config, method: http.Method, name: str, path: str, query: str, headers: Vec<(str, str)>, body: Vec<u8>) -> http.ClientResponse needs { http.Client, std.sys.Clock } fails { temporal.server.persistence.objects.Objects.Error } {
+    let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
+    let time = "${stamp[0..4]}${stamp[5..7]}${stamp[8..10]}T${stamp[11..13]}${stamp[14..16]}${stamp[17..19]}Z"
+    let hash = sha256_hex(body.view_of())
+    let all = headers.clone()
+    all.push(("x-amz-date", time.clone()))
+    all.push(("x-amz-content-sha256", hash.clone()))
+    all.push(("Authorization", signature(c, name, path, query, hash, time)))
+    let url = if query.is_empty() { "http://${c.host}$path" } else { "http://${c.host}$path?$query" }
+    let req = http.ClientRequest.new(method, url).with_options(http.RequestOptions { headers: all }) catch { _ => fail unavailable("a header is invalid") }
+    if name == "PUT" { req = req.with_bytes_body(body.clone()) }
+    let r = http.Client.execute(req) catch { e => fail unavailable("$e") }
+    match r.status {
+        200 | 204 | 206 => r,
+        404 => fail .NotFound,
+        409 => fail .Conflict,
+        412 => fail .PreconditionFailed,
+        _ => fail unavailable("$name $path: status ${r.status}"),
+    }
+}
+
+/// Creates the bucket, unless there is one.
+pub fn create_bucket(c: S3Config) needs { http.Client, std.sys.Clock } fails { temporal.server.persistence.objects.Objects.Error } {
+    let _ = call(c, .Put, "PUT", "/${c.bucket}", "", [], []) catch { temporal.server.persistence.objects.Objects.Error.Conflict => return, _ => ? }
+}
+
+/// The text of every element `name` of an answer.
+priv fn elements(xml: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = xml.split("<$name>")
+    for i in 1..parts.len() { if (try parts[i].find("</$name>")) is .Ok(end) { out.push(parts[i][0..end].clone()) } }
+    out
+}
+
+pub layer Objects.S3(c: S3Config): temporal.server.persistence.objects.Objects needs { http.Client, std.sys.Clock } {
+    fn get(key: str) -> temporal.server.persistence.objects.Object fails { temporal.server.persistence.objects.Objects.Error } {
+        let r = call(c, .Get, "GET", "/${c.bucket}/$key", "", [], [])?
+        temporal.server.persistence.objects.Object { etag: r.header("ETag") ?? "", data: r.bytes().to_vec() }
+    }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { temporal.server.persistence.objects.Objects.Error } {
+        call(c, .Get, "GET", "/${c.bucket}/$key", "", [("Range", "bytes=$from-${from + len - 1}")], [])?.bytes().to_vec()
+    }
+    fn get_all(keys: Vec<str>) -> Vec<temporal.server.persistence.objects.Object> fails { temporal.server.persistence.objects.Objects.Error } {
+        let out: Vec<temporal.server.persistence.objects.Object> = []
+        for k in keys {
+            let r = call(c, .Get, "GET", "/${c.bucket}/$k", "", [], [])?
+            out.push(temporal.server.persistence.objects.Object { etag: r.header("ETag") ?? "", data: r.bytes().to_vec() })
+        }
+        out
+    }
+    fn put(key: str, data: Vec<u8>, condition: temporal.server.persistence.objects.Condition) -> str fails { temporal.server.persistence.objects.Objects.Error } {
+        let headers: Vec<(str, str)> = match condition { .Always => [], .Absent => [("If-None-Match", "*")], .Matches(etag) => [("If-Match", etag.clone())] }
+        call(c, .Put, "PUT", "/${c.bucket}/$key", "", headers, data)?.header("ETag") ?? ""
+    }
+    fn list(prefix: str, after: str) -> Vec<str> fails { temporal.server.persistence.objects.Objects.Error } {
+        let r = call(c, .Get, "GET", "/${c.bucket}/", "list-type=2&prefix=${prefix.replace("/", "%2F")}&start-after=${after.replace("/", "%2F")}", [], [])?
+        elements(r.text() catch { _ => fail unavailable("a list that isn't text") }, "Key")
+    }
+    fn delete(key: str) fails { temporal.server.persistence.objects.Objects.Error } { let _ = call(c, .Delete, "DELETE", "/${c.bucket}/$key", "", [], [])? }
+}

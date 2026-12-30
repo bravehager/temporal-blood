@@ -1,0 +1,149 @@
+/// An object store as S3, GCS and Azure have in common: whole objects by key,
+/// writes that can depend on what is there, and lists that are never stale.
+/// `Objects.Memory` models one. The other layers here go around any of them.
+namespace temporal.server.persistence.objects
+
+/// When to write an object.
+@derive(Eq, Show) pub enum Condition {
+    Always
+    /// If there is none by that key: `If-None-Match: *`.
+    Absent
+    /// If the one there has this ETag: `If-Match`.
+    Matches(str)
+}
+
+pub struct Object {
+    pub etag: str
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show) pub enum Objects.Error {
+    NotFound
+    /// The condition didn't hold when the write was made (412).
+    PreconditionFailed
+    /// Another write to the same key was in progress (409). Nothing was written.
+    Conflict
+    /// No answer. A write may have been made, or may still be made later.
+    Unavailable { message: str }
+}
+
+pub shareable service Objects {
+    fn get(key: str) -> Object fails { Objects.Error };
+    /// `len` bytes of the object, from byte `from`.
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error };
+    /// Several objects at once. Fails if any of them does.
+    fn get_all(keys: Vec<str>) -> Vec<Object> fails { Objects.Error };
+    /// Writes an object, and gives its ETag.
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error };
+    /// The first keys that start with `prefix` and come after `after`, in
+    /// order, at most 1000.
+    fn list(prefix: str, after: str) -> Vec<str> fails { Objects.Error };
+    /// Succeeds too if there is no such object.
+    fn delete(key: str) fails { Objects.Error };
+}
+
+pub const LIST_LIMIT: u64 = 1_000
+
+// ---------------------------------------------------------------------------
+// The model
+
+priv struct MemoryObjects {
+    priv objects: Map<str, Object>
+    /// ETags are numbers that never come again.
+    priv writes: u64 = 0
+}
+
+priv fn MemoryObjects.get(m: MemoryObjects, key: str) -> Object fails { Objects.Error } {
+    let .Some(o) = m.objects.get_view(key) else { fail .NotFound }
+    Object { etag: o.etag.clone(), data: o.data.clone() }
+}
+
+priv fn MemoryObjects.get_range(m: MemoryObjects, key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } {
+    let .Some(o) = m.objects.get_view(key) else { fail .NotFound }
+    let end = std.num.min(from + len, o.data.len())
+    if from >= end { return [] }
+    o.data.slice(from, end)
+}
+
+priv fn MemoryObjects.put(mut m: MemoryObjects, key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } {
+    let holds = match condition {
+        .Always => true,
+        .Absent => !m.objects.contains(key),
+        .Matches(etag) => if m.objects.get_view(key) is .Some(o) { o.etag == etag } else { false },
+    }
+    if !holds { fail .PreconditionFailed }
+    m.writes += 1
+    let etag = "${m.writes}"
+    m.objects.insert(key.clone(), Object { etag: etag.clone(), data: data.clone() })
+    etag
+}
+
+priv fn MemoryObjects.list(m: MemoryObjects, prefix: str, after: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for k in m.objects.keys_view() { if k.starts_with(prefix) && k > after { found.push(k.clone()) } }
+    found.sort()
+    found.truncate(LIST_LIMIT)
+    found
+}
+
+/// Each call happens at once and in full. What `provide`s it is the outage-free
+/// store that every process shares.
+pub layer Objects.Memory: Objects {
+    let st: std.sync.Mutex<MemoryObjects> = std.sync.Mutex.new(MemoryObjects { objects: Map.new() })
+    fn get(key: str) -> Object fails { Objects.Error } { st.with { m => m.get(key)? } }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } { st.with { m => m.get_range(key, from, len)? } }
+    fn get_all(keys: Vec<str>) -> Vec<Object> fails { Objects.Error } { st.with { m => [m.get(k)? for k in keys] } }
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } { st.with { mut m => m.put(key, data, condition)? } }
+    fn list(prefix: str, after: str) -> Vec<str> fails { Objects.Error } { st.with { m => m.list(prefix, after) } }
+    fn delete(key: str) fails { Objects.Error } { st.with { mut m => { let _ = m.objects.remove(key) } } }
+}
+
+// ---------------------------------------------------------------------------
+// What the calls add up to
+
+@derive(Copy, Eq, Show) pub struct Usage {
+    /// Requests that are priced as writes: puts and lists.
+    pub puts: u64 = 0
+    pub lists: u64 = 0
+    pub gets: u64 = 0
+    pub deletes: u64 = 0
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+}
+
+pub shareable service Meter {
+    fn usage() -> Usage;
+}
+
+pub layer Objects.Metered: Objects, Meter needs { Objects } {
+    let st: std.sync.Mutex<Usage> = std.sync.Mutex.new(Usage {})
+    fn usage() -> Usage { st.with { u => u } }
+    fn get(key: str) -> Object fails { Objects.Error } {
+        st.with { mut u => { u.gets += 1 } }
+        let o = Objects.get(key)?
+        st.with { mut u => { u.bytes_out += o.data.len() } }
+        o
+    }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } {
+        st.with { mut u => { u.gets += 1; u.bytes_out += len } }
+        Objects.get_range(key, from, len)?
+    }
+    fn get_all(keys: Vec<str>) -> Vec<Object> fails { Objects.Error } {
+        st.with { mut u => { u.gets += keys.len() } }
+        let found = Objects.get_all(keys)?
+        for o in found { st.with { mut u => { u.bytes_out += o.data.len() } } }
+        found
+    }
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } {
+        st.with { mut u => { u.puts += 1; u.bytes_in += data.len() } }
+        Objects.put(key, data, condition)?
+    }
+    fn list(prefix: str, after: str) -> Vec<str> fails { Objects.Error } {
+        st.with { mut u => { u.lists += 1 } }
+        Objects.list(prefix, after)?
+    }
+    fn delete(key: str) fails { Objects.Error } {
+        st.with { mut u => { u.deletes += 1 } }
+        Objects.delete(key)?
+    }
+}

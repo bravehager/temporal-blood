@@ -1,0 +1,163 @@
+/// Measures `Executions.Objects` (docs/survey/object-storage.md) in real time.
+///
+///     blood run --release temporal.server.object_store.main
+///     blood run --release temporal.server.object_store.main -- 127.0.0.1:9100
+///
+/// The first uses the model of object stores, with its latencies. The second
+/// uses a server that speaks S3, first to check its conditional writes, with the
+/// keys in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+namespace temporal.server.object_store
+
+/// The writes of a workflow with 10 activities one after another.
+priv const WRITES: u64 = 43
+priv const SHARDS: u64 = 4
+/// Makes the state of a workflow about 2 KB.
+priv const PAD: u64 = 1_500
+
+priv fn event(id: u64) -> temporal.api.history.v1.HistoryEvent {
+    temporal.api.history.v1.HistoryEvent { event_id: id.to_i64(), event_type: .WorkflowExecutionSignaled, attributes: .Some(.WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { signal_name: "x".repeat(200) })) }
+}
+
+priv fn take(id: u64, owner: str) -> temporal.server.persistence.executions.ShardRef needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Executions.Error } {
+    let info = temporal.server.persistence.executions.Executions.shard(id)?
+    let before = info.range_id
+    info.range_id = before + 1
+    info.owner = owner.clone()
+    temporal.server.persistence.executions.Executions.update_shard(info, before)?
+    info.at()
+}
+
+/// One workflow: how long each of its writes took, in microseconds.
+priv fn workflow(shard: temporal.server.persistence.executions.ShardRef, id: str) -> Vec<u64> needs { temporal.server.persistence.executions.Executions, std.sys.Clock } fails { temporal.server.persistence.executions.Executions.Error } {
+    let m = temporal.server.persistence.executions.MutableState { workflow_id: id.clone(), run_id: id.clone(), workflow_type: "t", task_queue: "q", start_request_id: "x".repeat(PAD) }
+    let out: Vec<u64> = []
+    for i in 0..WRITES {
+        let e = event(m.next_event_id)
+        m.next_event_id += 1
+        m.db_version += 1
+        let write = temporal.server.persistence.executions.RunWrite { state: m.clone(), events: [e], transfers: [temporal.server.persistence.executions.TransferTask { kind: .Activity, queue: "q", task: temporal.server.api.TaskRef { run_id: id.clone(), workflow_id: id.clone(), scheduled_id: i, attempt: 1 }, id: i }] }
+        let from = std.sys.Clock.now()
+        if i == 0 { temporal.server.persistence.executions.Executions.create(shard, write)? } else { temporal.server.persistence.executions.Executions.update(shard, write)? }
+        out.push((std.sys.Clock.now() - from) / 1_000)
+    }
+    out
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) }
+
+priv fn ms(us: u64) -> str { if us >= 1_000_000 { "${us / 1_000_000}.${us / 100_000 % 10} s" } else if us >= 10_000 { "${us / 1_000} ms" } else { "${us / 1_000}.${us / 100 % 10} ms" } }
+
+priv fn at(sorted: Vec<u64>, percent: u64) -> str { ms(sorted[(sorted.len() - 1) * percent / 100]) }
+
+/// Runs `clients` workflows at once and prints a row: how long their writes
+/// and they took, how many changes an object of the log had, how many puts
+/// there were for each change, and how long the next owner takes for a shard.
+priv fn measure(name: str, clients: u64, window_ms: u64) needs { temporal.server.persistence.objects.Objects, temporal.server.persistence.objects.Meter, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { temporal.server.persistence.executions.Executions.Error } {
+    let options = temporal.server.persistence.executions.ObjectStoreOptions { window: std.time.millis(window_ms.to_i64()), checkpoint_every: 1_000_000 }
+    let singles: Vec<u64> = []
+    let totals: Vec<u64> = []
+    let puts: u64 = 0
+    provide { temporal.server.persistence.executions.Executions.Objects(options) } {
+        temporal.server.persistence.executions.Executions.set_shard_count(SHARDS)?
+        let shards = [take(id, "a")? for id in 1..=SHARDS]
+        let before = temporal.server.persistence.objects.Meter.usage().puts
+        let left: std.sync.Atomic<u64> = std.sync.Atomic.new(clients)
+        // The last one makes the checkpoints, as a host would when nobody waits.
+        let all = std.tasks.for_n_bounded(clients + 1, clients + 1, { c =>
+            if c < clients {
+                let r = try workflow(shards[c % SHARDS], "w$c")
+                let _ = left.fetch_sub(1, .AcqRel)
+                r.ok() ?? []
+            } else {
+                while left.load(.Acquire) > 0 { std.sys.Clock.sleep(std.time.millis(100)); temporal.server.persistence.executions.Upkeep.checkpoint(200) }
+                []
+            }
+        })
+        puts = temporal.server.persistence.objects.Meter.usage().puts - before
+        for one in all {
+            if one.is_empty() { continue }
+            totals.push(one.fold(0, { n, x => n + x }))
+            for x in one { singles.push(x) }
+        }
+    }
+    let moves: Vec<u64> = []
+    provide { temporal.server.persistence.executions.Executions.Objects(options) } {
+        for id in 1..=SHARDS {
+            let from = std.sys.Clock.now()
+            let _ = take(id, "b")?
+            moves.push((std.sys.Clock.now() - from) / 1_000)
+        }
+    }
+    singles.sort()
+    totals.sort()
+    moves.sort()
+    if totals.len() != clients { std.sys.Stdio.eprintln("${clients - totals.len()} workflows failed") }
+    let per_hundred = puts * 100 / singles.len()
+    print("| $name | $clients | ${at(singles, 50)} / ${at(singles, 99)} | ${at(totals, 50)} / ${at(totals, 99)} | ${per_hundred / 100}.${per_hundred / 10 % 10}${per_hundred % 10} | ${at(moves, 50)} |\n")
+}
+
+priv fn modeled(name: str, log: temporal.server.persistence.objects.Latencies, clients: u64, window_ms: u64) needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { temporal.server.persistence.executions.Executions.Error } {
+    provide { std.sim.SimTapeStore, temporal.server.persistence.objects.Objects.Memory, temporal.server.persistence.objects.Objects.Distant(log, temporal.server.persistence.objects.STANDARD), temporal.server.persistence.objects.Objects.Metered } {
+        std.sim.TapeCtrl.seed(1)
+        measure(name, clients, window_ms)?
+    }
+}
+
+/// What the store relies on, asked of a server. Many writers at once create
+/// one object, and then replace it: one of them succeeds each time.
+priv fn check_conditions() needs { temporal.server.persistence.objects.Objects, std.sys.Stdio, std.tasks.Tasks } fails { temporal.server.persistence.objects.Objects.Error } {
+    let key = "check/one"
+    temporal.server.persistence.objects.Objects.delete(key)?
+    for round in 0..20u64 {
+        let condition: temporal.server.persistence.objects.Condition = if round == 0 { .Absent } else { .Matches(temporal.server.persistence.objects.Objects.get(key)?.etag) }
+        let won = std.tasks.for_n_bounded(16, 16, { i => (try temporal.server.persistence.objects.Objects.put(key, std.bytes.of_str("$round by $i"), condition)).is_ok() }).filter({ x => x }).len()
+        if won != 1 { fail .Unavailable { message: "$won writers succeeded in round $round" } }
+    }
+    print("Of 16 conditional writes at once, one succeeded, 20 times out of 20.\n\n")
+}
+
+priv fn header() needs { std.sys.Stdio } {
+    print("| | workflows at once | a write | 43 writes in a row | puts for a write | taking a shard |\n|---|---|---|---|---|---|\n")
+}
+
+priv fn measure_model() needs { std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { temporal.server.persistence.executions.Executions.Error } {
+    header()
+    modeled("Standard", temporal.server.persistence.objects.STANDARD, 1, 0)?
+    modeled("Standard", temporal.server.persistence.objects.STANDARD, 40, 0)?
+    modeled("Standard, 100 ms", temporal.server.persistence.objects.STANDARD, 40, 100)?
+    modeled("Express", temporal.server.persistence.objects.EXPRESS, 1, 0)?
+    modeled("Express", temporal.server.persistence.objects.EXPRESS, 40, 0)?
+    modeled("Express, 20 ms", temporal.server.persistence.objects.EXPRESS, 40, 20)?
+    modeled("Quorum log", temporal.server.persistence.objects.QUORUM, 1, 0)?
+    modeled("Quorum log", temporal.server.persistence.objects.QUORUM, 40, 0)?
+}
+
+/// `measure` in a new bucket. `.None` if it could be made and used.
+priv fn measure_server(c: S3Config, clients: u64) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if (try create_bucket(c)) is .Err(e) { return .Some("$e") }
+    provide { temporal.server.object_store.Objects.S3(c), temporal.server.persistence.objects.Objects.Metered } {
+        if clients == 1 {
+            if (try check_conditions()) is .Err(e) { return .Some("$e") }
+            header()
+        }
+        if (try measure("S3 server", clients, 0)) is .Err(e) { return .Some("$e") }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() {
+            if (try measure_model()) is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
+            return 0
+        }
+        provide { http.DnsLookup, std.sys.TlsRoots.Live, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            for clients in [1u64, 40] {
+                let c = S3Config { host: args[0].clone(), bucket: "temporal-${std.sys.Clock.wall().ns / 1_000_000}", access_key: std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "", secret_key: std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "" }
+                if measure_server(c, clients) is .Some(e) { std.sys.Stdio.eprintln(e); return 1 }
+            }
+        }
+        0
+    }
+}

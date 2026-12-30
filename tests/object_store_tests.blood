@@ -1,0 +1,113 @@
+/// `Executions.Objects` (docs/survey/object-storage.md): the whole server on
+/// it, and hosts that take shards from each other while the object store fails.
+namespace temporal.tests.object_store_tests
+
+/// Every run's state and history, by run ID, and each shard's tasks.
+priv fn stored_bytes() -> Vec<u8> needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Executions.Error } {
+    let out = std.bytes.Bytes.new()
+    let runs = temporal.server.persistence.executions.Executions.runs()?
+    runs.sort()
+    for run_id in runs {
+        out.push_bytes(temporal.server.persistence.executions.Executions.load(run_id)?.encode().view_of())
+        for e in temporal.server.persistence.executions.Executions.history(run_id)? { out.push_bytes(temporal.api.history.v1.HistoryEvent.encode(e).view_of()) }
+    }
+    for id in 1..=temporal.server.persistence.executions.Executions.shard_count()? {
+        for t in temporal.server.persistence.executions.Executions.timer_tasks(id, temporal.server.persistence.executions.TimerKey {}, std.time.Timestamp { ns: std.i64.MAX }, 100_000)? { out.push_str("$t") }
+        for t in temporal.server.persistence.executions.Executions.transfer_tasks(id, 0, 100_000)? { out.push_str("$t") }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Gives the runs in the order they were created. Object storage only has that
+/// order within a shard, and the simulation draws by it.
+layer Created: temporal.server.persistence.executions.Executions needs { temporal.server.persistence.executions.Executions } {
+    let ids: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn create(shard: temporal.server.persistence.executions.ShardRef, move run: temporal.server.persistence.executions.RunWrite) fails { temporal.server.persistence.executions.Executions.Error } {
+        let id = run.state.run_id.clone()
+        temporal.server.persistence.executions.Executions.create(shard, move run)?
+        ids.with { mut v => v.push(id.clone()) }
+    }
+    fn update_with_new(shard: temporal.server.persistence.executions.ShardRef, updates: Vec<temporal.server.persistence.executions.RunWrite>, move run: temporal.server.persistence.executions.RunWrite) fails { temporal.server.persistence.executions.Executions.Error } {
+        let id = run.state.run_id.clone()
+        temporal.server.persistence.executions.Executions.update_with_new(shard, updates, move run)?
+        ids.with { mut v => v.push(id.clone()) }
+    }
+    fn runs() -> Vec<str> fails { temporal.server.persistence.executions.Executions.Error } { ids.with { v => v.clone() } }
+    ..
+}
+
+/// The simulation of the whole server ends the same on both stores.
+@timeout(ms: 120_000)
+test "the object store matches the store in memory" (seed: u64) {
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, temporal.server.Bugs.None } {
+        std.sim.TapeCtrl.seed(seed)
+        let (memory, memory_bytes) = provide { temporal.testing.SeededRandom, temporal.server.Persistence.Memory } { (temporal.tests.sim.simulated(), stored_bytes()?) }
+        std.sim.TapeCtrl.load_strict(std.sim.TapeCtrl.draws())
+        let (objects, objects_bytes) = provide { temporal.testing.SeededRandom, temporal.server.persistence.objects.Objects.Memory, temporal.server.persistence.executions.Executions.Objects(temporal.server.persistence.executions.ObjectStoreOptions { checkpoint_every: 10 }), Created, temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory } { (temporal.tests.sim.simulated(), stored_bytes()?) }
+        if std.sim.TapeCtrl.check_exact() is .Some(drift) { std.test.fail_msg("the object store's run drifted from the memory run: $drift") }
+        if !objects.violations.is_empty() { std.test.fail_msg(objects.show()) }
+        assert memory.steps == objects.steps
+        assert memory_bytes.len() > 0
+        assert memory_bytes == objects_bytes
+    }
+}
+
+/// Everything that the simulation checks holds, with faults in the object store
+/// besides those it has already. Requests are tried four times, so a write is
+/// in doubt now and then, and the server has to take its shard again.
+@timeout(ms: 120_000)
+test "the server keeps every invariant on a failing object store" (seed: u64) {
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, temporal.server.Bugs.None } {
+        std.sim.TapeCtrl.seed(100 + seed)
+        let r = provide { temporal.testing.SeededRandom, temporal.server.persistence.objects.Objects.Memory, temporal.server.persistence.objects.Objects.Faulty(if seed % 2 == 0 { 30 } else { 100 }), temporal.server.persistence.executions.Executions.Objects(temporal.server.persistence.executions.ObjectStoreOptions { checkpoint_every: 10 }), Created, temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory } { temporal.tests.sim.simulated() }
+        if !r.violations.is_empty() { std.test.fail_msg(r.show()) }
+        assert r.steps > 0
+    }
+}
+
+priv fn hosts(seed: u64, setup: temporal.tests.object_hosts.Setup) -> temporal.tests.object_hosts.Outcome {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, temporal.server.persistence.objects.Objects.Memory } {
+        std.sim.TapeCtrl.seed(seed)
+        temporal.tests.object_hosts.run(setup)
+    }
+}
+
+/// Hosts that take shards from each other, pause, and die, on a store that
+/// loses requests and answers and makes writes late. `--seeds 0:200` tries
+/// more. The tape makes this run on Blood's VM, where the hosts really take
+/// turns. Compiled, one would run after the other.
+@timeout(ms: 120_000)
+test "a shard has one owner, whatever the object store does" (seed: u64, mut t: std.Tape) {
+    let _ = t.pick(1)
+    let o = hosts(seed, .{ rate: if seed % 2 == 0 { 60 } else { 250 } })
+    if !o.violations.is_empty() { std.test.fail_msg("${o.violations}") }
+    assert o.done > 0
+}
+
+/// The seeds take turns with the planted bugs. Each breaks what the test above checks,
+/// in the run here. A change to the store can mean that another run shows it.
+@timeout(ms: 120_000)
+test "a planted bug in the object store's fence is found" (seed: u64, mut t: std.Tape) {
+    let _ = t.pick(1)
+    let bugs: [temporal.server.persistence.executions.ObjectStoreBug; 6] = [.NoSeal, .BlindLog, .BlindManifest, .UnclearIsDone, .UnclearIsLost, .CheckpointTooFar]
+    let bug = bugs[seed % bugs.len()]
+    let found = hosts(if bug == .UnclearIsLost { 4 } else { 0 }, .{ bug, rate: 200 }).violations
+    assert !found.is_empty()
+}
+
+namespace temporal.tests
+
+/// The server's writes for a workflow with one activity: 1 to start, 2 for each
+/// workflow task and 2 for the activity. docs/survey/object-storage.md counts
+/// 43 for 10 activities in a row by the same rule.
+test "one activity is seven writes" {
+    provide { std.sys.Clock.Test, temporal.Activity.Live, temporal.Activities.Demo, temporal.testing.SeededRandom, temporal.server.persistence.objects.Objects.Memory, temporal.server.persistence.objects.Objects.Metered, temporal.server.persistence.executions.Executions.Objects(temporal.server.persistence.executions.ObjectStoreOptions {}), temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Memory.Kept } {
+        let _ = start_run("w", "hello", "x", temporal.epoch())?
+        let _ = drain(temporal.epoch())?
+        // One more says how many shards there are. The helpers above start a
+        // server for each request, and each takes the shard.
+        let puts = temporal.server.persistence.objects.Meter.usage().puts
+        let taken = temporal.server.persistence.executions.Executions.shard(1)?.range_id
+        if puts != 7 + 1 + taken { std.test.fail_msg("$puts puts, and the shard was taken $taken times") }
+    }
+}
