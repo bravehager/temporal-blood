@@ -165,7 +165,7 @@ fn Transaction.ensure_workflow_task(mut t: Transaction) {
 
 /// An event from outside the workflow task: buffered while a task is in
 /// flight, otherwise written now with a workflow task to process it.
-priv fn Transaction.external(mut t: Transaction, ty: temporal.api.enums.v1.EventType, move attrs: temporal.api.history.v1.HistoryEvent_Attributes) needs { Bugs } {
+fn Transaction.external(mut t: Transaction, ty: temporal.api.enums.v1.EventType, move attrs: temporal.api.history.v1.HistoryEvent_Attributes) needs { Bugs } {
     let now = t.now
     t.arrive([arrived(now, ty, move attrs)])
     t.ensure_workflow_task()
@@ -191,19 +191,26 @@ pub fn Transaction.flush(mut t: Transaction) -> bool {
 }
 
 /// Gives `events` their IDs and writes them. As on Temporal's server, how
-/// activities ended comes after everything else, and only now can it name the
-/// event that started them.
+/// activities and child workflows ended comes after everything else, and only
+/// now can it name the event that started them.
 priv fn Transaction.write_arrived(mut t: Transaction, events: Vec<temporal.api.history.v1.HistoryEvent>) {
     let started: Map<i64, i64> = Map.new()
     for ends in [false, true] {
         for e in events {
-            if ended_activity(e).is_some() != ends { continue }
+            if comes_last(e) != ends { continue }
             let .Some(attrs) = e.attributes else { continue }
             let id = t.add_at(temporal.from_wire_timestamp(e.event_time) ?? t.now, e.event_type, started_by(attrs, started))
             if attrs is .ActivityTaskStartedEventAttributes(a) { started.insert(a.scheduled_event_id, id.to_i64()) }
+            if attrs is .ChildWorkflowExecutionStartedEventAttributes(a) {
+                started.insert(a.initiated_event_id, id.to_i64())
+                if child_index(t.state, a.initiated_event_id.to_u64()) is .Some(i) { t.state.children[i].started_id = id }
+            }
         }
     }
 }
+
+/// Whether `e` is the end of an activity or a child workflow.
+priv fn comes_last(e: temporal.api.history.v1.HistoryEvent) -> bool { ended_activity(e).is_some() || ended_child(e).is_some() }
 
 /// The event that scheduled the activity whose end `e` is, if it is one.
 priv fn ended_activity(e: temporal.api.history.v1.HistoryEvent) -> Option<i64> {
@@ -216,15 +223,16 @@ priv fn ended_activity(e: temporal.api.history.v1.HistoryEvent) -> Option<i64> {
     }
 }
 
-/// `attrs`, naming the event in `started` for its activity if it is the end
-/// of one. One that never started has none.
+/// `attrs`, naming the event in `started` for its activity or child workflow
+/// if it is the end of one. An activity that never started has none, and a
+/// child that isn't in `started` is named already.
 priv fn started_by(attrs: temporal.api.history.v1.HistoryEvent_Attributes, started: Map<i64, i64>) -> temporal.api.history.v1.HistoryEvent_Attributes {
     match attrs {
         .ActivityTaskCompletedEventAttributes(a) => .ActivityTaskCompletedEventAttributes(temporal.api.history.v1.ActivityTaskCompletedEventAttributes { started_event_id: started.get_cloned(a.scheduled_event_id) ?? 0, ..a.clone() }),
         .ActivityTaskFailedEventAttributes(a) => .ActivityTaskFailedEventAttributes(temporal.api.history.v1.ActivityTaskFailedEventAttributes { started_event_id: started.get_cloned(a.scheduled_event_id) ?? 0, ..a.clone() }),
         .ActivityTaskTimedOutEventAttributes(a) => .ActivityTaskTimedOutEventAttributes(temporal.api.history.v1.ActivityTaskTimedOutEventAttributes { started_event_id: started.get_cloned(a.scheduled_event_id) ?? 0, ..a.clone() }),
         .ActivityTaskCanceledEventAttributes(a) => .ActivityTaskCanceledEventAttributes(temporal.api.history.v1.ActivityTaskCanceledEventAttributes { started_event_id: started.get_cloned(a.scheduled_event_id) ?? 0, ..a.clone() }),
-        _ => attrs.clone(),
+        _ => child_started_by(attrs, started),
     }
 }
 
@@ -253,7 +261,7 @@ priv fn activity_canceled(now: std.time.Timestamp, scheduled_id: u64, requested_
 }
 
 /// Closes the run: no more tasks, timers or activities. `Queries.commit` ends
-/// its updates.
+/// its updates. A run with a parent has to tell it.
 pub fn Transaction.close(mut t: Transaction, status: temporal.server.persistence.executions.RunStatus) {
     t.state.status = status
     t.state.workflow_task = .Idle
@@ -262,6 +270,7 @@ pub fn Transaction.close(mut t: Transaction, status: temporal.server.persistence
     t.state.timers = []
     t.state.buffered = []
     t.state.close_time = .Some(t.now)
+    if t.state.parent.is_some() { t.transfer(.Close, "", 0, 0) }
 }
 
 /// The started workflow task's event IDs.
@@ -368,6 +377,12 @@ pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workf
     let timeouts = start_timeouts(req)?
     policies.check()?
     if check_starting_memo(req.memo) is .Some(why) { fail error(.InvalidArgument, why) }
+    qs.start_checked(req, policies, timeouts, .None, now)?
+}
+
+/// Starts a run as `req` asks, once that is found to be well-formed, or finds
+/// the one that is there already. `parent` is the run it is a child of.
+fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, parent: Option<temporal.server.persistence.executions.Parent>, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
     let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
     let replaced: Option<temporal.server.persistence.executions.MutableState> = .None
     if cur is .Some(current) {
@@ -386,14 +401,14 @@ pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workf
     let run_id = new_id()?
     let start = req.clone()
     if start.request_id.is_empty() { start.request_id = new_id()? }
-    qs.start_run(start, timeouts, run_id, .None, move replaced, now)?
+    qs.start_run(start, timeouts, run_id, parent, .None, move replaced, now)?
     temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { first_execution_run_id: run_id.clone(), run_id, started: true, status: .Running }
 }
 
-/// Starts run `run_id` as `req` asks, with `signal` in its first workflow
-/// task if there is one. `replaced` is the open run it takes the place of.
-fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, signal: Option<temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes>, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
-    let created = new_workflow(req.workflow_id, run_id, req.request_id, temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+/// Starts run `run_id` as `req` asks, as a child of `parent` if there is one,
+/// and with `signal` in its first workflow task if there is one. `replaced` is the open run it takes the place of.
+fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, parent: Option<temporal.server.persistence.executions.Parent>, signal: Option<temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes>, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let start = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
         workflow_type: req.workflow_type.clone(),
         task_queue: temporal.task_queue(if req.task_queue is .Some(q) { q.name.clone() } else { "" }),
         input: req.input.clone(),
@@ -411,7 +426,10 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         header: req.header.clone(),
         priority: req.priority.clone(),
         memo: starting_memo(req.memo),
-    }, req.user_metadata, signal, now)
+        search_attributes: starting_search_attributes(req.search_attributes),
+    }
+    if parent is .Some(p) { set_parent(mut start, p, req.r#namespace) }
+    let created = new_workflow(req.workflow_id, run_id, req.request_id, move start, req.user_metadata, signal, now)
     if move replaced is .Some(state) {
         let t = qs.take(move state, now)
         t.new_workflow = .Some(created)
@@ -808,12 +826,14 @@ priv fn check_activity(a: temporal.api.command.v1.ScheduleActivityTaskCommandAtt
     activity_timeouts(a)?
 }
 
-/// Carries out a workflow task's commands in order, `completed` being its
+/// Carries out the commands of a workflow task's answer in order, `completed` being its
 /// `WorkflowTaskCompleted` event. Returns what is wrong with the first bad
 /// one, if any: then the task fails, and none of this may be committed.
 /// Fails for a command this server doesn't implement.
-priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command.v1.Command], completed: u64, identity: str) -> Option<BadCommands> needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> Option<BadCommands> needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
     let now = t.now
+    let identity = req.identity.clone()
+    let cmds = req.commands.view_of()
     for i in 0..cmds.len() {
         let c = cmds[i]
         let wrote = t.events.len()
@@ -885,6 +905,9 @@ priv fn Transaction.run_commands(mut t: Transaction, cmds: [temporal.api.command
                     return bad(.BadRequestCancelActivityAttributes, "invalid history builder state for action: add-activitytask-cancel-requested-event, ScheduledEventID: ${a.scheduled_event_id}")
                 }
             },
+            .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => if t.start_child(a, completed, req.r#namespace)? is .Some(wrong) { return .Some(wrong) },
+            .None if c.command_type == .StartChildWorkflowExecution =>
+                return bad(.BadStartChildExecutionAttributes, "StartChildWorkflowExecutionCommandAttributes is not set on StartChildWorkflowExecutionCommand."),
             .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => {
                 if t.unseen { return unhandled() }
                 let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {
@@ -1025,7 +1048,7 @@ fn Queries.complete_task(mut qs: Queries, req: temporal.api.workflowservice.v1.R
         t.state.search_attributes = with_build_id(t.state.search_attributes.view_of(), req.worker_version_stamp)
         t.state.last_completed_workflow_task_started_event_id = task.started_id
         add_reset_point(mut t.state, if req.worker_version_stamp is .Some(v) { v.build_id.clone() } else { "" }, req.binary_checksum, completed, now)
-        if t.run_commands(req.commands.view_of(), completed, req.identity)? is .Some(wrong) { qs.fail_workflow_task(failing, token.run_id, wrong, req.identity, now)? }
+        if t.run_commands(completed, req)? is .Some(wrong) { qs.fail_workflow_task(failing, token.run_id, wrong, req.identity, now)? }
     } else { t.end_workflow_task() }
     if t.take_other_messages()? is .Err(e) { qs.fail_workflow_task(failing, token.run_id, wrong_message(e), req.identity, now)? }
 

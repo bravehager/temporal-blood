@@ -340,9 +340,23 @@ Two tests check the checks. One requires a campaign to reach each rare situation
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
 ```
 
+### Parents and children
+
+`tests/family_sim.blood` runs two workflows that start children, some of which have children of their own. The children complete, fail and are retried, continue as new, time out, or wait to be canceled, and two may want the same workflow ID. Its faults are those above, and a client signals, cancels, terminates and resets any of them. Its workflows are functions from a history to commands, so it needs no SDK. Every run is checked for these:
+
+- Every workflow closes once the faults stop, so no parent waits for an end it never hears of.
+- A run is told once that a child started or couldn't, and once how it ended.
+- What it is told is how the child's last run closed.
+- Asking for a child starts one, and none if the parent is told that it couldn't start.
+- No child starts after its parent has closed.
+- A child's first workflow task waits until its parent knows of it.
+- Every run of a child names its parent and the root of the family.
+
+It has the same two tests of the checks, with the planted bugs in `child_bugs`.
+
 ### The worker's loops
 
-The simulation above calls the server for its workers, one step at a time. So it never enters the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.
+The simulations above call the server for their workers, one step at a time. So they never enter the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.
 
 Blood's deterministic scheduler runs the tasks in virtual time. The tape seeds it, along with every other choice, so one tape always gives the same run, down to the order in which tasks take turns.
 

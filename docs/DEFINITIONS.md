@@ -35,7 +35,7 @@ The model is ahead of the code.
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Signal-with-start from a client | built |
-| Child workflows | built. They need a Temporal server, as ours doesn't run them yet |
+| Child workflows | built. Our own server can't pass on a cancel yet, and doesn't apply `parent_close_policy` |
 | Signals and cancels from one workflow to another | not built |
 | Dynamic handlers | not part of the model yet |
 

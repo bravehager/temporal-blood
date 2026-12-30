@@ -33,7 +33,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
 | Eager start, links | no | accepted and ignored: the first task comes from a poll | same request |
 | Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
-| Parent and child links | no | | `WorkflowExecutionInfo.parent_*`, `ChildExecutionInfo` |
+| Child workflows | partial | `pkg/server/children.blood`, `children`, `parent`, which also names the root. A child reports how its last run ended, also after it was retried, continued as new or reset, and also to a run that a reset made of its parent. A run may wait for 2000 at once. Every child is left alone when its parent closes: the parent close policy is kept in the event and not applied yet | `ChildExecutionInfo`, `WorkflowExecutionInfo.parent_*`, `root_*` |
 | One current run per workflow ID | yes | `Executions.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
@@ -83,7 +83,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution`, `RequestCancelExternalWorkflowExecution` | SDK only | our server refuses them. The SDK sends the second for its own children only. It can't set a child's search attributes, priority or cron schedule |
+| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace, `cron_schedule` or `versioning_override`. The SDK can't set a child's search attributes, priority or cron schedule |
+| `RequestCancelExternalWorkflowExecution` | SDK only | our server refuses it. The SDK sends it for its own children only |
 | `SignalExternalWorkflowExecution` | no | |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no way to set the search attributes, or that the next run gets another worker version |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |

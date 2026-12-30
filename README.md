@@ -86,7 +86,7 @@ It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
 
-[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works, and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) which of Temporal's own samples and tests can be written with it. Child workflows need a Temporal server, as ours doesn't run them yet.
+[`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works, and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) which of Temporal's own samples and tests can be written with it. Our own server runs child workflows, but can't cancel them yet and leaves them alone when their parent closes.
 
 ## Use the SDK
 

@@ -1,0 +1,577 @@
+/// Child workflows on the server: what the parent and the child are told and
+/// in which order, whatever goes wrong between the two.
+namespace temporal.tests
+
+priv layer ServerFamily = { std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.Frontend.InProcess, Idle.InProcess }
+
+priv fn child_of_type(id: str) -> temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
+    temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "child" }), task_queue: temporal.task_queue("kids") }
+}
+
+priv fn child_command(a: temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .StartChildWorkflowExecution, attributes: .Some(.StartChildWorkflowExecutionCommandAttributes(a.clone())) }
+}
+
+priv fn start_child(id: str) -> temporal.api.command.v1.Command { child_command(child_of_type(id)) }
+
+priv fn fail_command(message: str) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .FailWorkflowExecution, attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes { failure: .Some(temporal.api.failure.v1.Failure { message: message.clone() }) })) }
+}
+
+priv fn cancel_command() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {})) }
+}
+
+/// Answers the workflow task on `queue`.
+priv fn answer_on(queue: str, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } { answer_held(held_task(queue)?, commands)? }
+
+priv fn answer_held(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.to_vec() })?
+}
+
+/// Starts `parent` on `parents`, and has it ask for child `c`.
+priv fn ask_for_child() needs { temporal.Frontend } fails { temporal.Error } {
+    start_live("parent", "parent", "parents", [])?
+    answer_on("parents", [start_child("c")])?
+}
+
+/// `workflow_id`'s events in a few words. S, T, C, F and O are a workflow
+/// task that is scheduled, started, completed, failed or timed out. What is
+/// about a child names the event that asked for it, and the end of one also
+/// the event that says it started.
+priv fn told(workflow_id: str) -> str needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    std.text.join([word(e) for e in temporal.server.whole_history(workflow_id)?], " ")
+}
+
+priv fn typed(ty: str, text: str) -> temporal.api.common.v1.Payload {
+    let p = json_payload(text)
+    p.metadata.push(temporal.api.common.v1.Payload_MetadataEntry { key: "type", value: std.bytes.of_str(ty) })
+    p
+}
+
+/// Compares all that `e` says but its ID, time and metadata.
+priv fn same_event(e: temporal.api.history.v1.HistoryEvent, want: temporal.api.history.v1.HistoryEvent_Attributes) needs { std.test.Asserts, std.sys.Fs } fails { std.sys.IoError, proto.Error } {
+    let got = temporal.api.history.v1.HistoryEvent { attributes: e.attributes.clone() }
+    let wanted = temporal.api.history.v1.HistoryEvent { attributes: .Some(want.clone()) }
+    if got.encode() == wanted.encode() { return }
+    let s = Schema.load(schema_path())?
+    let seen: Map<str, str> = Map.new()
+    let both = [std.text.join(s.print("temporal.api.history.v1.HistoryEvent", x.encode().view_of(), Normalize { times: false }, mut seen)?, "\n") for x in [got, wanted]]
+    std.test.fail_msg("${both[0]}\nand not:\n${both[1]}")
+}
+
+priv fn word(e: temporal.api.history.v1.HistoryEvent) -> str {
+    match e.attributes {
+        .Some(.WorkflowTaskScheduledEventAttributes(_)) => "S",
+        .Some(.WorkflowTaskStartedEventAttributes(_)) => "T",
+        .Some(.WorkflowTaskCompletedEventAttributes(_)) => "C",
+        .Some(.WorkflowTaskFailedEventAttributes(_)) => "F",
+        .Some(.WorkflowTaskTimedOutEventAttributes(_)) => "O",
+        .Some(.StartChildWorkflowExecutionInitiatedEventAttributes(a)) => "asks:${a.workflow_id}",
+        .Some(.StartChildWorkflowExecutionFailedEventAttributes(a)) => "refused:${a.initiated_event_id}",
+        .Some(.ChildWorkflowExecutionStartedEventAttributes(a)) => "started:${a.initiated_event_id}",
+        .Some(.ChildWorkflowExecutionCompletedEventAttributes(a)) => "completed:${a.initiated_event_id}:${a.started_event_id}",
+        .Some(.ChildWorkflowExecutionFailedEventAttributes(a)) => "failed:${a.initiated_event_id}:${a.started_event_id}",
+        .Some(.ChildWorkflowExecutionCanceledEventAttributes(a)) => "canceled:${a.initiated_event_id}:${a.started_event_id}",
+        .Some(.ChildWorkflowExecutionTimedOutEventAttributes(a)) => "timed_out:${a.initiated_event_id}:${a.started_event_id}",
+        .Some(.ChildWorkflowExecutionTerminatedEventAttributes(a)) => "terminated:${a.initiated_event_id}:${a.started_event_id}",
+        _ => "${e.event_type}".replace("EventType.", "").replace("WorkflowExecution", ""),
+    }
+}
+
+priv fn advance(seconds: i64) needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    std.sys.Clock.Test.advance(std.time.seconds(seconds))
+    temporal.server.tick(std.sys.Clock.wall())?
+}
+
+priv fn do_due() needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } { advance(0)? }
+
+test "a parent asks for a child, and is told that it started and how it ended" {
+    provide { std.sys.SystemFs, ServerFamily } {
+        let start = plain_start("parent")
+        start.priority = .Some(temporal.api.common.v1.Priority { priority_key: 3, fairness_key: "ours" })
+        let parent = temporal.Frontend.start_workflow_execution(start)?.run_id
+        let a = child_of_type("c")
+        a.task_queue = .None
+        a.input = temporal.to_wire_args([temporal.text("in")])
+        a.control = "7"
+        a.workflow_execution_timeout = seconds(100)
+        a.workflow_task_timeout = seconds(7)
+        a.retry_policy = .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 5 })
+        a.memo = one_memo("owner", "\"Ann\"")
+        a.search_attributes = one_attribute("BatcherUser", "\"Bo\"")
+        a.header = .Some(temporal.api.common.v1.Header { fields: [temporal.api.common.v1.Header_FieldsEntry { key: "h", value: .Some(json_payload("1")) }] })
+        a.priority = .Some(temporal.api.common.v1.Priority { priority_key: 2 })
+        let summary = Option.Some(temporal.api.sdk.v1.UserMetadata { summary: .Some(json_payload("\"why\"")) })
+        answer_on("q", [temporal.api.command.v1.Command { user_metadata: summary.clone(), ..child_command(a) }])?
+        same("asked", told("parent")?, "Started S T C asks:c")
+        do_due()?
+        same("it is there", told("parent")?, "Started S T C asks:c started:5 S")
+
+        let asked = temporal.server.whole_history("parent")?[4]
+        let shown = Option.Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "BatcherUser", value: .Some(typed("Keyword", "\"Bo\"")) }] })
+        same_event(asked, .StartChildWorkflowExecutionInitiatedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionInitiatedEventAttributes {
+            workflow_task_completed_event_id: 4, r#namespace: "default", namespace_id: "default", workflow_id: "c", workflow_type: a.workflow_type.clone(),
+            task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: "q", kind: .Normal }), input: a.input.clone(), control: "7", header: a.header.clone(),
+            workflow_execution_timeout: seconds(100), workflow_run_timeout: seconds(100), workflow_task_timeout: seconds(7),
+            parent_close_policy: .Terminate, workflow_id_reuse_policy: .AllowDuplicate,
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 5, initial_interval: seconds(1), maximum_interval: seconds(100), backoff_coefficient: 2.0 }),
+            memo: a.memo.clone(), search_attributes: shown.clone(), priority: a.priority.clone(),
+        }))?
+
+        let child = temporal.server.describe_run("c")?
+        let first = temporal.server.whole_history("c")?[0]
+        same("metadata", "${first.user_metadata}", "${summary}")
+        let family = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "parent", run_id: parent.clone() })
+        same_event(first, .WorkflowExecutionStartedEventAttributes(temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
+            workflow_type: a.workflow_type.clone(), task_queue: temporal.task_queue("q"), input: a.input.clone(), header: a.header.clone(),
+            parent_workflow_namespace: "default", parent_workflow_namespace_id: "default", parent_workflow_execution: family.clone(), parent_initiated_event_id: 5, root_workflow_execution: family,
+            workflow_execution_timeout: seconds(100), workflow_run_timeout: seconds(100), workflow_task_timeout: seconds(7),
+            workflow_execution_expiration_time: .Some(temporal.to_wire_timestamp(temporal.later(child.start_time, std.time.seconds(100)))),
+            retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 5, initial_interval: seconds(1), maximum_interval: seconds(100), backoff_coefficient: 2.0 }),
+            original_execution_run_id: child.run_id.clone(), first_execution_run_id: child.run_id.clone(), attempt: 1, first_workflow_task_backoff: seconds(0), workflow_id: "c",
+            memo: a.memo.clone(), search_attributes: shown.clone(),
+            // What it doesn't have of its own is its parent's.
+            priority: .Some(temporal.api.common.v1.Priority { priority_key: 2, fairness_key: "ours" }),
+        }))?
+
+        answer_on("q", [])?
+        answer_on("q", [complete_with("out")])?
+        same("the child", told("c")?, "Started S T C Completed")
+        do_due()?
+        same("it is over", told("parent")?, "Started S T C asks:c started:5 S T C completed:5:6 S")
+        let events = temporal.server.whole_history("parent")?
+        let ran = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "c", run_id: child.run_id.clone() })
+        same_event(events[5], .ChildWorkflowExecutionStartedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionStartedEventAttributes {
+            r#namespace: "default", namespace_id: "default", initiated_event_id: 5, workflow_execution: ran.clone(), workflow_type: a.workflow_type.clone(), header: a.header.clone(),
+        }))?
+        same_event(events[9], .ChildWorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.ChildWorkflowExecutionCompletedEventAttributes {
+            result: temporal.to_wire_args([temporal.text("out")]), r#namespace: "default", namespace_id: "default", initiated_event_id: 5, started_event_id: 6, workflow_execution: ran, workflow_type: a.workflow_type.clone(),
+        }))?
+        assert temporal.server.describe_run("parent")?.children.is_empty()
+    }
+}
+
+test "a grandchild has the root of the family, and a run that continues one has its parent" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        let parent = temporal.server.describe_run("parent")?
+        let first = temporal.server.describe_run("parent")?.run_id
+        answer_on("kids", [start_child("g")])?
+        let child = temporal.server.describe_run("c")?
+        do_due()?
+        let g = temporal.server.describe_run("g")?
+        let expected = temporal.server.persistence.executions.Parent { workflow_id: "c", run_id: child.run_id.clone(), initiated_id: 5, root_workflow_id: "parent", root_run_id: first }
+        assert g.parent == .Some(expected.clone())
+        assert parent.parent.is_none()
+        // The child still has a task for its own child's start before this one.
+        answer_on("kids", [])?
+        answer_on("kids", [continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})])?
+        let next = temporal.server.describe_run("g")?
+        assert next.run_id != g.run_id && next.parent == .Some(expected)
+        do_due()?
+        same("its parent hears nothing of that", told("c")?, "Started S T C asks:g started:5 S T C")
+        // And it doesn't wait for its parent now, only for the rest of a second.
+        advance(1)?
+        answer_on("kids", [complete()])?
+        do_due()?
+        same("but of the end", told("c")?, "Started S T C asks:g started:5 S T C completed:5:6 S")
+        let events = temporal.server.whole_history("c")?
+        assert events[5].attributes is .Some(.ChildWorkflowExecutionStartedEventAttributes(a)) && a.workflow_execution is .Some(x) && x.run_id == g.run_id
+        assert events[9].attributes is .Some(.ChildWorkflowExecutionCompletedEventAttributes(a)) && a.workflow_execution is .Some(x) && x.run_id == next.run_id
+    }
+}
+
+test "a child that is retried ends once" {
+    provide { ServerFamily } {
+        start_live("parent", "parent", "parents", [])?
+        answer_on("parents", [child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: 2 }), ..child_of_type("c") })])?
+        answer_on("kids", [fail_command("one")])?
+        do_due()?
+        assert temporal.server.describe_run("c")?.parent.is_some()
+        same("nothing yet", told("parent")?, "Started S T C asks:c started:5 S")
+        advance(1)?
+        answer_on("kids", [fail_command("two")])?
+        do_due()?
+        same("both failed", told("parent")?, "Started S T C asks:c started:5 S failed:5:6")
+        let events = temporal.server.whole_history("parent")?
+        assert events[7].attributes is .Some(.ChildWorkflowExecutionFailedEventAttributes(a)) && a.retry_state is .MaximumAttemptsReached && a.failure is .Some(f) && f.message == "two"
+    }
+}
+
+test "a parent is told however its child ends" {
+    provide { ServerFamily } {
+        start_live("parent", "parent", "parents", [])?
+        let short = child_of_type("late")
+        short.workflow_run_timeout = seconds(5)
+        answer_on("parents", [start_child("canceled"), start_child("killed"), child_command(short)])?
+        do_due()?
+        same("three", told("parent")?, "Started S T C asks:canceled asks:killed asks:late started:5 S started:6 started:7")
+        answer_on("kids", [cancel_command()])?
+        terminate("killed")?
+        advance(5)?
+        same("all over", told("parent")?, "Started S T C asks:canceled asks:killed asks:late started:5 S started:6 started:7 canceled:5:8 terminated:6:10 timed_out:7:11")
+    }
+}
+
+test "what a parent is told while a worker has its task waits, and the end comes last" {
+    provide { ServerFamily } {
+        start_live("parent", "parent", "parents", [])?
+        let busy = held_task("parents")?
+        signal_live("parent", "one")?
+        answer_held(busy, [start_child("c")])?
+        // A worker has the next task before the child is started.
+        let busy = provide { temporal.server.Dispatch.Loses(0, false, false), temporal.server.Frontend.Served } { held_task("parents")? }
+        same("before", told("parent")?, "Started S T C asks:c Signaled S T")
+        do_due()?
+        answer_on("kids", [complete()])?
+        do_due()?
+        signal_live("parent", "two")?
+        same("still", told("parent")?, "Started S T C asks:c Signaled S T")
+        assert temporal.server.describe_run("parent")?.children.is_empty()
+        temporal.server.restart()
+        answer_held(busy, [])?
+        same("all", told("parent")?, "Started S T C asks:c Signaled S T C started:5 Signaled completed:5:10 S")
+    }
+}
+
+test "a workflow can't close while the end of its child is news to it" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        do_due()?
+        let busy = held_task("parents")?
+        answer_on("kids", [complete()])?
+        do_due()?
+        assert (try answer_held(busy, [complete()])) is .Err(temporal.Error { kind: .InvalidArgument, .. })
+        same("told now", told("parent")?, "Started S T C asks:c started:5 S T F completed:5:6 S")
+    }
+}
+
+test "a child whose workflow ID is taken isn't started" {
+    provide { std.sys.SystemFs, ServerFamily } {
+        start_live("c", "other", "others", [])?
+        ask_for_child()?
+        do_due()?
+        same("refused", told("parent")?, "Started S T C asks:c refused:5 S")
+        let events = temporal.server.whole_history("parent")?
+        same_event(events[5], .StartChildWorkflowExecutionFailedEventAttributes(temporal.api.history.v1.StartChildWorkflowExecutionFailedEventAttributes {
+            r#namespace: "default", namespace_id: "default", workflow_id: "c", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "child" }), cause: .WorkflowAlreadyExists, initiated_event_id: 5,
+        }))?
+        terminate("c")?
+        do_due()?
+        same("nothing to do with it", told("parent")?, "Started S T C asks:c refused:5 S")
+        // Its reuse policy says whether a closed one is in the way.
+        answer_on("parents", [child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_id_reuse_policy: .RejectDuplicate, ..child_of_type("c") }), start_child("c")])?
+        do_due()?
+        same("one of the two", told("parent")?, "Started S T C asks:c refused:5 S T C asks:c asks:c refused:10 S started:11")
+    }
+}
+
+test "a child whose parent closes first isn't started, and one that has started goes on" {
+    provide { ServerFamily } {
+        start_live("parent", "parent", "parents", [])?
+        answer_on("parents", [start_child("c"), complete()])?
+        do_due()?
+        assert (try temporal.server.describe_run("c")) is .Err(temporal.Error { kind: .NotFound, .. })
+
+        start_live("second", "parent", "parents", [])?
+        answer_on("parents", [start_child("d")])?
+        terminate("second")?
+        do_due()?
+        assert (try temporal.server.describe_run("d")) is .Err(temporal.Error { kind: .NotFound, .. })
+
+        start_live("third", "parent", "parents", [])?
+        answer_on("parents", [start_child("e")])?
+        do_due()?
+        terminate("third")?
+        answer_on("kids", [complete()])?
+        do_due()?
+        same("nobody to tell", told("third")?, "Started S T C asks:e started:5 S Terminated")
+    }
+}
+
+priv fn none_yet() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+
+/// Call number `lost` from one service or run to another fails: it doesn't
+/// arrive, or if `heard` its answer doesn't. The latest transfer task comes
+/// first if `latest`.
+priv layer temporal.server.Dispatch.Loses(lost: u64, heard: bool, latest: bool): temporal.server.Dispatch {
+    let asked: std.sync.Atomic<u64> = none_yet()
+    let answered: std.sync.Atomic<u64> = none_yet()
+    fn partitions() -> u64 { 1 }
+    fn write_partition(partitions: u64) -> u64 { 0 }
+    fn read_partition(partitions: u64) -> u64 { 0 }
+    fn choose(candidates: u64) -> u64 { 0 }
+    fn next_transfer(waiting: [temporal.server.persistence.executions.TransferTask]) -> Option<u64> { .Some(if latest { waiting.len() - 1 } else { 0 }) }
+    fn before_call() fails { temporal.Error } { if !heard && asked.fetch_add(1, .AcqRel) == lost { fail temporal.Error { kind: .Unavailable, message: "not reached" } } }
+    fn after_call() fails { temporal.Error } { if heard && answered.fetch_add(1, .AcqRel) == lost { fail temporal.Error { kind: .Unavailable, message: "no answer" } } }
+}
+
+/// Does what is due, again if something of it failed.
+priv fn do_due_again() needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    if (try do_due()).is_err() { do_due()? }
+}
+
+/// All that a parent and its child go through, with a restart of the server
+/// after each step if `restarts`.
+priv fn whole_life(restarts: bool = false) -> str needs { temporal.server.Memory, temporal.Frontend, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } fails { temporal.Error } {
+    start_live("parent", "parent", "parents", [])?
+    do_due_again()?
+    answer_on("parents", [start_child("c")])?
+    if restarts { temporal.server.restart() }
+    do_due_again()?
+    if restarts { temporal.server.restart() }
+    let task = (try held_task("kids")).ok() ?? held_task("kids")?
+    if restarts { temporal.server.restart() }
+    answer_held(task, [complete()])?
+    if restarts { temporal.server.restart() }
+    do_due_again()?
+    if restarts { temporal.server.restart() }
+    do_due_again()?
+    "${told("parent")?} / ${told("c")?}"
+}
+
+priv const WHOLE_LIFE: str = "Started S T C asks:c started:5 S completed:5:6 / Started S T C Completed"
+
+test "whichever call between a parent and its child is lost, both are told everything once" {
+    for lost in 0..6u64 {
+        for heard in [false, true] {
+            provide { ServerFamily } { provide { temporal.server.Dispatch.Loses(lost, heard, false), temporal.server.Frontend.Served } {
+                let got = try whole_life()
+                std.test.assert_eq("call $lost, heard: $heard: $got", got.ok() ?? "", WHOLE_LIFE)
+            } }
+        }
+    }
+}
+
+test "a parent and its child go on after a restart between any two steps, in both stores" {
+    provide { ServerFamily } { same("memory", whole_life(true)?, WHOLE_LIFE) }
+    provide { std.sys.MemFs, std.sys.Clock.Test, temporal.testing.SeededRandom, temporal.server.persistence.sqlite.Connection.File("/family.db"), temporal.server.persistence.executions.Executions.Sqlite, temporal.server.persistence.tasks.Tasks.Sqlite, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.Frontend.InProcess } {
+        same("sqlite", whole_life(true)?, WHOLE_LIFE)
+    }
+}
+
+test "a child that closes before its parent knows of it has started and ended at once" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        // The child is there, but its parent never hears so.
+        provide { temporal.server.Dispatch.Loses(0, true, false), temporal.server.Frontend.Served } { assert (try do_due()).is_err() }
+        same("it waits", told("c")?, "Started")
+        assert temporal.server.describe_run("parent")?.children[0].run_id.is_empty()
+        terminate("c")?
+        temporal.server.restart()
+        provide { temporal.server.Dispatch.Loses(9, true, true), temporal.server.Frontend.Served } { do_due()? }
+        same("both", told("parent")?, "Started S T C asks:c started:5 terminated:5:6 S")
+        do_due()?
+        same("the child", told("c")?, "Started Terminated")
+    }
+}
+
+test "a signal or an update doesn't wait for a child's parent, and is its first task" {
+    for updates in [false, true] {
+        provide { ServerFamily } {
+            ask_for_child()?
+            provide { temporal.server.Dispatch.Loses(0, true, false), temporal.server.Frontend.Served } { assert (try do_due()).is_err() }
+            if updates {
+                assert temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+                    workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "c" }), wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Accepted }),
+                    request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "add" }) }),
+                })? is .Waiting { .. }
+            } else { signal_live("c", "early")? }
+            do_due()?
+            same("one task", told("c")?, if updates { "Started S" } else { "Started Signaled S" })
+            // It is stored, so a restart doesn't lose it.
+            temporal.server.restart()
+            advance(if updates { 5 } else { 0 })?
+            let _ = held_task("kids")?
+        }
+    }
+}
+
+test "a child whose parent closed before it knew stays without a task" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        provide { temporal.server.Dispatch.Loses(0, true, false), temporal.server.Frontend.Served } { assert (try do_due()).is_err() }
+        terminate("parent")?
+        do_due()?
+        same("as on Temporal's server", told("c")?, "Started")
+    }
+}
+
+priv fn reset_to(workflow_id: str, finish: i64, request_id: str) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest {
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }), reason: "again", workflow_task_finish_event_id: finish, request_id: request_id.clone(),
+    })?.run_id
+}
+
+test "a run that a reset makes has the children of the one before it" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        do_due()?
+        answer_on("parents", [])?
+        let _ = reset_to("parent", 9, "one")?
+        same("it knows the child", told("parent")?, "Started S T C asks:c started:5 S T F S")
+        // The child still reports to the run that started it, which passes it on.
+        let _ = reset_to("parent", 9, "two")?
+        answer_on("kids", [complete()])?
+        do_due()?
+        same("and is told of its end", told("parent")?, "Started S T C asks:c started:5 S T F S completed:5:6")
+        // What came after the point is told again.
+        let _ = reset_to("parent", 9, "three")?
+        same("again", told("parent")?, "Started S T C asks:c started:5 S T F completed:5:6 S")
+        assert temporal.server.describe_run("parent")?.children.is_empty()
+        // Before it had asked, there is no child.
+        let _ = reset_to("parent", 4, "four")?
+        same("no child", told("parent")?, "Started S T F S")
+    }
+}
+
+test "a run that a reset makes takes over a child it had asked for, or starts it" {
+    for started in [false, true] {
+        provide { ServerFamily } {
+            start_live("parent", "parent", "parents", [])?
+            signal_live("parent", "one")?
+            answer_on("parents", [start_child("c")])?
+            signal_live("parent", "two")?
+            // The call that starts the child isn't heard, or its answer isn't.
+            provide { temporal.server.Dispatch.Loses(0, started, false), temporal.server.Frontend.Served } { let _ = held_task("parents")? }
+            let before = (try temporal.server.describe_run("c")).ok()
+            assert before.is_some() == started
+            let _ = reset_to("parent", 9, "r")?
+            do_due()?
+            same("started: $started", told("parent")?, "Started S Signaled T C asks:c Signaled S T F S started:6")
+            let child = temporal.server.describe_run("c")?
+            if before is .Some(b) { same("the same", child.run_id, b.run_id) }
+            same("it has its task", told("c")?, "Started S")
+            answer_on("kids", [complete()])?
+            do_due()?
+            assert told("parent")?.ends_with("started:6 completed:6:12")
+        }
+    }
+}
+
+test "the end of another run's child isn't that of the child an event stands for now" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        do_due()?
+        let _ = reset_to("parent", 4, "r")?
+        // The same event now asks for another child.
+        answer_on("parents", [start_child("d")])?
+        do_due()?
+        let mine = temporal.server.describe_run("d")?.run_id
+        answer_on("kids", [complete()])?
+        do_due()?
+        same("c has ended, and not d", told("parent")?, "Started S T F S T C asks:d started:8 S")
+        assert temporal.server.describe_run("parent")?.children[0].run_id == mine
+    }
+}
+
+test "a child that is reset tells its parent only how its new run ends" {
+    provide { ServerFamily } {
+        ask_for_child()?
+        do_due()?
+        let _ = held_task("kids")?
+        let _ = reset_to("c", 3, "r")?
+        do_due()?
+        same("nothing yet", told("parent")?, "Started S T C asks:c started:5 S")
+        answer_on("kids", [complete()])?
+        do_due()?
+        same("then", told("parent")?, "Started S T C asks:c started:5 S completed:5:6")
+    }
+}
+
+/// But not if no run of the parent knew that the child had started: Temporal's
+/// server gives up on that, and the parent waits for good.
+test "a parent that a reset opens again is told of the child that ended in between" {
+    for known in [true, false] {
+        provide { ServerFamily } {
+            start_live("parent", "parent", "parents", [])?
+            let busy = held_task("parents")?
+            signal_live("parent", "one")?
+            answer_held(busy, [start_child("c")])?
+            // The poll starts the child, but its parent may not hear of that.
+            provide { temporal.server.Dispatch.Loses(if known { 99 } else { 0 }, true, false), temporal.server.Frontend.Served } { answer_on("parents", [])? }
+            let first = temporal.server.describe_run("c")?.run_id
+            if known {
+                answer_on("kids", [continue_command(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})])?
+                assert first != temporal.server.describe_run("c")?.run_id
+            }
+            terminate("parent")?
+            terminate("c")?
+            do_due()?
+            let before = told("parent")?
+            assert before.ends_with("Terminated") && !before.contains("terminated:")
+            let _ = reset_to("parent", if known { 10 } else { 9 }, "r")?
+            do_due()?
+            same("known: $known", told("parent")?, if known { "Started S T C asks:c Signaled S started:5 T F S terminated:5:8" } else { "Started S T C asks:c Signaled S T F S started:5" })
+        }
+    }
+}
+
+test "what is wrong with a child's command fails the workflow task" {
+    provide { ServerFamily } {
+        let negative: Option<google.protobuf.Duration> = .Some(google.protobuf.Duration { seconds: -1 })
+        let long = std.text.repeat("x", 1001)
+        let base = child_of_type("c")
+        let on = "StartChildWorkflowExecutionCommand"
+        let which = "WorkflowId=c WorkflowType=child Namespace=default"
+        let cases = [
+            (temporal.api.command.v1.Command { command_type: .StartChildWorkflowExecution }, "BadStartChildExecutionAttributes: StartChildWorkflowExecutionCommandAttributes is not set on $on."),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_id: "", ..base.clone() }), "BadStartChildExecutionAttributes: Required field WorkflowId is not set on $on. WorkflowType=child Namespace=default"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_type: .None, ..base.clone() }), "BadStartChildExecutionAttributes: Required field WorkflowType is not set on $on. WorkflowId=c Namespace=default"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_id: long.clone(), ..base.clone() }), "BadStartChildExecutionAttributes: WorkflowId on $on exceeds length limit. WorkflowId=$long Length=1001 Limit=1000 WorkflowType=child Namespace=default"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: long.clone() }), ..base.clone() }), "BadStartChildExecutionAttributes: WorkflowType on $on exceeds length limit. WorkflowId=c WorkflowType=$long Length=1001 Limit=1000 Namespace=default"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_execution_timeout: negative.clone(), ..base.clone() }), "BadStartChildExecutionAttributes: Invalid WorkflowExecutionTimeout on $on: negative duration. $which"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_run_timeout: negative.clone(), ..base.clone() }), "BadStartChildExecutionAttributes: Invalid WorkflowRunTimeout on $on: negative duration. $which"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { workflow_task_timeout: negative, ..base.clone() }), "BadStartChildExecutionAttributes: Invalid WorkflowTaskTimeout on $on: negative duration. $which"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { retry_policy: .Some(temporal.api.common.v1.RetryPolicy { maximum_attempts: -1 }), ..base.clone() }), "BadStartChildExecutionAttributes: invalid WorkflowRetryPolicy on $on: MaximumAttempts cannot be negative on retry policy.. $which"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { search_attributes: one_attribute("Nobody", "1"), ..base.clone() }), "BadSearchAttributes: Namespace default has no mapping defined for search attribute Nobody"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { search_attributes: one_attribute("RunId", "\"r\""), ..base.clone() }), "BadSearchAttributes: invalid SearchAttributes on StartChildWorkflowCommand: RunId attribute can't be set in SearchAttributes. $which"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { task_queue: temporal.task_queue("/_sys/q"), ..base.clone() }), "BadStartChildExecutionAttributes: invalid TaskQueue on $on: task queue name cannot start with reserved prefix /_sys/. $which TaskQueue=name:\"/_sys/q\" kind:TASK_QUEUE_KIND_NORMAL"),
+            (child_command(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { inherit_build_id: true, ..base.clone() }), "BadStartChildExecutionAttributes: StartChildWorkflowExecution with UseCompatibleVersion cannot run on different task queue."),
+        ]
+        for i in 0..cases.len() {
+            let id = "bad-$i"
+            start_live(id, "parent", "parents", [])?
+            let said = match try answer_on("parents", [cases[i].0.clone()]) { .Ok(_) => "accepted", .Err(e) => "${e.kind}: ${e.message}" }
+            same(id, said, "Kind.InvalidArgument: ${cases[i].1}")
+            same(id, told(id)?, "Started S T F")
+            terminate(id)?
+        }
+        // The server doesn't do these, and says so.
+        for (option, a) in [
+            ("namespace", temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { r#namespace: "elsewhere", ..base.clone() }), ("cron_schedule", temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { cron_schedule: "* * * * *", ..base.clone() }),
+            ("versioning_override", temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { versioning_override: .Some(temporal.api.workflow.v1.VersioningOverride { pinned_version: "v" }), ..base.clone() }),
+        ] {
+            start_live(option, "parent", "parents", [])?
+            assert (try answer_on("parents", [child_command(a)])) is .Err(e) && e.message.starts_with("unsupported child workflow option: $option ")
+            terminate(option)?
+        }
+    }
+}
+
+test "what is too large in a child's command ends the workflow" {
+    provide { ServerFamily } {
+        let big = std.text.repeat("x", 2 * 1024 * 1024)
+        for (i, a, why) in [
+            (0u64, temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { input: temporal.to_wire_args([temporal.text(big)]), ..child_of_type("c") }, "StartChildWorkflowExecutionCommandAttributes. Input exceeds size limit."),
+            (1u64, temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes { memo: one_memo("k", big), ..child_of_type("c") }, "StartChildWorkflowExecutionCommandAttributes.Memo exceeds size limit."),
+        ] {
+            let id = "big-$i"
+            start_live(id, "parent", "parents", [])?
+            assert (try answer_on("parents", [child_command(a)])) is .Err(e) && e.message == "BadStartChildExecutionAttributes: $why"
+            same(id, told(id)?, "Started S T F Terminated")
+        }
+    }
+}
+
+test "a run may wait for 2000 children" {
+    provide { ServerFamily } {
+        start_live("parent", "parent", "parents", [])?
+        let all = [start_child("c$i") for i in 0..2001u64]
+        assert (try answer_on("parents", all)) is .Err(e) && e.message == "PendingChildWorkflowsLimitExceeded: the number of pending child workflow executions, 2000, has reached the per-workflow limit of 2000"
+        all.truncate(2000)
+        answer_on("parents", all)?
+        std.test.assert_eq("asked for", temporal.server.describe_run("parent")?.children.len(), 2000)
+    }
+}

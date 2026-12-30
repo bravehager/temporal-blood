@@ -106,6 +106,20 @@ A **speculative** workflow task, for an update, skips the first two steps. Histo
 
 **Children.** Parent and child are never written together. The parent's transfer task starts the child, then records in the parent that it started, then lets the child's first workflow task begin ([source](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L819)). A crash after any of these repeats the task, and the child's request ID keeps it from starting twice. If the parent has closed in the meantime, the task [stops there](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L869), unless the start was already recorded and the child is to be abandoned. So a child started in the same workflow task that closes its parent never starts. When the child closes, its own transfer task tells the parent. Signals and cancels to other workflows work the same way.
 
+What a parent and its child do to each other goes through `Queries.between_runs` (`pkg/server/children.blood`), which `Dispatch` can make fail, before the call or after it. This is what is left then:
+
+| What fails | What happens |
+|---|---|
+| The child wasn't created | The task is done again |
+| The child was created, but the parent didn't hear so | The same, and the request ID finds that child. It has no workflow task until its parent knows of it, unless a signal, an update or a request to cancel comes first |
+| The same, and the parent has closed since | The child never gets its first workflow task. Temporal [leaves it](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L876) like that too |
+| The parent knows, but the child has no workflow task yet | The task is done again, and gives it one |
+| The parent didn't hear how the child ended | The child's task is done again, and a parent that knows already ignores it. If the parent doesn't know yet that the child started, it is told both at once |
+| The child ended while the parent was closed, and a reset opened that again | The new run asks for its first workflow task again, finds the child closed, and has the end [reported once more](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L1559) |
+| The same, but no run of the parent had heard that the child started | The new run finds the child and records that it started, and is never told of its end. Temporal [drops the task](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/transfer_queue_active_task_executor.go#L1093) there |
+
+A request ID is only known by the current run of a workflow ID. If the child has already continued as new, or another workflow has taken its ID, a repeated start is one of a new workflow, on Temporal's server too.
+
 **Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it.
 
 **Retries and continue-as-new.** Closing a run and creating the next is one `update`, so a workflow ID is never without a current run.
@@ -196,7 +210,7 @@ The queues are functions outside the service, and reach other workflows through 
 
 **Comparison with Temporal** stays as it is. The recorded histories don't depend on how the server is divided, so they show whether a change to these parts changed what it does.
 
-Many failures between services look to a worker like a lost reply to its poll, which the simulator already has. What this adds is what a worker can't cause: a task that is given out twice or late, a list that is behind, a restart that loses a query but no poll, and a child that has started before its parent knows.
+Many failures between services look to a worker like a lost reply to its poll, which the simulator already has. What this adds is what a worker can't cause: a task that is given out twice or late, a list that is behind, a restart that loses a query but no poll, and a child that has started before its parent knows. `tests/family_sim.blood` is about the last ([TESTING.md](TESTING.md#parents-and-children)).
 
 ## Differences in the code
 
