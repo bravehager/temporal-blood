@@ -27,13 +27,22 @@ Two things differ from the other workers, because a branch of `temporal.all` can
 - In a concurrent set, actions that set the state go first, and those that wait for it go last, one by one.
 - When one action of a concurrent set ends the workflow, the others still finish first.
 
-## A bug it found
+## Bugs it found
 
 With local activities turned on, the fuzzer found a workflow that can't be replayed: a local activity runs in a branch of `temporal.all` or `temporal.both` beside an ordinary activity, and an update's handler runs one of its own at the same time. Both are canceled after a timer, once they have ended. The next replay fails with `history has a result of local activity .., but the workflow code did not start it`, each time. `repro.blood` does the same without omes, and prints `failed` for as long as the bug is there:
 
 ```sh
 blood run temporal.omes.repro.main 7233
 ```
+
+With ten workflows at once, `throughput_stress` sometimes stops for 30 seconds. The client makes at most ten short calls at a time (`few` in `pkg/temporal/frontend_grpc.blood`). Ten activities that each wait for a query of their workflow use them all, so the worker can't send the answers. Run this a few times against our server, which is fast enough to show it. It happened in 3 of 9 runs:
+
+```sh
+omes run-scenario --run-id try1 --scenario throughput_stress --iterations 10 --max-concurrent 10 --timeout 20s \
+  --option nexus-enabled=false --option sleep-time=10ms --option visibility-count-timeout=1s
+```
+
+A run that doesn't stop ends with `expected at least 140 workflows in visibility`, since the SDK can't give a child the search attribute that omes counts by.
 
 ## Files
 
