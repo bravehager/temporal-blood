@@ -6,7 +6,8 @@ namespace temporal.testing.failing_activities_tests
 pub service Store {
     fn charge(order: str) -> str;
     fn ship(order: str) -> str;
-    /// Takes back what `ship` did, if it did anything.
+    /// Takes back what `ship` did, if it did anything. After that, `ship` does
+    /// nothing: an attempt that hung can still come.
     fn recall(order: str) -> str;
     fn refund(order: str) -> str;
 }
@@ -28,18 +29,19 @@ priv fn once(what: str, order: str) -> str needs { Records } {
     if Records.count(what, order) == 0 { Records.add(what, order) }
     "$what done"
 }
+priv fn ship_unless_recalled(order: str) -> str needs { Records } { if Records.count("recall", order) > 0 { "recalled" } else { once("ship", order) } }
 /// Does each thing once per order.
 layer Store.Careful: Store needs { Records } {
     fn charge(order: str) -> str { once("charge", order) }
-    fn ship(order: str) -> str { once("ship", order) }
-    fn recall(order: str) -> str { Records.clear("ship", order); "recall done" }
+    fn ship(order: str) -> str { ship_unless_recalled(order) }
+    fn recall(order: str) -> str { Records.clear("ship", order); once("recall", order) }
     fn refund(order: str) -> str { once("refund", order) }
 }
 /// Charges each time it is asked to.
 layer Store.Careless: Store needs { Records } {
     fn charge(order: str) -> str { Records.add("charge", order); "charge done" }
-    fn ship(order: str) -> str { once("ship", order) }
-    fn recall(order: str) -> str { Records.clear("ship", order); "recall done" }
+    fn ship(order: str) -> str { ship_unless_recalled(order) }
+    fn recall(order: str) -> str { Records.clear("ship", order); once("recall", order) }
     fn refund(order: str) -> str { once("refund", order) }
 }
 layer CarefulStore = { temporal.testing.Simulated, Records.Memory, Store.Careful, Store.Worker }
@@ -178,30 +180,29 @@ test "an order that can't be shipped is refunded, whatever fails" (seed: u64, mu
 }
 
 test "a workflow may fail because an activity did, but always ends" {
-    let (failed, late) = (0u64, 0u64)
+    let failed: u64 = 0
     for seed in 0..100 {
         provide { CarefulStore } {
             let tape = std.tape.fresh(seed)
             let result = temporal.testing.simulate(mut tape, for_a_while_workflow, "a", during: failing()) catch { temporal.Failure { activity: .Some(_), kind, .. } => kind.clone(), _ => ? }
-            if result == temporal.testing.SIMULATED_FAILURE { failed += 1 } else if result == "TimeoutFailure" { late += 1 } else { assert result == "ship done" }
+            if result == temporal.testing.SIMULATED_FAILURE { failed += 1 } else { std.test.assert_eq("result", result, "ship done") }
         }
     }
-    // Twenty seconds can also pass before a worker gets the task.
-    assert failed > 10 && late > 0 && failed + late < 90
+    assert failed > 10 && failed < 90
 }
 
 /// How many of 500 seeds catch each mistake. What it came to when this was
 /// written, with `activities_fail`, `workers_fail`, or both `.Often`:
 ///
 ///                       activities   workers   both
-///     no_refund                 16         3     23
-///     no_recall                 98        46    185
-///     hasty_refund               7         1     14
-///     one_attempt              115       134    188
+///     no_refund                 16         2     27
+///     no_recall                 98        57    188
+///     hasty_refund               7         0     18
+///     one_attempt              115       157    192
 ///     trusts_errors            115         0     87
-///     charges_twice            193       157    281
-///     no_local_recall           88         1    112
-///     all_local_saga             0         0     17
+///     charges_twice            193       180    292
+///     no_local_recall           88         1    115
+///     all_local_saga             0         1     30
 @derive(Copy, Eq, Show) priv struct Caught {
     no_refund: u64 = 0
     no_recall: u64 = 0
@@ -214,7 +215,7 @@ test "a workflow may fail because an activity did, but always ends" {
 }
 /// What a workflow came to with `seed`, or that it failed because an activity
 /// did.
-priv fn outcome<W: temporal.WorkflowSet>(seed: u64, def: temporal.WorkflowDef<str, str, temporal.WorkflowHandle<str, W>, W>, order: str, during: temporal.testing.Conditions) -> str
+priv fn outcome<H, W, R: temporal.WorkflowSet>(seed: u64, def: temporal.WorkflowDef<str, str, H, W, R>, order: str, during: temporal.testing.Conditions) -> str
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     let tape = std.tape.fresh(seed)
     temporal.testing.simulate(mut tape, def, order, during: during) catch { temporal.Failure { activity: .Some(_), .. } => "failed", _ => ? }
@@ -273,8 +274,9 @@ test "one failure is enough for an activity with one attempt" {
     while faults.next()? { provide { CarefulStore } { if is_hidden(faults.simulate(one_attempt_workflow, "a")?, "a") { hidden += 1 } } }
     let faults = temporal.testing.each_fault()
     while faults.next()? { provide { CarefulStore } { if is_hidden(faults.simulate(trusts_errors_workflow, "a")?, "a") { trusting += 1 } } }
-    // A crash, a slow worker, a lost poll and so on, against the failure alone.
-    std.test.assert_eq("hidden", hidden, 3)
+    // It charged and crashed, was slow to report it, failed, or hung and charged
+    // later. The other knows about all of those but the failure.
+    std.test.assert_eq("hidden", hidden, 4)
     std.test.assert_eq("trusting", trusting, 1)
 }
 
@@ -313,6 +315,27 @@ test "the story says how an activity failed, and that it isn't tried again" {
             "Fault.ActivityFails number 1: 0.000s charge, attempt 1, did its work, then failed",
             "Fault.ActivityFails number 1: 0.000s charge, attempt 1, failed before it did anything",
         ])
+    }
+}
+
+/// Leaves the charge to a child, with one attempt or as many as it takes.
+@derive(temporal.WorkflowFunction)
+pub fn charges_by_child(how: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if how == "once" { one_attempt.execute_child("a", id: "till")? } else { just_charge.execute_child("a", id: "till")? }
+}
+
+test "the story says it of a child's activity too" {
+    for (how, ending) in [("once", "; 0.000s charge of child till isn't tried again"), ("until it works", "")] {
+        provide { temporal.testing.simulate_tests.Printed.Memory } {
+            let faults = temporal.testing.each_fault()
+            while faults.next()? {
+                provide { CarefulStore, temporal.testing.simulate_tests.Printed.Kept } { let _ = faults.simulate(charges_by_child_workflow.with_child(one_attempt_workflow).with_child(just_charge_workflow), how)? }
+            }
+            std.test.assert_eq(how, failures_told(), [
+                "Fault.ActivityFails number 1: 0.000s charge, attempt 1 of child till, did its work, then failed$ending",
+                "Fault.ActivityFails number 1: 0.000s charge, attempt 1 of child till, failed before it did anything$ending",
+            ])
+        }
     }
 }
 

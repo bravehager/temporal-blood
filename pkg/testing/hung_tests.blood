@@ -1,0 +1,250 @@
+/// Attempts that hang: they do their work after a later attempt has, or after
+/// the workflow has closed.
+namespace temporal.testing.simulate_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Cashier {
+    fn take(order: str) -> str;
+    fn give_back(order: str) -> str;
+}
+
+/// The bank's side.
+pub service Bank {
+    /// Charges for `order`, unless it has seen `key` before. An empty key is
+    /// none.
+    fn charge(order: str, key: str);
+    fn refund(order: str);
+    /// How many charges for `order` haven't been refunded.
+    fn kept(order: str) -> u64;
+}
+pub struct Charge { order: str, key: str, refunded: bool = false }
+priv fn no_entries() -> std.sync.Mutex<Vec<Charge>> { std.sync.Mutex.new([]) }
+layer Bank.Memory: Bank {
+    let all: std.sync.Mutex<Vec<Charge>> = no_entries()
+    fn charge(order: str, key: str) {
+        all.with { mut a => if key.is_empty() || !a.any({ c => c.key == key }) { a.push(Charge { order: order.clone(), key: key.clone() }) } }
+    }
+    fn refund(order: str) { all.with { mut a => for i in 0..a.len() { if a[i].order == order { a[i].refunded = true } } } }
+    fn kept(order: str) -> u64 { all.with { a => a.count { c => c.order == order && !c.refunded } } }
+}
+
+/// How a cashier avoids charging twice.
+@derive(Copy, Eq, Show) pub enum Care {
+    /// Not at all.
+    None
+    /// The bank ignores a key it has seen.
+    Key
+    /// Reads whether the order is charged, and charges it if not.
+    Looks
+}
+layer Cashier.With(care: Care): Cashier needs { Bank } {
+    fn take(order: str) -> str {
+        match care {
+            .None => Bank.charge(order, ""),
+            .Key => Bank.charge(order, "charge $order"),
+            .Looks => if Bank.kept(order) == 0 { Bank.charge(order, "") },
+        }
+        "taken"
+    }
+    fn give_back(order: str) -> str { Bank.refund(order); "given back" }
+}
+
+priv fn briefly() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+@derive(temporal.WorkflowFunction)
+pub fn sell(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let taken = Cashier.execute_take(order, briefly())?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    taken
+}
+@derive(temporal.WorkflowFunction)
+pub fn sell_and_refund(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Cashier.execute_take(order, briefly())?
+    Cashier.execute_give_back(order, briefly())?
+}
+/// The same, with a local activity that takes the money.
+@derive(temporal.WorkflowFunction)
+pub fn sell_locally_and_refund(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Cashier.execute_local_take(order, temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(5)) })?
+    Cashier.execute_give_back(order, briefly())?
+}
+
+/// In how many of 500 runs the bank kept more or less than it should: one
+/// charge, or none after a refund.
+priv fn wrong_in_500(refunds: bool) -> u64 needs { Bank, temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    let wrong: u64 = 0
+    for seed in 0..500 {
+        let tape = std.tape.fresh(seed)
+        let order = "order-$seed"
+        let _ = if refunds { temporal.testing.simulate(mut tape, sell_and_refund_workflow, order)? } else { temporal.testing.simulate(mut tape, sell_workflow, order)? }
+        if Bank.kept(order) != (if refunds { 0 } else { 1 }) { wrong += 1 }
+    }
+    wrong
+}
+
+test "simulation finds a charge that comes after the refund" {
+    // Whether some runs go wrong without a refund, and with one.
+    for (care, once, refunded) in [(Care.None, true, true), (Care.Key, false, false), (Care.Looks, false, true)] {
+        provide { temporal.testing.Simulated, Bank.Memory, Cashier.With(care), Cashier.Worker } {
+            assert (wrong_in_500(false)? > 0) == once
+            assert (wrong_in_500(true)? > 0) == refunded
+        }
+    }
+}
+
+test "one attempt that hangs is enough to charge after the refund" {
+    for (care, expected) in [(Care.Key, false), (Care.Looks, true)] {
+        let faults = temporal.testing.each_fault()
+        let kept: u64 = 0
+        while faults.next()? {
+            provide { temporal.testing.Simulated, Bank.Memory, Cashier.With(care), Cashier.Worker } {
+                let _ = faults.simulate(sell_and_refund_workflow, "o")?
+                if Bank.kept("o") > 0 { kept += 1 }
+            }
+        }
+        assert (kept > 0) == expected
+    }
+}
+
+test "a local activity that hangs charges after the refund too" {
+    let faults = temporal.testing.each_fault()
+    let kept: u64 = 0
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Bank.Memory, Cashier.With(.Looks), Cashier.Worker } {
+            let _ = faults.simulate(sell_locally_and_refund_workflow, "o")?
+            if Bank.kept("o") > 0 { kept += 1 }
+        }
+    }
+    assert kept > 0
+}
+
+/// Writes down each attempt, whether it began over ten seconds ago, and
+/// whether it was told to stop.
+layer Cashier.Noted: Cashier needs { Printed, temporal.Activity, std.sys.Clock } {
+    fn take(order: str) -> str {
+        let info = temporal.Activity.info()
+        let is_late = std.time.between(info.started_at, std.sys.Clock.wall()) > std.time.seconds(10)
+        Printed.add("take ${info.attempt} $is_late ${temporal.Activity.is_canceled()}")
+        "taken"
+    }
+    fn give_back(order: str) -> str { Printed.add("give back"); "given back" }
+}
+
+test "an attempt that hangs keeps its own number and start" {
+    let faults = temporal.testing.each_fault()
+    let seen: Vec<str> = []
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Printed.Memory, Cashier.Noted, Cashier.Worker } {
+            let _ = faults.simulate(sell_and_refund_workflow, "o")?
+            seen.push(Printed.text())
+        }
+    }
+    assert seen.contains("take 2 false false\ngive back\ntake 1 true false")
+}
+
+/// `sell_and_refund`, with a minute between the two.
+@derive(temporal.WorkflowFunction)
+pub fn sell_and_refund_later(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = Cashier.execute_take(order, briefly())?
+    temporal.Workflow.sleep(std.time.seconds(60))?
+    Cashier.execute_give_back(order, briefly())?
+}
+
+test "an attempt that hangs can go on between two steps of the workflow" {
+    let between: u64 = 0
+    for seed in 0..500 {
+        provide { temporal.testing.Simulated, Printed.Memory, Cashier.Noted, Cashier.Worker } {
+            let tape = std.tape.fresh(seed)
+            let _ = temporal.testing.simulate(mut tape, sell_and_refund_later_workflow, "o")?
+            if Printed.text().contains("take 2 false false\ntake 1 true false\ngive back") { between += 1 }
+        }
+    }
+    assert between > 0
+}
+
+test "the story says that an attempt hung, and when it went on" {
+    provide { temporal.testing.Simulated, Printed.Memory, Printed.Kept, Ledger.Memory, Payments.Careless, Payments.Worker } {
+        let faults = temporal.testing.each_fault()
+        while faults.next()? { let _ = faults.simulate(installments_workflow, "o")? }
+        let told = Printed.text()
+        assert told.contains("the worker began charge, attempt 1, and hung; ")
+        assert told.contains(" charge, attempt 1, went on and finished after the workflow closed")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Children
+
+/// Leaves the sale to a child, and waits for it or not.
+@derive(temporal.WorkflowFunction)
+pub fn sells_by_child(how: str) -> str needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if how == "wait" { return sell_and_refund.execute_child("o", id: "till")? }
+    let _ = temporal.Workflow.start_child_workflow(sell_and_refund_workflow, "o", id: "till", parent_close_policy: .Abandon)?
+    "left"
+}
+
+test "an attempt that hangs in a child charges after the refund too, also if the child is abandoned" {
+    for how in ["wait", "leave"] {
+        for (care, expected) in [(Care.Key, false), (Care.Looks, true)] {
+            provide { Printed.Memory } {
+                let faults = temporal.testing.each_fault()
+                let kept: u64 = 0
+                while faults.next()? {
+                    provide { temporal.testing.Simulated, Printed.Kept, Bank.Memory, Cashier.With(care), Cashier.Worker } {
+                        let _ = faults.simulate(sells_by_child_workflow.with_child(sell_and_refund_workflow), how)?
+                        if Bank.kept("o") > 0 { kept += 1 }
+                    }
+                }
+                assert (kept > 0) == expected
+                let told = Printed.text()
+                assert told.contains("the worker began take, attempt 1 of child till, and hung; ")
+                assert told.contains(" take, attempt 1 of child till, went on and finished after the workflow closed")
+            }
+        }
+    }
+}
+
+test "an abandoned child ends, and so do its attempts that hang, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Bank.Memory, Cashier.With(.Key), Cashier.Worker } {
+        for during in [temporal.testing.SimulateOptions {}.during, temporal.testing.Conditions { workers_fail: .Often, calls_fail: .Sometimes, activities_fail: .Often, server_down: std.time.seconds(300), workers_down: std.time.seconds(600) }] {
+            assert temporal.testing.simulate(mut tape, sells_by_child_workflow.with_child(sell_and_refund_workflow), "leave", during: during)? == "left"
+            assert Bank.kept("o") == 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// All workers go down
+
+/// The attempts that hung when the workers went down, and those of them that
+/// went on all the same.
+priv fn lost_and_found(story: str) -> (u64, u64) {
+    let hanging: Vec<str> = []
+    let lost: Vec<str> = []
+    let found: u64 = 0
+    for line in std.text.split(story, "\n") {
+        if line.contains("the workers went down") { for h in std.mem.take(mut hanging) { lost.push(h.clone()) } }
+        let what = std.text.split(line, "s the worker began ")
+        if what.len() == 2 && line.contains(", and hung") { hanging.push(std.text.split(what[1], ", and hung")[0].clone()) }
+        if line.contains(", went on and finished") {
+            if lost.any({ l => line.contains(" $l, went on") }) { found += 1 }
+            hanging.retain { h => !line.contains(" $h, went on") }
+        }
+    }
+    (lost.len(), found)
+}
+
+test "attempts that hang are lost when all workers go down" {
+    let (lost, found) = (0u64, 0u64)
+    for seed in 0..300 {
+        provide { temporal.testing.Simulated, Printed.Memory, Printed.Kept, Bank.Memory, Cashier.With(.Key), Cashier.Worker } {
+            let tape = std.tape.fresh(seed)
+            let _ = temporal.testing.simulate(mut tape, sell_and_refund_later_workflow, "o", during: temporal.testing.Conditions { workers_fail: .Often, workers_down: std.time.seconds(600) })?
+            let (l, f) = lost_and_found(Printed.text())
+            lost += l
+            found += f
+        }
+    }
+    assert lost > 10
+    std.test.assert_eq("went on all the same", found, 0)
+}
