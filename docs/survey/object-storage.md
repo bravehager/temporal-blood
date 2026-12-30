@@ -12,6 +12,8 @@ Marks on numbers: † was only seen in a search result's summary, not on the pag
 
 **A workflow can wait even less, if its author says where that is safe.** An activity that only reads may start before the history that led to it is stored. Then 10 of them wait once, at the end. The price: after a crash the workflow may take another path, and an activity has run for nothing. A payment must never be one of those, so waiting stays the default.
 
+**What it would be like to use.** One program and a bucket. Existing workflows run unchanged, and nobody has to say anything in their code. Whoever wants the last bit of speed marks activities that may run in vain. It suits nearly everything Temporal is used for, chains of short activities included. It doesn't suit steps that have to follow each other within a few milliseconds, or, on S3 Express, data that has to outlive its zone.
+
 **It is cheap if all workflows of a process share one log:** $0.10 to $0.33 per million actions at medium and high load. Cassandra is about $3.
 
 **The prototype loses no money in our tests.** A simulation kills servers and workers at every point, brings paused servers back, and loses answers. In 960 runs of each mode, no payment was made that history doesn't know, and no acknowledged signal was lost. It also showed what Temporal would have to change: an activity's task token has to name its dispatch. Otherwise a late result can be taken for another activity's.
@@ -151,6 +153,7 @@ Matching and visibility have no store here. Their tasks stay in the log until th
 - **How often.** A manifest changes when a group moves, splits or has a checkpoint: a few times a minute. The limit is about 15 a second† for one object on S3. GCS allows one.
 - **Finding the owner.** The manifest names it. Every server keeps the list in memory, and forwards a call. A server that isn't the owner any more says so, and the caller reads again. A wrong idea costs time, never correctness.
 - **Joining and leaving.** A new process takes groups from busy ones, which first write down what they have. If a process dies, others take its groups.
+- **What the tests show of this.** One process and a bucket, that another takes over from while it is dead or only paused, with the whole server (`tests/money_sim.blood`). Several processes that take groups from each other, with the store alone (`tests/object_hosts.blood`). Two whole servers that share the work, and groups that split, are only a design.
 - **Reading another's log.** Each object of a log can begin with an index of groups, so that a new owner reads only its part. The prototype reads everything since the last checkpoint.
 
 **No owner at all** is the other end: one object for each workflow, replaced if unchanged, as [Resonate](https://github.com/resonatehq/resonate/blob/main/impl/server/core/crates/resonate-server-blob/README.md) does. Any process can do any step. But:
@@ -441,7 +444,7 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=testtest blood run --release tempor
 4. New tasks read from the owner's memory, and matching rebuilt from them.
 5. An option on activities, only for those who want to go further.
 
-**What is the smallest useful step for us?** Waiting at the edge. Our server could then let others go on while a write is on its way, which helps SQLite as well. `serve_grpc` needs the gate for that: hold each answer until its mark is stored. The prototype has everything below it.
+**What is the smallest useful step for us?** Waiting at the edge. Our server could then let others go on while a write is on its way, which helps SQLite as well. `serve_grpc` needs the gate for that: hold each answer until its mark is stored. It already parks polls that find nothing and answers them later, so answers can be parked in the same way, while another thread writes the log. We guess at a few hundred lines with tests. Requests would still be handled one at a time, but none would wait for the store. The prototype has everything below that.
 
 **What are we unsure of?**
 
