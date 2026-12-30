@@ -252,6 +252,22 @@ The worker oversees its activities while the pollers run beside it ([`attempts.b
 
 An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
 
+### Restarting a worker
+
+`temporal.with_restarts` ([`restarts.blood`](../pkg/temporal/restarts.blood)) starts its own program again, with an environment variable that says it is the worker and where its notes go. The parent runs none of the caller's block, has no threads, and opens a client only to report.
+
+**The notes** ([`crash_notes.blood`](../pkg/temporal/crash_notes.blood)) are a file with a line for each task, written before any code runs for it, and one once the worker is done with it. It has to be there first, as a trap leaves no time. A file needs nobody to read it while all is well. Once it is long, the worker writes it anew with only what is still open. The first line says that a worker has taken the file. A program that an activity starts gets the same environment, finds the line, and leaves the file alone.
+
+A layer around `temporal.Frontend` notes the tasks as they come. That a worker is done with one it can't see in the answers, as some tasks get none: a workflow task that fails again is left to time out. So the worker's loops say it, with `Frontend.task_ended`. A workflow that never ends still counts as in progress. A layer around `temporal.Activities` drops the note of an activity as soon as it raises `WillCompleteAsync`. Its token stays good, so the server would accept a report and fail an activity that is going well.
+
+**A report** is an ordinary failed task. The server refuses it if the task is over, so one report too many does no harm. Only a workflow task's first attempt is reported, as a worker does: the server gives a failed one out again at once, and the next would crash without a pause. The parent also sends `ShutdownWorker` for the worker that is gone, so that no task waits on its sticky queue.
+
+**A run is suspect** if its workflow task was in progress in an earlier crash. Crashes count together as long as no worker has run for a minute in between, and the last one always counts. So workflows that take turns in crashing the worker are found too.
+
+**The worker notices that its parent is gone** because its stdin, a pipe, has hung up. `std.sys.Poll` says so without reading. `Worker.run` knows of the parent from `temporal.Activity`, a service that it has in any case, so it needs no access to the environment.
+
+`tests/restarts_tests.blood` crashes workers at random moments on our server in memory, and plants mistakes that its rules have to find. `tools/check-restarts.sh` does it with real processes.
+
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
