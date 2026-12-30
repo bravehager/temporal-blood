@@ -7,6 +7,7 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
+| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | Reading a history takes six times as long as it could: 5 µs per event |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -248,3 +249,82 @@ Putting the call in a function of its own, as `joined` does here, works around i
 
 **Kind**
 - Rejected code that should be accepted
+
+## 4. A `match` clears room for every arm
+
+Title: [compiler] A function clears a temporary for every `match` arm that moves a payload out of a field, whichever arm runs
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`python3 gen.py 60 > repro.blood` writes a function with 60 arms. Each takes the old payload out of the same field, changes it and puts it back. That is what bproto writes for a `oneof`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio] }
+```
+
+`gen.py`:
+
+```python
+import sys
+arms = int(sys.argv[1])
+print("namespace repro\n")
+print("struct Part { " + ", ".join(f's{i}: str = ""' for i in range(60)) + " }")
+print("enum Any { " + ", ".join(f"P{i}(Part)" for i in range(arms)) + " }")
+print("""struct Event { any: Option<Any> = .None }
+enum Bad { Bad }
+fn merge(move was: Part, n: u64) -> Part fails { Bad } {
+    let out = was
+    if n > 1_000_000 { fail .Bad }
+    out.s0 = "x"
+    out
+}
+@inline(never)
+fn read(move was: Event, n: u64) -> Event fails { Bad } {
+    let out = was
+    match n % ARMS {""".replace("ARMS", str(arms)))
+for i in range(arms):
+    print(f"""        {i} => match out.any {{
+            .Some(.P{i}(base)) => {{ let got = merge(move base, n)?; out.any = .Some(.P{i}(got)) }},
+            _ => {{ let got = merge(Part {{}}, n)?; out.any = .Some(.P{i}(got)) }},
+        }},""")
+print("""        _ => {},
+    }
+    out
+}
+pub fn main() needs { std.sys.Stdio } fails { Bad } {
+    let from = std.perf.now_ns()
+    let some = 0u64
+    for i in 0..200_000u64 { if read(Event {}, i)?.any.is_some().black_box() { some += 1 } }
+    std.sys.Stdio.eprintln("$some calls, ${(std.perf.now_ns() - from) / 200_000} ns each")
+}""")
+```
+
+**Expected vs actual**
+- Expected: one arm runs per call, so a call takes about as long with 60 arms as with one.
+- Actual, with `blood build repro.main`, two runs each:
+
+| Arms | Time per call | Calls of `memset` in `read` |
+|---|---|---|
+| 1 | 203 and 213 ns | 2 |
+| 4 | 251 and 260 ns | 12 |
+| 15 | 465 and 485 ns | 45 |
+| 60 | 2515 and 3200 ns | 181 |
+
+With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
+
+In our case it is `HistoryEvent.merge_reader`, which bproto wrote for a `oneof` of 60 messages. gdb counts 62 calls of `memset` with 2,936 bytes for each event read, which is 182 KB for an event of about 45 bytes. A history of 2405 events takes 12 ms to read. With each arm in its own function it takes 2.1 ms. Two fixes are possible: clear a temporary only in the arm that uses it, or have bproto write a function per arm.
+
+**Cause**
+Seen in the machine code: the function begins with a row of `memset` calls, one per temporary, each as large as the field. Not traced in the compiler.
+
+**Kind**
+- Slow code
