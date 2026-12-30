@@ -36,7 +36,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
 | describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
-| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version | 6 | 6 | 1 | 1 |
+| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
 | payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
