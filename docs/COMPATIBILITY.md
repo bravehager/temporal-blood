@@ -44,7 +44,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 0 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
-| start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
+| start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
 | deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
 | metrics | SDK | Metrics from workflow code, and of the calls to the server | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |

@@ -285,8 +285,10 @@ else { h.complete("yes")? }
   too. They are sent as they come.
 - Heartbeats that the function recorded and the worker hadn't sent when it
   returned are dropped.
-- Once the activity is over, calls fail with `NotFound`. `report_cancellation`
-  fails with `InvalidArgument` if the workflow didn't ask it to stop.
+- Once the activity is over, calls fail with `NotFound`. They do between two
+  attempts too, except `complete` by ID, which then ends the activity.
+- `report_cancellation` fails with `InvalidArgument` if the workflow didn't ask it
+  to stop.
 - The type of the result isn't checked against the activity's.
 - A [local activity](#local-activities) can't be finished later. It fails for
   good.
@@ -1558,6 +1560,13 @@ backoff. `result()` waits for the last run, and `cancel()` is for whichever
 run is current. `execution_timeout` covers all the runs, `run_timeout` each
 one. A workflow isn't retried unless this is set, unlike an activity.
 
+`start_delay: .Some(std.time.seconds(60))` has the server hold the first
+workflow task back for that long. The workflow is open meanwhile, so its ID is
+taken. A signal waits with it, and a cancel request or
+`Client.signal_with_start_workflow` ends the wait. `run_timeout` counts from the
+end of the delay, `execution_timeout` from the start. Only the first run waits.
+Rust's client has no such option; the name is Python's.
+
 `id_reuse_policy` says whether to start a workflow whose ID a closed run has
 had, and `id_conflict_policy` what to do if a run with the ID is open. A
 start that they don't allow fails with a `temporal.Error` of kind
@@ -1704,7 +1713,7 @@ workflow's ID, as in `report-2026-01-01T03:00:00Z`. Changes reach a schedule a
 moment after the call returns.
 
 The workflows start with the `memo`, `static_summary` and `static_details`
-given to `start_workflow_action`.
+given to `start_workflow_action`. A schedule has no `start_delay`.
 
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
