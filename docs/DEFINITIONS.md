@@ -1806,6 +1806,24 @@ moment after the call returns.
 `CreateScheduleOptions` also has `catchup_window`, `pause_on_failure` and
 `remaining_actions`, which the Rust SDK can only set with an update.
 
+### Worker deployments
+
+A worker that uses worker versioning gets tasks once somebody has made its
+version the current one of its deployment, or has begun to ramp it up. Usually
+that is an operator, with `temporal worker deployment set-current-version`. A
+program can do it too, with Temporal's own requests, as in the Rust SDK:
+
+```blood
+let found = temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: "checkout" })?
+let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest {
+    deployment_name: "checkout", build_id: "2024-06-01", conflict_token: found.conflict_token,
+})?
+```
+
+`set_worker_deployment_ramping_version` sends a `percentage` of the workflows
+to a version instead. The other calls about deployments aren't there. Our
+server has none of them yet.
+
 ## Payload codecs
 
 A payload codec changes every value that a program sends, and changes it back

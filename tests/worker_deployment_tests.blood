@@ -1,0 +1,76 @@
+/// Worker deployments: which version of a worker gets which workflows. Only a
+/// real server has them.
+namespace temporal.tests
+
+priv fn versioned(name: str, build_id: str) -> Option<temporal.api.deployment.v1.WorkerDeploymentOptions> {
+    .Some(temporal.api.deployment.v1.WorkerDeploymentOptions { deployment_name: name.clone(), build_id: build_id.clone(), worker_versioning_mode: .Versioned })
+}
+
+/// A deployment that no earlier run used. Its name can't have a dot or a colon.
+priv fn fresh_deployment() -> str needs { std.sys.Clock } { "deployment-${fresh_suffix().replace(".", "-").replace(":", "-")}" }
+
+/// The deployment as the server has it, once it has `build_id`.
+priv fn deployment_with(name: str, build_id: str) -> temporal.api.workflowservice.v1.DescribeWorkerDeploymentResponse needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    loop (tries: u64 = 1) {
+        let found = try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })
+        if found is .Ok(r) && r.worker_deployment_info is .Some(d) && d.version_summaries.any({ v => build(v.deployment_version) == build_id }) { break r.clone() }
+        if tries == 100 { fail temporal.Error { kind: .NotFound, message: "deployment $name has no version $build_id" } }
+        std.tasks.sleep(std.time.millis(100)) ?? ()
+        continue(tries + 1)
+    }
+}
+
+/// Makes `build_id` the current version, once a worker of it has polled.
+priv fn make_current(name: str, build_id: str) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    let token = deployment_with(name, build_id)?.conflict_token
+    temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: name.clone(), build_id: build_id.clone(), conflict_token: token })?
+}
+
+priv fn build(v: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> str { if v is .Some(x) { x.build_id.clone() } else { "none" } }
+
+/// Makes version 1 current and ramps up version 2, and what the server said.
+priv fn route_two(name: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    let first = make_current(name, "1")?
+    let token = deployment_with(name, "2")?.conflict_token
+    let ramped = temporal.Frontend.set_worker_deployment_ramping_version(temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest { deployment_name: name.clone(), build_id: "2", percentage: 25.0, conflict_token: token })?
+    let stale = try temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: name.clone(), build_id: "2", conflict_token: first.conflict_token.clone() })
+    let info = deployment_with(name, "2")?.worker_deployment_info ?? temporal.api.deployment.v1.WorkerDeploymentInfo {}
+    let r = info.routing_config ?? temporal.api.deployment.v1.RoutingConfig {}
+    [
+        "current was ${build(first.previous_deployment_version)}",
+        "ramping was ${build(ramped.previous_deployment_version)}",
+        "an old token: ${if stale is .Err(e) { "${e.kind}" } else { "accepted" }}",
+        "current ${build(r.current_deployment_version)}, ${r.ramping_version_percentage.to_i64()}% to ${build(r.ramping_deployment_version)}",
+    ]
+}
+
+@tag("live")
+test "a client says which version of a worker deployment gets new workflows" {
+    provide { std.Log.Null, temporal.Metrics.None, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let name = fresh_deployment()
+        // Nothing in these is for a codec, so they arrive as they are.
+        provide { temporal.Client.Live(at), temporal.PayloadCodec.Stamp("k"), temporal.Frontend.Encoded } {
+            let early = try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })
+            std.test.assert_eq("before a worker polls", if early is .Err(e) { "${e.kind}" } else { "found" }, "Kind.NotFound")
+            scope {
+                let polls = [fork { try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.task_queue(name), deployment_options: versioned(name, b) }) } for b in ["1", "2"]]
+                let said = try route_two(name)
+                for p in move polls { p.cancel() }
+                same_story(said?, [
+                    "current was none",
+                    "ramping was none",
+                    "an old token: Kind.FailedPrecondition",
+                    "current 1, 25% to 2",
+                ])
+            }
+        }
+    }
+}
+
+test "a frontend without worker deployments says so" {
+    provide { ServerFamily } {
+        assert (try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: "shop" })) is .Err(e) && e.message == "this frontend has no worker deployments"
+    }
+}
