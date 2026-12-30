@@ -363,7 +363,7 @@ priv fn field(n: Node) -> Field fails { temporal.Error } {
 /// A value, as the SQL stores compare it: a time to the microsecond, and a
 /// status by its number.
 @derive(Copy, Show) priv enum Number { Whole(i64), Decimal(f64) }
-@derive(Show) priv enum FieldValue { Text(str), Number(Number), Time(i64), Bool(bool) }
+@derive(Show) priv enum FieldValue { Text(str), Number(Number), Time(i64), Bool(bool), List(Vec<str>) }
 
 /// A query that has been checked.
 priv enum Filter {
@@ -381,6 +381,27 @@ pub struct VisibilityQuery {
     priv filter: Option<Filter>
     /// The attribute a count is to be split by.
     pub group_by: Option<str>
+}
+
+/// What one group of a count has in common.
+@derive(Eq, Show) enum QueryGroup { Status(i64), Text(str) }
+
+/// As SQLite sorts groups.
+fn QueryGroup.cmp(a: QueryGroup, b: QueryGroup) -> Ordering {
+    match (a, b) {
+        (.Status(x), .Status(y)) => x.cmp(y),
+        (.Text(x), .Text(y)) => x.cmp(y),
+        _ => .Equal,
+    }
+}
+
+fn QueryGroup.payload(g: QueryGroup) -> temporal.api.common.v1.Payload {
+    let p = match g {
+        .Status(n) => json_payload("\"${STATUS_NAMES[n.to_u64()]}\""),
+        .Text(s) => json_payload(std.json.encode(s)),
+    }
+    p.metadata.push(temporal.api.common.v1.Payload_MetadataEntry { key: "type", value: std.bytes.of_str("Keyword") })
+    p
 }
 
 /// Go's `%#v` and `%T` of a value.
@@ -580,7 +601,24 @@ pub fn VisibilityQuery.parse(query: str, now: std.time.Timestamp) -> VisibilityQ
     for o in orders { let _ = field(o)? }
     // Elasticsearch can sort. The SQL stores, like the development server's, can't.
     if !orders.is_empty() { fail invalid("operation is not supported: 'ORDER BY' clause") }
+    // Runs of the server's own workflows have a division. Only a query that
+    // names it finds them.
+    let divided = group_by == .Some(DIVISION) || (filter is .Some(f) && f.names(DIVISION))
+    if !divided {
+        let ordinary: Filter = .Null { name: DIVISION, negated: false }
+        filter = .Some(if filter is .Some(f) { .And { of: [f, ordinary] } } else { ordinary })
+    }
     VisibilityQuery { filter, group_by }
+}
+
+priv const DIVISION: str = "TemporalNamespaceDivision"
+
+/// Whether `f` asks for the attribute `name`.
+priv fn Filter.names(f: Filter, name: str) -> bool {
+    match f {
+        .Not { of } | .And { of } | .Or { of } => of.any({ x => x.names(name) }),
+        .Compare { name: n, .. } | .Range { name: n, .. } | .Null { name: n, .. } => n == name,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -594,9 +632,10 @@ priv fn whole_number(s: str) -> Option<i64> {
 
 priv fn floor_micros(ns: i64) -> i64 { if ns >= 0 { ns / 1_000 } else { 0 - (999 - ns) / 1_000 } }
 
+priv const STATUS_NAMES: [str; 9] = ["Unspecified", "Running", "Completed", "Failed", "Canceled", "Terminated", "ContinuedAsNew", "TimedOut", "Paused"]
+
 priv fn status_number(s: str) -> Option<i64> {
-    let names = ["Unspecified", "Running", "Completed", "Failed", "Canceled", "Terminated", "ContinuedAsNew", "TimedOut", "Paused"]
-    for i in 0..names.len() { if names[i] == s { return .Some(i.to_i64()) } }
+    for i in 0..STATUS_NAMES.len() { if STATUS_NAMES[i] == s { return .Some(i.to_i64()) } }
     .None
 }
 
@@ -714,9 +753,30 @@ priv fn value_of(r: temporal.api.workflow.v1.WorkflowExecutionInfo, name: str) -
         "HistorySizeBytes" => once_closed(r, r.history_size_bytes),
         "StateTransitionCount" => once_closed(r, r.state_transition_count),
         "ExecutionDuration" => if r.execution_duration is .Some(d) { .Some(.Number(.Whole(d.seconds * 1_000_000_000 + d.nanos.to_i64()))) } else { .None },
-        // Nothing here sets the others.
+        _ => attribute_of(r, name),
+    }
+}
+
+/// An attribute that the workflow or the server set.
+priv fn attribute_of(r: temporal.api.workflow.v1.WorkflowExecutionInfo, name: str) -> Option<FieldValue> {
+    let set = r.search_attributes?
+    let i = set.indexed_fields.find_index({ f => f.key == name })?
+    let v = json_of(set.indexed_fields[i].value?)?
+    match (builtin(name)?, v) {
+        (.KeywordList, .List { items }) => .Some(.List([items[k].as_str() ?? "" for k in 0..items.len()])),
+        (.Keyword, .Str { value }) => .Some(.Text(value.clone())),
+        (.Datetime, .Str { value }) => .Some(.Time(parse_rfc3339(value)?)),
+        (.Bool, .Bool { value }) => .Some(.Bool(value)),
+        (.Int, .Number { .. }) => .Some(.Number(.Whole(v.as_i64()?))),
         _ => .None,
     }
+}
+
+/// Whether the list `v` has one of `values`. SQLite's text index, which
+/// Temporal looks in, doesn't tell `a` from `A`.
+priv fn lists_any(v: Option<FieldValue>, values: Vec<FieldValue>) -> bool {
+    let .Some(.List(items)) = v else { return false }
+    items.any({ i => values.any({ x => x is .Text(s) && lower(s) == lower(i) }) })
 }
 
 priv fn order(less: bool, same: bool) -> i64 { if less { -1 } else if same { 0 } else { 1 } }
@@ -746,6 +806,8 @@ priv fn Filter.holds(f: Filter, r: temporal.api.workflow.v1.WorkflowExecutionInf
             .Some((compared(v, from) >= 0 && compared(v, to) <= 0) != negated)
         },
         .Compare { name, op, values } => {
+            // A run without the list has none of the values.
+            if builtin(name) is .Some(.KeywordList) { return .Some(lists_any(value_of(r, name), values) == (op == "=" || op == "in")) }
             let v = value_of(r, name)?
             .Some(match op {
                 "=" => compared(v, values[0]) == 0,
@@ -769,4 +831,11 @@ priv fn begins(v: FieldValue, prefix: FieldValue) -> bool { v is .Text(s) && pre
 /// Whether a list with this query has run `r`.
 pub fn VisibilityQuery.matches(q: VisibilityQuery, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> bool {
     match q.filter { .Some(f) => f.holds(r) ?? false, .None => true }
+}
+
+/// Which of the groups of `GROUP BY` the run is in, if the query has that. One
+/// without the attribute is in the group of the empty text.
+fn VisibilityQuery.group_of(q: VisibilityQuery, r: temporal.api.workflow.v1.WorkflowExecutionInfo) -> Option<QueryGroup> {
+    let name = q.group_by?
+    .Some(match value_of(r, name) { .Some(.Number(.Whole(n))) => .Status(n), .Some(.Text(s)) => .Text(s.clone()), _ => .Text("") })
 }

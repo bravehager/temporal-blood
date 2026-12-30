@@ -27,7 +27,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Execution and run timeouts | yes | `workflow_execution_expiration_time`, for all runs of a workflow together, and `workflow_run_expiration_time` | same names in `WorkflowExecutionInfo` |
 | Cron | no | a start that sets `cron_schedule` is refused | `WorkflowExecutionInfo.cron_schedule` |
 | Reset | partial | `reset_workflow_execution` (`pkg/server/reset.blood`), `reset_run_id`. The new run has the old one's events up to the point, and signals and updates that came later are sent again unless excluded, also those of runs that this one continued as. A reset sent twice with one request ID makes one run. Workflow options can't be changed after the reset, and resetting to a build ID isn't supported. The timeouts start again. `auto_reset_points` are kept too, for the started event of the run that follows | `WorkflowExecutionInfo.reset_run_id`, `auto_reset_points` |
-| Memo | yes | set by the start or the workflow, within Temporal's size limits. Clients can't read it yet, since there is no describe or list | `WorkflowExecutionInfo.memo` |
+| Memo | yes | set by the start or the workflow, within Temporal's size limits. Lists show it. There is no describe | `WorkflowExecutionInfo.memo` |
 | Search attributes at start | no | a start that sets them is refused | `WorkflowExecutionInfo.search_attributes` |
 | Start delay | yes | the first workflow task waits as for a retry's backoff (`backing_off`): a signal waits too, and a cancel request or signal-with-start ends it | `first_workflow_task_backoff`, `WorkflowExecutionInfo.execution_time` |
 | Completion callbacks, time skipping, versioning override, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
@@ -174,6 +174,17 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
 
+## Visibility
+
+| Feature | Status | Notes |
+|---|---|---|
+| Listing workflows | server | `ListWorkflowExecutions`, so `temporal workflow list` works. The SDK has the call (`temporal.Frontend`), and no function for it in `temporal.Client` |
+| Counting workflows | server | `CountWorkflowExecutions`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
+| The query language | yes | as on Temporal's SQLite and other SQL stores: no `ORDER BY`. Search attributes that a namespace defines are unknown, since ours defines none |
+| Speed with many runs | differs | The server reads the records one after another, and Temporal's database has an index for each attribute. A list stops when its page is full, and a count reads them all |
+| `ScanWorkflowExecutions`, `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions` | no | Older calls. Temporal answers them with the same lists |
+| Batch operations | no | `temporal workflow terminate --query` and its like |
+
 ## Persistence layout
 
 | Feature | Status | Notes |
@@ -187,7 +198,7 @@ Our server doesn't answer the schedule RPCs. The parts that decide what a schedu
 | CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
-| Visibility's records | written, not listed yet | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
+| Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
 | Shards, range IDs | yes | `shards`. A workflow is in the shard that Temporal would put it in. There is one shard unless a program that embeds the server asks for more |
 | Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
 | Number of shards | yes | in `cluster_metadata_info`, decided when the database is new |

@@ -1,0 +1,109 @@
+/// The visibility service: lists, counts and searches runs, by the records
+/// that history has the store keep (visibility_queue.blood). As in Temporal
+/// (common/persistence/visibility), except that the store gives every record,
+/// and the query is applied here.
+namespace temporal.server
+
+/// A page has at most this many runs, and has as many if a request doesn't say.
+priv const MAX_LIST_PAGE: u64 = 1_000
+/// How many records are read at a time to find those of a query.
+priv const READ_PAGE: u64 = 1_000
+
+/// Where the next page of a list starts. Times are in nanoseconds.
+@derive(std.Json) priv struct ListToken {
+    /// `.None`: the last run of the page was open.
+    pub close_time: Option<i64>
+    pub start_time: i64
+    pub run_id: str
+    /// When the first page was asked for. `NOW()` stays that.
+    pub query_time: i64
+}
+
+priv fn at_nanos(ns: i64) -> std.time.Timestamp { std.time.Timestamp { ns } }
+
+priv fn ListToken.decode(b: [u8]) -> ListToken fails { temporal.Error } {
+    std.json.decode<ListToken>(std.text.from_utf8_slice(b) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
+}
+
+/// Has visibility record what waits, so that a list has what was done before
+/// it, unless the store fails.
+priv fn Queries.catch_up(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } {
+    for s in 0..qs.shards.len() { qs.record_runs(s, now) }
+}
+
+priv fn records(after: Option<temporal.server.persistence.visibility.Place>, limit: u64) -> Vec<temporal.server.persistence.visibility.Record> needs { temporal.server.persistence.visibility.Visibility } fails { temporal.Error } {
+    temporal.server.persistence.visibility.Visibility.list(after, limit) catch { temporal.server.persistence.visibility.Visibility.Error.Unavailable { message } => fail error(.Unavailable, message) }
+}
+
+fn Queries.list_workflow_executions(mut qs: Queries, req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let size = if req.page_size <= 0 || req.page_size.to_u64() > MAX_LIST_PAGE { MAX_LIST_PAGE } else { req.page_size.to_u64() }
+    let after: Option<temporal.server.persistence.visibility.Place> = .None
+    let query_time = now
+    if !req.next_page_token.is_empty() {
+        let t = ListToken.decode(req.next_page_token.view_of())?
+        after = .Some(temporal.server.persistence.visibility.Place { close_time: if t.close_time is .Some(ns) { .Some(at_nanos(ns)) } else { .None }, start_time: at_nanos(t.start_time), run_id: t.run_id.clone() })
+        query_time = at_nanos(t.query_time)
+    }
+    let query = VisibilityQuery.parse(req.query, query_time)?
+    qs.catch_up(now)
+    let out = temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse {}
+    loop {
+        let read = records(after, READ_PAGE)?
+        for r in read {
+            let run = execution_info(r)
+            if !query.matches(run) { continue }
+            out.executions.push(run)
+            if out.executions.len() < size { continue }
+            out.next_page_token = std.bytes.of_str(std.json.encode(ListToken { close_time: if r.closed is .Some(c) { .Some(c.time.ns) } else { .None }, start_time: r.start_time.ns, run_id: r.run_id.clone(), query_time: query_time.ns }))
+            return out
+        }
+        if read.len() < READ_PAGE { return out }
+        after = .Some(read[read.len() - 1].place())
+    }
+}
+
+fn Queries.count_workflow_executions(mut qs: Queries, req: temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let query = VisibilityQuery.parse(req.query, now)?
+    qs.catch_up(now)
+    let after: Option<temporal.server.persistence.visibility.Place> = .None
+    let groups: Vec<(QueryGroup, i64)> = []
+    let count: i64 = 0
+    loop {
+        let read = records(after, READ_PAGE)?
+        for r in read {
+            let run = execution_info(r)
+            if !query.matches(run) { continue }
+            count += 1
+            let .Some(g) = query.group_of(run) else { continue }
+            if groups.find_index({ x => x.0 == g }) is .Some(i) { groups[i].1 += 1 } else { groups.push((g, 1)) }
+        }
+        if read.len() < READ_PAGE { break }
+        after = .Some(read[read.len() - 1].place())
+    }
+    groups.sort_by({ a, b => a.0.cmp(b.0) })
+    temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse {
+        count,
+        groups: [temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse_AggregationGroup { group_values: [g.0.payload()], count: g.1 } for g in groups],
+    }
+}
+
+/// A record as clients get it.
+priv fn execution_info(r: temporal.server.persistence.visibility.Record) -> temporal.api.workflow.v1.WorkflowExecutionInfo {
+    let info = temporal.api.workflow.v1.WorkflowExecutionInfo {
+        execution: named_run(r.workflow_id, r.run_id), r#type: .Some(temporal.api.common.v1.WorkflowType { name: r.workflow_type.clone() }), task_queue: r.task_queue.clone(), status: r.status,
+        start_time: .Some(temporal.to_wire_timestamp(r.start_time)), execution_time: .Some(temporal.to_wire_timestamp(r.execution_time)),
+        memo: .Some(r.memo.clone()), root_execution: named_run(r.root.workflow_id, r.root.run_id),
+        parent_execution: if r.parent is .Some(p) { named_run(p.workflow_id, p.run_id) } else { .None },
+    }
+    if !r.search_attributes.is_empty() { info.search_attributes = .Some(listed_attributes(r.search_attributes.view_of())) }
+    if r.closed is .Some(c) {
+        info.close_time = .Some(temporal.to_wire_timestamp(c.time))
+        info.execution_duration = .Some(temporal.to_wire_duration(c.duration))
+        info.history_length = c.history_length.to_i64()
+        info.history_size_bytes = c.history_size.to_i64()
+        info.state_transition_count = c.state_transitions.to_i64()
+    }
+    info
+}
+
+priv fn named_run(workflow_id: str, run_id: str) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone(), run_id: run_id.clone() }) }

@@ -157,7 +157,7 @@ What a parent and its child do to each other goes through `Queries.between_runs`
 
 A request ID is only known by the current run of a workflow ID. If the child has already continued as new, or another workflow has taken its ID, a repeated start is one of a new workflow, on Temporal's server too. In the same way, a repeated signal can come to the next run as well.
 
-**Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
+**Listing.** A run is in history before it is in visibility. A client that starts a workflow and lists at once may not find it. The server in one process first does the visibility tasks that wait, so there it does, unless the store failed. Late, repeated and overtaken tasks end in the same record, as a task reads the run when it is done, and the store keeps the record of the latest task.
 
 **Retries and continue-as-new.** Closing a run and creating the next is one `update`, so a workflow ID is never without a current run.
 
