@@ -2011,11 +2011,6 @@ let _ = temporal.Frontend.set_worker_deployment_current_version(temporal.api.wor
 `set_worker_deployment_ramping_version` sends a `percentage` of the workflows
 to a version instead. The other calls about deployments aren't there.
 
-A version that no longer gets new workflows is `Draining`, and `Drained` once no
-open workflow is pinned to it. Stop its workers only then. `drainage_info` in
-`version_summaries` says how far it is. A test can check that this happens in
-time ([TESTING.md](TESTING.md#rainbow-deploys)).
-
 ## Payload codecs
 
 A payload codec changes every value that a program sends, and changes it back
