@@ -175,6 +175,9 @@ priv fn reset_before(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glanc
 priv fn reset_after(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
     let r = stuck_to(id)?
     r.signal()?
+    // A real server takes a moment to put the task in the queue. If the reset
+    // comes first, it goes to the normal one.
+    Idle.pass(std.time.millis(500))?
     r.reset()?
     r.wait_at_own()?
     r.answer(r.take(false)?, [complete()], false)?
@@ -203,6 +206,100 @@ priv fn asked(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Aske
     r.signal()?
     r.answer(r.take(false)?, [complete()], false)?
     r.told
+}
+
+/// Sends the answer to `task`, with what it says to the updates in it.
+fn StickyRun.reply(r: StickyRun, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, says: [Say], commands: [temporal.api.command.v1.Command], more_time: bool) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse needs { temporal.Frontend } fails { temporal.Error } {
+    let (messages, named) = say(task, says)
+    for c in commands { named.push(c.clone()) }
+    temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+        task_token: task.task_token.clone(), identity: "worker", messages, commands: named, force_create_new_workflow_task: more_time, return_new_workflow_task: more_time,
+        sticky_attributes: .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 3 }) }),
+    })?
+}
+
+/// Someone asks a run that its worker has just closed.
+priv fn asked_once_closed(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    let _ = r.reply(r.take(true)?, [], [complete()], false)?
+    r.wait_at_own()?
+    scope {
+        let asking = fork { let _ = Asker.ask(id, "seen", .None) }
+        let worked = try {
+            std.tasks.sleep(std.time.millis(1)) ?? ()
+            Asker.arrived()?
+            let task = r.take(false)?
+            temporal.Frontend.respond_query_task_completed(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered })?
+        }
+        let _ = asking.join().is_ok()
+        worked?
+    }
+    r.told
+}
+
+/// An update comes to the worker's own queue, and is rejected or done.
+priv fn updated_there(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    for (name, says) in [("no", [Say.Reject].to_vec()), ("yes", [Say.Accept, Say.Complete].to_vec())] {
+        scope {
+            let asking = fork { let _ = Asker.update(update_request(id, name, .Completed)) }
+            let worked = try {
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+                Asker.arrived()?
+                let _ = r.reply(r.take(true)?, says, [], false)?
+            }
+            let _ = asking.join().is_ok()
+            worked?
+        }
+        r.wait_at_own()?
+    }
+    r.signal()?
+    let _ = r.reply(r.take(true)?, [], [complete()], false)?
+    r.told
+}
+
+/// The worker closes the run, but a signal has come meanwhile.
+priv fn refused_there(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    let task = r.take(true)?
+    r.signal()?
+    r.say("closes: ${if (try r.reply(task, [], [complete()], false)) is .Err(e) { "${e.kind}: ${bare_message(e)}" } else { "done" }}")
+    let _ = r.reply(r.take(false)?, [], [complete()], false)?
+    r.told
+}
+
+/// The worker asks for more time, and gets another task with the answer.
+priv fn more_time_there(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
+    let r = stuck_to(id)?
+    r.signal()?
+    let task = r.take(true)?
+    for _ in 0..2u64 {
+        let .Some(next) = r.reply(task, [], [], true)?.workflow_task else { r.say("no task"); return r.told }
+        r.say("with the answer:")
+        r.say_task(true, next)
+        task = next.clone()
+    }
+    let _ = r.reply(task, [], [], false)?
+    r.wait_at_own()?
+    r.signal()?
+    let _ = r.reply(r.take(true)?, [], [complete()], false)?
+    r.told
+}
+
+/// Less common answers to a task from the worker's own queue.
+priv fn sticky_answers(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let out: Vec<str> = []
+    out.push("== asked once closed")
+    out.append_move(asked_once_closed("$id-closed")?)
+    out.push("== updated")
+    out.append_move(updated_there("$id-updated")?)
+    out.push("== refused")
+    out.append_move(refused_there("$id-refused")?)
+    out.push("== more time")
+    out.append_move(more_time_there("$id-longer")?)
+    out
 }
 
 /// What a worker that takes its tasks, or doesn't, gets on which queue. Each
@@ -291,5 +388,38 @@ test "sticky queues whose worker is gone: a real server" {
         let at = temporal.ClientOptions {}
         if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
         provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Glance.Live } { same_story(sticky_ends("sticky-${fresh_suffix()}")?, STICKY_ENDS) }
+    }
+}
+
+priv const STICKY_ANSWERS: [str; 18] = [
+    "== asked once closed",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "normal gets attempt 1, from 1: 8 WorkflowTaskCompleted, 9 WorkflowExecutionCompleted",
+    "== updated",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowTaskScheduled on own, attempt 1, 6 WorkflowTaskStarted",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowTaskScheduled on own, attempt 1, 6 WorkflowTaskStarted",
+    "own gets attempt 1, from 7: 7 WorkflowTaskCompleted, 8 WorkflowExecutionUpdateAccepted, 9 WorkflowExecutionUpdateCompleted, 10 WorkflowExecutionSignaled, 11 WorkflowTaskScheduled on own, attempt 1, 12 WorkflowTaskStarted",
+    "== refused",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "closes: Kind.InvalidArgument: UnhandledCommand",
+    "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted, 8 WorkflowTaskFailed, 9 WorkflowExecutionSignaled, 10 WorkflowTaskScheduled on normal, attempt 1, 11 WorkflowTaskStarted",
+    "== more time",
+    "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
+    "with the answer:",
+    "own gets attempt 1, from 8: 8 WorkflowTaskCompleted, 9 WorkflowTaskScheduled on own, attempt 1, 10 WorkflowTaskStarted",
+    "with the answer:",
+    "own gets attempt 1, from 11: 11 WorkflowTaskCompleted, 12 WorkflowTaskScheduled on own, attempt 1, 13 WorkflowTaskStarted",
+    "own gets attempt 1, from 14: 14 WorkflowTaskCompleted, 15 WorkflowExecutionSignaled, 16 WorkflowTaskScheduled on own, attempt 1, 17 WorkflowTaskStarted",
+]
+
+test "answers to tasks of sticky queues: our server" {
+    provide { ServerFamily, std.tasks.Tasks.Deterministic, Asker.InProcess, Glance.InProcess } { same_story(sticky_answers("u")?, STICKY_ANSWERS) }
+}
+@tag("live")
+test "answers to tasks of sticky queues: a real server" {
+    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Asker.Real(at), Glance.Live } { same_story(sticky_answers("sticky-${fresh_suffix()}")?, STICKY_ANSWERS) }
     }
 }
