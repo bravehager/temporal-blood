@@ -8,6 +8,7 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
 | [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes four to ten times as long |
+| [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -328,3 +329,56 @@ Seen in the machine code: the function begins with a row of `memset` calls, one 
 
 **Kind**
 - Slow code
+
+## 5. Nothing says whether forks run at the same time
+
+Title: [std] A program can't tell threads on one CPU from forks that take turns
+
+Labels: `enhancement`, `std`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio, .Scheduler] }
+```
+
+`repro.blood`:
+
+```blood
+namespace repro
+
+priv fn show(name: str) needs { std.tasks.Tasks, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: width ${std.tasks.Tasks.width()}, carrier_limit ${std.tasks.Tasks.carrier_limit()}")
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { show("PoolTasks") }
+    provide { std.tasks.Tasks.Deterministic } { show("Deterministic") }
+}
+```
+
+`blood build repro.main -o repro`, then `taskset -c 0 ./repro`.
+
+**Expected vs actual**
+- Expected: some operation of `std.tasks.Tasks` tells the two apart. A fork that waits for another one that was forked later is fine on `PoolTasks`, and never ends on `Tasks.Deterministic`.
+- Actual: `width` is 1 for both. It says how many tasks run at once, which is a different question. Only `carrier_limit` differs, 254 and 64, and its documentation gives the 64 as a fact about two schedulers, not as a sign of anything.
+
+```
+PoolTasks: width 1, carrier_limit 254
+Deterministic: width 1, carrier_limit 64
+```
+
+In our case a worker asked for `width() > 1`, and so turned off what needs threads in every container with one CPU.
+
+**Cause**
+None. An operation such as `Tasks.can_block() -> bool` would do: whether a fork can wait for one that comes after it.
+
+**Kind**
+- Missing in `std`

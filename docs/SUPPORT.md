@@ -52,7 +52,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | yes | `sticky_timeout`; the next task is a first attempt on the normal queue | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | yes | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker asks for one with `WorkerOptions.max_cached_workflows`, off by default, and keeps the history but not the code ([DESIGN.md](DESIGN.md#kept-histories)) | `WorkflowExecutionInfo.sticky_task_queue` |
+| Sticky task queues | yes | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker asks for one unless `WorkerOptions.max_cached_workflows` is 0, and keeps the history but not the code ([DESIGN.md](DESIGN.md#kept-histories)) | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
@@ -77,7 +77,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no resource-based slots or poller autoscaling | in the SDKs |
 | Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
-| Graceful shutdown | partial | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
+| Graceful shutdown | yes | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers, and tells activities to stop after `graceful_shutdown_period` ([DEFINITIONS.md](DEFINITIONS.md#stopping-a-worker)) | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
 | Metrics | yes | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)): of the worker, activities and the calls to the server, and a workflow's own, silent on replay | in the SDKs |
 | `ShutdownWorker` | partial | the worker's polls come back empty for 30 seconds, and later tasks for its sticky queue go to the normal one; its heartbeat isn't kept, over gRPC only | `CancelOutstandingWorkerPolls` in matching |
