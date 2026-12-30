@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 92 | 0 | 41 | 8 |
-| Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 129 | 93 | 0 | 33 | 3 |
-| Rust tests, one by one | 285 | 229 | 0 | 53 | 3 |
+| Features | 141 | 94 | 0 | 39 | 8 |
+| Python hello samples | 22 | 20 | 0 | 1 | 1 |
+| Rust tests, in groups | 129 | 95 | 0 | 31 | 3 |
+| Rust tests, one by one | 285 | 232 | 0 | 50 | 3 |
 
 ## Blockers
 
@@ -37,11 +37,10 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
-| search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 3 | 4 | 3 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
-| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
+| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 | state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
@@ -156,8 +155,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | schedule/duplicate_error | works | "a schedule's whole life on our server" |
 | schedule/pause | works | "a schedule's whole life on our server" |
 | schedule/trigger | works | "a schedule's whole life on our server" |
-| search_attributes/set (specification only) | blocked | search attributes |
-| search_attributes/upsert (specification only) | blocked | search attributes |
+| search_attributes/set (specification only) | works | "a client sets them at each kind of start, and reads them". An `Int` with two values can't be sent, as in the Rust SDK |
+| search_attributes/upsert (specification only) | works | "a workflow reads and changes them, and sends only what differs" |
 | serialization_context/activity_payloads | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/async_activity_completion | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
@@ -215,7 +214,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_parallel_activity | works | demo `parallel` |
 | hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
-| hello_search_attributes | blocked | search attributes |
+| hello_search_attributes | works | "search attributes on a real server, from their definition to a list" |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
 | hello_update | works | "hello_update: an update ends the workflow's wait" |
 
@@ -271,7 +270,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client_interactions.rs: Client interceptors | works | "layers around a client run in order, the last one first" | `client_interceptors_respect_registration_order` |
 | continue_as_new.rs: Random streams after continue-as-new | works | "a workflow draws the same numbers when it runs again, in branches and handlers too" | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | worker versioning. The hint itself works: "a workflow learns that the server suggests to continue as new" | `continue_as_new_suggested_flag_exposed` |
-| continue_as_new.rs: Clearing search attributes | blocked | search attributes | `clear_search_attributes_on_continue_as_new` |
+| continue_as_new.rs: Clearing search attributes | works | "the next run gets them all, unless the workflow says which" | `clear_search_attributes_on_continue_as_new` |
 | continue_as_new.rs: Continue as new and close | works | "continue_as_new: twenty workflows of five runs each on one worker" | `continue_as_new_happy_path`, `continue_as_new_multiple_concurrent`, `wf_completing_with_continue_as_new` |
 | determinism.rs: Changed code fails the task, and recovers when fixed | works | "replaying with changed code reports nondeterminism"; "every kind of code change is caught on replay" | `test_determinism_error_then_recovers`, `test_wf_task_rejected_properly_due_to_nondeterminism` |
 | determinism.rs: Changed code around a patch marker | works | "a patch whose call is gone is named" | `repro_channel_missing_because_nondeterminism` |
@@ -288,7 +287,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers on local activities | blocked | event group markers | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
 | event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | event group markers | `event_groups_attach_to_timer_activity_la_and_child` |
 | event_groups.rs: Event group markers from signal and update handlers | blocked | event group markers | `event_groups_implicit_signal_and_update_handlers` |
-| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers | `event_groups_cancel_external_upsert_and_patch_commands` |
 | event_groups.rs: Event group markers on Nexus cancellation | blocked | event group markers, Nexus | `event_groups_nexus_operation_cancel` |
 | event_groups.rs: Event group markers across continue-as-new | blocked | event group markers | `event_groups_continue_as_new` |
 | event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
@@ -351,7 +350,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | timers.rs: A history whose timer does not match the code | works | "a timer that isn't the code's, or fires without having started, is told" | `mismatched_timer_ids_errors` |
 | timers.rs: Cancel a timer | works | "canceling a scope stops what is in it, and what is in scopes inside it", "canceling what has ended does nothing", "what is canceled in the workflow task that started it is never sent" | `timer_cancel_workflow`, `timer_immediate_cancel_workflow`, `cancel_unpolled_timer_after_both_timers_fire_same_activation`, `incremental_cancellation`, `cancel_before_sent_to_server` |
 | timers.rs: Several branches each waiting on a condition | blocked | state in branches | `wait_condition_waker_in_futures_unordered` |
-| upsert_search_attrs.rs: Upsert search attributes | blocked | search attributes | `sends_upsert`, `upsert_search_attrs_from_workflow` |
+| upsert_search_attrs.rs: Upsert search attributes | works | "a workflow reads and changes them, and sends only what differs"; "search attributes on a real server, from their definition to a list" | `sends_upsert`, `upsert_search_attrs_from_workflow` |
 
 ## Gaps no row shows
 
