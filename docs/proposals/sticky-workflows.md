@@ -77,6 +77,7 @@ The rules are Temporal's, from the server's source at v1.33.0 and the Rust SDK's
 - If nobody takes such a task in time, 10 seconds for our worker, it times out. The next is on the normal queue, still as a first attempt.
 - If nobody has polled the worker's queue for 10 seconds, the task goes to the normal queue at once. The worker that takes it there gets the whole history.
 - A failed or timed out task clears the queue. So does a move to another worker version.
+- A worker that stops says so (`ShutdownWorker`), and its queue gets nothing more.
 
 **The worker** (`pkg/temporal/run_cache.blood`):
 
@@ -97,12 +98,14 @@ The rules are Temporal's, from the server's source at v1.33.0 and the Rust SDK's
 
 ## Correct before fast
 
-What is kept must be what a replay would give. This is checked in four ways, and each compares what a kept run sends with what a run from the start does:
+What is kept must be what a replay would give. This is checked in four ways. Each compares what a kept run sends with what a run from the start does:
 
 - **Recorded histories.** Each of the demo workflows' histories from a real server, task by task, with evictions at different points.
 - **The big simulation.** The histories it makes with every fault: 8 seeds, 32 simulations.
 - **Handlers.** Random signals, activities and timers for a workflow with handlers, 40 histories.
 - **The worker's simulation.** Two real workers with caches of 1 to 6 runs, replaced while the workflows run, with lost answers, outages and sticky timeouts. Beside each answer the test runs the code from its start, and compares. 20 seeds. A planted mistake, an event that the worker misses, is found.
+
+The repository's live tests also pass against Temporal's server with the cache turned on for all of them. They only see results, not each answer.
 
 So the property holds that every run is tested by a replay, in the tests. In production a kept run is not replayed for each task, as in the other SDKs. The commands are still checked against history.
 
@@ -110,7 +113,7 @@ So the property holds that every run is tested by a replay, in the tests. In pro
 
 - **Queries.** One for a kept run is answered by a run from the start, and the whole history is fetched for it. A kept run could answer from its state.
 - **`temporal.testing.simulate`** doesn't keep runs yet. A user's test still replays each task.
-- **Metrics** for the cache, and telling the server when a worker stops (`ShutdownWorker`), so that its tasks don't wait on its queue.
+- **Metrics** for the cache.
 - **`ResetStickyTaskQueue`** on our server.
 - **Threads.** The limit of 100 is fixed, whatever the worker's other limits are. A worker with 100 long activities, which take two threads each, and 100 kept runs would run out.
 - **Conformance.** The server's rules have tests here, but no recording from a real server.
@@ -121,7 +124,7 @@ So the property holds that every run is tested by a replay, in the tests. In pro
 2. **Keep the history.** It needs no threads and no change in the engine, and takes away about nine tenths of the time for up to 1,000 steps. Turn it on by default, with room for 1,000 runs as in the Rust SDK, and a limit by size.
 3. **One way to build the engine's state.** `Context.extend` and `context_of` do the same work in two ways. Building a state should be extending an empty one. That is best done with the work on the engine's speed.
 4. **Keep the code**, for up to 100 runs, once that limit follows from the worker's other limits.
-5. **Queries from kept runs**, then metrics and `ShutdownWorker`.
+5. **Queries from kept runs**, then metrics.
 6. **`simulate` with kept runs**, so that users' tests go through them.
 7. **Local activities and `temporal.all`** in kept runs. The first can be done as things are. The second needs a change in Blood.
 

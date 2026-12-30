@@ -51,7 +51,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
 | Schedule-to-start timeout (sticky queues) | yes | | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | partly | [as described](proposals/sticky-workflows.md); no `ResetStickyTaskQueue`, and `ShutdownWorker` doesn't close one | `WorkflowExecutionInfo.sticky_task_queue` |
+| Sticky task queues | partly | [as described](proposals/sticky-workflows.md); no `ResetStickyTaskQueue` | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
