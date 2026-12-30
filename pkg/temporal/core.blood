@@ -329,7 +329,7 @@ pub layer temporal.internal.Workflow.On(engine: internal.Engine): Workflow, std.
     fn memo() -> Memo { engine.ctx.with { c => c.read_memo() } }
     fn upsert_memo(updates: Vec<(str, Option<Payload>)>) { engine.ctx.with { c => c.upsert_memo(updates.view_of()) } }
     fn headers() -> Headers { engine.ctx.with { c => c.call_headers() } }
-    fn info() -> WorkflowInfo { engine.ctx.with { c => c.info.clone() } }
+    fn info() -> WorkflowInfo { engine.ctx.with { c => c.info.get() } }
     fn history_length() -> u64 { engine.ctx.with { c => c.history_length() } }
     fn history_size() -> u64 { engine.ctx.with { c => c.history_size() } }
     fn current_deployment_version() -> Option<WorkerDeploymentVersion> { engine.ctx.with { c => c.current_deployment_version() } }
@@ -494,6 +494,12 @@ pub struct temporal.internal.Context {
     priv delivered: Vec<Failure> = []
     /// The signals given to handlers, in the order they came.
     priv handlers: Vec<internal.Handler> = []
+    /// Those that may not be done yet, in order. The engine goes through them
+    /// at every step of a replay.
+    priv open_handlers: Vec<u64> = []
+    /// Every signal, and every update, before these has been taken.
+    priv signals_from: u64 = 0
+    priv updates_from: u64 = 0
     /// The handler running now. `.None` is the main function.
     priv running: Option<u64> = .None
     /// Whether a handler issued a command or changed the state since the
@@ -522,7 +528,7 @@ pub struct temporal.internal.Context {
     /// The event that scheduled each activity, by the number history gives it.
     priv scheduled_ids: Map<Handle, i64>
     priv child_ids: internal.ChildIds
-    info: WorkflowInfo
+    info: std.Box<WorkflowInfo>
     /// What came with the start.
     headers: Headers
     /// Where random numbers come from, and how many were drawn from each place.
@@ -731,7 +737,7 @@ priv fn temporal.internal.context_of(history: [temporal.api.history.v1.HistoryEv
         workflow_type, task_queue, args,
         horizon: 1, completed, tasks, answered_by,
         resolutions, signals, timers, activities, new_commands: [], error: .None, suspended: false, answers: Map.new(), scopes: [whole], scheduled_ids, child_ids,
-        info: workflow_info(history, internal.TaskRun {}), headers, seeds: internal.Seed.all(history, started_ids.view_of(), first_steps.view_of()), draws: Map.new(),
+        info: std.Box.new(workflow_info(history, internal.TaskRun {})), headers, seeds: internal.Seed.all(history, started_ids.view_of(), first_steps.view_of()), draws: Map.new(),
         call: Call { key: "", args: [] }, result: Payload.empty(), patches: internal.Patches.of(tasks.view_of(), hints.denied.view_of()),
         memo: internal.MemoState { started: memo }, continuing, updates,
         locals, local_results, local_starts: Map.new(), numbers: hints.numbers.clone(),
@@ -1303,7 +1309,7 @@ priv fn activate_settled<W: WorkflowSet>(w: W, history: [temporal.api.history.v1
 /// `activate_settled`, once more if that is what this run shows it needs.
 priv fn temporal.internal.activate_hinted<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], queries: [AskedQuery], settled: [Vec<internal.LocalEnd>], move listener: Option<internal.Listener>, log_from: Option<std.log.Level>, run: internal.TaskRun, hints: internal.Hints) -> internal.Activation {
     let start = internal.context_of(history, settled, hints)
-    start.info = workflow_info(history, run)
+    start.info = std.Box.new(workflow_info(history, run))
     start.own_version = run.by.deployment_version.clone()
     start.queries = queries.to_vec()
     start.log_from = log_from
@@ -1964,11 +1970,24 @@ pub service temporal.internal.Handlers {
 
 /// Gives each signal that has come by now to its handler, if it has one.
 priv fn temporal.internal.Context.take_signals(mut c: internal.Context, handled: (str) -> bool) {
-    for i in 0..c.signals.len() {
+    while c.signals_from < c.signals.len() && c.signals[c.signals_from].taken { c.signals_from += 1 }
+    for i in c.signals_from..c.signals.len() {
         if c.signals[i].taken || c.signals[i].visible_in > c.horizon || !handled(c.signals[i].name) { continue }
         c.signals[i].taken = true
-        c.handlers.push(internal.Handler { name: c.signals[i].name.clone(), key: "signal:${c.signals[i].name}", args: c.signals[i].args.clone(), headers: c.signals[i].headers.clone(), others: Map.new() })
+        c.add_handler(internal.Handler { name: c.signals[i].name.clone(), key: "signal:${c.signals[i].name}", args: c.signals[i].args.clone(), headers: c.signals[i].headers.clone(), others: Map.new() })
     }
+}
+
+priv fn temporal.internal.Context.add_handler(mut c: internal.Context, move h: internal.Handler) {
+    c.open_handlers.push(c.handlers.len())
+    c.handlers.push(move h)
+}
+
+/// The handlers that aren't done.
+priv fn temporal.internal.Context.going_on(mut c: internal.Context) -> Vec<u64> {
+    let left = [i for i in c.open_handlers if !c.handlers[i].done]
+    c.open_handlers = left.clone()
+    left
 }
 
 /// An update a client sent.
@@ -2033,7 +2052,7 @@ priv fn temporal.internal.Context.accept(mut c: internal.Context, i: u64) {
         accepted_request_message_id: u.message_id.clone(), accepted_request_sequencing_event_id: u.sequencing_id, accepted_request: .Some(u.request.clone()),
     }.encode()) }
     c.record_message(id)
-    c.handlers.push(internal.Handler { name: u.name(), key: "update:${u.name()}", update: .Some(i), args: u.args(), headers: u.headers(), others: Map.new() })
+    c.add_handler(internal.Handler { name: u.name(), key: "update:${u.name()}", update: .Some(i), args: u.args(), headers: u.headers(), others: Map.new() })
 }
 /// Tells the server how update `i` went.
 priv fn temporal.internal.Context.complete(mut c: internal.Context, i: u64, move outcome: temporal.api.update.v1.Outcome_Value) {
@@ -2048,7 +2067,9 @@ priv fn temporal.internal.Context.complete(mut c: internal.Context, i: u64, move
 /// The next update that has come by now, and how it is handled. Rejects
 /// those that aren't.
 priv fn temporal.internal.Context.take_update(mut c: internal.Context, known: [internal.UpdateHandler]) -> Option<(u64, internal.UpdateHandler)> {
-    for i in 0..c.updates.len() {
+    if c.error.is_some() { return .None }
+    while c.updates_from < c.updates.len() && c.updates[c.updates_from].taken { c.updates_from += 1 }
+    for i in c.updates_from..c.updates.len() {
         if c.updates[i].taken || c.updates[i].visible_in > c.horizon { continue }
         c.updates[i].taken = true
         let name = c.updates[i].name()
@@ -2156,19 +2177,17 @@ priv fn run_handler(engine: internal.Engine, i: u64) needs { internal.Handlers }
 /// As there, an update is validated and accepted in its turn, and a handler
 /// that can't wait runs then. One that can starts once all have had theirs.
 priv fn temporal.internal.run_handlers(engine: internal.Engine) -> bool needs { internal.Handlers } fails { Suspend } {
-    engine.ctx.with { c => { c.moved = false; c.take_signals({ n => internal.Handlers.handles_signal(n) }) } }
-    let n = engine.ctx.with { c => c.handlers.len() }
-    for i in 0..n { run_handler(engine, i) }
+    let going = engine.ctx.with { c => { c.moved = false; c.take_signals({ n => internal.Handlers.handles_signal(n) }); c.going_on() } }
+    for i in going { run_handler(engine, i) }
     let known = internal.Handlers.updates()
     let later: Vec<u64> = []
-    while engine.ctx.with({ c => c.error.is_none() }) {
+    loop {
         let .Some((u, how)) = engine.ctx.with({ c => c.take_update(known.view_of()) }) else { break }
         let .Some(i) = admit_update(engine, u, how) else { continue }
         if how.waits { later.push(i) } else { run_handler(engine, i) }
     }
     for i in later { run_handler(engine, i) }
-    if engine.ctx.with({ c => c.error.is_some() }) { fail Suspend { reason: "handler" } }
-    engine.ctx.with { c => c.moved }
+    engine.ctx.with { c => { if c.error.is_some() { fail Suspend { reason: "handler" } }; c.moved } }
 }
 
 /// Runs handlers while the main function waits for `what`: until it ends or

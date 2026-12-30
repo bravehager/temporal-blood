@@ -1,0 +1,181 @@
+/// Times the replay of long histories, and the server as workflows pile up,
+/// both in one process: without gRPC, threads or a real clock.
+///
+///     temporal-perf replay KIND N [ROUNDS]   KIND: steps, signals, updates, waiting
+///     temporal-perf file KIND ROUNDS PATH    replays the history in PATH, as binary protobuf
+///     temporal-perf closed N BATCHES         runs N workflows, BATCHES times over
+///     temporal-perf open N BATCHES           starts them and leaves them waiting
+namespace temporal.perf
+
+@derive(temporal.ActivityDefinitions)
+pub service Acts {
+    fn noop();
+    fn echo(text: str) -> str;
+}
+pub layer Acts.Live: Acts {
+    fn noop() {}
+    fn echo(text: str) -> str { text.clone() }
+}
+
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+/// One activity after the other.
+@derive(temporal.WorkflowFunction)
+pub fn steps(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    for _ in 0..n { Acts.execute_noop(quick())? }
+    n
+}
+
+/// Five activities that each take and give back `text`.
+@derive(temporal.WorkflowFunction)
+pub fn big(text: str) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let last = text.clone()
+    for _ in 0..5 { last = Acts.execute_echo(last, quick())? }
+    last.len()
+}
+
+/// Waits for one signal, for the runs that stay open.
+@derive(temporal.WorkflowFunction)
+pub fn idle(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let _ = temporal.Workflow.recv_signal("go")?
+    n
+}
+
+pub struct Tally { pub done: u64 = 0 }
+
+/// Ends once `n` handlers have.
+@derive(temporal.WorkflowDefinition)
+pub service Counter {
+    @temporal.run    fn run(state: temporal.State<Tally>, n: u64) -> u64 fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn bump(mut t: Tally);
+    @temporal.signal fn work(state: temporal.State<Tally>) fails { temporal.Suspend };
+    @temporal.update fn add(mut t: Tally) -> u64;
+}
+pub layer Counter.Live: Counter needs { temporal.Workflow } {
+    fn run(state: temporal.State<Tally>, n: u64) -> u64 fails { temporal.Suspend, temporal.Canceled } {
+        state.wait_until { t => t.done >= n }?
+        n
+    }
+    fn bump(mut t: Tally) { t.done += 1 }
+    fn work(state: temporal.State<Tally>) fails { temporal.Suspend } {
+        Acts.execute_noop(quick()) catch { temporal.Failure { .. } => return, temporal.Canceled { .. } => return, _ => ? }
+        state.update { mut t => t.done += 1 }
+    }
+    fn add(mut t: Tally) -> u64 { t.done += 1; t.done }
+}
+@derive(temporal.WorkflowWorker)
+pub fn counter(state: temporal.State<Tally>) -> Counter.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { Counter.Live } { Counter.serve(state)? }
+}
+
+/// Does the tasks `w` would, until there are none.
+priv fn work<W: temporal.WorkflowSet + temporal.Registrable>(w: temporal.Worker<W>) needs { temporal.Frontend, temporal.Activities, temporal.Activity } fails { temporal.Error } {
+    let registered = w.activities.clone()
+    let queue = temporal.internal.task_queue(w.task_queue)
+    provide { temporal.internal.Activities.Registered(registered) } {
+        loop {
+            let did = false
+            if temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue.clone(), identity: "w" })? is .Some(task) {
+                did = true
+                match temporal.internal.handle_workflow_task(w.workflows, temporal.internal.with_full_history(task)?, "w") {
+                    .Completed(r) => { let _ = temporal.Frontend.respond_workflow_task_completed(r)? },
+                    .Failed(r) => fail temporal.Error { kind: .Internal, message: (r.failure ?? temporal.api.failure.v1.Failure {}).message },
+                    .Query(q) => temporal.Frontend.respond_query_task_completed(q)?,
+                }
+            }
+            if temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue.clone(), identity: "w" })? is .Some(task) {
+                did = true
+                if temporal.internal.handle_activity_task(task, w.task_queue, "w") is .Completed(r) { temporal.Frontend.respond_activity_task_completed(r)? }
+            }
+            if !did { break }
+        }
+    }
+}
+
+priv fn ms(from: u64) -> str { let us = (std.perf.now_ns() - from) / 1_000; "${us / 1_000}.${"${1_000 + us % 1_000}"[1..]} ms" }
+
+priv fn resident() -> str needs { std.sys.Fs } {
+    let all = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for l in std.text.split(all, "\n") { if l.starts_with("VmRSS:") { return std.text.trim("${l[6..]}") } }
+    "?"
+}
+
+/// How long a replay of the history in `path` takes, and reading it.
+priv fn replay_file(kind: str, rounds: u64, path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    let options = proto.Options { max_message_bytes: bytes.len(), max_unknown_bytes: bytes.len() }
+    for _ in 0..4 {
+        let read_from = std.perf.now_ns()
+        let events: Vec<temporal.api.history.v1.HistoryEvent> = []
+        for _ in 0..rounds {
+            let read = temporal.api.history.v1.History.decode(bytes.view_of(), options) catch { proto.Error { .. } => { std.sys.Stdio.eprintln("can't read $path"); return 1 } }
+            events = read.events
+        }
+        let read_in = ms(read_from)
+        let from = std.perf.now_ns()
+        for _ in 0..rounds {
+            let why = if kind == "steps" { temporal.replay(steps_workflow, events.view_of()) } else { temporal.replay(counter_workflow, events.view_of()) }
+            if why is .Some(m) { std.sys.Stdio.eprintln("replay: $m"); return 1 }
+        }
+        std.sys.Stdio.eprintln("${events.len()} events, $rounds times: replayed in ${ms(from)}, decoded in $read_in")
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { temporal.Host } {
+        provide { std.sys.Clock.Test, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Acts.Live, Acts.Worker } {
+            let args = std.os.args()
+            if args[0] == "file" { return replay_file(args[1], std.text.parse_u64(args[2]) ?? 1, args[3]) }
+            let n = std.text.parse_u64(args[args.len() - 2]) ?? 0
+            let last = std.text.parse_u64(args[args.len() - 1]) ?? 1
+            let went = try {
+                let w = temporal.Worker.new("q").register_workflow(steps_workflow).register_workflow(idle_workflow).register_workflow(counter_workflow).register_activities(Acts.activities())
+                if args[0] == "replay" {
+                    let kind = args[1]
+                    let made = std.perf.now_ns()
+                    if kind == "steps" {
+                        let _ = temporal.Client.start_workflow(steps_workflow, n, id: "w", task_queue: "q")?
+                        work(w)?
+                    } else {
+                        let h = temporal.Client.start_workflow(counter_workflow, n, id: "w", task_queue: "q")?
+                        work(w)?
+                        for _ in 0..n {
+                            if kind == "signals" { h.bump()? }
+                            else if kind == "waiting" { h.work()? }
+                            else { let _ = h.handle.send_update(Counter.updates().add, temporal.NoValue {})? }
+                            work(w)?
+                        }
+                    }
+                    let history = temporal.server.whole_history("w")?
+                    std.sys.Stdio.eprintln("$kind $n: ${history.len()} events, all tasks run in ${ms(made)}")
+                    let from = std.perf.now_ns()
+                    let allocs = std.perf.heap_allocs()
+                    for _ in 0..last {
+                        let why = if kind == "steps" { temporal.replay(steps_workflow, history.view_of()) } else { temporal.replay(counter_workflow, history.view_of()) }
+                        if why is .Some(m) { std.sys.Stdio.eprintln("replay: $m"); return 1 }
+                    }
+                    std.sys.Stdio.eprintln("  $last replays in ${ms(from)}, ${(std.perf.heap_allocs() - allocs) / last} allocations each")
+                    let bytes = temporal.api.history.v1.History.encode(temporal.api.history.v1.History { events: history })
+                    let options = proto.Options { max_message_bytes: bytes.len(), max_unknown_bytes: bytes.len() }
+                    let read_from = std.perf.now_ns()
+                    let read_allocs = std.perf.heap_allocs()
+                    for _ in 0..last { if (try temporal.api.history.v1.History.decode(bytes.view_of(), options)).is_err().black_box() { return 1 } }
+                    std.sys.Stdio.eprintln("  $last times decoded from ${bytes.len()} bytes in ${ms(read_from)}, ${(std.perf.heap_allocs() - read_allocs) / last} allocations each")
+                } else {
+                    for b in 0..last {
+                        let from = std.perf.now_ns()
+                        for i in 0..n {
+                            let id = "w-$b-$i"
+                            if args[0] == "closed" { let _ = temporal.Client.start_workflow(steps_workflow, 1, id: id, task_queue: "q")? } else { let _ = temporal.Client.start_workflow(idle_workflow, 1, id: id, task_queue: "q")? }
+                            work(w)?
+                        }
+                        std.sys.Stdio.eprintln("${args[0]} ${(b + 1) * n}: last $n in ${ms(from)}, resident ${resident()}")
+                    }
+                }
+            }
+            if went is .Err(e) { std.sys.Stdio.eprintln(e.message); return 1 }
+        }
+        0
+    }
+}

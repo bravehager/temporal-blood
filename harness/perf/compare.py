@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Our worker beside the Rust one: the same server, client and scenarios.
+
+    harness/perf/compare.py [ROUNDS [SCENARIO...]]
+
+Needs Linux with four cores or more, and these programs in build/:
+
+    blood build temporal.server.cmd.main -o build/temporal-blood-server
+    blood build temporal.perf.worker.main -o build/temporal-perf-worker
+    cargo build --release --manifest-path harness/perf/rust/Cargo.toml --target-dir build/perf-rust
+
+Each run has a new server and worker. The worker has a core of its own, so
+that the server isn't the limit. Prints the least and the most of all rounds.
+"""
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BUILD = Path(__file__).resolve().parents[2] / "build"
+RUST = str(BUILD / "perf-rust/release/temporal-perf-rust")
+WORKERS = {"blood": [str(BUILD / "temporal-perf-worker")], "rust": [RUST, "worker"]}
+# What to load the worker with: kind, its size, workflows open at once, seconds.
+SCENARIOS = {
+    "1 activity": ("steps", 1, 20, 5),
+    "10 activities": ("steps", 10, 20, 5),
+    "500 activities": ("steps", 500, 1, 1),
+    "100 signals": ("signals", 100, 5, 5),
+    "50 updates": ("updates", 50, 5, 5),
+    "1000 open at once": ("signals", 2, 1000, 3),
+    "5 x 100 KB": ("big", 100_000, 10, 5),
+}
+COLUMNS = ("per s", "p50 ms", "p99 ms", "worker CPU ms", "server CPU ms", "worker MB")
+
+
+def on_cores(cores, command):
+    return subprocess.Popen(["taskset", "-c", cores, *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cpu_seconds(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / 100
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run(worker, kind, size, at_once, seconds):
+    port = free_port()
+    address = f"127.0.0.1:{port}"
+    server = on_cores("0,1", [str(BUILD / "temporal-blood-server"), str(port)])
+    time.sleep(0.3)
+    process = on_cores("3", [*worker, address, "q"])
+    try:
+        time.sleep(0.8)
+        before = cpu_seconds(process.pid), cpu_seconds(server.pid)
+        load = [RUST, "load", address, "q", kind, str(size), str(at_once), str(seconds)]
+        said = subprocess.run(["taskset", "-c", "2", *load], capture_output=True, text=True, timeout=60)
+        found = re.match(r"(\d+) done, ([\d.]+) a second, p50 ([\d.]+) ms, p99 ([\d.]+)", said.stdout)
+        if not found:
+            sys.exit(f"the client failed: {said.stderr.strip()}")
+        done = int(found[1])
+        used = cpu_seconds(process.pid) - before[0], cpu_seconds(server.pid) - before[1]
+        memory = int(re.search(r"VmHWM:\s+(\d+)", Path(f"/proc/{process.pid}/status").read_text())[1]) / 1024
+        return float(found[2]), float(found[3]), float(found[4]), 1000 * used[0] / done, 1000 * used[1] / done, memory
+    finally:
+        for p in (process, server):
+            p.kill()
+            p.wait()
+
+
+def shown(value):
+    return f"{value:.0f}" if value >= 100 else f"{value:.3g}"
+
+
+rounds = int(sys.argv[1]) if len(sys.argv) > 1 else 3
+for name in sys.argv[2:] or SCENARIOS:
+    for language, worker in WORKERS.items():
+        rows = [run(worker, *SCENARIOS[name]) for _ in range(rounds)]
+        spans = [f"{column} {shown(min(values))} to {shown(max(values))}" for column, values in zip(COLUMNS, zip(*rows))]
+        print(f"{name:18} {language:6} {' | '.join(spans)}", flush=True)

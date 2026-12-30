@@ -1,0 +1,320 @@
+/// omes' workflow, `kitchenSink`: it does what its input, its signals and its
+/// updates tell it to. workers/go/workerlib/kitchensink in omes is the model.
+///
+/// What the SDK has no way to say is skipped and logged, as omes' own workers
+/// do: README.md has the list.
+namespace temporal.omes
+
+/// How a set of actions ended the workflow, or the update it came with.
+@derive(Eq, Show) pub enum Ended {
+    Returned(temporal.api.common.v1.Payload)
+    Failed(temporal.Failure)
+    ContinuedAsNew(std.json.Value)
+}
+
+pub struct Sink {
+    pub kvs: std.json.Value = .Null
+    /// The numbered signals that haven't come yet.
+    pub expected: Vec<u64> = []
+    /// What a signal's actions ended the workflow with.
+    pub ended: Option<Ended> = .None
+    /// How many handlers are running.
+    pub active: u64 = 0
+    /// What was started with `wait_started`, and not waited for.
+    pub pending: Vec<temporal.Handle> = []
+}
+
+@derive(temporal.WorkflowDefinition)
+pub service KitchenSink {
+    @temporal.init fn init(input: temporal.Converted<Message>) -> Sink;
+    @temporal.run(name: "kitchenSink") fn run(state: temporal.State<Sink>, input: temporal.Converted<Message>) -> temporal.Converted<Raw> fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn do_actions_signal(state: temporal.State<Sink>, actions: temporal.Converted<Message>) fails { temporal.Suspend };
+    @temporal.query  fn report_state(s: Sink) -> temporal.Converted<Message>;
+    @temporal.update fn do_actions_update(state: temporal.State<Sink>, actions: temporal.Converted<Message>) -> temporal.Converted<Raw> fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "do_actions_update") fn check_update(actions: temporal.Converted<Message>) fails { temporal.Failure };
+}
+
+pub layer KitchenSink.Live: KitchenSink needs { temporal.Workflow, std.Log } {
+    fn init(input: temporal.Converted<Message>) -> Sink {
+        let body = input.value.body
+        let expected = [x.as_u64() ?? 0 for x in items(body, "expectedSignalIds")]
+        if expected.is_empty() { for i in 0..number(body, "expectedSignalCount") { expected.push(i + 1) } }
+        let received = [x.as_u64() ?? 0 for x in items(body, "receivedSignalIds")]
+        expected.retain { x => !received.contains(x) }
+        Sink { expected }
+    }
+    fn run(state: temporal.State<Sink>, input: temporal.Converted<Message>) -> temporal.Converted<Raw> fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let body = input.value.body
+        temporal.Converted { value: Raw { payload: main_part(state, body) catch {
+            temporal.Canceled { reason, details } => canceled(state, body)? ?? fail temporal.Canceled { reason: reason.clone(), details: details.clone() },
+            _ => ?,
+        } } }
+    }
+    fn do_actions_signal(state: temporal.State<Sink>, actions: temporal.Converted<Message>) fails { temporal.Suspend } {
+        let body = actions.value.body
+        let id = number(body, "signalId")
+        if id != 0 && !state.update({ mut s => { let n = s.expected.len(); s.expected.retain { x => x != id }; s.expected.len() < n } }) { return }
+        let set = sub(body, "doActions") ?? sub(body, "doActionsInMain") ?? .Null
+        state.update { mut s => s.active += 1 }
+        let ended: Option<Ended> = run_set(state, set, false) catch {
+            temporal.Failure { message, .. } => .Some(.Failed(temporal.Failure { message: message.clone() })),
+            temporal.Canceled { .. } => .None,
+            _ => ?,
+        }
+        state.update { mut s => { s.active -= 1; if s.ended.is_none() { s.ended = ended.clone() } } }
+    }
+    fn report_state(s: Sink) -> temporal.Converted<Message> { state_message(s) }
+    fn do_actions_update(state: temporal.State<Sink>, actions: temporal.Converted<Message>) -> temporal.Converted<Raw> fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        state.update { mut s => s.active += 1 }
+        defer { state.update { mut s => s.active -= 1 } }
+        let ended = run_set(state, sub(actions.value.body, "doActions") ?? .Null, false)?
+        let payload = match ended {
+            .None => state.read { s => temporal.PayloadConverter.to_payload(state_message(s).value) },
+            .Some(.Returned(p)) => p.clone(),
+            .Some(.Failed(f)) => fail f.clone(),
+            .Some(.ContinuedAsNew(_)) => fail temporal.Failure { message: "continue as new" },
+        }
+        temporal.Converted { value: Raw { payload } }
+    }
+    fn check_update(actions: temporal.Converted<Message>) fails { temporal.Failure } {
+        if has(actions.value.body, "rejectMe") { fail temporal.Failure { message: "rejected" } }
+    }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn kitchen_sink(state: temporal.State<Sink>) -> KitchenSink.Served needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { KitchenSink.Live } { KitchenSink.serve(state)? }
+}
+
+priv fn state_message(s: Sink) -> temporal.Converted<Message> { message("WorkflowState", one_field("kvs", if s.kvs.is_null() { no_fields() } else { s.kvs.clone() })) }
+
+priv fn unsupported(what: str) needs { std.Log } { std.Log.warn("skipped, as the SDK can't do it", [.Str("what", what)]) }
+
+priv fn main_part(state: temporal.State<Sink>, body: std.json.Value) -> temporal.api.common.v1.Payload needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let ended: Option<Ended> = .None
+    for set in items(body, "initialActions") {
+        if run_set(state, set, false)? is .Some(e) { ended = .Some(e); if !(ended is .Some(.Returned(_))) { break } }
+    }
+    if ended.is_none() {
+        state.wait_until { s => s.ended.is_some() }?
+        ended = state.read { s => s.ended.clone() }
+    }
+    match ended {
+        .Some(.Returned(p)) => {
+            if !state.read({ s => s.expected.is_empty() }) {
+                let limit = std.time.seconds(60)
+                if temporal.Workflow.info().execution_timeout is .Some(t) && t.ns > 10_000_000_000 { limit = std.time.nanos(t.ns.to_u64() - 10_000_000_000) }
+                let came = state.wait_until_within(limit) { s => s.expected.is_empty() }?
+                if !came { fail temporal.Failure { message: "missing signals: ${state.read({ s => s.expected.len() })}" } }
+            }
+            state.wait_until { s => s.active == 0 }?
+            p.clone()
+        },
+        .Some(.Failed(f)) => fail f.clone(),
+        .Some(.ContinuedAsNew(can)) => {
+            state.wait_until { s => s.active == 0 }?
+            fail continued(can)
+        },
+        .None => fail temporal.Failure { message: "no result" },
+    }
+}
+
+/// What a canceled workflow returns after its cleanup, if it isn't to close as
+/// canceled.
+priv fn canceled(state: temporal.State<Sink>, body: std.json.Value) -> Option<temporal.api.common.v1.Payload> needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let .Some(on) = sub(body, "onCancel") else { return .None }
+    let ended: Option<Ended> = .None
+    if sub(on, "cleanupActions") is .Some(set) { ended = provide { temporal.Workflow.Detached } { run_set(state, set, false)? } }
+    if !flag(on, "swallowCancel") { return .None }
+    match ended {
+        .Some(.Returned(p)) => .Some(p.clone()),
+        .Some(.Failed(f)) => fail f.clone(),
+        _ => .Some(temporal.Payload.with_encoding("binary/null", [])),
+    }
+}
+
+priv fn continued(can: std.json.Value) -> temporal.Suspend needs { temporal.Workflow, std.Log } {
+    if has(can, "searchAttributes") { unsupported("search attributes of continue-as-new") }
+    temporal.Workflow.continue_run(nonempty(text(can, "workflowType")) ?? "kitchenSink", payloads(can, "arguments"), temporal.ContinueAsNewOptions {
+        task_queue: nonempty(text(can, "taskQueue")), run_timeout: duration(can, "workflowRunTimeout"), task_timeout: duration(can, "workflowTaskTimeout"),
+        memo: memo_of(can, "memo"), retry_policy: retry_of(can),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+/// Whether `a` needs the workflow's state, which a branch can't use.
+priv fn uses_state(a: std.json.Value) -> bool {
+    if has(a, "setWorkflowState") || has(a, "awaitWorkflowState") || has(a, "awaitPendingActions") { return true }
+    for key in ["timer", "execActivity", "execChildWorkflow", "sendSignal"] {
+        if sub(a, key) is .Some(x) && sub(x, "awaitableChoice") is .Some(c) && has(c, "waitStarted") { return true }
+    }
+    if sub(a, "setPatchMarker") is .Some(p) && sub(p, "innerAction") is .Some(x) { return uses_state(x) }
+    if sub(a, "nestedActionSet") is .Some(s) { return items(s, "actions").any { x => uses_state(x) } }
+    false
+}
+
+/// The actions of a concurrent set run side by side, but for those that use
+/// the state: what only sets it goes first, and the others follow one by one.
+/// The rest of the set goes on when one of them ends the workflow, where
+/// other SDKs drop it.
+priv fn run_set(state: temporal.State<Sink>, set: std.json.Value, in_branch: bool) -> Option<Ended> needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let actions = items(set, "actions")
+    if flag(set, "concurrent") && actions.len() > 1 {
+        let alone = [a.clone() for a in actions if uses_state(a)]
+        actions.retain { a => !uses_state(a) }
+        for a in alone { if has(a, "setWorkflowState") { let _ = run_action(state, a, in_branch)? } }
+        let ended = temporal.all(actions) { a => run_action(state, a, true)? }?
+        for e in ended { if e.is_some() { return e.clone() } }
+        for a in alone { if !has(a, "setWorkflowState") && run_action(state, a, in_branch)? is .Some(e) { return .Some(e) } }
+        return .None
+    }
+    for a in actions { if run_action(state, a, in_branch)? is .Some(e) { return .Some(e) } }
+    .None
+}
+
+priv fn run_action(state: temporal.State<Sink>, a: std.json.Value, in_branch: bool) -> Option<Ended> needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if sub(a, "returnResult") is .Some(r) { return .Some(.Returned(payload_of(sub(r, "returnThis") ?? .Null))) }
+    if sub(a, "returnError") is .Some(r) { return .Some(.Failed(temporal.Failure { message: text(sub(r, "failure") ?? .Null, "message") })) }
+    if sub(a, "continueAsNew") is .Some(c) { return .Some(.ContinuedAsNew(c)) }
+    if sub(a, "nestedActionSet") is .Some(s) { return run_set(state, s, in_branch)? }
+    if sub(a, "setPatchMarker") is .Some(p) {
+        let id = text(p, "patchId")
+        let on = if flag(p, "deprecated") { temporal.Workflow.deprecate_patch(id) } else { temporal.Workflow.patched(id) }
+        if on && sub(p, "innerAction") is .Some(inner) { return run_action(state, inner, in_branch)? }
+        return .None
+    }
+    if sub(a, "timer") is .Some(t) { finish(state, t, temporal.Workflow.start_timer(std.time.nanos(number(t, "milliseconds") * 1_000_000))?)? }
+    else if sub(a, "execActivity") is .Some(x) { finish(state, x, start_activity(x)?)? }
+    else if sub(a, "execChildWorkflow") is .Some(c) { run_child(state, c)? }
+    else if sub(a, "setWorkflowState") is .Some(s) { state.update { mut v => v.kvs = sub(s, "kvs") ?? .Null } }
+    else if sub(a, "awaitWorkflowState") is .Some(w) {
+        let (key, value) = (text(w, "key"), text(w, "value"))
+        state.wait_until { s => has(s.kvs, key) && text(s.kvs, key) == value }?
+    }
+    else if sub(a, "awaitPendingActions") is .Some(_) {
+        let all = state.update { mut s => std.mem.replace(mut s.pending, []) }
+        for h in all { let _ = temporal.Workflow.wait(h)? }
+    }
+    else if sub(a, "upsertMemo") is .Some(u) {
+        let fields = entries(sub(u, "upsertedMemo") ?? .Null, "fields")
+        temporal.Workflow.upsert_memo([(e.0.clone(), .Some(temporal.Payload.from_wire(payload_of(e.1)))) for e in fields])
+    }
+    else if has(a, "upsertSearchAttributes") { unsupported("upsert of search attributes") }
+    else if has(a, "nexusOperation") { unsupported("Nexus") }
+    else if sub(a, "sendSignal") is .Some(s) {
+        let to = temporal.Workflow.get_external_workflow_handle_untyped(text(s, "workflowId"), text(s, "runId"))
+        to.signal(temporal.Signal<temporal.Untyped, temporal.Converted<Raw>> { name: text(s, "signalName") }, temporal.Converted { value: Raw { payload: payload_of(sub(s, "arg") ?? .Null) } })?
+    }
+    else if sub(a, "cancelWorkflow") is .Some(c) { temporal.Workflow.get_external_workflow_handle_untyped(text(c, "workflowId"), text(c, "runId")).cancel("")? }
+    else { fail temporal.Failure { message: "unrecognized action" } }
+    .None
+}
+
+/// Waits for `h`, or cancels or leaves it, as the action's `awaitable_choice`
+/// says. A cancel that it asks for isn't a failure.
+priv fn finish(state: temporal.State<Sink>, action: std.json.Value, h: temporal.Handle) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let choice = sub(action, "awaitableChoice") ?? .Null
+    if has(choice, "abandon") { return }
+    if has(choice, "cancelBeforeStarted") { temporal.Workflow.cancel(h); return stopped(h)? }
+    if has(choice, "cancelAfterStarted") {
+        temporal.Workflow.sleep(std.time.nanos(1_000_000))?
+        temporal.Workflow.cancel(h)
+        return stopped(h)?
+    }
+    if has(choice, "waitStarted") {
+        temporal.Workflow.sleep(std.time.nanos(1_000_000))?
+        state.update { mut s => s.pending.push(h) }
+        return
+    }
+    let _ = temporal.Workflow.wait(h)?
+    if has(choice, "cancelAfterCompleted") { temporal.Workflow.cancel(h) }
+}
+
+priv fn stopped(h: temporal.Handle) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure } {
+    let _ = temporal.Workflow.wait(h) catch { temporal.Canceled { .. } => return, _ => ? }
+}
+
+priv fn start_activity(x: std.json.Value) -> temporal.Handle needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let args: Vec<temporal.Payload> = []
+    let name = ""
+    for key in ["resources", "client", "timeout", "heartbeat", "retryableError"] {
+        let .Some(config) = sub(x, key) else { continue }
+        let (activity, of) = match key {
+            "resources" => ("resources", "ResourcesActivity"), "client" => ("client", "ClientActivity"), "timeout" => ("timeout", "TimeoutActivity"),
+            "heartbeat" => ("heartbeat", "HeartbeatTimeoutActivity"), _ => ("retryable_error", "RetryableErrorActivity"),
+        }
+        name = activity
+        args = [temporal.Payload.encode(message("ExecuteActivityAction.$of", config))]
+    }
+    if has(x, "noop") { name = "noop" }
+    if has(x, "delay") {
+        name = "delay"
+        args = [temporal.Payload.encode((duration(x, "delay") ?? std.time.seconds(0)).ns)]
+    }
+    if sub(x, "payload") is .Some(p) {
+        name = "payload"
+        args = [temporal.Payload.encode(noise(number(p, "bytesToReceive"))), temporal.Payload.encode(number(p, "bytesToReturn"))]
+    }
+    if sub(x, "generic") is .Some(g) {
+        name = text(g, "type")
+        args = payloads(g, "arguments")
+    }
+    if name.is_empty() { fail temporal.Failure { message: "unsupported activity type" } }
+
+    let close_timeouts: temporal.ActivityCloseTimeouts = match (duration(x, "scheduleToCloseTimeout"), duration(x, "startToCloseTimeout")) {
+        (.Some(all), .Some(one)) => .ScheduleAndStartToClose { schedule_to_close: all, start_to_close: one },
+        (.Some(all), .None) => .ScheduleToClose(all),
+        (.None, .Some(one)) => .StartToClose(one),
+        (.None, .None) => fail temporal.Failure { message: "an activity needs a close timeout" },
+    }
+    if has(x, "priority") || has(x, "fairnessKey") || has(x, "fairnessWeight") { unsupported("priority of an activity") }
+    let retry = retry_of(x) ?? temporal.RetryPolicy {}
+    if has(x, "isLocal") {
+        return temporal.Workflow.start_local_activity(name, args, temporal.LocalActivityOptions { close_timeouts, schedule_to_start_timeout: duration(x, "scheduleToStartTimeout"), retry })?
+    }
+    if !text(x, "taskQueue").is_empty() && text(x, "taskQueue") != temporal.Workflow.info().task_queue { unsupported("task queue of an activity") }
+    let cancellation: temporal.ActivityCancellationType = match text(sub(x, "remote") ?? .Null, "cancellationType") { "WAIT_CANCELLATION_COMPLETED" => .WaitCompleted, "ABANDON" => .Abandon, _ => .TryCancel }
+    temporal.Workflow.start_activity(name, args, temporal.ActivityOptions {
+        close_timeouts, schedule_to_start_timeout: duration(x, "scheduleToStartTimeout"), heartbeat_timeout: duration(x, "heartbeatTimeout"), retry, cancellation,
+    })?
+}
+
+priv fn run_child(state: temporal.State<Sink>, c: std.json.Value) needs { temporal.Workflow, std.Log } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if has(c, "searchAttributes") { unsupported("search attributes of a child") }
+    if has(c, "headers") || has(c, "versioningIntent") { unsupported("headers or versioning intent of a child") }
+    let child = temporal.Workflow.start_child(nonempty(text(c, "workflowType")) ?? "kitchenSink", payloads(c, "input"), temporal.ChildWorkflowOptions {
+        id: text(c, "workflowId"), task_queue: nonempty(text(c, "taskQueue")),
+        execution_timeout: duration(c, "workflowExecutionTimeout"), run_timeout: duration(c, "workflowRunTimeout"), task_timeout: duration(c, "workflowTaskTimeout"),
+        parent_close_policy: match text(c, "parentClosePolicy") { "PARENT_CLOSE_POLICY_ABANDON" => .Abandon, "PARENT_CLOSE_POLICY_REQUEST_CANCEL" => .RequestCancel, _ => .Terminate },
+        id_reuse_policy: match text(c, "workflowIdReusePolicy") {
+            "WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE" => .AllowDuplicate, "WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY" => .AllowDuplicateFailedOnly,
+            "WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE" => .RejectDuplicate, _ => .Unspecified,
+        },
+        retry_policy: retry_of(c), cron_schedule: nonempty(text(c, "cronSchedule")), memo: memo_of(c, "memo"),
+        cancellation: match text(c, "cancellationType") {
+            "CHILD_WF_WAIT_CANCELLATION_COMPLETED" => .WaitCancellationCompleted, "CHILD_WF_WAIT_CANCELLATION_REQUESTED" => .WaitCancellationRequested, _ => .TryCancel,
+        },
+    })?
+    let choice = sub(c, "awaitableChoice") ?? .Null
+    if has(choice, "abandon") { return }
+    if has(choice, "cancelBeforeStarted") { temporal.Workflow.cancel_child(child.closed, ""); return stopped(child.closed)? }
+    let _ = temporal.Workflow.wait(child.started)?
+    if has(choice, "cancelAfterStarted") { temporal.Workflow.cancel_child(child.closed, ""); return stopped(child.closed)? }
+    if has(choice, "waitStarted") { state.update { mut s => s.pending.push(child.closed) }; return }
+    let _ = temporal.Workflow.wait(child.closed)?
+}
+
+/// `n` bytes that don't compress, and are the same each time.
+fn noise(n: u64) -> Vec<u8> {
+    let x: u32 = 2_463_534_242
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push((x & 255).to_u8())
+    }
+    out
+}
