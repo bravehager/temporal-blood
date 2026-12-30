@@ -39,7 +39,7 @@ If it passes, no single fault from the [list below](#the-faults) breaks the work
 
 The last line checks the test itself: `charge` really did run twice in some run. `report()` counts that for each activity type.
 
-Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities takes 83 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
+Provide what the workflow uses inside the loop, so every run starts afresh. A workflow of five activities in turn takes 132 runs, well under a second. A workflow twice as long takes about twice as many runs, each about twice as long.
 
 ## Simulate faults at random
 
@@ -114,14 +114,14 @@ A worker can begin an attempt and stand still, because its machine is paused, sa
 
 ```text
 0.000s the worker began take, attempt 1, and hung
-11.000s the worker ran take, attempt 2
-11.000s the worker ran give_back, attempt 1
-11.000s take, attempt 1, went on and finished after the workflow closed
+11.000s the worker ran take, attempt 2, but is slow to report it
+12.935s the worker ran give_back, attempt 1
+18.388s take, attempt 1, went on and finished after the workflow closed
 ```
 
-The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that.
+The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that. This is seed 263 of [hung_tests.blood](../pkg/testing/hung_tests.blood). About one seed in twenty finds the mistake there, so use a few hundred. `each_fault` always finds it.
 
-`simulate` lets an attempt hang for up to twice its timeout, or for as long as it takes. Once it has timed out, it can go on between any two steps of the others. `each_fault` has each attempt hang until the workflow has closed. Both return only when every attempt has gone on, so your asserts see what it did. Only a crash of the worker ends an attempt that hangs, and only that of a local activity.
+In `simulate`, half of the attempts that hang outlast the workflow. The others go on within twice their timeout, or between any two steps after it. `each_fault` has each attempt hang until the workflow has closed. Both return only when every attempt has gone on, so your asserts see what it did. Only a crash of the worker ends an attempt that hangs, and only that of a local activity.
 
 An attempt that hangs has its own number and start time in `Activity.info()`. `Activity.is_canceled()` stays false in it. On a real worker a heartbeat would tell it to stop, but it can also hang after it last asked.
 
