@@ -12,15 +12,11 @@ service Glance { fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTas
 layer Glance.InProcess: Glance needs { temporal.Frontend } {
     fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error } { let _ = temporal.Frontend.poll_workflow_task_queue(poll)? }
 }
-/// A real server would hold the poll for a minute.
-layer Glance.Live: Glance needs { temporal.Frontend, std.tasks.Tasks } {
-    fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error } {
-        scope {
-            let p = fork { let _ = (try temporal.Frontend.poll_workflow_task_queue(poll)).is_ok() }
-            std.tasks.sleep(std.time.seconds(1)) ?? ()
-            p.cancel()
-        }
-    }
+/// A real server would hold the poll for a minute, so this one has a short
+/// deadline. If the client went away instead, a busy server could still give it
+/// the next task.
+layer Glance.Live: Glance needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    fn glance(poll: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) fails { temporal.Error } { let _ = flow_due(poll, false)? }
 }
 
 fn StickyRun.own_queue(r: StickyRun) -> temporal.api.taskqueue.v1.TaskQueue { temporal.api.taskqueue.v1.TaskQueue { name: r.own.clone(), kind: .Sticky, normal_name: r.normal.clone() } }
@@ -65,11 +61,11 @@ fn StickyRun.take(mut r: StickyRun, own: bool) -> temporal.api.workflowservice.v
 fn StickyRun.wait_at_own(r: StickyRun) needs { Glance } fails { temporal.Error } { Glance.glance(r.poll_of(true))? }
 
 /// Answers `task` with nothing, and asks for the next one on the worker's own
-/// queue if `sticky`. It then has three seconds to take it.
+/// queue if `sticky`. It then has five seconds to take it.
 fn StickyRun.answer(r: StickyRun, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command], sticky: bool) needs { temporal.Frontend } fails { temporal.Error } {
     let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
         task_token: task.task_token.clone(), identity: "worker", commands: commands.to_vec(),
-        sticky_attributes: if sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 3 }) }) } else { .None },
+        sticky_attributes: if sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 5 }) }) } else { .None },
     })?
 }
 
@@ -88,7 +84,7 @@ priv fn stuck_to(id: str) -> StickyRun needs { temporal.Frontend, Idle, Glance }
     let r = StickyRun { id: id.clone(), normal: id.clone(), own: "$id-own", told: [], signals: 0 }
     let start = eager_start(id, r.normal)
     start.request_eager_execution = false
-    start.workflow_task_timeout = .Some(google.protobuf.Duration { seconds: 2 })
+    start.workflow_task_timeout = .Some(google.protobuf.Duration { seconds: 4 })
     let _ = temporal.Frontend.start_workflow_execution(start)?
     r.answer(r.take(false)?, [], true)?
     r.wait_at_own()?
@@ -116,7 +112,7 @@ priv fn not_taken(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, 
     r.signal()?
     let next = r.take(false)?
     let waited = std.time.between(before, std.sys.Clock.wall())
-    r.say("after three seconds: ${waited >= std.time.millis(2900) && waited < std.time.seconds(6)}")
+    r.say("after five seconds: ${waited >= std.time.millis(4900) && waited < std.time.seconds(10)}")
     r.answer(next, [complete()], false)?
     r.told
 }
@@ -195,7 +191,7 @@ priv fn asked(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Aske
                 // Lets the call begin where tasks take turns.
                 std.tasks.sleep(std.time.millis(1)) ?? ()
                 Asker.arrived()?
-                if own { Glance.glance(r.poll_of(false))? } else { Idle.pass(std.time.seconds(3))? }
+                if own { Glance.glance(r.poll_of(false))? } else { Idle.pass(std.time.seconds(5))? }
                 let task = r.take(own)?
                 temporal.Frontend.respond_query_task_completed(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered })?
             }
@@ -214,7 +210,7 @@ fn StickyRun.reply(r: StickyRun, task: temporal.api.workflowservice.v1.PollWorkf
     for c in commands { named.push(c.clone()) }
     temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
         task_token: task.task_token.clone(), identity: "worker", messages, commands: named, force_create_new_workflow_task: more_time, return_new_workflow_task: more_time,
-        sticky_attributes: .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 3 }) }),
+        sticky_attributes: .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(r.own_queue()), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 5 }) }),
     })?
 }
 
@@ -288,59 +284,38 @@ priv fn more_time_there(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Gl
     r.told
 }
 
-/// Less common answers to a task from the worker's own queue.
-priv fn sticky_answers(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks } fails { temporal.Error } {
-    let out: Vec<str> = []
-    out.push("== asked once closed")
-    out.append_move(asked_once_closed("$id-closed")?)
-    out.push("== updated")
-    out.append_move(updated_there("$id-updated")?)
-    out.push("== refused")
-    out.append_move(refused_there("$id-refused")?)
-    out.push("== more time")
-    out.append_move(more_time_there("$id-longer")?)
+/// Story `n` of `STICKY_STORIES`, on queues of its own.
+priv fn own_queue_story(n: u64, id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let (name, told) = match n {
+        0 => ("set and cleared", set_and_cleared("$id-set")?),
+        1 => ("not taken", not_taken("$id-late")?),
+        2 => ("failed", failed("$id-failed")?),
+        3 => ("not answered", not_answered("$id-silent")?),
+        4 => ("asked", asked("$id-asked")?),
+        5 => ("not polled", not_polled("$id-away")?),
+        6 => ("shut down", shut_down("$id-stopped")?),
+        7 => ("reset before a task", reset_before("$id-reset")?),
+        8 => ("reset after a task", reset_after("$id-moved")?),
+        9 => ("asked once closed", asked_once_closed("$id-closed")?),
+        10 => ("updated", updated_there("$id-updated")?),
+        11 => ("refused", refused_there("$id-refused")?),
+        _ => ("more time", more_time_there("$id-longer")?),
+    }
+    let out = ["== $name"].to_vec()
+    out.append_move(told)
     out
 }
+priv const OWN_QUEUE_STORIES: u64 = 13
 
-/// What a worker that takes its tasks, or doesn't, gets on which queue. Each
-/// story has queues of its own.
-priv fn sticky_stories(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance, Asker, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
-    let out: Vec<str> = []
-    out.push("== set and cleared")
-    out.append_move(set_and_cleared("$id-set")?)
-    out.push("== not taken")
-    out.append_move(not_taken("$id-late")?)
-    out.push("== failed")
-    out.append_move(failed("$id-failed")?)
-    out.push("== not answered")
-    out.append_move(not_answered("$id-silent")?)
-    out.push("== asked")
-    out.append_move(asked("$id-asked")?)
-    out
-}
-
-/// The same once the worker is gone, or the run is taken from it.
-priv fn sticky_ends(id: str) -> Vec<str> needs { temporal.Frontend, Idle, Glance } fails { temporal.Error } {
-    let out: Vec<str> = []
-    out.push("== not polled")
-    out.append_move(not_polled("$id-away")?)
-    out.push("== shut down")
-    out.append_move(shut_down("$id-stopped")?)
-    out.push("== reset before a task")
-    out.append_move(reset_before("$id-reset")?)
-    out.push("== reset after a task")
-    out.append_move(reset_after("$id-moved")?)
-    out
-}
-
-priv const STICKY_STORIES: [str; 18] = [
+/// What a real server made of them.
+priv const STICKY_STORIES: [str; 46] = [
     "== set and cleared",
     "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
     "own gets attempt 1, from 8: 8 WorkflowTaskCompleted, 9 WorkflowExecutionSignaled, 10 WorkflowTaskScheduled on own, attempt 1, 11 WorkflowTaskStarted",
     "normal gets attempt 1, from 1: 12 WorkflowTaskCompleted, 13 WorkflowExecutionSignaled, 14 WorkflowTaskScheduled on normal, attempt 1, 15 WorkflowTaskStarted",
     "== not taken",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskTimedOut ScheduleToStart, 8 WorkflowTaskScheduled on normal, attempt 1, 9 WorkflowTaskStarted",
-    "after three seconds: true",
+    "after five seconds: true",
     "== failed",
     "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted, 8 WorkflowTaskFailed, 9 WorkflowTaskScheduled on normal, attempt 1, 10 WorkflowTaskStarted",
@@ -352,8 +327,6 @@ priv const STICKY_STORIES: [str; 18] = [
     "own gets a query without history",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on normal, attempt 1, 7 WorkflowTaskStarted",
-]
-priv const STICKY_ENDS: [str; 10] = [
     "== not polled",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
     "== shut down",
@@ -364,34 +337,6 @@ priv const STICKY_ENDS: [str; 10] = [
     "unknown: Kind.NotFound: workflow not found for ID: ID-none",
     "== reset after a task",
     "normal gets attempt 1, from 1: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskTimedOut ScheduleToStart, 8 WorkflowTaskScheduled on normal, attempt 1, 9 WorkflowTaskStarted",
-]
-
-test "sticky queues: our server" {
-    provide { ServerFamily, std.tasks.Tasks.Deterministic, Asker.InProcess, Glance.InProcess } {
-        same_story(sticky_stories("w")?, STICKY_STORIES)
-        same_story(sticky_ends("v")?, STICKY_ENDS)
-    }
-}
-
-@tag("live")
-test "sticky queues: a real server" {
-    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let at = temporal.ClientOptions {}
-        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
-        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Asker.Real(at), Glance.Live } { same_story(sticky_stories("sticky-${fresh_suffix()}")?, STICKY_STORIES) }
-    }
-}
-
-@tag("live")
-test "sticky queues whose worker is gone: a real server" {
-    provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let at = temporal.ClientOptions {}
-        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
-        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Glance.Live } { same_story(sticky_ends("sticky-${fresh_suffix()}")?, STICKY_ENDS) }
-    }
-}
-
-priv const STICKY_ANSWERS: [str; 18] = [
     "== asked once closed",
     "own gets attempt 1, from 4: 4 WorkflowTaskCompleted, 5 WorkflowExecutionSignaled, 6 WorkflowTaskScheduled on own, attempt 1, 7 WorkflowTaskStarted",
     "normal gets attempt 1, from 1: 8 WorkflowTaskCompleted, 9 WorkflowExecutionCompleted",
@@ -412,14 +357,26 @@ priv const STICKY_ANSWERS: [str; 18] = [
     "own gets attempt 1, from 14: 14 WorkflowTaskCompleted, 15 WorkflowExecutionSignaled, 16 WorkflowTaskScheduled on own, attempt 1, 17 WorkflowTaskStarted",
 ]
 
-test "answers to tasks of sticky queues: our server" {
-    provide { ServerFamily, std.tasks.Tasks.Deterministic, Asker.InProcess, Glance.InProcess } { same_story(sticky_answers("u")?, STICKY_ANSWERS) }
+test "sticky queues work as on a real server" {
+    provide { ServerFamily, std.tasks.Tasks.Deterministic, Asker.InProcess, Glance.InProcess } {
+        let told: Vec<str> = []
+        for n in 0..OWN_QUEUE_STORIES { told.append_move(own_queue_story(n, "w")?) }
+        same_story(told, STICKY_STORIES)
+    }
 }
+
+/// They wait most of the time, so they run side by side.
 @tag("live")
-test "answers to tasks of sticky queues: a real server" {
+test "a real server has sticky queues that work in the same way" {
     provide { std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
         let at = temporal.ClientOptions {}
         if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
-        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Asker.Real(at), Glance.Live } { same_story(sticky_answers("sticky-${fresh_suffix()}")?, STICKY_ANSWERS) }
+        let id = "sticky-${fresh_suffix()}"
+        let told: Vec<str> = []
+        scope {
+            let all = [fork { provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real, Asker.Real(at), Glance.Live } { own_queue_story(n, id)? } } for n in 0..OWN_QUEUE_STORIES]
+            for t in move all { match t.join() { .Ok(lines) => told.append_move(lines.clone()), .Err(e) => told.push("error: $e") } }
+        }
+        same_story(told, STICKY_STORIES)
     }
 }
