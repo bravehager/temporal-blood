@@ -102,7 +102,7 @@ choice                  revision  new workflows go to
 1 current               3         1
 ```
 
-**How we found it.** The test "a real server sends tasks to versions in the same way: terminated" (`tests/version_routing_tests.blood`) shows it.
+**How we found it.** The story `terminated` in `tests/version_routing_tests.blood` shows it.
 
 ## A workflow that moves cuts its activities' backoff short
 
@@ -114,4 +114,4 @@ To see it, have a workflow that upgrades on version 1 start an activity, and fai
 
 **Cause.** When a move ends, `reschedulePendingActivities` (`service/history/workflow/mutable_state_impl.go`) gives matching every activity that hasn't started. A comment there says that those in backoff should be left out.
 
-**How we found it.** By reading that comment. The test "a real server sends tasks to versions in the same way: backoff" shows it.
+**How we found it.** By reading that comment. The story `backoff` in the same file shows it.

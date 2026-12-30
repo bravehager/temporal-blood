@@ -106,7 +106,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | deployment_versioning/routing_auto_upgrade | works | "workflows stay with their version or move on our server too"; "a workflow that upgrades moves to the current version on a real server" |
 | deployment_versioning/routing_pinned | works | "workflows stay with their version or move on our server too"; "a pinned workflow stays with its version on a real server" |
 | deployment_versioning/routing_with_override | works | "an override says which version gets a workflow on our server"; "an override says which version gets a workflow on a real server" |
-| deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way: ramp" |
+| deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way" |
 | eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | external_storage (specification only) | blocked | payload conversion |

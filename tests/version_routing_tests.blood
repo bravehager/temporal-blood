@@ -2,53 +2,121 @@
 /// on a real one, and read the same on both.
 namespace temporal.tests
 
+/// What comes of a poll, as the story is written down: a task, nothing, or what
+/// its line with this number says.
+pub enum Due { Task, Nothing, Line(u64) }
+
 /// What it takes to be a worker for a moment, on our server or on a real one.
 pub service Turns {
-    /// The next workflow task, if one comes within a few seconds.
-    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error };
-    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error };
+    /// The next workflow task, if one comes. How long that may take depends on
+    /// what is `due`.
+    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error };
+    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error };
     /// Those that come to workers which poll one after the other, while a client
-    /// waits for the answer to a query.
-    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error };
+    /// waits for the answer to a query. The story has their lines from `line` on.
+    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>, line: u64) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error };
     /// Waits until the queues of the deployment have heard of its routing.
     fn settle(name: str) fails { temporal.Error };
 }
 
-/// Polls for some tenths of a second.
-priv fn poll_for(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, tenths: u64) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
-    scope {
-        let p = fork { temporal.Frontend.poll_workflow_task_queue(req)? }
-        for _ in 0..tenths { if p.is_finished() { return p.join()? }; std.tasks.sleep(std.time.millis(100)) ?? () }
-        p.cancel()
-        .None
+/// How long a worker asks for a task that has to come, in seconds. A real server
+/// mostly takes no time. But a partition can lend a task to another one for a
+/// minute, where the poll that waits doesn't see it.
+priv const PATIENCE: u64 = 120
+
+/// The deadline of a poll. The server answers a second before it, and takes none
+/// shorter than two. If the client went away instead, a busy server could notice
+/// too late, and give the next task to nobody.
+priv const POLL_MS: u64 = 3_000
+priv const TOO_SHORT: str = "Context timeout is too short"
+
+priv fn has_to_come(told: [str], due: Due) -> bool {
+    match due {
+        .Task => true,
+        .Nothing => false,
+        .Line(n) => n >= told.len() || !(told[n].ends_with("gets nothing") || told[n].ends_with("gets no activity")),
     }
 }
 
-pub layer Turns.Live: Turns needs { temporal.Frontend, std.tasks.Tasks } {
-    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
-        poll_for(req, 20)?
-    }
-    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
-        scope {
-            let p = fork { temporal.Frontend.poll_activity_task_queue(req)? }
-            for _ in 0..20 { if p.is_finished() { return p.join()? }; std.tasks.sleep(std.time.millis(100)) ?? () }
-            p.cancel()
-            .None
+priv fn connect() -> temporal.api.workflowservice.v1.WorkflowServiceClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    temporal.api.workflowservice.v1.WorkflowServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", 7233)?.with_private_ips())?)
+}
+
+priv fn briefly() -> grpc.CallOptions { grpc.CallOptions { deadline: .Timeout { ns: POLL_MS * 1_000_000 } } }
+
+/// Polls once, or again and again until a task comes, as a worker does. Each poll
+/// may ask another partition. `poll` answers `.None` for no task.
+priv fn polled<R>(until_it_comes: bool, poll: (mut temporal.api.workflowservice.v1.WorkflowServiceClient) -> Result<Option<R>, grpc.Status> from { poll }) -> Option<R>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let c = connect() catch { e => fail temporal.Error { kind: .Unavailable, message: "${e.code}: ${e.message}" } }
+    defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
+    let began = std.sys.Clock.now()
+    loop {
+        let late = (std.sys.Clock.now() - began) / 1_000_000_000 >= PATIENCE
+        match poll(mut c) {
+            .Ok(.Some(t)) => return .Some(t),
+            .Ok(.None) => if !until_it_comes || late { return .None },
+            .Err(e) if e.code is .DeadlineExceeded => if !until_it_comes || late { return .None },
+            // It took so long to get there that the server didn't look for a task.
+            .Err(e) if !late && e.message.contains(TOO_SHORT) => {},
+            .Err(e) => fail temporal.Error { kind: .Unavailable, message: "${e.code}: ${e.message}" },
         }
     }
-    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error } {
+}
+
+priv fn flow_due(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, has_to_come: bool) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    polled(has_to_come) { mut c => try { let t = c.poll_workflow_task_queue_with(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { r#namespace: "default", ..req.clone() }, briefly())?; if t.task_token.is_empty() { .None } else { .Some(t) } } }?
+}
+
+/// Whether to make a call again that failed with `e`, after a moment. The client
+/// gives a call ten seconds, and a real server with little to run on needs more
+/// at times.
+priv fn is_worth_a_retry(e: temporal.Error, tries: u64) -> bool needs { std.tasks.Tasks } {
+    if e.kind != .Unavailable || tries >= 6 { return false }
+    std.tasks.sleep(std.time.millis(200)) ?? ()
+    !std.tasks.scope_cancelled()
+}
+
+/// Makes calls again that change the routing of a deployment: doing that twice
+/// changes nothing more.
+pub layer temporal.Frontend.Insistent: temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn set_worker_deployment_current_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse fails { temporal.Error } {
+        let tries: u64 = 0
+        loop { tries += 1; match try temporal.Frontend.set_worker_deployment_current_version(req) { .Ok(r) => return r, .Err(e) => if !is_worth_a_retry(e, tries) { fail e } } }
+    }
+    fn set_worker_deployment_ramping_version(req: temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest) -> temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse fails { temporal.Error } {
+        let tries: u64 = 0
+        loop { tries += 1; match try temporal.Frontend.set_worker_deployment_ramping_version(req) { .Ok(r) => return r, .Err(e) => if !is_worth_a_retry(e, tries) { fail e } } }
+    }
+    ..
+}
+
+/// `told`: the story as it is written down.
+pub layer Turns.Live(told: Vec<str>): Turns needs { temporal.Frontend, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        flow_due(req, has_to_come(told, due))?
+    }
+    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        polled(has_to_come(told, due)) { mut c => try { let t = c.poll_activity_task_queue_with(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { r#namespace: "default", ..req.clone() }, briefly())?; if t.task_token.is_empty() { .None } else { .Some(t) } } }?
+    }
+    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>, line: u64) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error } {
         scope {
             let asked = fork { let _ = (try temporal.Frontend.query_workflow(query)).is_ok() }
-            let got = try { [poll_for(req, 20)? for req in polls] }
+            let got = try { [flow_due(polls[i], has_to_come(told, .Line(line + i)))? for i in 0..polls.len()] }
             asked.cancel()
             got?
         }
     }
     fn settle(name: str) fails { temporal.Error } {
-        // One that was terminated says nothing, or not what the queues know.
-        for _ in 0..40u64 {
+        // One that was terminated says nothing, or not what the queues know. The
+        // client then takes a while to say so.
+        let began = std.sys.Clock.now()
+        loop {
             std.tasks.sleep(std.time.millis(250)) ?? ()
-            if (try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })) is .Ok(d) && d.worker_deployment_info is .Some(i) && i.routing_config_update_state is .Completed { break }
+            let state = if (try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: name.clone() })) is .Ok(d) && d.worker_deployment_info is .Some(x) { x.routing_config_update_state } else { temporal.api.enums.v1.RoutingConfigUpdateState.Unspecified }
+            let seconds = (std.sys.Clock.now() - began) / 1_000_000_000
+            if state is .Completed || seconds >= 60 || !(state is .InProgress) && seconds >= 10 { break }
         }
         std.tasks.sleep(std.time.seconds(2)) ?? ()
     }
@@ -61,15 +129,15 @@ priv fn moment_later(restarts: bool) needs { temporal.server.Memory, temporal.se
 }
 
 pub layer Turns.Here(restarts: bool): Turns needs { temporal.Frontend, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.scheduler.TimeZones } {
-    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+    fn flow(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
         moment_later(restarts)?
         temporal.Frontend.poll_workflow_task_queue(req)?
     }
-    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+    fn activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, due: Due) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
         moment_later(restarts)?
         temporal.Frontend.poll_activity_task_queue(req)?
     }
-    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error } {
+    fn flows_while_asked(query: temporal.api.workflowservice.v1.QueryWorkflowRequest, polls: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest>, line: u64) -> Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> fails { temporal.Error } {
         let _ = temporal.Frontend.query_workflow(query)?
         let out: Vec<Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>> = []
         for req in polls { out.push(temporal.Frontend.poll_workflow_task_queue(req)?) }
@@ -108,7 +176,7 @@ fn Shop.current(mut s: Shop, build_id: str) needs { temporal.Frontend, Turns } f
 /// A worker of the version polls, and says what it got.
 fn Shop.poll(mut s: Shop, build_id: str) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Turns } fails { temporal.Error } {
     let who = if build_id.is_empty() { "the worker without versioning" } else { build_id.clone() }
-    let got = Turns.flow(s.request(build_id))?
+    let got = Turns.flow(s.request(build_id), .Line(s.seen.len()))?
     s.say_got(who, got)
     got
 }
@@ -122,7 +190,7 @@ fn Shop.own_queue(s: Shop, build_id: str) -> Option<temporal.api.taskqueue.v1.Ta
 
 /// The worker polls that queue, too.
 fn Shop.poll_own(mut s: Shop, build_id: str) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Turns } fails { temporal.Error } {
-    let got = Turns.flow(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: s.own_queue(build_id), ..s.request(build_id) })?
+    let got = Turns.flow(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: s.own_queue(build_id), ..s.request(build_id) }, .Line(s.seen.len()))?
     s.say_got("$build_id, on its own queue,", got)
     got
 }
@@ -137,7 +205,7 @@ fn Shop.say_got(mut s: Shop, who: str, got: Option<temporal.api.workflowservice.
 
 /// A client asks the workflow something, and workers poll in turn.
 fn Shop.ask(mut s: Shop, id: str, workers: [str]) needs { Turns } fails { temporal.Error } {
-    let got = Turns.flows_while_asked(temporal.api.workflowservice.v1.QueryWorkflowRequest { r#namespace: "default", execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "${s.name}-$id" }), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) }, [s.request(w) for w in workers])?
+    let got = Turns.flows_while_asked(temporal.api.workflowservice.v1.QueryWorkflowRequest { r#namespace: "default", execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "${s.name}-$id" }), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) }, [s.request(w) for w in workers], s.seen.len())?
     for i in 0..workers.len() { s.say_got(if workers[i].is_empty() { "the worker without versioning" } else { workers[i].clone() }, got[i]) }
 }
 
@@ -170,7 +238,7 @@ fn Shop.answer(mut s: Shop, build_id: str, t: temporal.api.workflowservice.v1.Po
         temporal.Frontend.respond_workflow_task_failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: t.task_token.clone(), cause: .WorkflowWorkerUnhandledFailure, deployment_options: s.worker(build_id) })?
         return temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse {}
     }
-    temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: t.task_token.clone(), commands: a.commands.clone(), deployment_options: s.worker(build_id), versioning_behavior: a.behavior, return_new_workflow_task: true, sticky_attributes: if a.sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: s.own_queue(build_id), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 5 }) }) } else { .None }, worker_version_stamp: .Some(temporal.api.common.v1.WorkerVersionStamp { build_id: if build_id.is_empty() { "plain" } else { build_id.clone() }, use_versioning: !build_id.is_empty() }) })?
+    temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: t.task_token.clone(), commands: a.commands.clone(), deployment_options: s.worker(build_id), versioning_behavior: a.behavior, return_new_workflow_task: true, sticky_attributes: if a.sticky { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: s.own_queue(build_id), schedule_to_start_timeout: .Some(google.protobuf.Duration { seconds: 15 }) }) } else { .None }, worker_version_stamp: .Some(temporal.api.common.v1.WorkerVersionStamp { build_id: if build_id.is_empty() { "plain" } else { build_id.clone() }, use_versioning: !build_id.is_empty() }) })?
 }
 
 fn Shop.turn(mut s: Shop, build_id: str, a: Answer) needs { temporal.Frontend, Turns } fails { temporal.Error } {
@@ -183,7 +251,7 @@ fn Shop.turn(mut s: Shop, build_id: str, a: Answer) needs { temporal.Frontend, T
 
 fn Shop.act(mut s: Shop, build_id: str, queue: str) needs { temporal.Frontend, Turns } fails { temporal.Error } {
     let who = if build_id.is_empty() { "the worker without versioning" } else { build_id.clone() }
-    let got = Turns.activity(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: who.clone(), deployment_options: s.worker(build_id) })?
+    let got = Turns.activity(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: who.clone(), deployment_options: s.worker(build_id) }, .Line(s.seen.len()))?
     let .Some(t) = got else { s.say("$who gets no activity"); return }
     s.say("$who gets activity ${t.activity_id} of ${(t.workflow_execution.clone() ?? temporal.api.common.v1.WorkflowExecution {}).workflow_id}, attempt ${t.attempt}")
     temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: t.task_token.clone(), identity: who.clone(), deployment_options: s.worker(build_id) })?
@@ -418,7 +486,7 @@ priv fn backoff_story(name: str) -> Vec<str> needs { temporal.Frontend, Turns } 
     s.current("1")?
     s.start("a")?
     s.turn("1", Answer { behavior: .AutoUpgrade, commands: [do_activity("later", name, false)] })?
-    if Turns.activity(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(name), identity: "1", deployment_options: s.worker("1") })? is .Some(t) {
+    if Turns.activity(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(name), identity: "1", deployment_options: s.worker("1") }, .Task)? is .Some(t) {
         temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: t.task_token.clone(), identity: "1", failure: .Some(temporal.api.failure.v1.Failure { message: "no", failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { next_retry_delay: .Some(google.protobuf.Duration { seconds: 60 }) })) }) })?
         s.say("1 fails the activity, to be tried again in a minute")
     }
@@ -512,9 +580,35 @@ priv fn behind_story() -> Vec<str> needs { temporal.Frontend, Turns, Road } fail
     s.seen
 }
 
-priv const STORIES: [str; 9] = ["changes", "activities", "eager", "queries", "ramp", "sticky", "terminated", "backoff", "reset"]
+/// Partition 0 knows the third routing, partition 2 the second and partition 1
+/// the first. A task that comes to partition 1 goes to version 3, by partition 0.
+priv fn between_story() -> Vec<str> needs { temporal.Frontend, Turns, Road } fails { temporal.Error } {
+    let s = Shop { name: "shop" }
+    let auto = Answer { behavior: .AutoUpgrade }
+    Road.set(1, true)
+    for b in ["1", "2", "3"] { let _ = s.poll(b)? }
+    s.current("1")?
+    // A partition asks for news when a version comes that it doesn't know.
+    Road.set(2, false)
+    s.current("2")?
+    let _ = s.poll("4")?
+    s.current("3")?
+    Road.set(1, false)
+    s.start("it")?
+    s.turn("3", auto)?
+    // While it has this one, partition 0 takes nothing from partition 2.
+    Road.set(0, false)
+    s.start("waits")?
+    for _ in 0..6 { Turns.settle(s.name)? }
+    Road.set(2, false)
+    s.signal("it")?
+    for b in ["2", "3"] { s.turn(b, auto)? }
+    s.seen
+}
 
-priv fn story(which: str, name: str) -> Vec<str> needs { temporal.Frontend, Turns } fails { temporal.Error } {
+const STORIES: [str; 9] = ["changes", "activities", "eager", "queries", "ramp", "sticky", "terminated", "backoff", "reset"]
+
+fn story(which: str, name: str) -> Vec<str> needs { temporal.Frontend, Turns } fails { temporal.Error } {
     match which {
         "changes" => changes_story(name)?,
         "activities" => activities_story(name)?,
@@ -529,7 +623,7 @@ priv fn story(which: str, name: str) -> Vec<str> needs { temporal.Frontend, Turn
 }
 
 /// What a real server, version 1.33.0, made of each story.
-priv fn story_told(which: str) -> Vec<str> {
+fn story_told(which: str) -> Vec<str> {
     match which {
         "changes" => [
             "1 gets nothing",
@@ -933,6 +1027,22 @@ test "a partition that is behind doesn't send a workflow back" {
     assert broken.contains("1 gets it-moved, attempt 1, after 3")
 }
 
+test "a task that partition 0 sends to a version counts as routed by what that knows" {
+    let got = provide { temporal.server.Bugs.None, Behind, Turns.Here(false) } { between_story()? }
+    same_story(got, [
+        "1 gets nothing",
+        "2 gets nothing",
+        "3 gets nothing",
+        "1 is current",
+        "2 is current",
+        "4 gets nothing",
+        "3 is current",
+        "3 gets it-it, attempt 1, after 0",
+        "2 gets nothing",
+        "3 gets it-it, attempt 1, after 3",
+    ])
+}
+
 test "tasks go to the versions that a real server sends them to" {
     for restarts in [false, true] {
         for which in STORIES {
@@ -940,69 +1050,3 @@ test "tasks go to the versions that a real server sends them to" {
         }
     }
 }
-
-priv fn on_a_real_server(which: str) needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.test.Asserts } {
-    let at = temporal.ClientOptions {}
-    if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
-    let told = try { provide { temporal.Metrics.None, temporal.Client.Live(at), Turns.Live } { story(which, fresh_deployment())? } }
-    match told {
-        .Ok(got) => same_story(got, story_told(which)),
-        .Err(e) => std.test.fail_msg("${e.kind}: ${e.message}"),
-    }
-}
-
-// The server takes a few seconds to tell its queues of each change.
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: changes" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("changes") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: activities" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("activities") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: eager" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("eager") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: queries" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("queries") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: ramp" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("ramp") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: sticky" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("sticky") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: terminated" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("terminated") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: backoff" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("backoff") }
-}
-
-@tag("live")
-@timeout(ms: 240_000)
-test "a real server sends tasks to versions in the same way: reset" {
-    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } { on_a_real_server("reset") }
-}
-
