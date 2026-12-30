@@ -67,7 +67,7 @@ The hard part is timing. When the workflow first ran, a wait may have blocked fo
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test. A worker with `max_cached_workflows` keeps runs in memory instead: see [sticky-workflows.md](proposals/sticky-workflows.md).
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
 
 ### Handlers
 
@@ -266,9 +266,9 @@ History is stored in batches, each a node of a branch. A reset forks a branch: t
 Matching stores the tasks that no worker has taken, and decides which one a poll gets. Temporal makes that choice in ways a client can't predict, so ours follows its rules and leaves the choices to a service, `Dispatch`. The rules are in `pkg/server/matching.blood`, taken from Temporal v1.33.0's source (`service/matching/matcher_data.go`, `service/matching/pri_matcher.go` and `client/matching/loadbalancer.go`).
 
 - A task queue has four partitions by default. Partition 0 is the root. Each task is written to a random one, and each poll reads a random one.
-- Tasks in a partition wait in the order they arrived. History gives matching the tasks it has at that moment in any order.
-- Each other partition forwards its oldest task to the root, one at a time. If no poll takes it within 60 seconds, it goes back.
-- A poll on a partition with nothing to offer goes to the root. At the root, forwarded tasks come before the root's own, in no fixed order.
+- Tasks in a partition wait in the order of their priority, and with the same one in the order they arrived. History gives matching the tasks it has at that moment in any order.
+- Each other partition forwards its first task to the root, one at a time. If no poll takes it within 60 seconds, it goes back.
+- A poll on a partition with nothing to offer goes to the root. At the root, forwarded tasks come before the root's own of the same priority, in no fixed order.
 - A partition stops forwarding while its oldest task is over 5 seconds old, unless it hasn't seen a poll for 200 ms. The root refuses forwarded tasks while its own oldest is that old.
 
 So a poll can find nothing while a task waits in another partition.
@@ -277,7 +277,7 @@ A task only names a run, an event and an attempt, and which version of a worker 
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
-Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness and rate limits aren't modeled either.
+Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Fairness and rate limits aren't modeled either.
 
 **Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once.
 

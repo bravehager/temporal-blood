@@ -33,14 +33,14 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Completion callbacks, time skipping, carried-over failure and result | no | a start that sets one is refused | `StartWorkflowExecutionRequest` fields |
 | Summary and details of a start (user metadata) | yes | in the started event, as sent | `HistoryEvent.user_metadata` |
 | Eager start of a workflow and its activities | yes | the start's answer has the first workflow task, unless that is delayed, and the answer to a workflow task has the activities it asks for (`pkg/server/eager.blood`). A start sent again gets the task again until it is answered. A signal-with-start and a child don't start eagerly, as with Temporal | `eager_workflow_task`, `RespondWorkflowTaskCompletedResponse.activity_tasks` |
-| Links | no | accepted and ignored | same request |
-| Priority | partial | kept in the started event; dispatch ignores it | `Priority` |
+| Links | no | accepted and ignored, but for those that a start attaches to the open run | same request |
+| Priority | partial | `pkg/server/priorities.blood`: tasks with a lower `priority_key` go first, for workflows, children and activities. Temporal orders queries by it too, and ours answers them first. The fairness key and weight are checked, kept and passed on, and nothing goes by them. Temporal only does with `matching.enableFairness`, off by default. The limit of 5 levels, `matching.priorityLevels`, can't be changed | `Priority`, `WorkflowExecutionInfo.priority`, `ActivityInfo.priority` |
 | Child workflows | partial | `pkg/server/children.blood`, `children`, `parent`, which also names the root. A child reports how its last run ended, also after it was retried, continued as new or reset, and also to a run that a reset made of its parent. A run may wait for 2000 at once. When a run closes, also to continue as new or be retried, its open children are terminated, asked to cancel or left alone, by their parent close policy, whichever run they are in by then. From 10 children on, Temporal has a workflow of its own do that a little later. We do it at once and copy the name it leaves in the history, `temporal-sys-parent-close-policy-workflow`, but there is no such workflow to see. After a reset, a child that the new run took over isn't stopped when that closes: as on Temporal's server, it is still the child of the old run | `ChildExecutionInfo`, `WorkflowExecutionInfo.parent_*`, `root_*` |
 | Signals and requests to cancel from a workflow | yes | `pkg/server/external.blood`, `requests`. A run may wait for the answers to 2000 of each. A run that a reset makes passes on again what was answered after the reset point, as Temporal's does. The request ID of such a signal is made from the run and the event, not a UUID, and the workflow that got it keeps the ID, which Temporal removes later | `RequestCancelInfo`, `SignalInfo` |
 | One current run per workflow ID | yes | `Executions.current_run` | `current_executions` table |
 | Run IDs | yes | UUIDs. A request that names a run has to give its workflow ID too, and a run ID that isn't a UUID is refused; the frontend's `validateExecution` says the same | `WorkflowExecutionState.run_id` |
 | Request IDs | yes | a start or signal repeated with the same one is done once; a start without one gets a UUID | `WorkflowExecutionState.create_request_id`, `SignalRequestedIDs` |
-| ID reuse and conflict policies | yes | `IdPolicies` in `pkg/server/start_options.blood` and `pkg/server/runs.blood`. A start with `on_conflict_options` that uses the open run is refused | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy` |
+| ID reuse and conflict policies | yes | `IdPolicies` in `pkg/server/start_options.blood` and `pkg/server/runs.blood`. A start that uses the open run attaches its request ID and links to it if `on_conflict_options` says so, and is known by that ID from then on. Without completion callbacks, which are refused, the SDK has no use for that, as in the Rust SDK | `WorkflowIdReusePolicy`, `WorkflowIdConflictPolicy`, `WorkflowExecutionState.request_ids` |
 
 ## Workflow tasks
 
@@ -50,8 +50,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Fail, with cause | yes | `respond_workflow_task_failed`; terminating a run fails the task a worker holds, with cause `ForceCloseCommand` | same |
 | Invalid commands fail the task | yes | the cause and message Temporal gives, then `InvalidArgument`; a retry is left to time out | same |
 | Start-to-close timeout | yes | `workflow_task_timeout`, longer from the fourth attempt on (without Temporal's jitter) | `WorkflowExecutionInfo.default_workflow_task_timeout` |
-| Schedule-to-start timeout (sticky queues) | yes | `sticky_timeout`; the next task is a first attempt on the normal queue | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
-| Sticky task queues | yes | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker asks for one with `max_cached_workflows`, off by default | `WorkflowExecutionInfo.sticky_task_queue` |
+| Schedule-to-start timeout (sticky queues) | server only | `sticky_timeout`; the next task is a first attempt on the normal queue | `WorkflowExecutionInfo.sticky_schedule_to_start_timeout` |
+| Sticky task queues | server only | `sticky_task_queue`, with `ResetStickyTaskQueue` ([DESIGN.md](DESIGN.md#matching)). Our worker doesn't ask for one: it gets the whole history with every task | `WorkflowExecutionInfo.sticky_task_queue` |
 | Transient tasks: retries write no events until one completes | yes | `WorkflowTask`, `attempt` above 1 | `WorkflowExecutionInfo.workflow_task_attempt` |
 | Speculative tasks | yes | `RunMemory.speculative`, for updates; in memory, and lost in a restart | in memory |
 | Buffered events while a task is in flight | yes | `buffered: Vec<Buffered>` | `buffered_events` table |
@@ -74,7 +74,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Describing a worker deployment, setting its current and ramping version | yes | `temporal.Frontend.describe_worker_deployment` and the two beside it ([DEFINITIONS.md](DEFINITIONS.md#worker-deployments)). A version that gets no new workflows is draining until a count, every three minutes, finds no open one that is pinned to it. The times between counts can't be changed. There is no limit on how many versions or task queues a deployment has. The requests that list, create or delete deployments and versions, describe one version, or change its metadata or manager aren't there | `service/worker/workerdeployment` |
 | Several workflows and activities on one worker | yes | `temporal.Worker` ([DEFINITIONS.md](DEFINITIONS.md#workers)); it polls only for the kinds registered | same |
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
-| Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; sticky queues with `max_cached_workflows`, off by default; no resource-based slots or poller autoscaling | in the SDKs |
+| Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no sticky queue, resource-based slots or poller autoscaling | in the SDKs |
 | Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
 | Graceful shutdown | partial | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers; no grace period, after which the other SDKs tell activities to stop | in the SDKs |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
@@ -91,7 +91,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace. The SDK can't set a child's search attributes or priority |
+| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace. The SDK can't set a child's search attributes |
 | `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
 | `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The SDK has no option for the next run's search attributes, which are those that this run ends with |
@@ -110,7 +110,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Schedule-to-start timeout | yes | `schedule_to_start`, counted again for each attempt; never retried | `ActivityInfo.schedule_to_start_timeout` |
 | Schedule-to-close timeout | yes | `schedule_to_close`, for all attempts together; no retry starts after it | `ActivityInfo.schedule_to_close_timeout`, `retry_expiration_time` |
 | Timeouts left unset, too long or invalid | yes | `activity_timeouts`: filled in, cut or refused as Temporal does | `chasm/lib/activity/validator.go` |
-| Timeouts in the retry policy's non-retryable types (`TemporalTimeout:StartToClose`) | no | accepted and ignored | `retrypolicy.IsRetryableFailure` |
+| Timeouts in the retry policy's non-retryable types | yes | `TemporalTimeout:StartToClose` and `TemporalTimeout:Heartbeat`, for activities and workflows. The other two timeouts are never retried | `retrypolicy.IsRetryableFailure` |
+| Task queue and ID of an activity | yes | `ActivityOptions.task_queue` and `activity_id` ([DEFINITIONS.md](DEFINITIONS.md#activities)). A second open activity with the same ID fails the workflow task | `ActivityInfo.task_queue`, `activity_id` |
 | Why retries stopped (`retry_state`) | yes | `RetryStop`, or cancellation was requested | `RetryState` |
 | Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
@@ -161,8 +162,8 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | `binary/plain` | yes | `Vec<u8>` and `Option<Vec<u8>>`. They also read from a JSON array of numbers |
 | `binary/protobuf`, `json/protobuf` | yes | for a message in `temporal.Protobuf` or `temporal.ProtobufJson`. The message's JSON form is written by hand (`temporal.ProtoJson`). We name the message in `messageType`, which Rust leaves out, because Python and TypeScript need it to read one |
 | Other encodings | partly | with a payload converter. Reading one without is a `PayloadDecode` failure that names it. Code that only passes the payload on keeps it as it is |
-| Custom payload converters | yes | for a type, in `temporal.Converted` ([DEFINITIONS.md](DEFINITIONS.md#activities)), as Rust's `TemporalSerializable`. None that replaces the converter of all values |
-| Payload codecs (encryption, compression) | yes | a layer around the client ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)). They encode headers too, as in Rust |
+| Custom payload converters | yes | for a type, in `temporal.Converted` ([DEFINITIONS.md](DEFINITIONS.md#activities)), as Rust's `TemporalSerializable`. One that fails also fails what would send the value. None that replaces the converter of all values |
+| Payload codecs (encryption, compression) | yes | a layer around the client ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)). They encode headers too, as in Rust, and are told whose workflow and activity a value is of. No storing of large payloads elsewhere, which is experimental in the other SDKs |
 | Encoded failure attributes | yes | if the codec asks for them. Those of other SDKs are read with or without a codec |
 | Serialization context | partly | the namespace and the workflow's ID. Nothing about the activity |
 | Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
@@ -176,14 +177,17 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |
 | Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
+| Waiting for all handlers, and a warning when a workflow ends before them | yes | `Workflow.all_handlers_finished`, `unfinished_policy` ([DEFINITIONS.md](DEFINITIONS.md#waiting-for-handlers)) |
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
 | Typed updates from a client | yes | `WorkflowHandle.execute_update`, `start_update`, `get_update_handle` ([DEFINITIONS.md](DEFINITIONS.md#clients)); sent again if the server lost it, with Rust's retry times but without its jitter |
 | Retries of client calls | yes | `ClientOptions.retry_options`, with Rust's rules and defaults ([DEFINITIONS.md](DEFINITIONS.md#clients)). A worker's calls, `result()` and updates have their own instead, which these options don't change. Retries aren't logged |
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
+| `temporal workflow metadata` | partial | A workflow's current details, and not which handlers it has, as in the Rust SDK ([DEFINITIONS.md](DEFINITIONS.md#current-details)) |
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
 | Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
-| Failure details | yes | `Failure.details`, one payload each. An activity's failure keeps its cause as it arrived (`Failure.activity`); other causes and stack traces are not read |
+| Failure details | yes | `Failure.details`, one payload each, `cause` and `next_retry_delay` ([DEFINITIONS.md](DEFINITIONS.md#failures)). A stack trace of another SDK is kept and can be read, and ours have none, as Blood can't tell where a failure is raised. An application failure's category isn't read, but is passed on |
+| Failure converters | yes | `PayloadCodec.encode_failure` and `decode_failure` for all failures, and `temporal.FailureType` for one type ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)) |
 
 ## Visibility
 

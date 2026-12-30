@@ -6,16 +6,18 @@
 /// - A task queue has partitions; 0 is the root, the rest are its children.
 ///   A task is written to one partition when it reaches matching, and a
 ///   poll is sent to one.
-/// - Within a partition, tasks wait in the order they arrived.
-/// - Each child forwards its oldest task to the root, one at a time, while
+/// - Within a partition, tasks wait in the order of their priority
+///   (priorities.blood), and those with the same in the order they arrived.
+/// - Each child forwards its first task to the root, one at a time, while
 ///   forwarding is allowed: its backlog is younger than 5s, or it has not
 ///   seen a poll for 200ms. The root takes forwarded tasks only while its
 ///   own backlog is younger than 5s, and hands one back after 60s if no
 ///   poll took it.
-/// - A poll on a child gets the child's oldest task that is not at the
+/// - A poll on a child gets the child's first task that is not at the
 ///   root. A poll on a child with nothing left is forwarded to the root;
-///   there, or polling the root itself, it gets a forwarded task if there
-///   is one, in no fixed order, else the root's oldest task.
+///   there, or polling the root itself, it gets the first of the forwarded
+///   tasks and the root's own. At the same priority forwarded ones go before
+///   the root's, in no fixed order.
 ///
 /// - A queue that versioned workers have polled has a lane for each version
 ///   in every partition, and one for the workers without versioning. A poll
@@ -92,10 +94,9 @@ priv fn no_tasks() -> std.BTreeMap<u64, temporal.server.persistence.tasks.Queued
     last_poll: Option<std.time.Timestamp> = .None
     /// The task a child has at the root.
     forwarded: Option<Forward> = .None
-    /// The tasks that must have this version, and those that are routed to it,
-    /// each oldest first.
-    pinned: Vec<u64> = []
-    routed: Vec<u64> = []
+    /// The tasks that must have this version, and those that are routed to it.
+    pinned: Backlog = Backlog {}
+    routed: Backlog = Backlog {}
 }
 
 /// A task queue's tasks of one kind. Temporal partitions workflow and
@@ -180,20 +181,20 @@ priv fn TaskQueue.read_all(mut q: TaskQueue) needs { temporal.server.persistence
 /// Takes a task from history: Temporal's `AddWorkflowTask` and
 /// `AddActivityTask`. If this fails, matching may have it even so, and gets it
 /// twice when history gives it again.
-fn Matching.add(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+fn Matching.add(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, priority: Option<temporal.api.common.v1.Priority>, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
     Dispatch.before_call()?
-    m.take(kind, queue, task, version, now)?
+    m.take(kind, queue, task, version, priority, now)?
     Dispatch.after_call()?
 }
 
-priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, task: temporal.server.api.TaskRef, version: temporal.server.api.TaskVersion, priority: Option<temporal.api.common.v1.Priority>, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
     let i = m.queue_index(kind, queue)
     m.queues[i].added_at = .Some(now)
     let n = m.queues[i].partitions.len()
     let p = std.num.min(Dispatch.write_partition(n), n - 1)
     m.queues[i].read_all()
     if m.queues[i].partitions[p].unread { fail error(.Unavailable, "matching can't read its tasks") }
-    let queued = temporal.server.persistence.tasks.QueuedTask { task: task.clone(), created_at: now, version: version.clone() }
+    let queued = temporal.server.persistence.tasks.QueuedTask { task: task.clone(), created_at: now, version: version.clone(), priority: priority.clone() }
     match try temporal.server.persistence.tasks.Tasks.create_task(m.queues[i].key(p), queued) {
         .Ok(id) => {
             queued.id = id
@@ -304,17 +305,17 @@ priv fn Partition.lane(mut p: Partition, version: Option<temporal.api.deployment
 priv fn Partition.sort(mut p: Partition, views: Views, number: u64) {
     let by = if views.parts.is_empty() { 0 } else { views.parts[number].version }
     if p.sorted_owner != views.owner_version || p.sorted_by != by {
-        for l in 0..p.lanes.len() { p.lanes[l].pinned.clear(); p.lanes[l].routed.clear() }
+        for l in 0..p.lanes.len() { p.lanes[l].pinned = Backlog {}; p.lanes[l].routed = Backlog {} }
         p.sorted_to = 0
         p.sorted_owner = views.owner_version
         p.sorted_by = by
     }
     if p.read_to <= p.sorted_to { return }
-    let found: Vec<(u64, bool, Option<temporal.api.deployment.v1.WorkerDeploymentVersion>)> = []
-    p.waiting.for_each_range(.Excluded(p.sorted_to), .Unbounded, { id, w => found.push((id, w.version is .Pinned { .. }, views.route(number, w).to)) })
-    for (id, is_pinned, to) in found {
+    let found: Vec<(u64, u64, bool, Option<temporal.api.deployment.v1.WorkerDeploymentVersion>)> = []
+    p.waiting.for_each_range(.Excluded(p.sorted_to), .Unbounded, { id, w => found.push((id, level_of(w.priority), w.version is .Pinned { .. }, views.route(number, w).to)) })
+    for (id, level, is_pinned, to) in found {
         let l = p.lane(to)
-        if is_pinned { p.lanes[l].pinned.push(id) } else { p.lanes[l].routed.push(id) }
+        if is_pinned { p.lanes[l].pinned.push(level, id) } else { p.lanes[l].routed.push(level, id) }
     }
     p.sorted_to = p.read_to
 }
@@ -322,44 +323,44 @@ priv fn Partition.sort(mut p: Partition, views: Views, number: u64) {
 /// The task is finished.
 priv fn Partition.forget(mut p: Partition, id: u64) {
     let _ = p.waiting.remove(id)
-    for l in 0..p.lanes.len() { take_out(mut p.lanes[l].pinned, id); take_out(mut p.lanes[l].routed, id) }
+    for l in 0..p.lanes.len() { p.lanes[l].pinned.remove(id); p.lanes[l].routed.remove(id) }
 }
 
-priv fn take_out(mut ids: Vec<u64>, id: u64) {
-    let .Ok(i) = try ids.binary_search(id) else { return }
-    ids.copy_within(i, i + 1, ids.len() - i - 1)
-    ids.truncate(ids.len() - 1)
-}
-
-/// The oldest tasks that partition `p` has for `version`, leaving out those that
-/// are at the root: of the ones that must have this version, and of the ones that
-/// are routed to it. Nothing orders the two. Workers without versioning get the
-/// older one.
-priv fn TaskQueue.oldest(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> Vec<u64> {
+/// What partition `p` has for `version`, leaving out the tasks that are at the
+/// root: the oldest task of each level, with its level. First of the tasks that
+/// must have this version, then of the ones that are routed to it.
+priv fn TaskQueue.heads(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let part = q.partitions[p]
-    let .Some(l) = part.lanes.find_index({ l => l.version == version }) else { return [] }
+    let .Some(l) = part.lanes.find_index({ l => l.version == version }) else { return ([], []) }
+    let at_root: Vec<u64> = []
+    for lane in part.lanes { if lane.forwarded is .Some(f) { at_root.push(f.id) } }
+    (part.lanes[l].pinned.heads(at_root), part.lanes[l].routed.heads(at_root))
+}
+
+/// The tasks of partition `p` that go first for `version`, and their level.
+/// There can be two for a version, one that must have it and one that is routed
+/// to it, and nothing orders them. Workers without versioning get the older one.
+priv fn TaskQueue.first(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> (u64, Vec<u64>) {
+    let (pinned, routed) = q.heads(p, version)
+    let level = std.u64.MAX
+    for all in [pinned.view_of(), routed.view_of()] { if !all.is_empty() { level = std.num.min(level, all[0].0) } }
     let out: Vec<u64> = []
-    for ids in [part.lanes[l].pinned.view_of(), part.lanes[l].routed.view_of()] {
-        for id in ids {
-            if part.lanes.any({ l => l.forwarded is .Some(f) && f.id == id }) { continue }
-            out.push(id)
-            break
-        }
-    }
+    for all in [pinned.view_of(), routed.view_of()] { if !all.is_empty() && all[0].0 == level { out.push(all[0].1) } }
     out.sort()
     if version.is_none() { out.truncate(1) }
-    out
+    (level, out)
 }
 
-/// Whether partition `p` has no backlog for `version`, or its oldest task there
-/// arrived less than 5s ago.
+/// Whether partition `p` has no backlog for `version`, or its oldest task there,
+/// of any priority, arrived less than 5s ago.
 priv fn TaskQueue.negligible(q: TaskQueue, p: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, now: std.time.Timestamp) -> bool {
-    q.oldest(p, version).all { id => q.partitions[p].waiting.get_view(id) is .Some(w) && now < temporal.internal.later(w.created_at, NEGLIGIBLE_AGE) }
+    let (pinned, routed) = q.heads(p, version)
+    [pinned.view_of(), routed.view_of()].all { all => all.all { head => q.partitions[p].waiting.get_view(head.1) is .Some(w) && now < temporal.internal.later(w.created_at, NEGLIGIBLE_AGE) } }
 }
 
 /// What the forwarders have done by `now`: a forward ends when its task
 /// leaves matching or the root hands it back, and a child with nothing at
-/// the root forwards its oldest task if it may and the root takes it.
+/// the root forwards its first task if it may and the root takes it.
 priv fn TaskQueue.forward(mut q: TaskQueue, views: Views, now: std.time.Timestamp) needs { Bugs } {
     if q.partitions.len() == 1 { return }
     for c in 1..q.partitions.len() {
@@ -371,7 +372,7 @@ priv fn TaskQueue.forward(mut q: TaskQueue, views: Views, now: std.time.Timestam
                 if !ended { continue }
                 q.partitions[c].lanes[l].forwarded = .None
             }
-            let heads = q.oldest(c, version)
+            let heads = q.first(c, version).1
             if heads.is_empty() { continue }
             let .Some(head) = q.partitions[c].waiting.get_cloned(heads[0]) else { continue }
             let idle = if last_poll is .Some(at) { temporal.internal.later(at, MAX_WAIT_FOR_POLLER) <= now } else { true }
@@ -387,19 +388,26 @@ priv fn TaskQueue.forward(mut q: TaskQueue, views: Views, now: std.time.Timestam
 /// for a task that `r` has forwarded and the poll finds there.
 priv fn TaskQueue.reachable(q: TaskQueue, views: Views, r: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>) -> (u64, Vec<(u64, u64)>) needs { Bugs } {
     if r > 0 {
-        let own = q.oldest(r, version)
+        let own = q.first(r, version).1
         if !own.is_empty() { return (r, [(r, id) for id in own]) }
     }
-    // At the root, forwarded tasks sort ahead of the root's own backlog,
-    // and nothing orders them among themselves.
+    // At the root, forwarded tasks sort ahead of the root's own backlog of the
+    // same priority, and nothing orders them among themselves.
+    let (level, own) = q.first(0, version)
     let forwarded: Vec<(u64, u64)> = []
     for c in 1..q.partitions.len() {
         for l in q.partitions[c].lanes {
-            if l.forwarded is .Some(f) && q.partitions[c].waiting.get_view(f.id) is .Some(w) && !Bugs.planted(.ForwardedTaskLost) && views.route(0, w).to == version { forwarded.push((c, f.id)) }
+            let .Some(f) = l.forwarded else { continue }
+            if Bugs.planted(.ForwardedTaskLost) { continue }
+            let .Some(w) = q.partitions[c].waiting.get_view(f.id) else { continue }
+            let own_level = level_of(w.priority)
+            if own_level > level || views.route(0, w).to != version { continue }
+            if own_level < level { forwarded.clear(); level = own_level; own.clear() }
+            forwarded.push((c, f.id))
         }
     }
     if !forwarded.is_empty() { return (0, forwarded) }
-    (0, [(0, id) for id in q.oldest(0, version)])
+    (0, [(0, id) for id in own])
 }
 
 /// Reads what an earlier try couldn't.
