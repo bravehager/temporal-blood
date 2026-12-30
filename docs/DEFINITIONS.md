@@ -33,12 +33,13 @@ The model is ahead of the code.
 | Cancellation in workflow code | built |
 | Patches, for changing a workflow with open runs | built |
 | A workflow's memo | built |
+| Search attributes, in workflows, from a client and in tests | built. A client can't set a schedule's own |
 | Headers | built |
 | Interceptors | built, as layers |
 | Payload codecs, for encryption and compression | built |
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
-| Random numbers, UUIDs and what a workflow knows of itself | built. Not its search attributes |
+| Random numbers, UUIDs and what a workflow knows of itself | built |
 | Signal-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
@@ -172,7 +173,7 @@ is in it, and nothing is sent:
 |---|---|
 | A workflow that waits for an activity, or signals another workflow | the call raises a `temporal.Failure` whose `kind` is `PayloadEncode` |
 | A workflow that starts a child | the call raises `temporal.ChildWorkflowStartError.PayloadConversion` |
-| A workflow that lets either through, or whose result, failure, memo or next run can't be sent | its workflow task fails, and is tried again |
+| A workflow that lets either through, or whose result, failure, memo, search attributes or next run can't be sent | its workflow task fails, and is tried again |
 | An update or a query | it fails |
 | An activity, with its result or failure | the attempt fails, and the retry policy decides |
 | An activity, with a heartbeat | the heartbeat goes out without it, and the worker logs a warning, once for each attempt |
@@ -682,6 +683,93 @@ A replay checks that the memo changed at this point, and not to what. A query
 handler can read it but not change it, and a branch of `temporal.all` can
 change it but not read it.
 
+### Search attributes
+
+Search attributes are values that the server [finds workflows](#finding-workflows)
+by. A struct says which ones a program uses:
+
+```blood
+@derive(temporal.SearchAttributes)
+pub struct OrderFields {
+    customer: Option<str> = .None
+    amount: Option<i64> = .None
+}
+```
+
+A field is `.None` if the workflow doesn't have the attribute. With `= .None` in
+the struct, a value can leave out the fields that it doesn't set.
+
+A namespace has to define an attribute before a workflow can have it. A client
+does that once, for example when the program is deployed:
+
+```blood
+temporal.Client.add_search_attributes<OrderFields>()?
+```
+
+Then a start can set them, and so can the workflow:
+
+```blood
+let h = temporal.Client.start_workflow(order_workflow, "tea", id: "order-1", task_queue: "orders", search_attributes: OrderFields { customer: .Some("Ann"), amount: .Some(12) })?
+
+// In the workflow
+let fields = temporal.Workflow.search_attributes<OrderFields>()?
+fields.amount = .Some(20)
+temporal.Workflow.upsert_search_attributes(fields)
+
+// In a client again
+let customer = h.describe()?.search_attributes<OrderFields>()?.customer
+```
+
+`upsert_search_attributes` sends only what differs from what the run has. `.None`
+takes an attribute away. One that isn't in the struct stays as it is, so two
+parts of a program can each have a struct of their own. If nothing differs,
+nothing is sent. So if you change what the code sets here, open runs need a
+[patch](#changing-a-workflow), as when you add or remove an activity.
+
+| Field | Type on the server |
+|---|---|
+| `Option<str>` | `Keyword`, found as a whole |
+| `Option<str>` with `text: true` | `Text`, found by its words |
+| `Option<Vec<str>>` | `KeywordList` |
+| `Option<i64>`, `Option<f64>`, `Option<bool>` | `Int`, `Double`, `Bool` |
+| `Option<std.time.Timestamp>` | `Datetime` |
+
+An attribute has the field's name, unless a mark gives it another one:
+
+```blood
+@temporal.SearchAttributes(name: "PlacedAt") placed_at: Option<std.time.Timestamp> = .None
+@temporal.SearchAttributes(text: true) note: Option<str> = .None
+```
+
+Reading fails with `temporal.Failure` if the attribute is of another type than the
+field. An `f64` that isn't finite can't be sent, and fails as [other values that can't
+be converted](#activities) do.
+
+The attributes that every namespace has are read in the same way, through a struct
+with their names. A client sees them all. A workflow sees those that it or its
+start has set, and `TemporalChangeVersion`, which it can't change: `patched`
+writes it.
+
+A child gets only what its options say. The next run of a workflow that
+continues as new gets all that this one has, unless the options say otherwise.
+Both take the values from `to_encoded()`:
+
+```blood
+let receipt = send_letter.execute_child(letter, search_attributes: OrderFields { customer: .Some("Ann") }.to_encoded())?
+
+fail temporal.Workflow.continue_as_new(order_workflow, next, search_attributes: fields.to_encoded())
+```
+
+`add_search_attributes` leaves alone what the namespace already defines with the
+same type, and fails with `AlreadyExists` if the type is another one.
+`temporal.Client.list_search_attributes()` gives what the namespace defines, as
+`custom`, and what every namespace has, as `system`.
+`temporal.Client.remove_search_attributes(["amount"])` removes attributes by
+name. Then no workflow shows them any more, and those that set them fail their
+tasks.
+
+In a test, `with_search_attributes` [says what the namespace defines](TESTING.md#with-search-attributes).
+
 ### Current details
 
 A workflow can say how far it has got, in a text that can have Markdown:
@@ -1044,6 +1132,8 @@ The options are those of the other SDKs:
 - `id_reuse_policy`, `execution_timeout`, `run_timeout`, `task_timeout`,
   `retry_policy`, `memo`, `static_summary` and `static_details`, as for a client.
   A child isn't retried unless it has a retry policy.
+- `search_attributes`: `fields.to_encoded()`, see [Search attributes](#search-attributes).
+  The child doesn't get its parent's.
 - `priority`, as for a client. What isn't set is this workflow's.
 - `cron_schedule`, as for a client. This workflow hears of the child's end only
   once no other run follows. So don't wait for the result, also not in
@@ -1118,13 +1208,14 @@ branch of `temporal.all` that tries fails its workflow task.
 `continue_as_new_suggested()` turns true when the server thinks the history is
 getting long: at 4096 events, 4 MiB or 1800 updates.
 
-`ContinueAsNewOptions` can change the task queue, timeouts and memo, and
-delay the next run:
+`ContinueAsNewOptions` can change the task queue, timeouts, memo and search
+attributes, and delay the next run:
 
 | | If it isn't set |
 |---|---|
 | `task_queue`, `run_timeout`, `task_timeout`, `retry_policy` | as for this run |
 | `memo` | what this run started with, without its own changes |
+| `search_attributes` | what this run has at its end, with its own changes |
 | `backoff_start_interval` | the next run starts at once, or a second after this one did |
 | `initial_versioning_behavior` | on a [versioned worker](#versions), a pinned workflow stays on its version. `.AutoUpgrade` starts the next run on the current one, and `.UseRampingVersion` on the one that is being ramped up |
 
@@ -2067,20 +2158,18 @@ that was just started may not be there yet. To act on one, get its handle.
 Each `WorkflowExecution` is one run, and has Rust's functions: `id()`,
 `run_id()`, `workflow_type()`, `status()`, `task_queue()`, `start_time()`,
 `execution_time()`, `close_time()`, `history_length()`, `memo()`,
-`parent_id()`, `parent_run_id()` and `search_attributes()`. `raw` is all that the
-server said.
+`parent_id()`, `parent_run_id()` and `search_attributes<OrderFields>()`. `raw` is
+all that the server said.
 
-A search attribute is read with a key that knows its type:
+[Search attributes](#search-attributes) are read through a struct. This one is for
+what [patches](#changing-a-workflow) write:
 
 ```blood
-const CHANGES: temporal.SearchAttributeKey<Vec<str>> = temporal.SearchAttributeKey.keyword_list("TemporalChangeVersion")
+@derive(temporal.SearchAttributes)
+pub struct ChangeFields { @temporal.SearchAttributes(name: "TemporalChangeVersion") changes: Option<Vec<str>> = .None }
 
-let changes = w.search_attributes().get(CHANGES)?
+let changes = w.search_attributes<ChangeFields>()?.changes ?? []
 ```
-
-`keys()` has the names. A value that isn't of the key's type fails with
-`temporal.Failure`, and so does a memo's. This is what Rust's `try_get` does.
-Setting search attributes isn't possible yet.
 
 A count can be split up:
 
