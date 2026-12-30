@@ -1,0 +1,175 @@
+/// Activities that something outside of the worker finishes.
+namespace temporal.tests
+
+@derive(temporal.FailureType) pub enum QuoteError { Closed }
+
+/// What an activity leaves behind for whoever finishes it.
+priv struct Slip { info: temporal.ActivityInfo, so_far: str }
+priv shareable service SlipTray { fn leave(s: Slip); fn pick_up() -> Option<Slip>; }
+priv fn no_slips() -> std.sync.Mutex<Vec<Slip>> { std.sync.Mutex.new([]) }
+priv layer SlipTray.Live: SlipTray {
+    let slips: std.sync.Mutex<Vec<Slip>> = no_slips()
+    fn leave(s: Slip) { slips.with { mut all => all.push(s.clone()) } }
+    fn pick_up() -> Option<Slip> { slips.with { mut all => all.try_remove(0) } }
+}
+
+@derive(temporal.ActivityDefinitions)
+pub service Quotes { fn ask(what: str) -> str fails { QuoteError, temporal.Failure, temporal.WillCompleteAsync }; }
+priv layer Quotes.Live: Quotes needs { temporal.Activity, SlipTray } {
+    fn ask(what: str) -> str fails { QuoteError, temporal.Failure, temporal.WillCompleteAsync } {
+        SlipTray.leave(Slip { info: temporal.Activity.info(), so_far: temporal.heartbeat_details<str>()? ?? "nothing" })
+        fail temporal.WillCompleteAsync {}
+    }
+}
+
+priv const QUOTE: temporal.ActivityOptions = temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)), retry: temporal.RetryPolicy { initial_interval: std.time.millis(10) }, cancellation: .WaitCompleted }
+
+@derive(temporal.WorkflowFunction)
+pub fn quoted(what: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    Quotes.execute_ask(what, QUOTE) catch {
+        QuoteError.Closed => "closed",
+        temporal.Failure { message, .. } => "failed: $message",
+        temporal.Canceled { details, .. } => "canceled: ${if details.is_empty() { "" } else { details[0].json }}",
+        _ => ?,
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn quoted_locally(what: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    Quotes.execute_local_ask(what, temporal.LocalActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) }) catch {
+        QuoteError.Closed => "closed", temporal.Failure { message, non_retryable, .. } => "$message, ${if non_retryable { "final" } else { "again" }}", _ => ?,
+    }
+}
+
+test "a local activity can't be completed later" {
+    provide { SlipTray.Live, temporal.Worker.Live, Quotes.Live, Quotes.Worker } {
+        std.test.assert_eq("result", temporal.testing.execute_locally(quoted_locally_workflow, "tea")?, "a local activity can't be completed later, final")
+    }
+}
+
+test "an activity that nobody finishes times out, and is tried again" {
+    provide { SlipTray.Live, temporal.Worker.Live, Quotes.Live, Quotes.Worker } {
+        std.test.assert_eq("result", temporal.testing.execute_locally(forgotten_workflow, "tea")?, "failed")
+        let (a, b) = (SlipTray.pick_up(), SlipTray.pick_up())
+        assert a is .Some(x) && x.info.attempt == 1 && b is .Some(y) && y.info.attempt == 2 && x.info.task_token != y.info.task_token
+        assert SlipTray.pick_up().is_none()
+    }
+}
+@derive(temporal.WorkflowFunction)
+pub fn forgotten(what: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    Quotes.execute_ask(what, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(60)), retry: temporal.RetryPolicy { maximum_attempts: .Some(2) } }) catch { QuoteError.Closed => "closed", temporal.Failure { .. } => "failed", _ => ? }
+}
+
+// ---------------------------------------------------------------------------
+// The same on Temporal's server and on ours
+
+priv const QUOTED: [str; 9] = [
+    "stops when nobody asked: Kind.InvalidArgument",
+    "completed: 42",
+    "completed again: Kind.NotFound",
+    "closed",
+    "attempt 1 failed: Kind.NotFound",
+    "attempt 2 had half",
+    "asked to stop: false, then true",
+    "canceled: \"tidied\"",
+    "no such workflow: Kind.NotFound",
+]
+
+/// Waits for an activity to be left open.
+priv fn next_slip() -> Slip needs { SlipTray, std.tasks.Tasks } fails { temporal.Error } {
+    loop (tries: u64 = 0) {
+        if SlipTray.pick_up() is .Some(s) { break s }
+        if tries > 2000 { fail temporal.Error { kind: .Internal, message: "no activity was left open" } }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+        continue(tries + 1)
+    }
+}
+
+/// Who finishes the activity that left `s`, either way.
+priv fn finisher(s: Slip, by_id: bool) -> temporal.AsyncActivityHandle {
+    temporal.Client.get_async_activity_handle(if by_id { temporal.ActivityIdentifier.ById { workflow_id: s.info.workflow_id.clone(), activity_id: s.info.activity_id.clone() } } else { temporal.ActivityIdentifier.TaskToken(s.info.task_token.clone()) })
+}
+priv fn answer_to(r: Result<(), temporal.Error>) -> str { match r { .Ok(_) => "done", .Err(e) => "${e.kind}" } }
+
+priv fn quotes_from(id: str, by_id: bool) -> Vec<str> needs { temporal.Frontend, SlipTray, std.tasks.Tasks, std.sys.Random } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    let out: Vec<str> = []
+    let one = temporal.Client.start_workflow(quoted_workflow, "tea", id: "$id-1", task_queue: id.clone())?
+    let slip = next_slip()?
+    let h = finisher(slip, by_id)
+    out.push("stops when nobody asked: ${answer_to(try h.report_cancellation("tidied"))}")
+    h.complete("42")?
+    out.push("completed: ${one.result()?}")
+    out.push("completed again: ${answer_to(try h.complete("43"))}")
+
+    let two = temporal.Client.start_workflow(quoted_workflow, "tea", id: "$id-2", task_queue: id.clone())?
+    finisher(next_slip()?, by_id).fail_with(QuoteError.Closed.to_failure())?
+    let slip = next_slip()?
+    finisher(slip, by_id).fail_with(temporal.Failure { non_retryable: true, ..QuoteError.Closed.to_failure() })?
+    out.push(two.result()?)
+
+    let three = temporal.Client.start_workflow(quoted_workflow, "tea", id: "$id-3", task_queue: id.clone())?
+    let first = next_slip()?
+    let _ = finisher(first, by_id).heartbeat("half")?
+    finisher(first, by_id).fail_with(temporal.Failure.application("later"))?
+    let second = next_slip()?
+    // The token is the first attempt's.
+    out.push("attempt 1 failed: ${answer_to(try finisher(first, false).complete("late"))}")
+    finisher(second, by_id).complete("attempt ${second.info.attempt} had ${second.so_far}")?
+    out.push(three.result()?)
+
+    let four = temporal.Client.start_workflow(quoted_workflow, "tea", id: "$id-4", task_queue: id.clone())?
+    let h = finisher(next_slip()?, by_id)
+    let before = h.heartbeat("half")?.cancel_requested
+    four.cancel("enough")?
+    let after = loop (tries: u64 = 0) { if h.heartbeat("half")?.cancel_requested { break true }; if tries > 500 { break false }; std.tasks.sleep(std.time.millis(10)) ?? (); continue(tries + 1) }
+    out.push("asked to stop: $before, then $after")
+    h.report_cancellation("tidied")?
+    out.push(four.result()?)
+    out.push("no such workflow: ${answer_to(try temporal.Client.get_async_activity_handle(if by_id { temporal.ActivityIdentifier.ById { workflow_id: "$id-5", activity_id: "1" } } else { h.identifier.clone() }).complete("42"))}")
+    out
+}
+
+priv fn quotes_by(id: str, by_id: bool) -> Vec<str> needs { temporal.Frontend, SlipTray, std.tasks.Tasks, std.sys.Random } fails { temporal.Error } {
+    quotes_from(id, by_id) catch { temporal.Failure { message, .. } => ["failed: $message"].to_vec(), temporal.Canceled { reason, .. } => ["canceled: $reason"].to_vec(), _ => ? }
+}
+
+priv fn quotes_at(at: temporal.ClientOptions, id: str, by_id: bool) -> Vec<str> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let w = temporal.Worker.new(id).register_workflow(quoted_workflow).register_activities(Quotes.activities())
+    provide { temporal.Client.Live(at), SlipTray.Live, Quotes.Live, Quotes.Worker } { scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { w.run_until(stop)? }
+        let got = try quotes_by(id, by_id)
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        got?
+    } }
+}
+
+@tag("live")
+test "an activity is finished from outside on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        for by_id in [false, true] {
+            let got = quotes_at(at, "quotes-${fresh_suffix()}", by_id)?
+            if got != QUOTED { std.test.fail_msg(std.text.join(got, "\n")) }
+        }
+    }
+}
+
+test "an activity is finished from outside on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try quotes_at(at, "quotes", false)
+            stop.cancel()
+            server.join()?
+            let got = got?
+            if got != QUOTED { std.test.fail_msg(std.text.join(got, "\n")) }
+        }
+    }
+}

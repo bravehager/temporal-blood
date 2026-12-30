@@ -108,6 +108,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Why retries stopped (`retry_state`) | yes | `RetryStop`, or cancellation was requested | `RetryState` |
 | Heartbeats and heartbeat timeout | yes | `record_activity_task_heartbeat`, `heartbeat_timeout`, `last_heartbeat_at`, `heartbeat_details`; the reply says if cancellation was requested | `ActivityInfo.heartbeat_timeout`, `last_heartbeat_*` |
 | Cancellation | yes | `cancel_requested_id`, `respond_activity_task_canceled`. A running activity asks `Activity.is_canceled` and stops with `temporal.Canceled` ([DEFINITIONS.md](DEFINITIONS.md#stopping-when-asked)) | `ActivityInfo.cancel_requested` |
+| Finishing an activity later | yes | `temporal.WillCompleteAsync` and `Client.get_async_activity_handle` ([DEFINITIONS.md](DEFINITIONS.md#finishing-later)). Our server takes a task token, but not yet the calls by workflow ID and activity ID | `RespondActivityTaskCompletedById` and the like |
 | Last failure on retries | yes | `last_failure`, in the started event and as the cause of a timeout | `ActivityInfo.retry_last_failure` |
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | yes | in the SDK ([DEFINITIONS.md](DEFINITIONS.md#local-activities)), with the Rust SDK's markers and rules. The schedule-to-close timeout ends one when it falls due; Rust's core can run past it while one waits for a slot or a retry. Go and Java write other markers, which aren't read | markers (`RecordMarker`) |

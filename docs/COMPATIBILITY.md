@@ -24,9 +24,9 @@ When something is built, go through the rows that name it, then run `tools/count
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
 | Features | 141 | 65 | 0 | 69 | 7 |
-| Python hello samples | 22 | 17 | 0 | 4 | 1 |
-| Rust tests, in groups | 128 | 70 | 10 | 46 | 2 |
-| Rust tests, one by one | 285 | 183 | 28 | 72 | 2 |
+| Python hello samples | 22 | 18 | 0 | 3 | 1 |
+| Rust tests, in groups | 128 | 71 | 10 | 45 | 2 |
+| Rust tests, one by one | 285 | 184 | 28 | 71 | 2 |
 
 ## Blockers
 
@@ -35,14 +35,13 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 23 | 13 | 9 |
-| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 10 | 7 | 5 |
+| payload conversion | SDK | Custom converters, codecs, serialization context | 17 | 11 | 7 | 5 |
 | worker versioning | both | Routing tasks by build ID and deployments | 10 | 10 | 2 | 2 |
 | describe and list | both | DescribeWorkflowExecution, listing and visibility | 7 | 1 | 4 | 2 |
 | schedules and cron | server | Keeping and running schedules, and cron schedules on a workflow start. The client works with a Temporal server | 7 | 6 | 0 | 0 |
 | worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
 | search attributes | both | Setting at start, upserting from workflow code, attributes of a namespace, and reading | 3 | 0 | 4 | 3 |
 | eager execution | both | Eager workflow start and eager activity dispatch | 2 | 2 | 2 | 2 |
-| async activity completion | both | Leaving an activity open and completing it later, by token or ID | 2 | 1 | 1 | 1 |
 | failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 0 | 1 | 1 |
 | activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
 | start options | both | Start delay, priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
@@ -170,7 +169,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | search_attributes/set (specification only) | blocked | search attributes, describe and list |
 | search_attributes/upsert (specification only) | blocked | search attributes, describe and list |
 | serialization_context/activity_payloads | blocked | payload conversion |
-| serialization_context/async_activity_completion | blocked | payload conversion, async activity completion |
+| serialization_context/async_activity_completion | blocked | payload conversion |
 | serialization_context/child_workflow_payloads | blocked | payload conversion |
 | serialization_context/child_workflow_payloads_default_id | blocked | payload conversion |
 | serialization_context/continue_as_new | blocked | payload conversion |
@@ -214,7 +213,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_activity_method | works | "an order is charged once": the activities' layer `needs` a ledger service |
 | hello_activity_multiprocess | works | Its workflow is the heartbeat sample: demo `heartbeat`. The process pool is particular to Python |
 | hello_activity_retry | works | `samples/hello_activity_retry`, "the activity succeeds on its fourth attempt" |
-| hello_async_activity_completion | blocked | async activity completion |
+| hello_async_activity_completion | works | "an activity is finished from outside on our server" |
 | hello_cancellation | works | "workflow code cancels, is canceled and cleans up, on a real server" |
 | hello_change_log_level | not planned | Configures Python's logging of workflow task failures |
 | hello_child_workflow | works | "children start, end and are canceled on our server" |
@@ -261,7 +260,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: Activity interceptors | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_activity_execution`, `activity_inbound_interceptor_can_mutate_activity_input`, `activity_interceptor_observes_activity_error` |
 | activities.rs: Activity interceptors around local activities | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_local_activity_execution` |
 | activities.rs: Activity interceptors around panics | blocked | worker execution and options | `activity_interceptor_observes_activity_panic` |
-| activities.rs: Completing an activity later | blocked | async activity completion | `async_activity_completion_workflow` |
+| activities.rs: Completing an activity later | works | "an activity is finished from outside on our server" | `async_activity_completion_workflow` |
 | activities.rs: Activity summary | works | "a summary goes out with the command" | `pass_activity_summary_to_metadata` |
 | cancel_external.rs: Cancel another workflow from a workflow | works | "children start, end and are canceled on our server", "a workflow signals its child and another workflow, and cancels both", "a signal or a cancel that can't be passed on fails" | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
 | cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | untested | Cancel a workflow that waits for one of each at once | `workflow_cancellation_propagates_to_operations` |

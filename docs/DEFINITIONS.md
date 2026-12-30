@@ -21,6 +21,7 @@ The model is ahead of the code.
 |---|---|
 | Activities, typed failures, heartbeats | built |
 | Local activities | built |
+| Finishing an activity later, from elsewhere | built |
 | Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
@@ -251,6 +252,44 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 - Raised when nobody asked, `temporal.Canceled` is an application failure of
   type `UnrequestedCancellation`, retried like any other. The server would
   refuse to record it as canceled.
+
+### Finishing later
+
+An activity can return while its work goes on elsewhere: a person decides, or
+another system calls back. It passes on what stands for it, and raises
+`temporal.WillCompleteAsync`, which the operation lists in its `fails` row:
+
+```blood
+fn approve(order: str) -> str fails { ApprovalError, temporal.WillCompleteAsync } {
+    Inbox.ask(order, temporal.Activity.info().task_token)
+    fail temporal.WillCompleteAsync {}
+}
+```
+
+The worker has a free slot again, and the workflow goes on waiting. Any program
+with a client can then finish the activity:
+
+```blood
+let h = temporal.Client.get_async_activity_handle(.TaskToken(token))
+if h.heartbeat("asked twice")?.cancel_requested { h.report_cancellation("asked twice")? }
+else { h.complete("yes")? }
+```
+
+- `h.fail_with(ApprovalError.Refused.to_failure())?` fails the attempt. The
+  retry policy says whether there is another, which runs the function again.
+- A token stands for one attempt. `.ById { workflow_id, activity_id }` stands for
+  the one that runs when the call arrives, and needs nothing but the
+  `activity_id` in the activity's info.
+- The timeouts still count, so set a `StartToClose` that is long enough. With a
+  `heartbeat_timeout`, whoever finishes the activity has to send the heartbeats
+  too. They are sent as they come.
+- Heartbeats that the function recorded and the worker hadn't sent when it
+  returned are dropped.
+- Once the activity is over, calls fail with `NotFound`. `report_cancellation`
+  fails with `InvalidArgument` if the workflow didn't ask it to stop.
+- The type of the result isn't checked against the activity's.
+- A [local activity](#local-activities) can't be finished later. It fails for
+  good.
 
 ### Local activities
 
