@@ -96,5 +96,5 @@ Both servers with a file, our worker (histories kept) and the Rust client. The l
 | 5 x 100 KB, 10 at once | 34 to 46 | 18 to 22 | 219 to 294 ms | 427 to 545 ms | 16 to 22 ms | 63 to 84 ms | 38 MB | 344 MB |
 
 - **Waits for the disk.** For a workflow with one activity Temporal has 16 to 17, counted with `strace`. Ours has 0.6 with 20 clients and 6 with one, as it commits all that came in together at once ([DESIGN.md](../../docs/DESIGN.md#storage)).
-- **What is left for ours.** By profile, two thirds of the server's CPU goes to SQLite itself. Up to 15% is reading the same SQL again for every call.
+- **What is left for ours.** By profile, some 70% of the server's CPU goes to SQLite itself, and 16% of all to reading the same SQL again for every call.
 - In memory, our server does some 3000 a second of the first.
