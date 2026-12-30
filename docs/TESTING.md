@@ -446,15 +446,7 @@ A restart is of the whole server, or of its history or matching service alone. H
 
 In half of the runs, history also has two or three hosts, and shards move between them, sometimes while a request is being written. Each host hears of that at its own time (`tests/shard_moves.blood`). A client that waits to try again gives them time to.
 
-The faults are layers that wrap the real ones. Only calls between history and matching have no layer of their own. They ask `Dispatch` whether they get through:
-
-```blood
-provide {
-    temporal.server.Persistence.Memory, temporal.testing.internal.Executions.Faulty, temporal.testing.internal.Tasks.Faulty,
-    temporal.testing.internal.Chaos.Swarm, temporal.testing.internal.Dispatch.Chaos,
-    temporal.server.Frontend.InProcess, temporal.testing.internal.Frontend.Faulty,
-} { sim.run(..) }
-```
+The faults are layers that wrap the real ones: the two stores, and `temporal.Frontend` for the calls of clients and workers. Calls between history and matching have no layer of their own. They ask `temporal.server.Dispatch` whether they get through. `tests/sim.blood` provides them all.
 
 We only inject what a real Temporal deployment can do. Otherwise the simulator would report bugs that can't happen.
 
@@ -620,7 +612,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code and the counts in COMPATIBILITY.md, checks that the compiler refuses workflows that read the real clock (`tools/check-determinism.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock (`tools/check-determinism.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 ### Tags
 
