@@ -1,0 +1,290 @@
+/// Workflows that stay in memory between their tasks.
+///
+/// The code of a kept run is on a thread of its own. When its main function
+/// has nothing more in history, the thread hands over what the task comes to
+/// and sleeps, inside the call that waits. The next task brings the events
+/// since, and the call goes on. So a task costs what is new in it, and not
+/// what the run did before.
+///
+/// Nothing depends on a run being kept. The thread can be told to leave at any
+/// time: then the wait raises `Suspend`, as it does in a run that isn't kept.
+/// `Context.extend` leaves the engine as it would be if the code had run again
+/// from its start, and says so if it can't: then the caller runs it again.
+namespace temporal
+
+/// The next workflow task of a kept run.
+linear struct temporal.internal.Feed {
+    /// The events since the task before was started.
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+    messages: Vec<temporal.api.protocol.v1.Message>
+    log_from: Option<std.log.Level>
+    answers: std.sync.Sink<internal.KeptAnswer>
+}
+
+/// What the thread of a kept run answers to a task.
+linear enum temporal.internal.KeptAnswer {
+    /// The code waits. `next` takes the next task, once. To let go of it is to
+    /// tell the thread to leave.
+    Waits { done: internal.Activation, next: std.sync.Sink<internal.Feed> }
+    /// The code has left. That can also be because it can't be kept where it
+    /// waits, as inside `temporal.all`.
+    Left(internal.Activation)
+    /// The task takes a run from the start.
+    Restart
+}
+
+/// Who waits for the answer to the task that a kept run is at. `.None` once
+/// it has it.
+linear struct temporal.internal.Desk {
+    answers: Option<std.sync.Sink<internal.KeptAnswer>>
+}
+fn temporal.internal.Desk.new(move answers: std.sync.Sink<internal.KeptAnswer>) -> internal.Desk { internal.Desk { answers: .Some(move answers) } }
+priv fn temporal.internal.Desk.answer(mut d: internal.Desk, move a: internal.KeptAnswer) {
+    let to = std.mem.replace(mut d.answers, .None)
+    if move to is .Some(sink) { let sent = sink.try_send(move a); internal.drop_unsent(move sent); std.sync.Sink.release(move sink) } else { internal.KeptAnswer.drop(move a) }
+}
+fn temporal.internal.drop_unsent(move r: Result<(), std.sync.SendError<internal.KeptAnswer>>) {
+    match move r { .Ok(_) => {}, .Err(.Full { item }) => internal.KeptAnswer.drop(move item), .Err(.Closed { item }) => internal.KeptAnswer.drop(move item) }
+}
+fn temporal.internal.KeptAnswer.drop(move a: internal.KeptAnswer) { match move a { .Waits { done: _, next } => std.sync.Sink.release(move next), .Left(_) => {}, .Restart => {} } }
+fn temporal.internal.Desk.close(move d: internal.Desk) {
+    let internal.Desk { answers } = move d
+    if move answers is .Some(sink) { std.sync.Sink.release(move sink) }
+}
+
+/// Whether the thread can sleep where the code has stopped, and the run go on
+/// from there.
+priv fn temporal.internal.Context.can_wait_here(c: internal.Context) -> bool {
+    c.suspended && c.kept && c.error.is_none() && c.running.is_none() && c.groups.is_empty() && c.patches.denied.is_none() && c.too_early.is_none()
+        && c.unnumbered.is_none() && c.tasks.len() == c.completed + 1 && !c.work_is_local_and_open()
+}
+priv fn temporal.internal.Context.work_is_local_and_open(c: internal.Context) -> bool { !c.local_starts.is_empty() && !c.outstanding().is_empty() }
+
+/// What the task comes to where the code waits. What it issued stays in the
+/// engine, to be compared with what history then has.
+priv fn temporal.internal.Context.hand_over(mut c: internal.Context) -> internal.Activation {
+    for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
+    c.sent = [i.clone() for i in c.new_commands]
+    let commands = c.to_send()
+    internal.Activation { completion: .Commands(commands), messages: std.mem.take(mut c.messages), answers: [], logs: std.mem.take(mut c.logs), metrics: std.mem.take(mut c.metrics) }
+}
+
+/// The main function has stopped to wait. If the run is kept, this gives the
+/// worker what the task comes to and sleeps until the next one. True if the
+/// call that waits can go on, false if the code has to leave.
+fn temporal.internal.Engine.waits_for_task(e: internal.Engine) -> bool {
+    if !e.ctx.with({ c => c.can_wait_here() }) { return false }
+    e.desk.with { mut d => {
+        let taken = std.mem.replace(mut d, .None)
+        let .Some(desk) = move taken else { return false }
+        let done = e.ctx.with { mut c => c.hand_over() }
+        let next = desk.wait_for_feed(done)
+        internal.leave_desk(std.mem.replace(mut d, .Some(move desk)))
+        let .Some(feed) = next else { return false }
+        e.ctx.with { mut c => c.extend(feed) }
+    } }
+}
+/// `.None` once nobody can send any more.
+priv fn temporal.internal.Desk.wait_for_feed(mut d: internal.Desk, move done: internal.Activation) -> Option<internal.Events> {
+    // It closes when its last sink goes, and this is the only one.
+    let feeds: std.sync.Channel<internal.Feed> = std.sync.Channel.new(0)
+    d.answer(.Waits { done, next: feeds.sink() })
+    let got = try feeds.recv()
+    std.sync.Channel.close_drain(move feeds) { move f => internal.drop_feed(move f) }
+    match move got {
+        .Ok(feed) => {
+            let internal.Feed { events, messages, log_from, answers } = move feed
+            let before = std.mem.replace(mut d.answers, .Some(move answers))
+            if move before is .Some(sink) { std.sync.Sink.release(move sink) }
+            .Some(internal.Events { events, messages, log_from })
+        },
+        .Err(_) => .None,
+    }
+}
+struct temporal.internal.Events {
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+    messages: Vec<temporal.api.protocol.v1.Message>
+    log_from: Option<std.log.Level>
+}
+
+/// Adds what history has got since the task in flight, and the next task, as
+/// `internal.context_of` would for the whole of it. False if that takes a run
+/// from the start.
+priv fn temporal.internal.Context.extend(mut c: internal.Context, move feed: internal.Events) -> bool {
+    let internal.Events { events, messages, log_from } = move feed
+    let last = c.tasks.len()
+    let ours = events.len() > 0 && events[0].attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) && a.started_event_id.to_u64() == c.tasks[last - 1].started_id
+    if !ours { c.restarts = true; return false }
+    let visible: Option<u64> = .Some(last + 1)
+    let collecting = true
+    let pending: Option<internal.Task> = .None
+    for e in move events {
+        let is_command = internal.is_command_event(e)
+        if collecting && !is_command && !(e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(_)) | .Some(.ActivityTaskCanceledEventAttributes(_))) { collecting = false }
+        c.child_ids.note(e)
+        match e.attributes {
+            .Some(.WorkflowTaskCompletedEventAttributes(a)) => c.answered_by.push(version_in(a)),
+            .Some(.WorkflowTaskStartedEventAttributes(a)) => pending = .Some(internal.Task {
+                number: c.tasks[last - 1].number + 1, started_time: internal.from_wire_timestamp(e.event_time) ?? internal.epoch(), suggests: a.suggest_continue_as_new,
+                started_id: e.event_id.to_u64(), history_size: std.num.max(a.history_size_bytes, 0).to_u64(), commands: [],
+            }),
+            .Some(.WorkflowTaskTimedOutEventAttributes(_)) => pending = .None,
+            .Some(.WorkflowTaskFailedEventAttributes(a)) => { if !a.new_run_id.is_empty() { c.restarts = true; return false }; pending = .None },
+            .Some(.TimerStartedEventAttributes(a)) => if Handle.from_id(.Timer, a.timer_id) is .Some(h) { c.known_timers = std.num.max(c.known_timers, h.seq) },
+            .Some(.ActivityTaskScheduledEventAttributes(a)) => if Handle.from_id(.Activity, a.activity_id) is .Some(h) { c.known_activities = std.num.max(c.known_activities, h.seq) },
+            // Only a reset brings the second.
+            .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(_)) => { c.restarts = true; return false },
+            .Some(.MarkerRecordedEventAttributes(_)) => {
+                if local_end_in(e).is_some() { c.restarts = true; return false }
+                if patch_in(e) is .Some(p) {
+                    let all = c.patches.marked_in.get_cloned(p.id) ?? []
+                    all.push(last)
+                    c.patches.marked_in.insert(p.id.clone(), move all)
+                }
+            },
+            _ => {},
+        }
+        c.note_outcome(e, visible)
+        if collecting && is_command { c.tasks[last - 1].commands.push(move e) }
+    }
+    let .Some(next) = pending else { c.restarts = true; return false }
+    c.tasks[last - 1].issued = std.mem.take(mut c.sent)
+    // What the tasks before issued has been compared, and nothing asks again.
+    if last >= 2 { c.tasks[last - 2].issued = []; c.tasks[last - 2].checked = 0; c.tasks[last - 2].commands = []; c.tasks[last - 2].consumed = 0 }
+    // The numbers of what the server never heard of are free again.
+    loop (i: u64 = c.work.len()) {
+        if i == 0 || c.work[i - 1].started_in < last { break }
+        if c.work[i - 1].withdrawn && c.work[i - 1].local.is_none() { c.work[i - 1].recorded = .None }
+        continue(i - 1)
+    }
+    c.timers = c.known_timers
+    c.activities = c.known_activities
+    c.completed = last
+    for i in 0..c.updates.len() { c.updates[i].is_new = false }
+    c.tasks.push(next)
+    c.receive(messages)
+    c.log_from = log_from
+    c.suspended = false
+    c.void_calls = 0
+    c.waits = []
+    true
+}
+
+/// Runs the code of a kept run on this thread, from the start of `history`,
+/// until it leaves.
+fn temporal.internal.keep<W: WorkflowSet>(w: W, move first: internal.KeptStart) {
+    let internal.KeptStart { history, messages, run, log_from, answers } = move first
+    internal.activate_kept(w, history.view_of(), messages.view_of(), log_from, run, internal.Hints.none(), internal.Desk.new(move answers))
+}
+
+/// A run to keep, and the task that it begins with.
+linear struct temporal.internal.KeptStart {
+    history: Vec<temporal.api.history.v1.HistoryEvent>
+    messages: Vec<temporal.api.protocol.v1.Message>
+    run: internal.TaskRun
+    log_from: Option<std.log.Level>
+    answers: std.sync.Sink<internal.KeptAnswer>
+}
+
+fn temporal.internal.leave_desk(move desk: Option<internal.Desk>) { if move desk is .Some(d) { internal.Desk.close(move d) } }
+
+/// The code has left, with the last answer.
+priv fn temporal.internal.leave_with(move d: internal.Desk, move a: internal.KeptAnswer) {
+    d.answer(move a)
+    internal.Desk.close(move d)
+}
+
+/// `internal.activate_hinted` for a run to keep. The answers go to
+/// `desk`.
+fn temporal.internal.activate_kept<W: WorkflowSet>(w: W, history: [temporal.api.history.v1.HistoryEvent], messages: [temporal.api.protocol.v1.Message], log_from: Option<std.log.Level>, run: internal.TaskRun, hints: internal.Hints, move desk: internal.Desk) {
+    let start = internal.context_of(history, [], hints)
+    start.info = workflow_info(history, run)
+    start.own_version = run.by.deployment_version.clone()
+    start.log_from = log_from
+    start.receive(messages)
+    start.kept = true
+    start.known_timers = start.timers
+    start.known_activities = start.activities
+    let first_task = start.tasks.len()
+    let ty = start.workflow_type.clone()
+    let args = start.args.clone()
+    let engine = internal.Engine.new(move start, .None, .Some(move desk))
+    let exit: Exit = try { Exit.Returned(w.run(engine, ty, args)?) } catch {
+        Suspend { .. } => .Suspended,
+        Canceled { reason, details } => .Canceled(Canceled { reason: reason.clone(), details: details.clone() }),
+        Failure { message, kind, non_retryable, details, activity, child } => .Raised(Failure { message: message.clone(), kind: kind.clone(), non_retryable, details: details.clone(), activity: activity.clone(), child: child.clone() }),
+    }
+    let internal.Engine { ctx, listener, desk: back } = move engine
+    internal.release(std.sync.Mutex.into_inner(move listener))
+    let c = std.sync.Mutex.into_inner(move ctx)
+    let .Some(mine) = move std.sync.Mutex.into_inner(move back) else { return }
+    // As in `activate_hinted`. Later tasks don't have the whole history here.
+    let numbers = c.learned()
+    if c.patches.denied.is_some() || c.too_early.is_some() || numbers.is_some() {
+        if c.tasks.len() != first_task { internal.leave_with(move mine, .Restart); return }
+        let more = internal.Hints { denied: hints.denied.clone(), numbers: numbers ?? Map.new(), apart: hints.apart.clone() }
+        if c.patches.denied is .Some(id) { more.denied.push(id.clone()); more.numbers = Map.new() }
+        else if c.too_early is .Some(i) { more.apart.push(c.locals[i].end.seq); more.numbers = Map.new() }
+        internal.activate_kept(w, history, messages, log_from, run, more, move mine)
+        return
+    }
+    if c.restarts { internal.leave_with(move mine, .Restart); return }
+    c.answering = .None
+    let logs = std.mem.take(mut c.logs)
+    let metrics = std.mem.take(mut c.metrics)
+    let last: internal.Activation = match move internal.finished(mut c, exit) {
+        .Commands(commands) => {
+            for i in 0..c.updates.len() { if c.updates[i].is_new && !c.updates[i].taken { c.reject_unknown(i) } }
+            internal.Activation { completion: .Commands(commands), messages: std.mem.take(mut c.messages), answers: [], locals: if c.suspended { c.outstanding() } else { [] }, logs, metrics }
+        },
+        .Failed { cause, message } => internal.Activation { completion: .Failed { cause, message }, answers: [], logs, metrics },
+    }
+    internal.leave_with(move mine, .Left(last))
+}
+
+/// A run that is kept, for tests and benchmarks: the worker has its own way
+/// (workflow_tasks.blood).
+pub linear struct temporal.internal.KeptRun { priv next: std.sync.Sink<internal.Feed> }
+
+/// What a task of a kept run came to, and the run if it is still kept.
+pub enum temporal.internal.KeptEnd {
+    Done(internal.Activation)
+    Restart
+}
+fn temporal.internal.step_of(move answers: std.sync.Channel<internal.KeptAnswer>) -> (internal.KeptEnd, Option<internal.KeptRun>) {
+    let got = answers.recv() ?? internal.KeptAnswer.Restart
+    std.sync.Channel.close_drain(move answers) { move a => internal.KeptAnswer.drop(move a) }
+    match move got {
+        .Waits { done, next } => (.Done(done), .Some(internal.KeptRun { next })),
+        .Left(done) => (.Done(done), .None),
+        .Restart => (.Restart, .None),
+    }
+}
+/// Runs `w` on another thread for the task that `history` ends with, and gives
+/// what `f` returns, which can go on with the run. The thread is gone then.
+pub fn temporal.internal.with_kept<W: WorkflowSet, R: std.Portable>(w: W, history: Vec<temporal.api.history.v1.HistoryEvent>, f: (internal.KeptEnd, move Option<internal.KeptRun>) -> R) -> R needs { std.tasks.Tasks } {
+    let answers: std.sync.Channel<internal.KeptAnswer> = std.sync.Channel.new(0)
+    let start: std.sync.Mutex<Option<internal.KeptStart>> = std.sync.Mutex.new(.Some(internal.KeptStart { history: history.clone(), messages: [], run: internal.TaskRun {}, log_from: .None, answers: answers.sink() }))
+    let r = scope {
+        let t = fork { let s = start.with { mut s => std.mem.replace(mut s, .None) }; if move s is .Some(first) { internal.keep(w, move first) } }
+        let (first, run) = internal.step_of(move answers)
+        let r = f(first, move run)
+        t.join_ok()
+        r
+    }
+    if move std.sync.Mutex.into_inner(move start) is .Some(s) { let internal.KeptStart { answers, .. } = move s; std.sync.Sink.release(move answers) }
+    r
+}
+/// The next task, with the events since the last one was started.
+pub fn temporal.internal.KeptRun.go_on(move k: internal.KeptRun, move events: Vec<temporal.api.history.v1.HistoryEvent>, move messages: Vec<temporal.api.protocol.v1.Message>) -> (internal.KeptEnd, Option<internal.KeptRun>) {
+    let internal.KeptRun { next } = move k
+    let answers: std.sync.Channel<internal.KeptAnswer> = std.sync.Channel.new(0)
+    let sent = next.try_send(internal.Feed { events, messages, log_from: .None, answers: answers.sink() })
+    match move sent { .Ok(_) => {}, .Err(.Full { item }) => internal.drop_feed(move item), .Err(.Closed { item }) => internal.drop_feed(move item) }
+    std.sync.Sink.release(move next)
+    internal.step_of(move answers)
+}
+fn temporal.internal.drop_feed(move f: internal.Feed) { let internal.Feed { answers, .. } = move f; std.sync.Sink.release(move answers) }
+/// Has the code leave.
+pub fn temporal.internal.KeptRun.evict(move k: internal.KeptRun) { let internal.KeptRun { next } = move k; std.sync.Sink.release(move next) }
+pub fn temporal.internal.let_go(move k: Option<internal.KeptRun>) { if move k is .Some(run) { run.evict() } }
