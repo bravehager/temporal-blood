@@ -26,13 +26,16 @@ from pathlib import Path
 
 BUILD = Path(__file__).resolve().parents[2] / "build"
 RUST = str(BUILD / "perf-rust/release/temporal-perf-rust")
-WORKERS = {"blood": [str(BUILD / "temporal-perf-worker")], "rust": [RUST, "worker"]}
+BLOOD = str(BUILD / "temporal-perf-worker")
+# What follows the address and the queue: how many histories ours keeps, off by
+# default. 1000 is Rust's default.
+WORKERS = {"blood": ([BLOOD], []), "blood kept": ([BLOOD], ["1000"]), "rust": ([RUST, "worker"], [])}
 OURS = str(BUILD / "temporal-blood-server")
 SERVERS = {
     "ours": lambda port, file: [OURS, port],
     "ours-file": lambda port, file: [OURS, port, "--db-filename", file],
     "temporal-file": lambda port, file: [
-        str(BUILD / "temporal-cli/temporal"), "server", "start-dev", "--headless", "--ip", "127.0.0.1", "--port", port, "--db-filename", file, "--log-level", "error"
+        str(BUILD / "temporal-cli/temporal"), "server", "start-dev", "--headless", "--ip", "127.0.0.1", "--port", port, "--db-filename", file, "--sqlite-pragma", "journal_mode=wal", "--log-level", "error"
     ],
 }
 # What to load the worker with: kind, its size, workflows open at once, seconds.
@@ -84,7 +87,8 @@ def run_on(server_command, file, worker, kind, size, at_once, seconds):
     wait_for(port)
     # Temporal's opens its port before its default namespace can be used.
     time.sleep(3 if "temporal-cli" in server_command("", "")[0] else 0.1)
-    process = on_cores("3", [*worker, address, "q"])
+    command, options = worker
+    process = on_cores("3", [*command, address, "q", *options])
     try:
         time.sleep(0.8)
         before = cpu_seconds(process.pid), cpu_seconds(server.pid)
@@ -116,4 +120,4 @@ for name in args[1:] or SCENARIOS:
     for language, worker in WORKERS.items():
         rows = [run(SERVERS[server_name], worker, *SCENARIOS[name]) for _ in range(rounds)]
         spans = [f"{column} {shown(min(values))} to {shown(max(values))}" for column, values in zip(COLUMNS, zip(*rows))]
-        print(f"{server_name:13} {name:18} {language:6} {' | '.join(spans)}", flush=True)
+        print(f"{server_name:13} {name:18} {language:10} {' | '.join(spans)}", flush=True)

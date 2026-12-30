@@ -36,19 +36,29 @@ Two fifths of the CPU that our worker uses for `throughput_stress` goes to readi
 
 ## Beside the Rust SDK
 
-`compare.py` runs our worker (`worker.blood`) and a Rust one (`rust/`) with the same workflows, server and client. Its first lines say what to build. Both use their default settings.
+`compare.py` runs our worker (`worker.blood`) and a Rust one (`rust/`) with the same workflows, server and client. Its first lines say what to build. Rust uses its default settings, which keep up to 1000 workflows between their tasks. Ours runs with its defaults, and again with `max_cached_workflows: 1000`, which keeps their histories.
 
-Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon, with the worker on a core of its own and our server in memory. The least and the most of two runs.
+Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon, with the worker on a core of its own and our server in memory. The least and the most of three runs. Histories are only kept on one core since the commit "Keep histories on a machine with one CPU too".
 
-| | Median time of a workflow, ours | Rust | Worker's CPU for one, ours | Rust | Worker's peak memory, ours | Rust |
-|---|---|---|---|---|---|---|
-| 1 activity, 20 at once | 5.5 ms | 17 ms | 0.22 to 0.23 ms | 0.84 ms | 17 MB | 19 MB |
-| 10 activities in turn, 20 at once | 45 to 47 ms | 79 to 80 ms | 2.3 to 2.4 ms | 4.0 ms | 32 MB | 21 MB |
-| 2 signals, 1000 at once | 254 to 294 ms | 544 to 614 ms | 0.19 to 0.21 ms | 0.43 to 0.50 ms | 29 MB | 21 MB |
-| 100 signals, 5 at once | 39 ms | 40 ms | 8.4 to 8.6 ms | 8.0 ms | 23 MB | 18 MB |
-| 50 updates, 5 at once | 155 to 232 ms | 86 to 93 ms | 36 to 42 ms | 15 to 16 ms | 55 MB | 19 MB |
-| 5 activities with 100 KB each, 10 at once | 92 to 113 ms | 63 ms | 10 to 11 ms | 6.3 ms | 98 MB | 34 MB |
-| 500 activities in turn, alone | 2.8 to 2.9 s | 0.3 s | 1.8 to 1.9 s | 0.27 to 0.30 s | 31 MB | 19 MB |
+| Median time of a workflow | Ours | Ours, histories kept | Rust |
+|---|---|---|---|
+| 1 activity, 20 at once | 6.0 to 6.4 ms | 6.5 to 7.0 ms | 19 to 21 ms |
+| 10 activities in turn, 20 at once | 43 to 60 ms | 35 to 44 ms | 95 to 100 ms |
+| 2 signals, 1000 at once | 265 to 311 ms | 264 to 283 ms | 502 to 551 ms |
+| 100 signals, 5 at once | 40 to 43 ms | 39 to 55 ms | 44 to 56 ms |
+| 50 updates, 5 at once | 119 to 125 ms | 73 to 80 ms | 96 to 116 ms |
+| 5 activities with 100 KB each, 10 at once | 71 to 74 ms | 52 to 63 ms | 57 to 59 ms |
+| 500 activities in turn, alone | 3.0 to 3.3 s | 0.59 to 0.60 s | 0.32 to 0.39 s |
+
+| Worker's CPU for one, and its peak memory | Ours | Ours, histories kept | Rust |
+|---|---|---|---|
+| 1 activity, 20 at once | 0.27 to 0.30 ms, 17 MB | 0.24 to 0.26 ms, 15 MB | 1.0 ms, 19 MB |
+| 10 activities in turn, 20 at once | 2.3 to 2.9 ms, 29 MB | 1.8 to 2.1 ms, 31 MB | 4.7 to 5.1 ms, 21 MB |
+| 2 signals, 1000 at once | 0.19 to 0.23 ms, 31 MB | 0.18 to 0.19 ms, 49 MB | 0.41 to 0.46 ms, 21 MB |
+| 100 signals, 5 at once | 8.4 to 9.1 ms, 20 MB | 8.2 to 10 ms, 34 MB | 9.1 to 11 ms, 19 MB |
+| 50 updates, 5 at once | 25 ms, 34 MB | 15 to 16 ms, 31 MB | 17 to 19 ms, 19 MB |
+| 5 activities with 100 KB each, 10 at once | 7.1 to 7.5 ms, 67 MB | 5.2 to 6.6 ms, 42 MB | 5.7 to 5.8 ms, 36 MB |
+| 500 activities in turn, alone | 1.9 to 2.1 s, 33 MB | 0.57 to 0.60 s, 40 MB | 0.31 to 0.35 s, 19 MB |
 
 | One replay of the same history | Ours | Rust |
 |---|---|---|
@@ -56,8 +66,20 @@ Measured on December 30, 2026 with Rust SDK 1.4.0, on 4 cores of a 2.3 GHz Xeon,
 | 200 signals, 562 events | 0.35 ms | 10.6 to 10.8 ms |
 | 200 updates, 1005 events | 1.3 ms | 20 ms |
 
-- **Where ours is faster**, workflows are short, or all the time goes to the engine. Rust's core and its SDK pass each other protobuf messages, and it runs a state machine per timer and activity.
-- **Where Rust is faster**, a workflow has many tasks, or large payloads. Rust keeps a workflow between its tasks and gets only the new events, now that our server has sticky queues. Our worker reads and replays all of the history for every task.
+- **Where ours is faster**, workflows are short, or most of the time goes to the engine. Rust's core and its SDK pass each other protobuf messages, and it runs a state machine per timer and activity.
+- **Where Rust is faster**, a workflow has hundreds of tasks. Rust keeps the workflow itself between them. Ours runs its code from the start for each, even with its history kept.
+
+Where the worker's CPU goes with 500 activities, from one profile of each:
+
+| | Without histories | Kept |
+|---|---|---|
+| Decoding the history | 23% | 1% |
+| Reading the decoded history into the engine | 9% | 25% |
+| Running the code from its start | 11% | 37% |
+| The rest of the engine | 2% | 7% |
+| Everything else: gRPC, the network, answers, activities, threads, freeing memory | 55% | 30% |
+
+So with histories kept, some 70% of the time is still spent on going through the workflow from its start: 0.4 of the 0.6 s.
 
 ## Beside Temporal's dev server
 
