@@ -339,7 +339,7 @@ def main():
             found = first_failure(setup, work)
             if not found["found"] and not name.endswith("-one"):
                 raise SystemExit(f"{name} found no planted bug in {PATIENCE} s: is it in the program that ran?")
-            log(f"  {found['seconds']:7.2f} s  {name} finds its bug, not counted")
+            log(f"  {found['seconds']:7.2f} s  {name}: {'found its bug' if found['found'] else 'nothing found'} in {found['cases']} cases, not counted")
 
         rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items()}
         for number in range(options.rounds):
