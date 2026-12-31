@@ -8,7 +8,7 @@ This benchmark runs tests of the same four workflows in several setups and measu
 benchmarks/testing/run.py
 ```
 
-It takes about as long as on GitHub, 20 to 25 minutes. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The report goes to `build/benchmark/report.md`. `--rounds 3` is quicker and less certain.
+It takes about 20 minutes, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The report goes to `build/benchmark/report.md`. `--rounds 3` is quicker and less certain.
 
 ## What is compared
 
