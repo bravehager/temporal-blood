@@ -160,7 +160,14 @@ Delete activity execution:            14
 activity not found for ID: w-..:      26
 ```
 
-To see it, with `temporal server start-dev`: start an activity on a queue without a worker, call `PollActivityExecution` for it, and call `DeleteActivityExecution` while that waits. Do it a few times.
+We counted with `temporal server start-dev`, with server and client on one machine of four cores, by doing this 40 times, one after the other:
+
+1. Call `StartActivityExecution` with a new activity ID, on a queue without a worker, with a start-to-close timeout of 5 seconds.
+2. On the same connection, call `PollActivityExecution` with that ID and no run ID, and leave it waiting.
+3. After 200 ms, call `DeleteActivityExecution` with that ID and no run ID.
+4. Note the answer to the second call: the message of the outcome's failure, or the error.
+
+How often each comes up is a matter of timing, and differs from one machine to the next.
 
 **Cause.** The write that terminates the activity also adds the task that deletes it. It wakes whoever waits, and `pollComponent` (`service/history/chasm_engine.go`) then loads the activity again to see how it ended. If the task was faster, the activity is gone.
 
