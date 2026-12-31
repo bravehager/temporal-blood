@@ -25,7 +25,7 @@ priv const MAX_UNCLAIMED: u64 = 50
 
 /// What `simulate` needs from a test: a virtual clock, which activities
 /// share, stderr for the story of a failed run, and what a client uses.
-pub layer Simulated = { std.sys.Clock.Test, std.sys.SystemStdio, temporal.Worker.Live, internal.Recorder.Memory, temporal.testing.internal.Frontend.Simulated, internal.SeededRandom, std.tasks.Tasks.Deterministic }
+pub layer Simulated = { std.sys.Clock.Test, std.sys.SystemStdio, temporal.Worker.Live, internal.Simulation.TwoThreads, temporal.testing.internal.Frontend.Simulated, internal.SeededRandom, std.tasks.PoolTasks }
 
 /// The in-memory server behind the faults `internal.Chaos` picks, with tasks in the
 /// order it picks.
@@ -84,54 +84,62 @@ priv layer FaultyServer = { temporal.server.Persistence.Memory, temporal.testing
 /// `Failure` if the workflow fails or can't finish, or if its code doesn't
 /// replay to the same history.
 pub fn simulate<I, O: std.Json, H, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, options: SimulateOptions = SimulateOptions {}) -> O needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
-    result_of<O>(def.name, simulate_on_tape(mut tape, def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)), options, internal.Keeping.new(options.max_cached_workflows))?.history)?
+    provide { internal.Simulation.NoClient } {
+        result_of<O>(def.name, simulate_on_tape(mut tape, def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)), options, internal.Keeping.new(options.max_cached_workflows))?.history)?
+    }
 }
 
-/// `simulate` for a workflow with handlers. `client` signals it, updates it or
-/// cancels it, through its handle:
+/// `simulate` for a workflow with handlers, and with a client that uses them. `client`
+/// runs beside the workflow, with its handle. It can signal it, update it, ask it
+/// questions, cancel it, wait for its result and let time pass
+/// (`temporal.testing.sleep`), and act on what it hears. This returns what `client`
+/// does:
 ///
-///     let h = temporal.testing.simulate_with_client(mut tape, party_workflow, true) { h =>
+///     let guests = temporal.testing.simulate_with_client(mut tape, party_workflow, true) { h =>
 ///         h.invite("Cy")?
 ///         h.close()?
+///         h.result()?
 ///     }?
-///     assert h.result()? == "<Cy>"
+///     assert guests == "Cy"
 ///
-/// The calls stay in order, and `tape` decides when each is made: before the
-/// workflow's first task, say, or while an activity runs. One that fails is
-/// made again. One that comes after the workflow closed does nothing.
+/// Things can be late here, so a client looks until it sees what it waits for:
 ///
-/// `client` runs before the workflow does, and only says which calls to
-/// make. So it can't query the workflow or wait for its result; the handle
-/// this returns has the result. The same goes for updates: send them with
-/// `send_update`, and ask how they went afterwards.
+///     while h.charges()? < 3 { temporal.testing.sleep(std.time.seconds(86_400))? }
 ///
-///     let sent: Vec<temporal.UpdateHandle<u64>> = []
-///     let _ = temporal.testing.simulate_with_client(mut tape, cart_workflow, true) { h =>
-///         sent.push(h.handle.send_update(CartWorkflow.updates().add, "tea")?)
-///     }?
-///     assert sent[0].result()? == 1
+/// Each call is made at the moment `client` asks for it. `tape` decides what else that
+/// is ready comes before it: the workflow's first task, say, or the end of an
+/// activity. To make a call at any moment, put `temporal.testing.sleep_up_to`
+/// before it. A call that fails on the way is made again, and an update that the
+/// server lost is sent again with its ID. The rest is as for a real client: a signal
+/// that comes after the workflow closed fails with `NotFound`.
 ///
-/// The server can lose an update that no worker has accepted, when it
-/// restarts. The client then sends it again with the same ID.
-pub fn simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> () fails E, options: SimulateOptions = SimulateOptions {}) -> H
-    needs { temporal.Activities, temporal.Activity, Recorder, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
-    let h: H = H.opened("simulated", .None)
-    let calls = recorded_calls(h, client)?
-    Recorder.finished(simulate_on_tape(mut tape, def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), calls), options, internal.Keeping.new(options.max_cached_workflows))?)
-    h
-}
-
-/// The calls `client` makes, for the simulation to make.
-priv fn recorded_calls<H>(h: H, client: H -> () fails E) -> Vec<internal.ClientCall> needs { Recorder } fails { E } {
-    let _ = Recorder.take()
-    client(h)?
-    Recorder.take()
+/// When `client` returns before the workflow has closed, the simulation goes on
+/// until it has.
+@inline(always)
+pub fn simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet + std.Portable, N: temporal.Arguments<I>, T>(mut tape: std.Tape, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> T fails E, options: SimulateOptions = SimulateOptions {}) -> T
+    needs { Simulation, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
+    let job = internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), true)
+    let given = std.mem.replace(mut tape, std.tape.fresh(0))
+    Simulation.begin()
+    let got = scope {
+        let run = fork {
+            let mine = given.clone()
+            internal.end_simulation((try simulate_on_tape(mut mine, def, job, options, internal.Keeping.new(options.max_cached_workflows))).err())
+            mine
+        }
+        defer { internal.take_back(run.join(), mut tape) }
+        defer { Simulation.leave() }
+        Simulation.first_turn()
+        client(H.opened("simulated", .None))?
+    }
+    internal.check_simulation()?
+    got
 }
 
 /// If `w` has several versions, `tape` also decides when each comes. A short run
 /// can be over before that.
 priv fn simulate_on_tape<W: temporal.WorkflowSet>(mut tape: std.Tape, w: W, job: internal.Job, options: SimulateOptions, keeping: internal.Keeping) -> internal.Finished
-    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    needs { Simulation, temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     internal.check_deploys(w)?
     let mine = std.mem.replace(mut tape, std.tape.fresh(0))
     let log = internal.Story { tells: .Lines, keeping: keeping.clone(), parents: internal.Parents.new(options.with_restarts) }
@@ -155,7 +163,7 @@ priv fn simulate_on_tape<W: temporal.WorkflowSet>(mut tape: std.Tape, w: W, job:
 
 /// `simulate_run`, with a server error no fault explains as a `Failure`.
 priv fn history_of_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: internal.Story) -> internal.Finished
-    needs { internal.Telling, temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Failure } {
+    needs { internal.Telling, Simulation, temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Failure } {
     let went = try {
         simulate_run(w, job, mut log) catch { temporal.Error { kind, message, .. } => fail temporal.Failure.from_kind("ServerError", "$kind: ${internal.explained(temporal.Error { kind, message: message.clone() }).message}"), _ => ? }
     }
@@ -173,17 +181,26 @@ priv fn result_of<O: std.Json>(name: str, events: Vec<temporal.api.history.v1.Hi
     }
 }
 
+/// How a workflow ended.
+pub struct temporal.testing.internal.Finished {
+    /// Its last run's.
+    pub history: Vec<temporal.api.history.v1.HistoryEvent> = []
+    /// How the last run of an activity without a workflow ended.
+    pub outcome: Option<temporal.api.activity.v1.ActivityExecutionOutcome> = .None
+}
+
 /// What is simulated: a workflow, or an activity without one.
 struct temporal.testing.internal.Job {
     name: str
     input: Vec<temporal.Payload>
-    calls: Vec<internal.ClientCall> = []
+    /// Whether a client asks for things while it runs.
+    has_client: bool = false
     /// How the activity is started.
     activity: Option<temporal.api.workflowservice.v1.StartActivityExecutionRequest> = .None
     /// Its client starts it once more, at some moment.
     starts_again: bool = false
 }
-fn temporal.testing.internal.Job.of(name: str, input: Vec<temporal.Payload>, calls: Vec<internal.ClientCall> = []) -> internal.Job { internal.Job { name: name.clone(), input: input.clone(), calls: calls.clone() } }
+fn temporal.testing.internal.Job.of(name: str, input: Vec<temporal.Payload>, has_client: bool = false) -> internal.Job { internal.Job { name: name.clone(), input: input.clone(), has_client } }
 
 /// What happened in a run, for a person to read, and which activities ran.
 struct temporal.testing.internal.Story {
@@ -206,6 +223,11 @@ struct temporal.testing.internal.Story {
     alone: bool = false
     /// It has been canceled.
     is_canceled: bool = false
+    /// The test has terminated the workflow or asked it to cancel, as in
+    /// `each_termination`.
+    is_stopped: bool = false
+    /// The workflow has closed, and nothing opens it again.
+    is_over: bool = false
     /// The children of the workflow.
     family: internal.Family = internal.Family {}
     /// The activities' attempts that hang now: see hung.blood.
@@ -362,7 +384,7 @@ priv fn send_as_version(move reply: LateReply, mut late: Vec<Late>, mut log: int
 /// Runs `job`, a workflow of `w` or an activity alone, to its end, while its
 /// client makes its calls, and returns how it went. `log.fleet` says which versions of `w` the workers have.
 priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: internal.Story) -> internal.Finished
-    needs { internal.Telling, temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error, temporal.Failure } {
+    needs { internal.Telling, Simulation, temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error, temporal.Failure } {
     if job.activity is .Some(start) { return simulate_alone(start, job.starts_again, mut log)? }
     let name = job.name
     let queue: Option<temporal.api.taskqueue.v1.TaskQueue> = .Some(temporal.api.taskqueue.v1.TaskQueue { name: "simulated" })
@@ -399,9 +421,12 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: 
     if log.keeping.most > 0 && internal.Chaos.pick(2) == 0 { log.keeping = internal.Keeping.new(0) }
     let late: Vec<Late> = []
     let worker = SimulatedWorker {}
-    let client = internal.new_client(job.calls)
+    let client = internal.new_client(job.has_client)
     // Whether anything happened since the workers could last go down.
     let news = true
+    // The last step in which nothing was left to do but what the client waits for,
+    // and how many calls it had made about updates.
+    let quiet: Option<(u64, u64)> = .None
     loop (step: u64 = 0) {
         if step == FAULTY_STEPS { internal.Chaos.heal() }
         if step > MAX_STEPS { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $name had not finished $MAX_STEPS steps in, long after the faults stopped${log.family.still_open()}") }
@@ -411,32 +436,34 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: 
         log.watch_children()
         log.hear_commands()
         let open = !log.family.left_alone && match try temporal.server.describe_run("simulated") { .Ok(m) => { log.run_id = m.run_id.clone(); m.status == .Running }, .Err(_) => { log.run_id = ""; true } }
-        if !open && !log.family.has_children {
-            internal.Chaos.heal()
-            if reset_if_due(mut log)? { continue(step + 1) }
-            if go_on_after_close(mut worker.holder, mut late, mut log)? { continue(step + 1) }
-            break
-        }
-        if !open && !log.family.left_alone {
+        if !open && !log.is_over {
             // Its close policies are done before anyone gets to reset it.
-            if (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
+            if log.family.has_children && (try temporal.server.tick(std.sys.Clock.wall())) is .Err(e) && e.kind != .Unavailable { fail e }
             match try reset_if_due(mut log) {
                 .Ok(false) => {},
                 .Ok(true) => continue(step + 1),
                 // Its history can't be read just now.
                 .Err(e) => if e.kind == .Unavailable { continue(step + 1) } else { fail e.clone() },
             }
-            log.family.left_alone = true
-            log.family.alone_since = step
-            log.watch_children()
-            let left = log.family.open()
-            log.say("the workflow closed${if left.is_empty() { "" } else { ", and leaves ${std.text.join(left, ", ")}" }}")
+            log.is_over = true
+            if log.family.has_children {
+                log.family.left_alone = true
+                log.family.alone_since = step
+                log.watch_children()
+                let left = log.family.open()
+                log.say("the workflow closed${if left.is_empty() { "" } else { ", and leaves ${std.text.join(left, ", ")}" }}")
+            }
+        }
+        client.take_turns(log.is_over, mut log)
+        if log.is_over && !log.family.has_children && client.left {
+            internal.Chaos.heal()
+            if go_on_after_close(mut worker.holder, mut late, mut log)? { continue(step + 1) }
+            break
         }
         if may_stop("before the next step", mut log)? { continue(step + 1) }
         log.let_old_workers_go()?
         may_restart(mut log)
-        client.follow_updates(mut log)
-        if !log.family.left_alone && internal.Chaos.down_until(.Server) is .None && client.calls_first() { client.make_call(mut log)?; continue(step + 1) }
+        if client.calls_first() { client.make_call(mut log); continue(step + 1) }
         let down = workers_are_down(news, mut worker.holder, mut late, mut log)
         if !down && go_on_if_due(mut worker.holder, mut late, mut log)? { news = true; continue(step + 1) }
         let before = std.sys.Clock.wall()
@@ -456,15 +483,17 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: 
                 news = false
                 continue(step + 1)
             }
-            if log.family.has_children && worker.holder.is_free() && client.resumes() is .None && log.next_to_go_on() is .None && nothing_is_left(late) {
-                if log.family.left_alone {
+            if (log.family.has_children || client.waits_for_workflow()) && worker.holder.is_free() && client.resumes() is .None && log.next_to_go_on() is .None && nothing_is_left(late) {
+                if log.family.left_alone && client.left {
                     if go_on_after_close(mut worker.holder, mut late, mut log)? { continue(step + 1) }
                     break
                 }
+                // The server may have lost the client's call since it last looked.
+                if client.waits_for_workflow() && quiet != .Some((step - 1, client.sent)) { quiet = .Some((step, client.sent)); continue(step + 1) }
                 // The last look may have failed, or been before the answer that closed it.
-                if !client.calls_now(true) && log.hung.is_empty() && (try temporal.server.describe_run("simulated")) is .Ok(m) && m.status == .Running { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $name waits for something that never comes${log.family.still_open()}") }
+                if !client.calls_now() && log.hung.is_empty() && (try temporal.server.describe_run("simulated")) is .Ok(m) && m.status == .Running { fail temporal.Failure.from_kind("WorkflowStuck", "workflow $name waits for something that never comes${if client.waits_for_workflow() { ", and its client waits for it" } else { "" }}${log.family.still_open()}") }
             }
-            if !log.family.left_alone && client.calls_now(nothing_due(late) && log.next_to_go_on() is .None) { client.make_call(mut log)? } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
+            if client.calls_now() { client.make_call(mut log) } else { simulate_time(mut late, worker.holder.waits_until(), client.resumes(), mut log)? }
         }
         log.fleet.unclaimed = 0
         news = acted || std.sys.Clock.wall() > before
@@ -478,7 +507,7 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: 
         if log.fleet.replay(w, r.run_id, history) is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
     }
     if log.replay_children(w)? is .Some(why) { fail temporal.Failure.from_kind("NonDeterministicError", why) }
-    internal.Finished { history, updates: client.finish(mut log)? }
+    internal.Finished { history }
 }
 
 /// Whether the workflow waits for its client: no timer, timeout or late
