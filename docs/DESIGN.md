@@ -25,7 +25,7 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 `Frontend` and the two stores, `Executions` and `Tasks`, are Blood services. Callers name the service, and `provide` picks the implementation. That is how a test puts a fault-injecting layer around any of them without the server or the SDK knowing.
 
-Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
+Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/runners` uses the SDK alone, and only `tests` uses it. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
 A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
@@ -189,6 +189,20 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
+### Slots by the machine's load
+
+With `tuner` ([DEFINITIONS.md](DEFINITIONS.md#how-many-tasks-at-once)) the three limits on tasks depend on the machine. [`worker_tuner.blood`](../pkg/temporal/worker_tuner.blood) decides, by the rules of the Rust SDK. It is a value without a clock or readings, so tests make up both.
+
+- A slot is given out at once below the minimum. Above it, `ramp_throttle` must have passed since the last one, and two controllers, for memory and for processors, must both see room. Each takes 5 times the distance to its target, less what the use has grown since the last look. Memory also has to be at or below its target.
+- The machine is read every 100 ms ([`machine.blood`](../pkg/temporal/machine.blood)), by one more thread. If that fails while the worker runs, only the minimums are given out.
+- A poll takes its slot first, as with fixed limits. If there is none, it asks again after 10 ms, and then less and less often, up to every 100 ms. The Rust SDK stays at 10 ms.
+- Until `minimum` workflow tasks run, a queue without a poll always gets one. Otherwise the polls at one of a worker's two queues could take every slot, and nobody would ask the other. The Rust SDK does the same by whose tasks have slots, not by polls.
+- **No slot without a thread.** The threads of the tasks and polls stay below what the process has, less what the worker needs for itself (`standing_threads` counts that) and 8 for the program. The minimums that aren't in use yet keep theirs. The Rust SDK's tasks need no threads, so it goes on to 2,000 activities.
+- **A container's memory** is what its programs have allocated, not the files that Linux keeps in memory. Linux says so in `memory.stat`, but there it can be two seconds late. In some runs a tuner that should have stopped at 27 activities took all 45 that there were in that time. So it adds what the sum of all memory, which is always right, has beyond that file. The Rust SDK reads only the file.
+- **A container's processor time** is given out in periods of 100 ms, and many threads use up theirs within a few of them. So one reading can see two bursts and the next none, though the container is as busy as can be. The tuner takes the higher of the last 100 ms and the last second. The Rust SDK takes only the last reading.
+- The Rust SDK also has metrics for what the controllers say. Ours are whole numbers, which can't show those.
+- Without a tuner each kind of task has a semaphore, as before, and nothing is read.
+
 ### Workflow tasks at once
 
 Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. The code that a worker runs for a workflow has no `needs`, so nothing the worker's activities use can reach a workflow. Only a set of workflows written by hand, without a derive, can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
@@ -236,7 +250,7 @@ This differs from Rust:
 
 ### Tasks without a poll
 
-The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities` no higher than its polls gets no activities this way while all of those wait.
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities`, or its tuner's `maximum`, no higher than its polls gets no activities this way while all of those wait.
 
 - A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
 - A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.
@@ -254,13 +268,15 @@ The thread that has a workflow task holds it while the code waits for local acti
 
 ### Threads
 
+`standing_threads` in [`worker_tuner.blood`](../pkg/temporal/worker_tuner.blood) counts what a worker takes beside its tasks, and `tests/worker_tuner_tests.blood` compares that with a real one. The rest is explained here.
+
 A process has 254 threads for Blood's tasks on a machine with up to 16 cores, and 16 for each core on a larger one. As many run code at once as there are cores. A task that waits keeps its thread, so the threads limit how many tasks there can be:
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
+- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to read the machine if it has a tuner, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
-Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
+Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities, or use a [tuner](#slots-by-the-machines-load), which knows this limit.
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable or answers `Internal`, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 
@@ -318,11 +334,46 @@ A layer around `temporal.Frontend` notes the tasks as they come. That a worker i
 
 **A report** is an ordinary failed task. The server refuses it if the task is over, so one report too many does no harm. Only a workflow task's first attempt is reported, as a worker does: the server gives a failed one out again at once, and the next would crash without a pause. The parent also sends `ShutdownWorker` for the worker that is gone, so that no task waits on its sticky queue.
 
-**A run is suspect** if its workflow task was in progress in an earlier crash. Crashes count together as long as no worker has run for a minute in between, and the last one always counts. So workflows that take turns in crashing the worker are found too.
+**A run is suspect** if its workflow task was in progress in an earlier crash. Crashes count together as long as no worker has run for a minute in between, and the last one always counts. So workflows that take turns in crashing the worker are found too. With [runners](#workflow-code-in-runners) a workflow task only counts once a local activity has begun for it, as nothing else of a workflow runs in the worker.
 
 **The worker notices that its parent is gone** because its stdin, a pipe, has hung up. `std.sys.Poll` says so without reading. `Worker.run` knows of the parent from `temporal.Activity`, a service that it has in any case, so it needs no access to the environment.
 
 `tests/restarts_tests.blood` crashes workers at random moments on our server in memory, and plants mistakes that its rules have to find. `tools/check-restarts.sh` does it with real processes.
+
+### Workflow code in runners
+
+With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) the code of workflows runs in other processes. A trap can't be contained inside a Blood program, but it only ends its own process.
+
+**The processes.** `Worker.run` forks before it opens anything and before it has threads. Each copy is a *keeper*, one for each processor. It forks a *runner*, waits for its end, tells the worker how that was, and forks the next. A keeper runs no code of the user, so it stays what it was at the start. That is why it forks the runners: the worker can't, as it has threads by then. `main` runs once, as a fork copies the program with its registered workflows. A fork without `exec` in a program with threads isn't safe, because a lock that another thread holds stays locked in the copy. So `run` counts the threads first, and fails if there is more than one.
+
+**What a copy has of the worker's.** It closes all it got but the standard streams and its own pipes: connections, files, ports, and the pipes of other keepers. Closing a copy writes nothing and says nothing to the other side. Without that a port or a locked file would stay taken after the worker gives it up. A runner ends with `_exit`, so no `defer` of the layers around the worker runs there.
+
+**Pipes.** A keeper and its runner have four to the worker: requests, answers, news of a runner's end, and orders to the keeper. The end of the orders tells a keeper that the worker is gone, also after SIGKILL. It then ends its runner and itself. The worker's ends are closed in programs that activities start, or one that outlives the worker would hold them open.
+
+**Whose fault it was.** The worker does one request at a time with a runner, and an answer has the number of its request. If a runner ends without having read the request to its end, that says nothing about the request, and the next runner gets it. If it has read it all, the code trapped, or somebody killed the runner. The keeper knows: it has the exit status, and has read what the runner wrote to stderr, which says where a trap was. After a trap the worker doesn't run the code again unless there is something to find out. If somebody killed the runner, another gets the request once.
+
+**What fails** ([`lost_runners.blood`](../pkg/temporal/lost_runners.blood)). A task can come with queries and new updates. If its code traps, the worker has it run again without the queries. If that goes well it asks each query alone, and those that trap fail. If it traps again and there are updates, the worker takes them one after the other, with the later ones rejected for the time being. An update that can only be rejected or accepted unasked has a validator that traps, so it is rejected. If the code also traps with the update accepted, at the same place, that is its handler, and the task fails. Nothing of these tries reaches the server but the last.
+
+**Limits.** A runner has the system end it after two seconds of processor time for one request (`setitimer`). A workflow only computes, so more than that is a loop without an end, however busy the machine is. A loop that catches every wait traps before. If a runner says nothing because the machine doesn't let it run, the worker gives up on it when the task has to be answered, after 80 % of the workflow task timeout.
+
+**Histories.** A runner keeps them as the worker does ([Kept histories](#kept-histories)), with what the engine has read of them. A run's next task goes to the same runner with only the new events, and names the request since which that runner has the others. The worker notes that only once the server has taken the answer. If that runner is busy for more than a millisecond, or no longer has the events, the task goes to any runner with the whole history. So does all that comes after a trap.
+
+**In the worker** little changes. It asks for runners in `temporal.Activity`, a service that it has in any case, so nobody who calls `Worker.run` has to name another. Without the layer it runs the code itself as before. What a runner does with a request is in [`code_runners.blood`](../pkg/temporal/code_runners.blood). The processes are in a package by themselves because it calls C functions: a project that fetches a package which declares any has to allow that, whether it uses them or not.
+
+**Cost.** On a machine with four processors that also ran the server and the client, with activities that do nothing. Each number is the middle one of three runs:
+
+| Load | In the worker | In runners |
+|---|---|---|
+| One workflow, 100 activities one after the other | 0.5 ms a workflow task | 0.7 ms |
+| 50 workflows at once, 10 activities each | 5,600 workflow tasks a second, 0.8 ms | 4,200, 2.2 ms |
+| 20 workflows at once, 100 activities each | 5,000 workflow tasks a second, 1.1 ms | 3,600, 2.5 ms |
+| 4 workflows at once, 500 activities each (3,000 events) | 1,600 workflow tasks a second, 1.3 ms | 1,600, 1.5 ms |
+| Memory at the start | 6 MB | 7 MB |
+| Memory after all of these | 117 MB | 150 MB |
+
+The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing.
+
+`tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
 
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 

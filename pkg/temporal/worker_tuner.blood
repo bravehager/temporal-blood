@@ -1,0 +1,412 @@
+/// How many tasks a worker takes at once, if that depends on how busy the
+/// machine is (`WorkerOptions` has the fixed limits).
+///
+/// `internal.TunedSlots` decides, from the readings and the times it is given.
+/// It has no clock, reads nothing and doesn't wait, so tests can make it all up.
+/// The rules and their numbers are those of the Rust SDK (`resource_based.rs`,
+/// `worker_tuner.rs`), with two more: it gives out no slot that would have no
+/// thread, and it takes a container's processor time from a whole second.
+namespace temporal
+
+/// Has a worker take more tasks while the machine has room for them, and no more
+/// once it is as busy as this says. What runs already goes on.
+@derive(Eq, Show) pub struct ResourceBasedTuner {
+    /// How much of the memory may be in use for another task to be taken, where
+    /// 1 is all of it. In a container with a limit that is the container's.
+    pub target_memory_usage: f64
+    /// The same for the processors.
+    pub target_cpu_usage: f64
+    pub workflow_task_slots: SlotSupplier = .ResourceBased {}
+    pub activity_task_slots: SlotSupplier = .ResourceBased {}
+    pub local_activity_task_slots: SlotSupplier = .ResourceBased {}
+}
+
+/// How many tasks of one kind run at once.
+@derive(Copy, Eq, Show) pub enum SlotSupplier {
+    /// Always up to this many.
+    FixedSize(u64)
+    /// As many as the machine has room for.
+    ResourceBased {
+        /// So many run however busy the machine is. Without it 2 for workflow
+        /// tasks, and 1 for the others.
+        minimum: Option<u64> = .None
+        /// Never more than this. Without it, as many as there are threads for.
+        maximum: Option<u64> = .None
+        /// How long to wait after a task before the next is taken, once there
+        /// are `minimum`, so that the first one's load shows. Without it 10 ms
+        /// for workflow tasks, and 50 ms for the others.
+        ramp_throttle: Option<std.time.Duration> = .None
+    }
+}
+
+/// How often the machine is read, and how long to wait before asking again for
+/// a slot that wasn't given, in nanoseconds.
+const temporal.internal.READ_EVERY: u64 = 100_000_000
+const temporal.internal.ASK_EVERY: u64 = 10_000_000
+/// A container's processor time is given out in periods of 100 ms as a rule, and
+/// many threads use up theirs at once. So one reading may see two such bursts
+/// and the next none, though the container is as busy as can be.
+priv const QUOTA_WINDOW: u64 = 1_000_000_000
+
+/// What is wrong with `t` beside the limits in `options`, and what to write
+/// instead.
+priv fn mistake_in_tuner(t: ResourceBasedTuner, options: WorkerOptions) -> Option<str> {
+    for (name, target) in [("target_memory_usage", t.target_memory_usage), ("target_cpu_usage", t.target_cpu_usage)] {
+        if !(target > 0.0 && target <= 1.0) { return .Some("$name is $target, and has to be above 0 and at most 1, which is all of it") }
+    }
+    let usual = WorkerOptions {}
+    let kinds = [
+        ("workflow_task_slots", t.workflow_task_slots, "max_outstanding_workflow_tasks", options.max_outstanding_workflow_tasks, usual.max_outstanding_workflow_tasks),
+        ("activity_task_slots", t.activity_task_slots, "max_concurrent_activities", options.max_concurrent_activities, usual.max_concurrent_activities),
+        ("local_activity_task_slots", t.local_activity_task_slots, "max_outstanding_local_activities", options.max_outstanding_local_activities, usual.max_outstanding_local_activities),
+    ]
+    for (name, slots, limit, given, unset) in kinds {
+        if given != unset { return .Some("$limit is $given, and with a tuner that isn't used: leave it out, and write $name: .FixedSize($given) in the tuner") }
+        match slots {
+            .FixedSize(n) => if n == 0 { return .Some("$name has to be at least 1") },
+            .ResourceBased { minimum, maximum, ramp_throttle } => {
+                if minimum == .Some(0) { return .Some("the minimum of $name has to be at least 1") }
+                if maximum is .Some(most) {
+                    if most == 0 { return .Some("the maximum of $name has to be at least 1") }
+                    if minimum is .Some(least) && least > most { return .Some("$name has a minimum of $least, which is more than its maximum of $most") }
+                }
+                if ramp_throttle is .Some(d) && d.ns < 0 { return .Some("the ramp_throttle of $name is negative") }
+            },
+        }
+    }
+    .None
+}
+
+/// Whether the worker has to know how busy the machine is.
+priv fn reads_machine(t: ResourceBasedTuner) -> bool { !(t.workflow_task_slots is .FixedSize(_) && t.activity_task_slots is .FixedSize(_) && t.local_activity_task_slots is .FixedSize(_)) }
+
+/// How many threads of the process a task takes, from when it is taken until it
+/// is answered. An activity has one more for its heartbeats.
+fn temporal.internal.threads_of(kind: internal.SlotKind) -> u64 { match kind { .Activity => 2, .WorkflowTask | .LocalActivity => 1 } }
+
+/// A PID controller without the I, which is 0 in the Rust SDK: it says how much
+/// room there is below `target`, and less while the use of it grows.
+@derive(Copy) priv struct Controller {
+    target: f64
+    /// Above this there is room for another task.
+    threshold: f64
+    before: Option<f64> = .None
+}
+
+priv const P_GAIN: f64 = 5.0
+priv const D_GAIN: f64 = 1.0
+
+priv fn Controller.has_room(mut c: Controller, usage: f64) -> bool {
+    let growth = usage - (c.before ?? usage)
+    c.before = .Some(usage)
+    P_GAIN * (c.target - usage) - D_GAIN * growth > c.threshold
+}
+
+/// The slots of one kind.
+@derive(Copy) priv struct KindOfSlots {
+    minimum: u64
+    /// `.None` if only the threads limit it.
+    maximum: Option<u64>
+    ramp: u64
+    is_fixed: bool = false
+    used: u64 = 0
+    given_at: u64
+}
+
+/// What a worker takes, and when it began.
+@derive(Copy) pub struct temporal.internal.WorkerShape {
+    pub workflows: bool = true
+    pub activities: bool = true
+    /// It has a queue of its own beside the normal one, for the runs whose
+    /// history it keeps.
+    pub has_own_queue: bool = true
+    /// How many threads the process has for tasks and polls, beside those that
+    /// the worker needs in any case.
+    pub threads: u64
+    /// On the worker's clock, in nanoseconds.
+    pub began: u64 = 0
+}
+
+priv fn slots_like(s: SlotSupplier, minimum: u64, ramp_ms: i64, now: u64) -> KindOfSlots {
+    match s {
+        .FixedSize(n) => KindOfSlots { minimum: n, maximum: .Some(n), ramp: 0, is_fixed: true, given_at: now },
+        .ResourceBased { minimum: least, maximum, ramp_throttle } => KindOfSlots {
+            // A maximum alone may be less than the usual minimum.
+            minimum: least ?? std.num.min(minimum, maximum ?? minimum), maximum, ramp: (ramp_throttle ?? std.time.millis(ramp_ms)).ns.to_u64(), given_at: now,
+        },
+    }
+}
+
+/// The slots of one worker, and how busy its machine is.
+pub struct temporal.internal.TunedSlots {
+    workflow_tasks: KindOfSlots
+    activities: KindOfSlots
+    local_activities: KindOfSlots
+    /// The slots for workflow tasks that polls hold: at the normal queue, and at
+    /// the worker's own if it has one.
+    polls: Vec<u64>
+    shape: internal.WorkerShape
+    memory: Controller
+    cpu: Controller
+    /// The last second of them, or only the last two. Empty if the machine can't be
+    /// read.
+    readings: Vec<internal.MachineReading> = []
+}
+
+/// The slots for `t`, of which `mistake_in_tuner` has nothing to say.
+pub fn temporal.internal.TunedSlots.new(t: ResourceBasedTuner, shape: internal.WorkerShape) -> internal.TunedSlots {
+    let none = KindOfSlots { minimum: 0, maximum: .Some(0), ramp: 0, given_at: shape.began }
+    internal.TunedSlots {
+        workflow_tasks: if shape.workflows { slots_like(t.workflow_task_slots, 2, 10, shape.began) } else { none },
+        activities: if shape.activities { slots_like(t.activity_task_slots, 1, 50, shape.began) } else { none },
+        local_activities: if shape.workflows { slots_like(t.local_activity_task_slots, 1, 50, shape.began) } else { none },
+        polls: if shape.has_own_queue { [0, 0] } else { [0] }, shape,
+        memory: Controller { target: t.target_memory_usage, threshold: 0.25 }, cpu: Controller { target: t.target_cpu_usage, threshold: 0.05 },
+    }
+}
+
+/// What the machine says now, or that it can't be read. Until it can again there
+/// are only the minimums.
+pub fn temporal.internal.TunedSlots.hear(mut s: internal.TunedSlots, reading: Option<internal.MachineReading>) {
+    let .Some(r) = reading else { s.readings = []; return }
+    s.readings.push(r)
+    // The second one from the start is old enough by itself.
+    while s.readings.len() > 2 && (r.quota.is_none() || s.readings[1].at + QUOTA_WINDOW <= r.at) { let _ = s.readings.try_remove(0) }
+}
+
+/// How much of the memory and of the processors is in use, once there are two
+/// readings.
+pub fn temporal.internal.TunedSlots.usage(s: internal.TunedSlots) -> Option<(f64, f64)> {
+    let n = s.readings.len()
+    if n < 2 { return .None }
+    let last = s.readings[n - 1]
+    // The higher one, so that a new load shows at once, and a pause between two
+    // bursts isn't taken for room.
+    .Some((last.memory_usage(), std.num.max(last.cpu_usage(s.readings[n - 2]), last.cpu_usage(s.readings[0]))))
+}
+
+/// The threads of the tasks that have a slot.
+pub fn temporal.internal.TunedSlots.threads_used(s: internal.TunedSlots) -> u64 {
+    s.workflow_tasks.used * internal.threads_of(.WorkflowTask) + s.activities.used * internal.threads_of(.Activity) + s.local_activities.used * internal.threads_of(.LocalActivity)
+}
+
+/// The threads of those, and of the slots that every kind can still have however
+/// busy the machine is. For a new worker that is the fewest it can do with.
+pub fn temporal.internal.TunedSlots.threads_promised(s: internal.TunedSlots) -> u64 {
+    s.workflow_tasks_promised() * internal.threads_of(.WorkflowTask) + promised(s.activities) * internal.threads_of(.Activity) + promised(s.local_activities) * internal.threads_of(.LocalActivity)
+}
+priv fn promised(k: KindOfSlots) -> u64 { std.num.max(k.used, k.minimum) }
+
+/// The workflow tasks that run, so not the polls.
+priv fn temporal.internal.TunedSlots.running(s: internal.TunedSlots) -> u64 { s.workflow_tasks.used - s.polls.fold(0, { n, p => n + p }) }
+
+/// Until `minimum` workflow tasks run, a queue that has no poll gets one. So
+/// that many slots are still to come, and one poll that waits at the other queue.
+priv fn temporal.internal.TunedSlots.workflow_tasks_promised(s: internal.TunedSlots) -> u64 {
+    let k = s.workflow_tasks
+    if k.is_fixed || k.minimum == 0 { return promised(k) }
+    let running = s.running()
+    let without_poll = s.polls.fold(0, { n, p => if p == 0 { n + 1 } else { n } })
+    let more = if running < k.minimum { without_poll + k.minimum - running - 1 } else { 0 }
+    std.num.max(k.used + more, k.minimum + s.polls.len() - 1)
+}
+
+/// Takes a slot for a task of `kind`, at `now`. If there is none, it says how
+/// long to wait before asking again. A poll for workflow tasks says `at` which
+/// queue. It has the slot until `poll_over`, and then the task that it brought.
+pub fn temporal.internal.TunedSlots.take(mut s: internal.TunedSlots, kind: internal.SlotKind, now: u64, at: Option<internal.PollQueue> = .None) -> Option<u64> {
+    let k = s.of(kind)
+    if !s.gives(kind, k, now, at) {
+        // After the throttle there may be one at once.
+        let next = k.given_at + k.ramp + 1
+        return .Some(if !k.is_fixed && next > now { next - now } else { internal.ASK_EVERY })
+    }
+    s.put(kind, KindOfSlots { used: k.used + 1, given_at: now, ..k })
+    if at is .Some(q) { s.polls[s.place(q)] += 1 }
+    .None
+}
+
+/// Where the polls of `at` are counted: a worker with one queue has all in one.
+priv fn temporal.internal.TunedSlots.place(s: internal.TunedSlots, at: internal.PollQueue) -> u64 { std.num.min(place_of(at), s.polls.len() - 1) }
+
+priv fn temporal.internal.TunedSlots.gives(mut s: internal.TunedSlots, kind: internal.SlotKind, k: KindOfSlots, now: u64, at: Option<internal.PollQueue>) -> bool {
+    if k.is_fixed { return k.used < k.minimum }
+    // A poll waits with its slot. If those at one queue had them all, nobody
+    // would ask the other. A first task that comes without a poll can wait.
+    let is_due = if kind is .WorkflowTask { s.running() < k.minimum && at is .Some(q) && s.polls[s.place(q)] == 0 } else { k.used < k.minimum }
+    if is_due { return true }
+    if now <= k.given_at + k.ramp || (k.maximum is .Some(most) && k.used >= most) { return false }
+    let before = s.threads_promised()
+    let poll: Option<u64> = if at is .Some(q) { .Some(s.place(q)) } else { .None }
+    // As it would be with this one.
+    s.put(kind, KindOfSlots { used: k.used + 1, ..k })
+    if poll is .Some(i) { s.polls[i] += 1 }
+    let after = s.threads_promised()
+    s.put(kind, k)
+    if poll is .Some(i) { s.polls[i] -= 1 }
+    if after > before && after > s.shape.threads { return false }
+    let .Some((memory, cpu)) = s.usage() else { return false }
+    // Both have to see each reading.
+    let (memory_has_room, cpu_has_room) = (s.memory.has_room(memory), s.cpu.has_room(cpu))
+    memory_has_room && cpu_has_room && memory <= s.memory.target
+}
+
+/// A poll of `at` came back. Its slot is the task's now, or is given back next.
+pub fn temporal.internal.TunedSlots.poll_over(mut s: internal.TunedSlots, at: internal.PollQueue) { s.polls[s.place(at)] -= 1 }
+
+/// A task of `kind` is done, or there was none.
+pub fn temporal.internal.TunedSlots.give_back(mut s: internal.TunedSlots, kind: internal.SlotKind) {
+    let k = s.of(kind)
+    s.put(kind, KindOfSlots { used: k.used - 1, ..k })
+}
+
+/// How many slots of `kind` are taken.
+pub fn temporal.internal.TunedSlots.used(s: internal.TunedSlots, kind: internal.SlotKind) -> u64 { s.of(kind).used }
+
+priv fn temporal.internal.TunedSlots.of(s: internal.TunedSlots, kind: internal.SlotKind) -> KindOfSlots { match kind { .WorkflowTask => s.workflow_tasks, .Activity => s.activities, .LocalActivity => s.local_activities } }
+priv fn temporal.internal.TunedSlots.put(mut s: internal.TunedSlots, kind: internal.SlotKind, k: KindOfSlots) {
+    match kind { .WorkflowTask => s.workflow_tasks = k, .Activity => s.activities = k, .LocalActivity => s.local_activities = k }
+}
+
+// ---------------------------------------------------------------------------
+// The slots as a worker shares them
+
+/// `internal.TunedSlots` for all kinds of a worker's tasks. If their numbers are
+/// fixed each kind has a semaphore, and nobody asks this.
+priv fn tuned_slots(options: WorkerOptions, shape: internal.WorkerShape) -> std.sync.Shared<std.sync.Mutex<internal.TunedSlots>> {
+    std.sync.Shared.new_mutex(internal.TunedSlots.new(options.tuner ?? ResourceBasedTuner { target_memory_usage: 1.0, target_cpu_usage: 1.0 }, shape))
+}
+priv fn drop_tuned(move t: std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>) { std.sync.Shared.release_mutex(move t) }
+priv fn workers_tuned_slots() -> std.sync.Shared<std.sync.Mutex<internal.TunedSlots>> needs { internal.ActivityWork } { internal.ActivityWork.tuned() }
+
+/// Takes a slot, or says how long to wait before asking again.
+priv fn ask_tuned(tuned: std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>, kind: internal.SlotKind, now: u64, at: Option<internal.PollQueue> = .None) -> Option<u64> { tuned.with_mutex { mut all => all.take(kind, now, at) } }
+priv fn free_tuned(tuned: std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>, kind: internal.SlotKind) { tuned.with_mutex { mut all => all.give_back(kind) } }
+
+/// A worker's slots for workflow tasks, for its client.
+pub linear struct temporal.internal.Slots {
+    fixed: std.sync.Shared<std.sync.Semaphore>
+    tuned: Option<std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>>
+}
+
+/// Up to `limit` slots, whatever the machine does.
+pub fn temporal.internal.Slots.of(limit: u64) -> internal.Slots { internal.Slots { fixed: std.sync.Shared.new(std.sync.Semaphore.new(limit)), tuned: .None } }
+fn temporal.internal.Slots.sharing(fixed: std.sync.Shared<std.sync.Semaphore>, tuned: std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>, options: WorkerOptions) -> internal.Slots {
+    internal.Slots { fixed: fixed.share(), tuned: if options.tuner.is_some() { .Some(tuned.share()) } else { .None } }
+}
+fn temporal.internal.Slots.share(s: internal.Slots) -> internal.Slots { internal.Slots { fixed: s.fixed.share(), tuned: if s.tuned is .Some(t) { .Some(t.share()) } else { .None } } }
+pub fn temporal.internal.Slots.drop(move s: internal.Slots) {
+    let internal.Slots { fixed, tuned } = s
+    std.sync.Shared.release(move fixed)
+    if move tuned is .Some(t) { drop_tuned(move t) }
+}
+/// Takes a slot if one is free now.
+fn temporal.internal.Slots.try_take(s: internal.Slots, now: u64) -> bool { if s.tuned is .Some(t) { ask_tuned(t, .WorkflowTask, now).is_none() } else { s.fixed.with { f => f.try_acquire(1) } } }
+fn temporal.internal.Slots.free(s: internal.Slots) { if s.tuned is .Some(t) { free_tuned(t, .WorkflowTask) } else { s.fixed.with { f => f.release(1) } } }
+
+/// How many slots of `kind` a worker has, or `.None` if that depends on the
+/// machine.
+priv fn limit_of(options: WorkerOptions, kind: internal.SlotKind) -> Option<u64> {
+    let .Some(t) = options.tuner else { return .Some(match kind { .WorkflowTask => options.max_outstanding_workflow_tasks, .Activity => options.max_concurrent_activities, .LocalActivity => options.max_outstanding_local_activities }) }
+    match (match kind { .WorkflowTask => t.workflow_task_slots, .Activity => t.activity_task_slots, .LocalActivity => t.local_activity_task_slots }) { .FixedSize(n) => .Some(n), .ResourceBased { .. } => .None }
+}
+/// The most that there can be, for what has to reckon with a number.
+priv fn most_of(options: WorkerOptions, kind: internal.SlotKind) -> u64 {
+    if limit_of(options, kind) is .Some(n) { return n }
+    if options.tuner is .Some(t) && (if kind is .Activity { t.activity_task_slots } else { t.workflow_task_slots }) is .ResourceBased { maximum: .Some(most), .. } { return most }
+    1_000_000
+}
+
+// ---------------------------------------------------------------------------
+// Threads
+
+/// The threads that a worker takes beside those of its tasks, at most. This is
+/// the only count of them: docs/DESIGN.md explains it, and
+/// `tests/worker_tuner_tests.blood` compares it with what a worker starts.
+priv fn standing_threads(options: WorkerOptions, polls_workflows: u64) -> u64 {
+    // One for each poller of workflow tasks, or for what starts them, and one
+    // for tasks that come without a poll. An activity's poller is one more.
+    let pollers = polls_workflows + 1 + 1
+    // All the pollers, those of either kind, and who answers for workflows that
+    // never end.
+    let around = 1 + 2 + 1
+    // `Worker.run` waits for a signal beside the worker. The worker waits to be
+    // stopped, tells the server so, takes commands, and sends heartbeats.
+    let beside = 1 + 1 + 1 + 1 + 1
+    // Reads the machine.
+    let reader = if options.tuner.is_some() { 1 } else { 0 }
+    pollers + around + beside + reader
+}
+/// Left for the program's own tasks.
+priv const SPARE_THREADS: u64 = 8
+
+/// The threads that a worker of both kinds leaves to others or takes in any case.
+pub fn temporal.internal.threads_beside_tasks(options: WorkerOptions, keeps_histories: bool) -> u64 { standing_threads(options, polls_for(options, keeps_histories)) + SPARE_THREADS }
+
+/// What a worker with `options` takes. `own`: it keeps histories.
+priv fn shape_of(options: WorkerOptions, workflows: bool, activities: bool, own: bool) -> internal.WorkerShape needs { std.tasks.Tasks, std.sys.Clock } {
+    let all = std.tasks.Tasks.carrier_limit()
+    let taken = internal.threads_beside_tasks(options, own)
+    internal.WorkerShape { workflows, activities, has_own_queue: own, threads: all - std.num.min(all, taken), began: std.sys.Clock.now() }
+}
+
+/// Whether the threads are too few for what `options` promise, and what to do.
+priv fn lack_of_threads(options: WorkerOptions, workflows: bool, activities: bool) -> Option<str> needs { std.tasks.Tasks, std.sys.Clock } {
+    let t = options.tuner?
+    let shape = shape_of(options, workflows, activities, workflows && keeps_histories(options))
+    let least = internal.TunedSlots.new(t, shape).threads_promised()
+    if least <= shape.threads { return .None }
+    .Some("the tuner's fixed numbers and minimums take $least threads, two for each activity, and this process has ${shape.threads} for them: lower them")
+}
+
+/// Waits `ns` nanoseconds. A worker that is stopping still waits for slots, though
+/// the scope it runs in may be canceled, where `sleep` doesn't wait.
+priv fn rest(ns: u64) needs { std.tasks.Tasks } {
+    if (try std.tasks.sleep(std.time.nanos(ns))).is_ok() { return }
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(ns)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// Waits until the slots that said to wait `ns` may be asked again. While the
+/// machine is full it waits longer each time, up to when there is a new reading.
+/// Gives how often it was full in a row, with `times` until now.
+priv fn rest_before_asking(ns: u64, times: u64) -> u64 needs { std.tasks.Tasks } {
+    if ns != internal.ASK_EVERY { rest(ns); return times }
+    rest(std.num.min(internal.ASK_EVERY << std.num.min(times, 4), internal.READ_EVERY))
+    times + 1
+}
+
+/// Waits for a slot for an activity, or for a poll of `at`.
+priv fn wait_for_activity_slot() needs { internal.ActivityWork, std.tasks.Tasks, std.sys.Clock } {
+    loop (times: u64 = 0) {
+        let .Some(ns) = internal.ActivityWork.ask_slot(std.sys.Clock.now()) else { break }
+        continue(rest_before_asking(ns, times))
+    }
+}
+priv fn wait_for_workflow_slot(at: internal.PollQueue) needs { internal.WorkflowWork, std.tasks.Tasks, std.sys.Clock } {
+    loop (times: u64 = 0) {
+        let .Some(ns) = internal.WorkflowWork.ask_slot(at, std.sys.Clock.now()) else { break }
+        continue(rest_before_asking(ns, times))
+    }
+}
+
+/// Reads the machine for a worker with a tuner, until the worker is over or this
+/// is canceled.
+priv fn keep_reading() needs { internal.ActivityWork, Activity, std.tasks.Tasks, std.Log, Metrics } {
+    let (memory_was, cpu_was): (i64, i64) = (0, 0)
+    let warned = false
+    while !internal.ActivityWork.is_over() {
+        let reading = machine_reading()
+        if reading.is_none() && !warned { warned = true; std.Log.log(.Warn, WORKER_LOG_TARGET, "The machine can't be read any more, so the tuner only allows the minimums", []) }
+        if reading.is_some() { warned = false }
+        if internal.ActivityWork.hear_machine(reading) is .Some((memory, cpu)) && Metrics.clock().is_some() {
+            let (m, c) = ((memory * 100.0).to_i64(), (cpu * 100.0).to_i64())
+            Metrics.gauge("temporal_resource_slots_mem_usage", [], m - memory_was)
+            Metrics.gauge("temporal_resource_slots_cpu_usage", [], c - cpu_was)
+            memory_was = m
+            cpu_was = c
+        }
+        if (try std.tasks.sleep(std.time.nanos(internal.READ_EVERY))).is_err() { break }
+    }
+}
