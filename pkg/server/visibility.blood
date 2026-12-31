@@ -31,12 +31,8 @@ priv fn Queries.catch_up(mut qs: Queries, now: std.time.Timestamp) needs { tempo
     for s in 0..qs.shards.len() { qs.record_runs(s, now) }
 }
 
-priv fn records(after: Option<temporal.server.persistence.visibility.Place>, limit: u64) -> Vec<temporal.server.persistence.visibility.Record> needs { temporal.server.persistence.visibility.Visibility } fails { temporal.Error } {
-    temporal.server.persistence.visibility.Visibility.list(after, limit) catch { temporal.server.persistence.visibility.Visibility.Error.Unavailable { message } => fail error(.Unavailable, message) }
-}
-
 /// What a list or a count is of.
-@derive(Copy, Eq) enum Listed { Workflows, Schedules, Activities }
+@derive(Copy, Eq) pub enum Listed { Workflows, Schedules, Activities }
 
 priv fn Listed.parse(of: Listed, query: str, now: std.time.Timestamp, defined: Definitions) -> VisibilityQuery fails { temporal.Error } {
     match of {
@@ -46,6 +42,131 @@ priv fn Listed.parse(of: Listed, query: str, now: std.time.Timestamp, defined: D
     }
 }
 
+/// All that says what a list or a count finds.
+@derive(Eq) pub struct Search {
+    pub of: Listed
+    pub query: str
+    /// It is a count, and the rest doesn't matter.
+    pub counts: bool = false
+    pub page_size: i32 = 0
+    pub token: Vec<u8> = []
+}
+
+/// What it found: a page of a list and the token of the next, or a count and
+/// how many there are of each group.
+pub struct Found {
+    runs: Vec<(temporal.server.persistence.visibility.Record, temporal.api.workflow.v1.WorkflowExecutionInfo)> = []
+    next: Vec<u8> = []
+    count: i64 = 0
+    groups: Vec<(QueryGroup, i64)> = []
+}
+
+/// A search that can be made, as far as its text goes.
+priv struct Begun {
+    wanted: VisibilityQuery
+    size: u64
+    after: Option<temporal.server.persistence.visibility.Place> = .None
+    /// When the first page was asked for.
+    query_time: std.time.Timestamp
+}
+
+priv fn Search.begun(x: Search, defined: Definitions, now: std.time.Timestamp) -> Begun fails { temporal.Error } {
+    let size = if x.page_size <= 0 || x.page_size.to_u64() > MAX_LIST_PAGE { MAX_LIST_PAGE } else { x.page_size.to_u64() }
+    if x.token.is_empty() { return Begun { wanted: x.of.parse(x.query, now, defined)?, size, query_time: now } }
+    let t = ListToken.decode(x.token.view_of())?
+    let query_time = at_nanos(t.query_time)
+    let after = temporal.server.persistence.visibility.Place { close_time: if t.close_time is .Some(ns) { .Some(at_nanos(ns)) } else { .None }, start_time: at_nanos(t.start_time), run_id: t.run_id.clone() }
+    Begun { wanted: x.of.parse(x.query, query_time, defined)?, size, after: .Some(after), query_time }
+}
+
+/// Fails with what is wrong with its text, if anything is.
+fn Search.check(x: Search, defined: Definitions, now: std.time.Timestamp) fails { temporal.Error } { let _ = x.begun(defined, now)? }
+
+/// Counts `n` runs like `run`.
+priv fn Found.counts(mut f: Found, wanted: VisibilityQuery, run: temporal.api.workflow.v1.WorkflowExecutionInfo, n: i64) {
+    f.count += n
+    let .Some(g) = wanted.group_of(run) else { return }
+    if f.groups.find_index({ y => y.0 == g }) is .Some(i) { f.groups[i].1 += n } else { f.groups.push((g, n)) }
+}
+
+/// The most blocks of records to read ahead of a search, which takes twice as
+/// many each time that it goes on.
+priv const MOST_AHEAD: u64 = 512
+
+/// A little more than what times are rounded by, in nanoseconds.
+priv const ROUNDING: i64 = 1_000_000
+
+/// Some 285 years from 1970, in microseconds. As nanoseconds it is still a number.
+priv const FAR: i64 = 9_000_000_000_000_000
+
+/// Makes the search. `page` gives the first records after a place, and can leave
+/// out those that can't be wanted.
+fn Search.run(x: Search, defined: Definitions, now: std.time.Timestamp, page: |Option<temporal.server.persistence.visibility.Place>, u64, temporal.server.persistence.visibility.Looking| -> Result<temporal.server.persistence.visibility.Looked, temporal.server.persistence.visibility.Visibility.Error>) -> Found fails { temporal.Error } {
+    let Begun { wanted, size, after, query_time } = x.begun(defined, now)?
+    let out = Found {}
+    let hints = wanted.hints()
+    let looking = temporal.server.persistence.visibility.Looking { terms: [[temporal.server.persistence.visibility.term(name, value) for (name, value) in some] for some in hints.any_of] }
+    // Open runs come first, and then those that closed last.
+    let first: Option<temporal.server.persistence.visibility.Place> = if hints.closed_to is .Some(to) && to < FAR { .Some(temporal.server.persistence.visibility.Place { close_time: .Some(at_nanos(std.num.max(to, -FAR) * 1_000 + ROUNDING)), start_time: at_nanos(i64.MAX), run_id: "" }) } else { .None }
+    if first is .Some(p) && !(after is .Some(a) && p.cmp(a) == .Less) { after = first }
+    // A run can close between two pages, and is then a second time among the
+    // closed ones. These were found while they were open.
+    let open: Map<str, bool> = Map.new()
+    loop {
+        // Until it is past those that have closed since, it looks at each.
+        looking.tallies = x.counts && hints.is_by_status && after is .Some(a) && a.close_time is .Some(t) && t < now
+        let looked = match page(after, READ_PAGE, looking) { .Ok(x) => x.clone(), .Err(.Unavailable { message }) => fail error(.Unavailable, message) }
+        let read = looked.records
+        for t in looked.tally {
+            // One run stands for all of them.
+            let run = temporal.api.workflow.v1.WorkflowExecutionInfo { status: temporal.api.enums.v1.WorkflowExecutionStatus.from_i32(t.kind.to_i32()) }
+            if t.kind != temporal.server.persistence.visibility.IN_DIVISION && wanted.matches(run) { out.counts(wanted, run, t.count.to_i64()) }
+        }
+        for r in read {
+            let run = execution_info(r)
+            if !wanted.matches(run) { continue }
+            if r.closed.is_some() { if open.contains(r.run_id) { continue } } else { let _ = open.insert(r.run_id.clone(), true) }
+            if x.counts { out.counts(wanted, run, 1); continue }
+            if run.search_attributes is .Some(all) {
+                let shown = defined.to_aliases(all)
+                shown.indexed_fields.retain { f => f.key != ACTIVITY_TYPE && f.key != ACTIVITY_STATUS }
+                run.search_attributes = .Some(shown)
+            }
+            out.runs.push((r.clone(), run))
+            if out.runs.len() < size { continue }
+            let next = ListToken { close_time: if r.closed is .Some(c) { .Some(c.time.ns) } else { .None }, start_time: r.start_time.ns, run_id: r.run_id.clone(), query_time: query_time.ns }
+            out.next = std.bytes.of_str(std.json.encode(next))
+            return out
+        }
+        if read.len() < READ_PAGE { break }
+        let last = read[read.len() - 1]
+        if hints.closed_from is .Some(from) && last.closed is .Some(c) && c.time.ns < std.num.clamp(from, -FAR, FAR) * 1_000 - ROUNDING { break }
+        after = .Some(last.place())
+        looking.ahead = std.num.min(looking.ahead * 2, MOST_AHEAD)
+    }
+    out.groups.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// Makes the search, or takes what a task beside the server has found
+/// (searches.blood).
+priv fn Queries.search(mut qs: Queries, x: Search, now: std.time.Timestamp) -> Found needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let defined = definitions()?
+    // Whatever is wrong with it comes first.
+    let _ = x.begun(defined, now)?
+    if qs.searches_beside {
+        let .Some(i) = qs.found.find_index({ f => f.0 == x }) else { fail error(.Unavailable, "a search that nobody has made: ${x.query}") }
+        let .Ok(found) = try qs.found.swap_remove(i) else { fail error(.Internal, "a search is gone") }
+        return found.1?
+    }
+    qs.catch_up(now)
+    x.run(defined, now, { after, limit, _ => try { temporal.server.persistence.visibility.Looked { records: temporal.server.persistence.visibility.Visibility.list(after, limit)? } } })?
+}
+
+/// Whether nothing waits to be recorded, so that a search from now on has what
+/// was done before it.
+fn Queries.is_recorded(qs: Queries) -> bool { !qs.shards.any { s => s.open && (s.visibility.unread || !s.visibility.unfinished.is_empty()) } }
+
 /// A page of the runs that `query` asks for, and the token of the next.
 fn Queries.list_page(mut qs: Queries, of: Listed, query: str, page_size: i32, token: Vec<u8>, now: std.time.Timestamp) -> (Vec<temporal.api.workflow.v1.WorkflowExecutionInfo>, Vec<u8>) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
     let (found, next) = qs.list_records(of, query, page_size, token, now)?
@@ -54,36 +175,8 @@ fn Queries.list_page(mut qs: Queries, of: Listed, query: str, page_size: i32, to
 
 /// `list_page`, with each run's record.
 fn Queries.list_records(mut qs: Queries, of: Listed, query: str, page_size: i32, token: Vec<u8>, now: std.time.Timestamp) -> (Vec<(temporal.server.persistence.visibility.Record, temporal.api.workflow.v1.WorkflowExecutionInfo)>, Vec<u8>) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
-    let size = if page_size <= 0 || page_size.to_u64() > MAX_LIST_PAGE { MAX_LIST_PAGE } else { page_size.to_u64() }
-    let after: Option<temporal.server.persistence.visibility.Place> = .None
-    let query_time = now
-    if !token.is_empty() {
-        let t = ListToken.decode(token.view_of())?
-        after = .Some(temporal.server.persistence.visibility.Place { close_time: if t.close_time is .Some(ns) { .Some(at_nanos(ns)) } else { .None }, start_time: at_nanos(t.start_time), run_id: t.run_id.clone() })
-        query_time = at_nanos(t.query_time)
-    }
-    let defined = definitions()?
-    let wanted = of.parse(query, query_time, defined)?
-    qs.catch_up(now)
-    let out: Vec<(temporal.server.persistence.visibility.Record, temporal.api.workflow.v1.WorkflowExecutionInfo)> = []
-    loop {
-        let read = records(after, READ_PAGE)?
-        for r in read {
-            let run = execution_info(r)
-            if !wanted.matches(run) { continue }
-            if run.search_attributes is .Some(all) {
-                let shown = defined.to_aliases(all)
-                shown.indexed_fields.retain { f => f.key != ACTIVITY_TYPE && f.key != ACTIVITY_STATUS }
-                run.search_attributes = .Some(shown)
-            }
-            out.push((r.clone(), run))
-            if out.len() < size { continue }
-            let next = ListToken { close_time: if r.closed is .Some(c) { .Some(c.time.ns) } else { .None }, start_time: r.start_time.ns, run_id: r.run_id.clone(), query_time: query_time.ns }
-            return (out, std.bytes.of_str(std.json.encode(next)))
-        }
-        if read.len() < READ_PAGE { return (out, []) }
-        after = .Some(read[read.len() - 1].place())
-    }
+    let Found { runs, next, .. } = qs.search(Search { of, query: query.clone(), page_size, token: token.clone() }, now)?
+    (runs, next)
 }
 
 fn Queries.list_workflow_executions(mut qs: Queries, req: temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
@@ -93,24 +186,7 @@ fn Queries.list_workflow_executions(mut qs: Queries, req: temporal.api.workflows
 
 /// How many runs `query` asks for, and how many of each group.
 fn Queries.count_runs(mut qs: Queries, of: Listed, query: str, now: std.time.Timestamp) -> (i64, Vec<(QueryGroup, i64)>) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
-    let wanted = of.parse(query, now, definitions()?)?
-    qs.catch_up(now)
-    let after: Option<temporal.server.persistence.visibility.Place> = .None
-    let groups: Vec<(QueryGroup, i64)> = []
-    let count: i64 = 0
-    loop {
-        let read = records(after, READ_PAGE)?
-        for r in read {
-            let run = execution_info(r)
-            if !wanted.matches(run) { continue }
-            count += 1
-            let .Some(g) = wanted.group_of(run) else { continue }
-            if groups.find_index({ x => x.0 == g }) is .Some(i) { groups[i].1 += 1 } else { groups.push((g, 1)) }
-        }
-        if read.len() < READ_PAGE { break }
-        after = .Some(read[read.len() - 1].place())
-    }
-    groups.sort_by({ a, b => a.0.cmp(b.0) })
+    let Found { count, groups, .. } = qs.search(Search { of, query: query.clone(), counts: true }, now)?
     (count, groups)
 }
 

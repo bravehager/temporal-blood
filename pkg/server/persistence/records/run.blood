@@ -3,7 +3,8 @@
 ///
 /// The records are in blocks, each with its own checksum, so that one can be
 /// read without the others. The index comes last: where each block is, with
-/// its first key, and a filter that says which groups of keys can't be there.
+/// its first key, and a filter that says which groups of keys can't be there. In
+/// tables that are searched, each block has a filter as well (`terms_of`).
 namespace temporal.server.persistence.records
 
 /// How large a block gets before it ends. A record isn't cut in two.
@@ -16,7 +17,13 @@ struct BlockAt {
     at: u64
     len: u64
     first: Vec<u8>
+    /// The terms of its records. Empty: nobody may skip it.
+    terms: Filter
+    /// How many of its records are of each kind (`About`), under the same condition.
+    tally: Vec<Tally>
 }
+
+@derive(Copy, Eq, Show) pub struct Tally { pub kind: u8, pub count: u64 }
 
 /// What is known of a run without reading its blocks.
 struct RunIndex {
@@ -46,16 +53,44 @@ priv fn Filter.new(groups: u64) -> Filter { Filter { bits: Vec.filled(groups * B
 
 @overflow(wrap) priv fn probe(h: (u64, u64), i: u64, bits: u64) -> u64 { (h.0 + i * h.1) % bits }
 
-priv fn Filter.add(mut f: Filter, group: [u8]) {
-    let h = hashes(group)
+priv fn Filter.add(mut f: Filter, group: [u8]) { f.add_hash(hashes(group)) }
+
+priv fn Filter.add_hash(mut f: Filter, h: (u64, u64)) {
     for i in 0..PROBES { let n = probe(h, i, f.bits.len() * 8); f.bits[n / 8] = f.bits[n / 8] | (1u8 << (n % 8).to_u8()) }
 }
 
 /// False if no key of that group is in the run.
-fn Filter.may_have(f: Filter, group: [u8]) -> bool {
-    let h = hashes(group)
+fn Filter.may_have(f: Filter, group: [u8]) -> bool { f.may_have_hash(hashes(group)) }
+
+priv fn Filter.may_have_hash(f: Filter, h: (u64, u64)) -> bool {
     for i in 0..PROBES { let n = probe(h, i, f.bits.len() * 8); if f.bits[n / 8] & (1u8 << (n % 8).to_u8()) == 0 { return false } }
     true
+}
+
+/// A term is a word about a record's value, such as the type of a workflow, as a
+/// number. Two in ten thousand that a block doesn't have seem to be there.
+priv const BITS_FOR_EACH_TERM: u64 = 18
+
+priv fn term_hash(term: u64) -> (u64, u64) { (term, (term >> 17) | 1) }
+
+/// What the records that a scan is after have in common: a term of each of these
+/// lists. The scan leaves out blocks that can't have any such record, and still
+/// gives others too.
+pub struct Wanted { pub terms: Vec<Vec<u64>> = [] }
+
+fn add_tally(mut all: Vec<Tally>, t: Tally) { if all.find_index({ x => x.kind == t.kind }) is .Some(i) { all[i].count += t.count } else { all.push(t) } }
+
+fn BlockAt.may_have(b: BlockAt, w: Wanted) -> bool { b.terms.bits.is_empty() || w.terms.all({ some => some.any { t => b.terms.may_have_hash(term_hash(t)) } }) }
+
+/// What a block says of its records, in the tables that are searched: their terms,
+/// and how many there are of each kind. All records by a key have the same, or a
+/// scan could leave out the newest and find an older one.
+struct About { terms: Vec<u64>, kind: u8 }
+
+priv fn about(r: Record) -> Option<About> {
+    if r.key[0] != temporal.server.persistence.visibility.CLOSED_RUNS { return .None }
+    // What was deleted has to be seen, for the same reason.
+    temporal.server.persistence.visibility.about_record(r.key.view_of(), r.value?.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -66,10 +101,15 @@ struct RunWriter {
     priv out: std.bytes.Bytes
     priv block: std.bytes.Bytes
     priv first: Vec<u8> = []
+    /// Of the block, some more than once, and whether each of its records has any.
+    priv terms: Vec<u64> = []
+    priv has_terms: bool = true
+    priv tally: Vec<Tally> = []
     priv last: Vec<u8> = []
     priv blocks: Vec<BlockAt> = []
     priv groups: Vec<Vec<u8>> = []
     records: u64 = 0
+    priv deleted: u64 = 0
 }
 
 fn RunWriter.new() -> RunWriter { RunWriter { out: std.bytes.Bytes.new(), block: begun(BLOCK) } }
@@ -77,16 +117,35 @@ fn RunWriter.new() -> RunWriter { RunWriter { out: std.bytes.Bytes.new(), block:
 fn RunWriter.add(mut w: RunWriter, r: Record) {
     if w.block.len() == BLOCK.len() { w.first = r.key.clone() }
     put_record(mut w.block, r)
+    if w.has_terms {
+        if about(r) is .Some(a) {
+            for t in a.terms { w.terms.push(t) }
+            add_tally(mut w.tally, Tally { kind: a.kind, count: 1 })
+        } else { w.has_terms = false }
+    }
     let group = group_in(r.key.view_of())
     if w.groups.is_empty() || w.groups[w.groups.len() - 1].view_of() != group { w.groups.push(group.to_vec()) }
     w.last = r.key.clone()
     w.records += 1
+    if r.value.is_none() { w.deleted += 1 }
     if w.block.len() >= BLOCK_BYTES { w.end_block() }
 }
 
 priv fn RunWriter.end_block(mut w: RunWriter) {
     let data = sealed(std.mem.replace(mut w.block, begun(BLOCK)))
-    w.blocks.push(BlockAt { at: w.out.len(), len: data.len(), first: w.first.clone() })
+    let terms = Filter { bits: [] }
+    if w.has_terms && !w.terms.is_empty() {
+        w.terms.sort()
+        let different: u64 = 1
+        for i in 1..w.terms.len() { if w.terms[i] != w.terms[i - 1] { different += 1 } }
+        terms = Filter { bits: Vec.filled(different * BITS_FOR_EACH_TERM / 8 + 8, 0u8) }
+        for t in w.terms { terms.add_hash(term_hash(t)) }
+    }
+    let tally: Vec<Tally> = if w.has_terms { w.tally.clone() } else { [] }
+    w.terms.clear()
+    w.tally.clear()
+    w.has_terms = true
+    w.blocks.push(BlockAt { at: w.out.len(), len: data.len(), first: w.first.clone(), terms, tally })
     w.out.push_bytes(data.view_of())
 }
 
@@ -98,15 +157,15 @@ fn RunWriter.finish(move w: RunWriter, id: ObjectId, table: u8) -> (Vec<u8>, Run
     let index_at = w.out.len()
     let index = begun(INDEX)
     index.push_u64_le(w.blocks.len())
-    for b in w.blocks { index.push_u64_le(b.at); index.push_u64_le(b.len); index.push_u64_le(b.first.len()); index.push_bytes(b.first.view_of()) }
+    for b in w.blocks { index.push_u64_le(b.at); index.push_u64_le(b.len); index.push_u64_le(b.first.len()); index.push_bytes(b.first.view_of()); index.push_u64_le(b.terms.bits.len()); index.push_bytes(b.terms.bits.view_of()); index.push_u64_le(b.tally.len()); for t in b.tally { index.push_u64_le(t.kind.to_u64()); index.push_u64_le(t.count) } }
     index.push_u64_le(w.last.len())
     index.push_bytes(w.last.view_of())
     index.push_u64_le(filter.bits.len())
     index.push_bytes(filter.bits.view_of())
     w.out.push_bytes(sealed(move index).view_of())
-    let RunWriter { out, last, blocks, records, .. } = move w
+    let RunWriter { out, last, blocks, records, deleted, .. } = move w
     let data = std.bytes.Bytes.into_vec(move out)
-    let run = RunRef { id, table, index_at, bytes: data.len(), records }
+    let run = RunRef { id, table, index_at, bytes: data.len(), records, deleted }
     (data, run, RunIndex { blocks, last, filter })
 }
 
@@ -119,13 +178,17 @@ fn RunIndex.decode(move data: Vec<u8>, what: str) -> RunIndex fails { Corrupt } 
     for _ in 0..r.number()? {
         let at = r.number()?
         let len = r.number()?
-        blocks.push(BlockAt { at, len, first: { let n = r.number()?; r.bytes(n)? } })
+        let first = { let n = r.number()?; r.bytes(n)? }
+        let terms = Filter { bits: { let n = r.number()?; r.bytes(n)? } }
+        let tally: Vec<Tally> = []
+        for _ in 0..r.number()? { let kind = r.number()?.to_u8(); tally.push(Tally { kind, count: r.number()? }) }
+        blocks.push(BlockAt { at, len, first, terms, tally })
     }
     let last = { let n = r.number()?; r.bytes(n)? }
     RunIndex { blocks, last, filter: Filter { bits: { let n = r.number()?; r.bytes(n)? } } }
 }
 
-fn RunIndex.size(x: RunIndex) -> u64 { x.blocks.len() * 80 + x.filter.bits.len() }
+fn RunIndex.size(x: RunIndex) -> u64 { x.blocks.fold(x.filter.bits.len(), { n, b => n + 100 + b.terms.bits.len() }) }
 
 /// The block that has `key` if the run has it, or the first with a later one.
 /// As many as there are blocks if all keys are before it.

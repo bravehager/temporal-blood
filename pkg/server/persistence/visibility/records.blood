@@ -1,7 +1,11 @@
-/// `Visibility` on a store of records in a bucket (persistence/records). All of
-/// it is one table in the order of `Place`: open runs, then closed ones by when
-/// they closed. So the first page of a list is at the front of each sorted run,
-/// and nothing of a workflow has to stay in memory.
+/// `Visibility` on a store of records in a bucket (persistence/records). It is two
+/// tables in the order of `Place`: open runs, and closed ones by when they closed. So
+/// the first page of a list is at the front of each sorted run, and nothing of a
+/// workflow has to stay in memory.
+///
+/// Every run is in the first table for a while, and then a mark says that it was
+/// deleted there. That is why the two are apart: whoever lists closed runs has none
+/// of those marks to pass.
 ///
 /// A record is always written from what the run is at that moment, and a write
 /// is never late here. So the last one is the newest, and nobody has to look at
@@ -12,10 +16,8 @@
 namespace temporal.server.persistence.visibility
 
 /// Tables 1 to 13 are those of history and matching.
-priv const ROWS: u8 = 14
-
-priv const OPEN_ROW: u8 = 0
-priv const CLOSED_ROW: u8 = 1
+priv const OPEN_RUNS: u8 = 14
+const CLOSED_RUNS: u8 = 15
 
 /// Later times come first.
 priv fn put_time(mut out: Vec<u8>, t: std.time.Timestamp) {
@@ -29,11 +31,11 @@ priv fn time_in(b: [u8], at: u64) -> std.time.Timestamp {
 }
 
 priv fn row_key(p: Place) -> Vec<u8> {
-    let rest: Vec<u8> = [if p.close_time.is_some() { CLOSED_ROW } else { OPEN_ROW }]
+    let rest: Vec<u8> = []
     if p.close_time is .Some(t) { put_time(mut rest, t) }
     put_time(mut rest, p.start_time)
     for b in std.bytes.of_str(p.run_id) { rest.push(b) }
-    temporal.server.persistence.records.key_of(ROWS, b"", rest.view_of())
+    temporal.server.persistence.records.key_of(if p.close_time.is_some() { CLOSED_RUNS } else { OPEN_RUNS }, b"", rest.view_of())
 }
 
 /// How many bytes of a key come before `rest`.
@@ -109,12 +111,12 @@ priv fn Record.encode(r: Record) -> Vec<u8> {
 priv fn damaged() -> Visibility.Error { Visibility.Error.Unavailable { message: "corrupt record: a run in visibility" } }
 
 priv fn Record.decode(key: [u8], b: [u8]) -> Record fails { Visibility.Error } {
-    if key.len < HEAD + 9 || b.len < 11 { fail damaged() }
+    if key.len < HEAD + 8 || b.len < 11 { fail damaged() }
     let k = key[HEAD..]
-    let is_closed = k[0] == CLOSED_ROW
-    if is_closed && k.len < 17 { fail damaged() }
-    let close_time: Option<std.time.Timestamp> = if is_closed { .Some(time_in(k, 1)) } else { .None }
-    let start_at: u64 = if is_closed { 9 } else { 1 }
+    let is_closed = key[0] == CLOSED_RUNS
+    if is_closed && k.len < 16 { fail damaged() }
+    let close_time: Option<std.time.Timestamp> = if is_closed { .Some(time_in(k, 0)) } else { .None }
+    let start_at: u64 = if is_closed { 8 } else { 0 }
     let run_id = std.text.from_utf8_slice(k[start_at + 8..]) ?? fail damaged()
     let flags = b[0]
     let r = Reading { at: 1 }
@@ -161,9 +163,67 @@ pub layer Visibility.Records: Visibility needs { temporal.server.persistence.rec
         temporal.server.persistence.records.Records.delete(row_key(Place { close_time: .None, ..at.clone() }))
         if at.close_time.is_some() { temporal.server.persistence.records.Records.delete(row_key(at)) }
     }
-    fn list(after: Option<Place>, limit: u64) -> Vec<Record> fails { Visibility.Error } {
-        let from = if after is .Some(p) { let k = row_key(p); k.push(0); k } else { temporal.server.persistence.records.key_of(ROWS, b"", b"") }
-        let found = temporal.server.persistence.records.Records.page(from, temporal.server.persistence.records.key_of(ROWS, b"", [CLOSED_ROW + 1]), limit) catch { e => fail .Unavailable { message: e.message.clone() } }
-        [Record.decode(r.key.view_of(), (r.value ?? []).view_of())? for r in found]
-    }
+    fn list(after: Option<Place>, limit: u64) -> Vec<Record> fails { Visibility.Error } { look_in_records(after, limit, Looking {})?.records }
 }
+
+/// What a search needs of closed runs, so that a store can leave out or only
+/// count a block of them at a time.
+struct Looking {
+    /// It wants none without a term of each of these.
+    terms: Vec<Vec<u64>> = []
+    /// How many blocks to read at once.
+    ahead: u64 = 16
+    /// It only wants to know how many there are of each status.
+    tallies: bool = false
+}
+
+/// `tally` has how many closed runs of a kind (`Record.kind`) aren't among the
+/// records.
+struct Looked {
+    records: Vec<Record>
+    tally: Vec<temporal.server.persistence.records.Tally> = []
+}
+
+/// `Visibility.list`, for a task beside the server's.
+fn look_in_records(after: Option<Place>, limit: u64, x: Looking) -> Looked needs { temporal.server.persistence.records.Records } fails { Visibility.Error } {
+    let from = if after is .Some(p) { let k = row_key(p); k.push(0); k } else { temporal.server.persistence.records.key_of(OPEN_RUNS, b"", b"") }
+    let found = temporal.server.persistence.records.Records.page(from, temporal.server.persistence.records.key_of(CLOSED_RUNS + 1, b"", b""), limit, temporal.server.persistence.records.Wanted { terms: x.terms.clone() }, x.ahead, x.tallies) catch { e => fail .Unavailable { message: e.message.clone() } }
+    Looked { records: [Record.decode(r.key.view_of(), (r.value ?? []).view_of())? for r in found.records], tally: found.tally }
+}
+
+/// What `Record.terms` has for attribute `name` with this value. It is the same
+/// for `a` and `A`, as some comparisons are.
+fn term(name: str, value: str) -> u64 {
+    let text = std.bytes.of_str(name)
+    text.push(0)
+    for b in std.bytes.of_str(value) { text.push(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    let h = std.hash.Xxh64.new(3)
+    h.update(text.view_of())
+    h.finish()
+}
+
+/// The names that a run's record has terms for, beside its search attributes that
+/// are texts or lists of them.
+const FIELDS_WITH_TERMS: [str; 5] = ["WorkflowId", "RunId", "WorkflowType", "TaskQueue", "ExecutionStatus"]
+
+fn Record.terms(r: Record) -> Vec<u64> {
+    let out = [term("WorkflowId", r.workflow_id), term("RunId", r.run_id), term("WorkflowType", r.workflow_type), term("TaskQueue", r.task_queue), term("ExecutionStatus", "${r.status.to_i32()}")]
+    for a in r.search_attributes {
+        if a.value.starts_with("\"") { if (try std.json.decode<str>(a.value)) is .Ok(s) { out.push(term(a.name, s)) } }
+        if a.value.starts_with("[") { if (try std.json.decode<Vec<str>>(a.value)) is .Ok(all) { for s in all { out.push(term(a.name, s)) } } }
+    }
+    out
+}
+
+/// The attribute that runs have which aren't a client's workflows. Most searches
+/// leave them out.
+const DIVISION_ATTRIBUTE: str = "TemporalNamespaceDivision"
+
+/// The kind of those.
+const IN_DIVISION: u8 = 255
+
+/// A run's status, unless it is in a division.
+priv fn Record.kind(r: Record) -> u8 { if r.search_attributes.any({ a => a.name == DIVISION_ATTRIBUTE }) { IN_DIVISION } else { r.status.to_i32().to_u8() } }
+
+/// What a block says of the record that is stored so.
+fn about_record(key: [u8], value: [u8]) -> Option<temporal.server.persistence.records.About> { if (try Record.decode(key, value)) is .Ok(r) { .Some(temporal.server.persistence.records.About { terms: r.terms(), kind: r.kind() }) } else { .None } }

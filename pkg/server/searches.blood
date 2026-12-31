@@ -1,0 +1,144 @@
+/// Lists and counts, made by tasks beside the server's.
+///
+/// A search can go through every run there is, and with visibility in a bucket
+/// it waits for that. So the server sets the request aside, as with any read of
+/// something that isn't in memory (cold_reads.blood). Once the search is made it
+/// answers the request, with what was found.
+///
+/// A search begins only when visibility has all that was done before it was asked
+/// for (`Queries.is_recorded`). It reads page by page, each as it is by then. Lists
+/// have open runs first, and a run that closes goes behind those. So none is
+/// missed that closes in the meantime, and `Search.run` leaves out what it has
+/// already found.
+namespace temporal.server
+
+/// How many can wait. Beyond that clients are told to come again later.
+priv const MOST_SEARCHES: u64 = 200
+
+/// How long a search waits for visibility to catch up. In Temporal it can be
+/// behind too.
+priv const CATCH_UP_WAIT: std.time.Duration = std.time.seconds(2)
+
+pub enum SearchState {
+    /// Since then, for the server to say that it can begin.
+    Asked(std.time.Timestamp)
+    Ready
+    Running
+    Done(Result<Found, temporal.Error>)
+}
+
+/// A search that someone waits for.
+pub struct SearchJob {
+    pub id: u64
+    pub search: Search
+    pub defined: Definitions
+    /// When it was asked for.
+    pub now: std.time.Timestamp
+    state: SearchState
+}
+
+pub shareable service Searches {
+    /// Has the search made, and gives that a number.
+    fn ask(search: Search, defined: Definitions, now: std.time.Timestamp) -> u64;
+    /// What came of it, if it is over.
+    fn found(id: u64) -> Option<Result<Found, temporal.Error>>;
+    fn forget(id: u64);
+    fn is_busy() -> bool;
+    /// Those that have been asked for can begin, or only those that have waited long
+    /// enough.
+    fn begin(is_recorded: bool, now: std.time.Timestamp);
+    /// The next to make. Waits for one up to `wait`.
+    fn next(wait: std.time.Duration) -> Option<SearchJob>;
+    fn done(id: u64, went: Result<Found, temporal.Error>);
+}
+
+priv struct Asked {
+    priv jobs: Vec<SearchJob> = []
+    /// Far from those of `Records.missed`.
+    priv next: u64 = FIRST_SEARCH
+}
+
+/// Numbers from here on are those of searches.
+const FIRST_SEARCH: u64 = 1 << 62
+
+priv fn Asked.take_ready(mut a: Asked) -> Option<SearchJob> {
+    let i = a.jobs.find_index({ j => j.state is .Ready })?
+    a.jobs[i].state = .Running
+    let j = a.jobs[i]
+    .Some(SearchJob { id: j.id, search: j.search.clone(), defined: j.defined.clone(), now: j.now, state: .Running })
+}
+
+priv fn Asked.begin(mut a: Asked, is_recorded: bool, now: std.time.Timestamp) -> bool {
+    let began = false
+    for i in 0..a.jobs.len() { if a.jobs[i].state is .Asked(since) && (is_recorded || temporal.internal.later(since, CATCH_UP_WAIT) <= now) { a.jobs[i].state = .Ready; began = true } }
+    began
+}
+
+pub layer Searches.Beside: Searches {
+    let st: std.sync.Mutex<Asked> = std.sync.Mutex.new(Asked {})
+    let bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>> = temporal.server.persistence.records.new_bell()
+    defer temporal.server.persistence.records.hang_up(move bell)
+
+    fn ask(search: Search, defined: Definitions, now: std.time.Timestamp) -> u64 {
+        st.with { mut a =>
+            a.next += 1
+            a.jobs.push(SearchJob { id: a.next - 1, search: search.clone(), defined: defined.clone(), now, state: .Asked(now) })
+            a.next - 1
+        }
+    }
+    fn found(id: u64) -> Option<Result<Found, temporal.Error>> {
+        st.with { a =>
+            let i = a.jobs.find_index({ j => j.id == id })?
+            if a.jobs[i].state is .Done(went) { .Some(went.clone()) } else { .None }
+        }
+    }
+    fn forget(id: u64) { st.with { mut a => a.jobs.retain { j => j.id != id } } }
+    fn is_busy() -> bool { st.with { a => a.jobs.len() >= MOST_SEARCHES } }
+    fn begin(is_recorded: bool, now: std.time.Timestamp) { if st.with({ mut a => a.begin(is_recorded, now) }) { temporal.server.persistence.records.ring(bell) } }
+    fn next(wait: std.time.Duration) -> Option<SearchJob> {
+        let flag = bell.with { b => b.share() }
+        defer std.sync.Shared.release(move flag)
+        if st.with({ mut a => a.take_ready() }) is .Some(j) { return .Some(j) }
+        let _ = flag.with { f => f.wait_timeout(wait.ns.to_u64()) }
+        st.with { mut a => a.take_ready() }
+    }
+    fn done(id: u64, went: Result<Found, temporal.Error>) { st.with { mut a => if a.jobs.find_index({ j => j.id == id }) is .Some(i) { a.jobs[i].state = .Done(went.clone()) } } }
+}
+
+/// Makes `j` from the records in the bucket.
+pub fn make_search(j: SearchJob) needs { Searches, temporal.server.persistence.records.Records } {
+    Searches.done(j.id, try j.search.run(j.defined, j.now, { after, limit, looking => try temporal.server.persistence.visibility.look_in_records(after, limit, looking) }))
+}
+
+/// The search that a request needs, if any. It has to be the same that the
+/// request asks for when it is answered.
+fn search_of(method: str, payload: [u8]) -> Option<Search> {
+    let o = proto.Options.standard()
+    match method {
+        "ListWorkflowExecutions" => if (try temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Workflows, query: r.query.clone(), page_size: r.page_size, token: r.next_page_token.clone() }) } else { .None },
+        "CountWorkflowExecutions" => if (try temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Workflows, query: r.query.clone(), counts: true }) } else { .None },
+        "ListSchedules" => if (try temporal.api.workflowservice.v1.ListSchedulesRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Schedules, query: r.query.clone(), page_size: r.maximum_page_size, token: r.next_page_token.clone() }) } else { .None },
+        "CountSchedules" => if (try temporal.api.workflowservice.v1.CountSchedulesRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Schedules, query: r.query.clone(), counts: true }) } else { .None },
+        "ListActivityExecutions" => if (try temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Activities, query: r.query.clone(), page_size: r.page_size, token: r.next_page_token.clone() }) } else { .None },
+        "CountActivityExecutions" => if (try temporal.api.workflowservice.v1.CountActivityExecutionsRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Activities, query: r.query.clone(), counts: true }) } else { .None },
+        "ListBatchOperations" => if (try temporal.api.workflowservice.v1.ListBatchOperationsRequest.decode(payload, o)) is .Ok(r) { .Some(Search { of: .Workflows, query: all_batches(), page_size: r.page_size, token: r.next_page_token.clone() }) } else { .None },
+        "StartBatchOperation" => .Some(Search { of: .Workflows, query: open_batches(), counts: true }),
+        _ => .None,
+    }
+}
+
+/// Whether what transfer task `t` has to find is found. If not, `qs.wanted` has
+/// it from now on. A search that can't be made is for the task to fail with.
+fn Queries.has_searched(mut qs: Queries, t: temporal.server.persistence.executions.TransferTask, now: std.time.Timestamp) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } {
+    if !qs.searches_beside || t.kind != .Machine { return true }
+    let .Some(state) = temporal.server.persistence.executions.Executions.run_at_hand(t.task.run_id) else { return true }
+    let search = match action_of(state, t.task.scheduled_id) {
+        .Some(.CountRuns(query)) => Search { of: .Workflows, query: query.clone(), counts: true },
+        .Some(.ListTargets { query, page }) => Search { of: .Workflows, query: query.clone(), page_size: qs.batch_page, token: page.clone() },
+        _ => return true,
+    }
+    if qs.found.any({ f => f.0 == search }) { return true }
+    if (try { search.check(definitions()?, now)? }).is_err() { return true }
+    if !qs.wanted.contains(search) { qs.wanted.push(search) }
+    false
+}

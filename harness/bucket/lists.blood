@@ -1,0 +1,100 @@
+/// How long lists and counts take when all of visibility is in a bucket:
+///
+///     temporal-bucket-lists fill BUCKET[/PREFIX] N    N closed workflows, a second apart
+///     temporal-bucket-lists ask PORT                  the queries, one after the other
+///
+/// One workflow in a thousand has failed, and each has one of 100,000 values of
+/// `BatcherUser`. `fill` only writes what visibility keeps, so the server
+/// (server.blood) that is then started on the bucket has no other data. `ask`
+/// makes each query three times. The first finds nothing in the server's memory if
+/// that has just started.
+namespace temporal.bucket_harness.lists
+
+priv const FIRST: i64 = 1_700_000_000
+priv const CUSTOMERS: u64 = 100_000
+
+priv fn at(second: i64) -> std.time.Timestamp { std.time.Timestamp { ns: second * 1_000_000_000 } }
+
+/// Numbers that seem to be in no order.
+@overflow(wrap) priv fn mixed(n: u64) -> u64 { let x = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9; let y = (x ^ (x >> 27)) * 0x94d049bb133111eb; y ^ (y >> 31) }
+
+priv fn hex(n: u64) -> str { let s = std.text.to_hex(temporal.server.persistence.records.in_order(n)); s }
+
+priv fn record(n: u64) -> temporal.server.persistence.visibility.Record {
+    let h = hex(mixed(n))
+    let g = hex(mixed(n + (1 << 40)))
+    let run_id = "${h[0..8]}-${h[8..12]}-4${h[13..16]}-8${g[1..4]}-${g[4..16]}"
+    let workflow_id = "order-$n"
+    let end = FIRST + n.to_i64()
+    let root = temporal.server.persistence.visibility.RunRef { workflow_id: workflow_id.clone(), run_id: run_id.clone() }
+    temporal.server.persistence.visibility.Record {
+        version: n + 1, workflow_id, run_id, workflow_type: "ProcessOrder", task_queue: "orders", status: if n % 1_000 == 500 { .Failed } else { .Completed },
+        start_time: at(end - (mixed(n) % 600).to_i64()), execution_time: at(end - 5),
+        closed: .Some(temporal.server.persistence.visibility.Closed { time: at(end), duration: std.time.seconds(5), history_length: 65, history_size: 9_000, state_transitions: 33 }),
+        search_attributes: [temporal.server.persistence.visibility.Attribute { name: "BatcherUser", value: "\"customer-${mixed(n * 7) % CUSTOMERS}\"" }, temporal.server.persistence.visibility.Attribute { name: "BuildIds", value: "[\"unversioned\"]" }],
+        root,
+    }
+}
+
+priv fn fill(count: u64) needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.records.Records, std.sys.Stdio } fails { temporal.server.persistence.records.Lost, temporal.server.persistence.visibility.Visibility.Error } {
+    for n in 0..count {
+        temporal.server.persistence.visibility.Visibility.replace(record(n))?
+        if n % 200 == 199 {
+            let _ = temporal.server.persistence.records.Records.cut()?
+            while temporal.server.persistence.records.work(.Write) {}
+        }
+    }
+    temporal.server.persistence.records.Records.wait(temporal.server.persistence.records.Records.mark()?)?
+    while temporal.server.persistence.records.work(.Write) {}
+    let u = temporal.server.persistence.records.Records.usage()
+    std.sys.Stdio.eprintln("$count workflows, ${u.runs} runs of ${u.run_bytes / 1_000_000} MB, indexes ${u.index_bytes / 1_000} KB")
+}
+
+priv fn list(query: str, size: i32) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let r = temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest { query: query.clone(), page_size: size })?
+    "${r.executions.len()} found"
+}
+
+priv fn count(query: str) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let r = temporal.Frontend.count_workflow_executions(temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest { query: query.clone() })?
+    "${r.count} in ${r.groups.len()} groups"
+}
+
+priv fn ask() needs { temporal.Frontend, std.sys.Stdio } fails { temporal.Error } {
+    let queries: Vec<(str, str, bool)> = [
+        ("the newest 100", "", false),
+        ("the newest 100 that failed", "ExecutionStatus = 'Failed'", false),
+        ("100 that closed in one hour, long ago", "CloseTime BETWEEN '2023-11-15T00:00:00Z' AND '2023-11-15T01:00:00Z'", false),
+        ("one customer's", "BatcherUser = 'customer-77'", false),
+        ("a count of all by status", "GROUP BY ExecutionStatus", true),
+        ("a count of those that failed", "ExecutionStatus = 'Failed'", true),
+    ]
+    for (what, query, counts) in queries {
+        let times: Vec<str> = []
+        let found = ""
+        for _ in 0..3 {
+            let from = std.perf.now_ns()
+            found = if counts { count(query)? } else { list(query, 100)? }
+            times.push("${(std.perf.now_ns() - from) / 1_000_000}")
+        }
+        std.sys.Stdio.eprintln("$what: ${std.text.join(times, ", ")} ms, $found")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, temporal.Metrics.None, std.Log.Null } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "ask" {
+            let went: Result<(), temporal.Error> = try { provide { temporal.Client.Live(temporal.ClientOptions { target: "127.0.0.1:${args[1]}" }) } { ask()? } }
+            if went is .Err(e) { std.sys.Stdio.eprintln("$e"); return 1 }
+            return 0
+        }
+        if args.len() != 3 || args[0] != "fill" { std.sys.Stdio.eprintln("usage: temporal-bucket-lists fill BUCKET[/PREFIX] N | ask PORT"); return 2 }
+        let n = std.text.parse_u64(args[2]) ?? 0
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }), temporal.server.persistence.objects.Objects.S3(temporal.server.persistence.objects.S3Config.from_env(args[1])), temporal.server.persistence.records.Requests.InTurn } {
+            let why: str = try { provide { temporal.server.persistence.records.Records.InBucket(temporal.server.persistence.records.Options {}), temporal.server.persistence.visibility.Visibility.Records } { fill(n)? }; "" } catch { temporal.server.persistence.records.Lost { message, .. } => message.clone(), temporal.server.persistence.visibility.Visibility.Error.Unavailable { message } => message.clone() }
+            if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
+        }
+        0
+    }
+}

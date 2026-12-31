@@ -127,15 +127,25 @@ namespace temporal.server.persistence.records
 /// What a read needs isn't in memory (`Records.missed`).
 @derive(Eq, Show) pub struct Missing {}
 
+/// A part of a scan. `tally` has what isn't among the records: blocks that were
+/// only counted.
+pub struct Page {
+    pub records: Vec<Record> = []
+    pub tally: Vec<Tally> = []
+}
+
 /// The records, and when what was written is saved.
 pub shareable service Records {
     fn get(key: [u8]) -> Option<Vec<u8>> fails { Missing };
-    /// The first `limit` records with keys from `from` on and before `upto`.
-    /// If both are of one group, runs that have none of it aren't looked at.
+    /// The first `limit` records with keys from `from` on and before `upto`, which
+    /// can be in different tables. If both are of one group, runs that have none of it aren't looked at.
     fn scan(from: [u8], upto: [u8], limit: u64) -> Vec<Record> fails { Missing };
     /// The same for a task beside the server's: it waits until all of it is
     /// there, and `missed` never hears of it.
-    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64) -> Vec<Record> fails { Lost };
+    /// Blocks that can't have what is `wanted` are left out, and `ahead` of the others
+    /// are read at once. With `tallies`, blocks are only counted where that is
+    /// enough.
+    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64, wanted: Wanted, ahead: u64, tallies: bool) -> Page fails { Lost };
     fn put(key: Vec<u8>, value: Vec<u8>);
     fn delete(key: Vec<u8>);
     /// Deletes all records of the key's group that come before it. That is one
@@ -302,7 +312,8 @@ struct State {
     /// What no run has, and no `Snapshot`.
     priv active: Sorted = Sorted {}
     /// What is being written out as runs.
-    priv writing: Option<Sorted> = .None
+    priv writing: Sorted = Sorted {}
+    priv is_writing: bool = false
     /// What runs have now. It goes a little with each cut, so that whoever made
     /// the records frees them: Blood doesn't use a small block again that another
     /// thread has freed while others beside it are in use (docs/BLOOD_BUGS.md).
@@ -482,9 +493,11 @@ priv fn replace_manifest(m: Manifest, etag: Option<str>, options: Options) -> Op
     }
 }
 
-/// Several requests of a server that takes the store.
+/// Several requests, for a server that takes the store and for `Records.page`.
 shareable service Requests {
     fn read_all(keys: Vec<str>, options: Options) -> Vec<Result<Option<temporal.server.persistence.objects.Object>, Lost>>;
+    /// So many bytes of each object from some place on.
+    fn read_parts(parts: Vec<(str, u64, u64)>, options: Options) -> Vec<Result<Option<Vec<u8>>, Lost>>;
     /// Creates objects of a log, all with the same data.
     fn create_all(keys: Vec<str>, data: Vec<u8>, options: Options) -> Vec<Result<Created, Lost>>;
 }
@@ -492,12 +505,14 @@ shareable service Requests {
 /// All at the same time.
 pub layer Requests.AtOnce: Requests needs { temporal.server.persistence.objects.Objects, std.sys.Clock, std.tasks.Tasks } {
     fn read_all(keys: Vec<str>, options: Options) -> Vec<Result<Option<temporal.server.persistence.objects.Object>, Lost>> { std.tasks.for_n_bounded(keys.len(), keys.len(), { i => try read(keys[i], options) }) }
+    fn read_parts(parts: Vec<(str, u64, u64)>, options: Options) -> Vec<Result<Option<Vec<u8>>, Lost>> { std.tasks.for_n_bounded(parts.len(), std.num.max(parts.len(), 1), { i => try read_range(parts[i].0, parts[i].1, parts[i].2, options) }) }
     fn create_all(keys: Vec<str>, data: Vec<u8>, options: Options) -> Vec<Result<Created, Lost>> { std.tasks.for_n_bounded(keys.len(), keys.len(), { i => try create(keys[i], data, options) }) }
 }
 
 /// One after the other, for simulations.
 pub layer Requests.InTurn: Requests needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
     fn read_all(keys: Vec<str>, options: Options) -> Vec<Result<Option<temporal.server.persistence.objects.Object>, Lost>> { [try read(k, options) for k in keys] }
+    fn read_parts(parts: Vec<(str, u64, u64)>, options: Options) -> Vec<Result<Option<Vec<u8>>, Lost>> { [try read_range(p.0, p.1, p.2, options) for p in parts] }
     fn create_all(keys: Vec<str>, data: Vec<u8>, options: Options) -> Vec<Result<Created, Lost>> { [try create(k, data, options) for k in keys] }
 }
 
@@ -616,10 +631,14 @@ priv fn State.read_log(mut s: State, options: Options) needs { Requests } fails 
 
 /// Everywhere that a key like `key` can be.
 priv fn State.sources(s: State, key: [u8], options: Options) -> Vec<Source> {
+    s.sources_between(if key.is_empty() { 0 } else { key[0] }, if key.is_empty() { 0 } else { key[0] }, options)
+}
+
+/// The same for keys of the tables from `first` to `last`.
+priv fn State.sources_between(s: State, first: u8, last: u8, options: Options) -> Vec<Source> {
     let out: Vec<Source> = [Source.Active]
-    if s.writing.is_some() && options.bug != .WritingUnseen { out.push(.Writing) }
-    let table = if key.is_empty() { 0 } else { key[0] }
-    let runs = [r for r in s.manifest.runs if r.table == table]
+    if s.is_writing && options.bug != .WritingUnseen { out.push(.Writing) }
+    let runs = [r for r in s.manifest.runs if r.table >= first && r.table <= last]
     if options.bug != .OldRunWins { runs.reverse() }
     for r in runs { out.push(.Run(r)) }
     out
@@ -669,7 +688,7 @@ fn State.get(mut s: State, key: [u8], options: Options) -> Option<Vec<u8>> fails
     for source in s.sources(key, options) {
         let found: Result<Option<Record>, Missing> = match source {
             .Active => .Ok(s.active.find(key)),
-            .Writing => .Ok(if s.writing is .Some(m) { m.find(key) } else { .None }),
+            .Writing => .Ok(s.writing.find(key)),
             .Run(r) => try s.get_in(r, key),
         }
         match found {
@@ -690,85 +709,174 @@ fn State.get(mut s: State, key: [u8], options: Options) -> Option<Vec<u8>> fails
 /// that it lacks.
 priv const BLOCKS_AHEAD: u64 = 16
 
-/// Some of the records from `from` on and before `upto` that a source has, and
-/// up to where that is all of them, if there may be more.
-priv struct Part { priv records: Vec<Record>, priv upto: Option<Vec<u8>> }
-
-priv fn part_of_memory(m: Sorted, from: [u8], upto: [u8], count: u64) -> Part {
-    let out: Vec<Record> = []
-    let at = m.seek(from)
-    while m.has(at) && is_before(m.key_at(at), upto) {
-        if out.len() == count { return Part { records: out, upto: .Some(m.key_at(at).to_vec()) } }
-        out.push(Record { key: m.key_at(at).to_vec(), value: m.value_at(at) })
-        at = m.next(at)
-    }
-    Part { records: out, upto: .None }
+/// The next record of a source, for a scan.
+@derive(Copy) priv enum Head {
+    Active(Spot)
+    Writing(Spot)
+    /// The first of a block that wasn't looked at yet.
+    Before { run: RunRef, block: u64 }
+    /// Where the block is in `State.blocks`. That stays so during a scan.
+    InBlock { run: RunRef, block: u64, kept: u64, at: u64 }
+    Over
 }
 
-priv fn State.part_of_run(mut s: State, r: RunRef, from: [u8], upto: [u8], count: u64) -> Part fails { Missing } {
-    // Of several groups, any can be there. Its index is needed all the same.
-    if !s.may_have(r, group_in(from))? && group_in(from) == group_in(upto) { return Part { records: [], upto: .None } }
-    // The blocks that have keys in between.
-    let (first, end) = if s.indexes.get_view(r.id) is .Some(x) {
-        let first = x.block_for(from)
-        let end = first
-        while end < x.blocks.len() && (end == first || is_before(x.blocks[end].first.view_of(), upto)) { end += 1 }
-        (first, end)
-    } else { (0u64, 0u64) }
-    let out: Vec<Record> = []
-    for n in first..end {
-        let i = s.block(r, n) catch {
-            Missing {} => {
-                for m in n + 1..std.num.min(end, n + BLOCKS_AHEAD) { let _ = try s.block(r, m) }
-                fail Missing {}
-            },
-        }
-        let b = s.blocks.values_view()[i].block
-        for at in b.seek(from)..b.len() {
-            if !is_before(b.key_at(at), upto) { return Part { records: out, upto: .None } }
-            if out.len() == count { return Part { records: out, upto: .Some(b.key_at(at).to_vec()) } }
-            out.push(b.record_at(at))
-        }
-    }
-    Part { records: out, upto: .None }
+/// What a scan looks for, and how much it asks for at once when a block isn't
+/// there.
+struct Sought {
+    wanted: Wanted = Wanted {}
+    ahead: u64 = BLOCKS_AHEAD
+    /// Nothing from here on is.
+    upto: Vec<u8>
+    /// Blocks can be counted instead of read.
+    tallies: bool = false
 }
 
-fn State.scan(mut s: State, from: [u8], upto: [u8], limit: u64, options: Options) -> Vec<Record> fails { Missing } {
-    let out: Vec<Record> = []
-    let sources = s.sources(from, options)
-    // The oldest first, so that a newer one takes its place.
-    sources.reverse()
+/// The first block of `run` from `n` on that can have what is sought.
+priv fn State.next_wanted(s: State, run: RunRef, n: u64, x: Sought) -> Option<u64> {
+    let .Some(index) = s.indexes.get_view(run.id) else { return .None }
+    let m = n
+    // The one that a scan begins in can have a first key long before.
+    while m < index.blocks.len() && (m == n || is_before(index.blocks[m].first.view_of(), x.upto.view_of())) {
+        if index.blocks[m].may_have(x.wanted) { return .Some(m) }
+        m += 1
+    }
+    .None
+}
+
+/// Block `n` of run `r`. If it isn't there, the next ones are asked for too.
+priv fn State.block_to_scan(mut s: State, r: RunRef, n: u64, x: Sought) -> u64 fails { Missing } {
+    s.block(r, n) catch {
+        Missing {} => {
+            let m = n
+            for _ in 1..x.ahead {
+                let .Some(next) = s.next_wanted(r, m + 1, x) else { break }
+                m = next
+                let _ = try s.block(r, m)
+            }
+            fail Missing {}
+        },
+    }
+}
+
+priv fn Sorted.head(m: Sorted, at: Spot, is_active: bool) -> Head { if !m.has(at) { .Over } else if is_active { .Active(at) } else { .Writing(at) } }
+
+/// The first record of `source` from `from` on.
+priv fn State.head(mut s: State, source: Source, from: [u8], is_one_group: bool, x: Sought) -> Head fails { Missing } {
+    match source {
+        .Active => s.active.head(s.active.seek(from), true),
+        .Writing => s.writing.head(s.writing.seek(from), false),
+        .Run(run) => {
+            // Of several groups, any can be there. Its index is needed all the same.
+            if !s.may_have(run, group_in(from))? && is_one_group { return .Over }
+            let first = if s.indexes.get_view(run.id) is .Some(index) { index.block_for(from) } else { 0 }
+            let .Some(block) = s.next_wanted(run, first, x) else { return .Over }
+            if x.tallies && s.indexes.get_view(run.id) is .Some(index) && !is_before(index.blocks[block].first.view_of(), from) { return .Before { run, block } }
+            let kept = s.block_to_scan(run, block, x)?
+            let at = s.blocks.values_view()[kept].block.seek(from)
+            // All of the block can be before `from`, and the next one isn't.
+            if at < s.blocks.values_view()[kept].block.len() { .InBlock { run, block, kept, at } } else { s.next_block(run, block, x)? }
+        },
+    }
+}
+
+priv fn State.next_block(mut s: State, run: RunRef, block: u64, x: Sought) -> Head fails { Missing } {
+    let .Some(next) = s.next_wanted(run, block + 1, x) else { return .Over }
+    if x.tallies { return .Before { run, block: next } }
+    .InBlock { run, block: next, kept: s.block_to_scan(run, next, x)?, at: 0 }
+}
+
+priv fn State.after(mut s: State, h: Head, x: Sought) -> Head fails { Missing } {
+    match h {
+        .Active(at) => s.active.head(s.active.next(at), true),
+        .Writing(at) => s.writing.head(s.writing.next(at), false),
+        .InBlock { run, block, kept, at } => if at + 1 < s.blocks.values_view()[kept].block.len() { .InBlock { run, block, kept, at: at + 1 } } else { s.next_block(run, block, x)? },
+        // Its first record is what the head was at.
+        .Before { run, block } => { let h = s.read_block(run, block, x)?; s.after(h, x)? }
+        .Over => .Over,
+    }
+}
+
+priv fn State.read_block(mut s: State, run: RunRef, block: u64, x: Sought) -> Head fails { Missing } { .InBlock { run, block, kept: s.block_to_scan(run, block, x)?, at: 0 } }
+
+priv fn State.key_at(s: State, h: Head) -> Vec<u8> {
+    match h {
+        .Active(at) => s.active.key_at(at).to_vec(),
+        .Writing(at) => s.writing.key_at(at).to_vec(),
+        .InBlock { kept, at, .. } => s.blocks.values_view()[kept].block.key_at(at).to_vec(),
+        .Before { run, block } => if s.indexes.get_view(run.id) is .Some(index) { index.blocks[block].first.clone() } else { [] },
+        .Over => [],
+    }
+}
+
+/// How many records of each kind block `n` of `run` has, if all of them count: no
+/// other source has anything among them, and all are before the end.
+priv fn State.whole_tally(s: State, run: RunRef, n: u64, me: u64, heads: [Head], keys: [Vec<u8>], x: Sought) -> Option<Vec<Tally>> {
+    let index = s.indexes.get_view(run.id)?
+    if index.blocks[n].tally.is_empty() { return .None }
+    let is_last = n + 1 == index.blocks.len()
+    // The first key after it, or its last.
+    let end = if is_last { index.last.clone() } else { index.blocks[n + 1].first.clone() }
+    if is_before(x.upto.view_of(), end.view_of()) || (is_last && x.upto == end) { return .None }
+    for i in 0..heads.len {
+        if i == me || heads[i] is .Over { continue }
+        if is_before(keys[i].view_of(), end.view_of()) || (is_last && keys[i] == end) { return .None }
+    }
+    .Some(index.blocks[n].tally.clone())
+}
+
+/// `.None` if it was deleted there.
+priv fn State.value_at(s: State, h: Head) -> Option<Vec<u8>> {
+    match h {
+        .Active(at) => s.active.value_at(at),
+        .Writing(at) => s.writing.value_at(at),
+        .InBlock { kept, at, .. } => s.blocks.values_view()[kept].block.record_at(at).value,
+        .Before { .. } | .Over => .None,
+    }
+}
+
+fn State.scan(mut s: State, from: [u8], upto: [u8], limit: u64, options: Options) -> Vec<Record> fails { Missing } { s.look(from, limit, Sought { upto: upto.to_vec() }, options)?.records }
+
+/// Goes through all sources side by side. Of several records by a key, the newest
+/// source has the one that counts.
+fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options) -> Page fails { Missing } {
+    let upto = x.upto.view_of()
+    let out = Page {}
     let first = if s.floors.get_cloned(group_in(from).to_vec()) is .Some(f) && is_before(from, f.view_of()) { f } else { from.to_vec() }
-    if !is_before(first.view_of(), upto) { return [] }
+    if limit == 0 || !is_before(first.view_of(), upto) { return out }
     let is_one_group = group_in(from) == group_in(upto)
-    loop (from: Vec<u8> = first) {
-        let together = Sorted {}
-        // Up to where every source has told all.
-        let bound = upto.to_vec()
-        let misses = false
-        for source in sources {
-            let part: Result<Part, Missing> = match source {
-                .Active => .Ok(part_of_memory(s.active, from.view_of(), upto, limit + 16)),
-                .Writing => .Ok(if s.writing is .Some(m) { part_of_memory(m, from.view_of(), upto, limit + 16) } else { Part { records: [], upto: .None } }),
-                .Run(r) => try s.part_of_run(r, from.view_of(), upto, limit + 16),
-            }
-            let .Ok(p) = move part else { misses = true; continue }
-            if p.upto is .Some(k) && is_before(k.view_of(), bound.view_of()) { bound = k.clone() }
-            for r in p.records { if r.value.is_some() || options.bug != .DeletedComesBack { together.insert(r.clone()) } }
+    let heads: Vec<Head> = []
+    let misses = false
+    for source in s.sources_between(from[0], upto[0], options) { match try s.head(source, first.view_of(), is_one_group, x) { .Ok(h) => heads.push(h), .Err(_) => misses = true } }
+    if misses { fail Missing {} }
+    // Where each is. There can be many to pass that are deleted.
+    let keys = [s.key_at(h) for h in heads]
+    loop {
+        let best: Option<u64> = .None
+        for i in 0..heads.len() {
+            if heads[i] is .Over { continue }
+            if !is_before(keys[i].view_of(), upto) { heads[i] = .Over; continue }
+            if best is .Some(b) && !is_before(keys[i].view_of(), keys[b].view_of()) { continue }
+            best = .Some(i)
         }
-        if misses { fail Missing {} }
-        let at = together.seek(b"")
-        while together.has(at) && is_before(together.key_at(at), bound.view_of()) {
-            // `first` says so only for one group.
-            let is_gone = !is_one_group && s.is_deleted(together.key_at(at))
-            if !is_gone && together.value_at(at) is .Some(v) {
-                out.push(Record { key: together.key_at(at).to_vec(), value: .Some(v) })
-                if out.len() == limit { return out }
-            }
-            at = together.next(at)
+        let .Some(b) = best else { break out }
+        if heads[b] is .Before { run, block } {
+            if s.whole_tally(run, block, b, heads.view_of(), keys.view_of(), x) is .Some(all) {
+                for t in all { add_tally(mut out.tally, t) }
+                heads[b] = s.next_block(run, block, x)?
+                keys[b] = s.key_at(heads[b])
+            } else { heads[b] = s.read_block(run, block, x)? }
+            continue
         }
-        if bound.view_of() == upto { break out }
-        continue(bound)
+        let key = keys[b].clone()
+        let value = s.value_at(heads[b])
+        if value.is_none() && options.bug == .DeletedComesBack { heads[b] = s.after(heads[b], x)?; keys[b] = s.key_at(heads[b]); continue }
+        // `first` says so only for one group.
+        if value.is_some() && (is_one_group || !s.is_deleted(key.view_of())) {
+            out.records.push(Record { key: key.clone(), value })
+            if out.records.len() == limit { break out }
+        }
+        for i in 0..heads.len() { if !(heads[i] is .Over) && keys[i] == key { heads[i] = s.after(heads[i], x)?; keys[i] = s.key_at(heads[i]) } }
+        continue
     }
 }
 
@@ -855,52 +963,73 @@ priv fn fetch(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared
 }
 
 /// `State.scan`, however long it takes. It reads what it needs itself.
-priv fn read_page(state: std.sync.Mutex<State>, from: Vec<u8>, upto: Vec<u8>, limit: u64, options: Options) -> Vec<Record> needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+priv fn read_page(state: std.sync.Mutex<State>, from: Vec<u8>, limit: u64, x: Sought, options: Options) -> Page needs { Requests } fails { Lost } {
     let misses: Vec<u64> = []
-    let went = try read_page_in(state, mut misses, from, upto, limit, options)
+    let went = try read_page_in(state, mut misses, from, limit, x, options)
     state.with { mut s => for m in misses { s.forget(m, options) } }
     went?
 }
 
-priv fn read_page_in(state: std.sync.Mutex<State>, mut misses: Vec<u64>, from: Vec<u8>, upto: Vec<u8>, limit: u64, options: Options) -> Vec<Record> needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+priv fn read_page_in(state: std.sync.Mutex<State>, mut misses: Vec<u64>, from: Vec<u8>, limit: u64, x: Sought, options: Options) -> Page needs { Requests } fails { Lost } {
     loop {
         let (found, wants) = state.with { mut s =>
             if s.lost is .Some(why) { fail why.clone() }
             // What the server's own reads lack stays apart.
             let others = std.mem.replace(mut s.lacked, [])
-            let found = try s.scan(from.view_of(), upto.view_of(), limit, options)
+            let found = try s.look(from.view_of(), limit, x, options)
             let mine = std.mem.replace(mut s.lacked, others)
             if !mine.is_empty() { misses.push(s.holds(mine)) }
             (found, mine)
         }
-        if found is .Ok(records) { break records.clone() }
-        for part in in_a_row(wants) { fetch_now(state, part, options)? }
+        if found is .Ok(page) { break page.clone() }
+        fetch_all(state, in_a_row(wants), options)?
         continue
     }
 }
+
+/// How many blocks go in one request. More take longer than two at once.
+priv const MOST_TOGETHER: u64 = 64
 
 /// `wants`, those together that come one after the other in the same run.
 priv fn in_a_row(wants: Vec<Want>) -> Vec<Vec<Want>> {
     let out: Vec<Vec<Want>> = []
     for w in wants {
         let last = out.len()
-        if last > 0 && w.block != THE_INDEX { let p = out[last - 1][out[last - 1].len() - 1]; if p.run == w.run && p.block != THE_INDEX && p.block + 1 == w.block { out[last - 1].push(w); continue } }
+        if last > 0 && w.block != THE_INDEX { let p = out[last - 1][out[last - 1].len() - 1]; if p.run == w.run && p.block != THE_INDEX && p.block + 1 == w.block && out[last - 1].len() < MOST_TOGETHER { out[last - 1].push(w); continue } }
         out.push([w])
     }
     out
 }
 
+/// Reads all of `parts` at once.
+priv fn fetch_all(state: std.sync.Mutex<State>, parts: Vec<Vec<Want>>, options: Options) needs { Requests } fails { Lost } {
+    // One whose run is gone isn't needed. The next look goes elsewhere.
+    let there: Vec<(Vec<Want>, u64, u64)> = []
+    for p in parts { if state.with({ s => s.place_of(p) }) is .Some((at, len)) { there.push((p.clone(), at, len)) } }
+    let found = Requests.read_parts([(run_key(p[0].run), at, len) for (p, at, len) in there], options)
+    for i in 0..there.len() {
+        let (wants, at, len) = there[i]
+        match found[i] { .Ok(data) => take_in(state, wants, at, len, data)?, .Err(e) => fail e.clone() }
+    }
+}
+
 priv fn fetch_now(state: std.sync.Mutex<State>, wants: Vec<Want>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
-    let id = wants[0].run
     let .Some((at, len)) = state.with({ s => s.place_of(wants) }) else { return }
-    let .Some(data) = read_range(run_key(id), at, len, options)? else {
+    take_in(state, wants, at, len, read_range(run_key(wants[0].run), at, len, options)?)?
+}
+
+/// Has `wants` in memory. `data` are the `len` bytes from `at` on of their run, or
+/// `.None` if there is no such object.
+priv fn take_in(state: std.sync.Mutex<State>, wants: Vec<Want>, at: u64, len: u64, data: Option<Vec<u8>>) fails { Lost } {
+    let id = wants[0].run
+    let .Some(data) = data else {
         // Merged into another, and deleted.
         if state.with({ s => s.manifest.runs.any { r => r.id == id } }) { fail Lost { message: "${run_key(id)} is missing", taken: false } }
         return
     }
     if data.len() != len { fail corrupt(Corrupt { what: run_key(id) }) }
     if wants[0].block == THE_INDEX {
-        let x = RunIndex.decode(data, run_key(id)) catch { c => fail corrupt(c) }
+        let x = RunIndex.decode(data.clone(), run_key(id)) catch { c => fail corrupt(c) }
         state.with { mut s => { s.fetched += 1; s.indexes.insert(id, x) } }
         return
     }
@@ -1008,7 +1137,8 @@ priv fn State.cut(mut s: State, always: bool, options: Options) -> u64 fails { L
 /// cut.
 priv fn State.take_snapshot(mut s: State, last: u64, options: Options) {
     s.queue[last].closed = true
-    s.writing = .Some(std.mem.replace(mut s.active, Sorted {}))
+    s.writing = std.mem.replace(mut s.active, Sorted {})
+    s.is_writing = true
     let log_from = s.next + s.queue.len() + (if options.bug == .RunsTooNew { 1 } else { 0 })
     s.snapshot = .Some(Snapshot { log_from, first: s.next_object, floors: if options.bug == .FloorsForgotten { [] } else { [f.clone() for f in s.floors.values_view()] } })
     // One for each table at most.
@@ -1057,7 +1187,7 @@ priv fn State.arrive(mut s: State, n: u64, options: Options) {
 }
 
 /// Whoever waits looks again.
-priv fn ring(bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>) {
+fn ring(bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>) {
     let old = bell.with { mut b => std.mem.replace(mut b, std.sync.Shared.new(std.sync.WaitFlag.new())) }
     old.with { f => f.notify_all() }
     std.sync.Shared.release(move old)
@@ -1131,7 +1261,9 @@ priv fn change_manifest(state: std.sync.Mutex<State>, options: Options, change: 
 /// goes, and `writing` does if runs have it.
 priv fn State.now_has(mut s: State, m: Manifest, etag: str) {
     if m.logs != s.manifest.logs {
-        if move std.mem.replace(mut s.writing, .None) is .Some(w) { for piece in move w.pieces { s.written.push(move piece) } }
+        let w = std.mem.replace(mut s.writing, Sorted {})
+        s.is_writing = false
+        for piece in move w.pieces { s.written.push(move piece) }
         s.flushes += 1
     }
     let gone = [r.id for r in s.manifest.runs if !m.runs.any({ x => x.id == r.id })]
@@ -1155,7 +1287,7 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
     let piece: u64 = 0
     loop {
         // A piece at a time, so that the server isn't held up for long.
-        let records = state.with { s => if s.writing is .Some(m) && piece < m.pieces.len() { m.pieces[piece].clone() } else { [] } }
+        let records = state.with { s => if piece < s.writing.pieces.len() { s.writing.pieces[piece].clone() } else { [] } }
         if records.is_empty() { break }
         piece += 1
         for r in records {
@@ -1185,6 +1317,9 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
     delete(garbage)
 }
 
+/// Whether all keys of `r` are known to be of the same group.
+priv fn State.is_one_group(s: State, r: RunRef) -> bool { s.indexes.get_view(r.id) is .Some(x) && group_in(x.blocks[0].first.view_of()) == group_in(x.last.view_of()) }
+
 /// The runs that have nothing but what `floors` delete. Their tables aren't
 /// merged until the manifest is without them. A merge that has one reads it still, so then it stays.
 priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options: Options) -> Vec<ObjectId> {
@@ -1192,7 +1327,7 @@ priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options
     for r in s.manifest.runs {
         if s.in_merge.contains(r.id) && options.bug != .FinishedWhileMerged { continue }
         let .Some(x) = s.indexes.get_view(r.id) else { continue }
-        if group_in(x.blocks[0].first.view_of()) == group_in(x.last.view_of()) && is_below(floors, x.last.view_of()) { out.push(r.id) }
+        if s.is_one_group(r) && is_below(floors, x.last.view_of()) { out.push(r.id) }
     }
     s.finished = out.clone()
     out
@@ -1233,6 +1368,7 @@ priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
         // others: what deletes them may still be lost.
         if runs.any({ r => s.finished.contains(r.id) }) { continue }
         let together = if s.floors.keys_view().any({ g => g[0] == table }) { std.num.min(QUEUES_TOGETHER, options.queues_together) } else { TOGETHER }
+        if s.is_mostly_deleted(runs, options) { return .Some(s.merging(runs, true)) }
         // From the newest on, how many there are of its size.
         let largest: u64 = 0
         let first = runs.len()
@@ -1244,11 +1380,26 @@ priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
             if end - first < together { continue }
             let chosen = [runs[i] for i in first..end]
             if chosen.fold(0u64, { n, r => n + r.bytes }) > options.merge_bytes { break }
-            s.next_object += 1
-            return .Some(Merging { runs: chosen, has_oldest: first == 0, id: ObjectId { epoch: s.epoch, number: s.next_object - 1 } })
+            return .Some(s.merging(chosen, first == 0))
         }
     }
     .None
+}
+
+priv fn State.merging(mut s: State, runs: Vec<RunRef>, has_oldest: bool) -> Merging {
+    s.next_object += 1
+    Merging { runs: runs.clone(), has_oldest, id: ObjectId { epoch: s.epoch, number: s.next_object - 1 } }
+}
+
+/// Whether more than half of what `runs`, which are all of a table, have is
+/// deleted or says so. If all of the table is one group, a scan has to pass that. So
+/// they are merged into one, and then nothing of it is left. That happens again
+/// only once as much has been deleted as there is.
+priv fn State.is_mostly_deleted(s: State, runs: Vec<RunRef>, options: Options) -> bool {
+    if !runs.all({ r => s.is_one_group(r) }) { return false }
+    let (records, deleted, bytes) = (0u64, 0u64, 0u64)
+    for r in runs { records += r.records; deleted += r.deleted; bytes += r.bytes }
+    runs.len() > 1 && deleted * 4 > records && bytes <= options.merge_bytes
 }
 
 /// How many blocks of a run to read at once.
@@ -1415,7 +1566,7 @@ pub layer Records.InBucket(options: Options): Records needs { temporal.server.pe
 
     fn get(key: [u8]) -> Option<Vec<u8>> fails { Missing } { state.with { mut s => s.get(key, options)? } }
     fn scan(from: [u8], upto: [u8], limit: u64) -> Vec<Record> fails { Missing } { state.with { mut s => s.scan(from, upto, limit, options)? } }
-    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64) -> Vec<Record> fails { Lost } { read_page(state, from, upto, limit, options)? }
+    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64, wanted: Wanted, ahead: u64, tallies: bool) -> Page fails { Lost } { read_page(state, from, limit, Sought { wanted: Wanted { terms: wanted.terms.clone() }, ahead, upto: upto.clone(), tallies }, options)? }
     fn put(key: Vec<u8>, value: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .Some(value.clone()) }) } }
     fn delete(key: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .None }) } }
     fn delete_before(key: Vec<u8>) { state.with { mut s => s.deletes_before(key) } }
@@ -1427,7 +1578,7 @@ pub layer Records.InBucket(options: Options): Records needs { temporal.server.pe
     }
     fn is_here(missed: u64) -> bool { state.with { s => s.is_here(missed) } }
     fn forget(missed: u64) { state.with { mut s => s.forget(missed, options) } }
-    fn is_full() -> bool { state.with { s => s.active.bytes + (if s.writing is .Some(m) { m.bytes } else { 0 }) > options.most_memory_bytes } }
+    fn is_full() -> bool { state.with { s => s.active.bytes + s.writing.bytes > options.most_memory_bytes } }
     fn is_busy() -> bool { state.with { s => s.misses.len() > options.most_misses } }
     fn cut() -> u64 fails { Lost } { cut_and_ring(state, bell, false, options)? }
     fn mark() -> u64 fails { Lost } { cut_and_ring(state, bell, true, options)? }
