@@ -243,7 +243,7 @@ def prepare_python(work, cells, checks):
     cells.append(Cell("first/python-skip", one, work / "python" / "first", env, 1, slow=True, prepare=forget))
     versions = {"Python": platform.python_version(), **{p: PINS["python_packages"][p] for p in ("temporalio", "pytest", "pytest-asyncio", "pytest-xdist")}}
     versions["Temporal test server"] = PINS["temporal_test_server"]["version"]
-    versions["Temporal CLI and dev server"] = sh(env["TEMPORAL_DEV_SERVER"], "--version").strip()
+    versions["Temporal CLI and dev server"] = sh(env["TEMPORAL_DEV_SERVER"], "--version").strip().removeprefix("temporal version ")
     return versions
 
 
@@ -287,7 +287,7 @@ def prepare_go(work, cells, checks):
         passed = sh(*test("-v"), cwd=projects[name], env=env).count("--- PASS: ")
         if passed != 4 * REPEATS:
             sys.exit(f"go/{name}: {passed} tests ran")
-    return {"Go": sh("go", "env", "GOVERSION").strip(), "Go SDK": PINS["go_modules"]["go.temporal.io/sdk"], "testify": PINS["go_modules"]["github.com/stretchr/testify"]}
+    return {"Go": sh("go", "env", "GOVERSION").strip().removeprefix("go"), "Go SDK": PINS["go_modules"]["go.temporal.io/sdk"], "testify": PINS["go_modules"]["github.com/stretchr/testify"]}
 
 
 def prepare_blood(work, cells, checks):
@@ -373,7 +373,7 @@ def prepare_blood(work, cells, checks):
     checks.append(("blood", test(""), path, own, r"passed=3 failed=1"))
     for work_done in compiling:
         work_done.result()
-    return {"Blood": sh("blood", "--version").strip()}
+    return {"Blood": sh("blood", "--version").strip().removeprefix("blood ")}
 
 
 # Measuring
@@ -407,6 +407,9 @@ def main():
     if options.rounds < SLOW_ROUNDS:
         parser.error(f"--rounds has to be at least {SLOW_ROUNDS}")
     seed = options.seed if options.seed is not None else random.SystemRandom().randrange(1_000_000)
+    commit = sh("git", "rev-parse", "HEAD", cwd=ROOT).strip()
+    if sh("git", "status", "--porcelain", cwd=ROOT).strip():
+        commit += " with changes that aren't committed (only those to the benchmark count)"
     work = options.work or Path(tempfile.mkdtemp(prefix="workflow-benchmark-"))
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -445,7 +448,7 @@ def main():
 
     results = {
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "commit": sh("git", "rev-parse", "HEAD", cwd=ROOT).strip(),
+        "commit": commit,
         "machine": machine(),
         "versions": versions,
         "rounds": options.rounds,

@@ -102,6 +102,30 @@ xychart-beta horizontal
 ```"""
 
 
+def versus(r, name, key, base):
+    """How `name` compares with temporal-blood, as a sentence."""
+    ratio = r.ratio(key, base)
+    if "×" not in ratio:
+        return f"{name} and temporal-blood: {ratio}."
+    return f"{name} takes {ratio.split(' ')[0]} as long as temporal-blood."
+
+
+def short(r):
+    def times(python, go, blood):
+        return f"{number(r.median(python))} s with Python and the time-skipping server, {number(r.median(go))} s with Go, {number(r.median(blood))} s with temporal-blood"
+
+    one = [f"test/{s}/one" for s in ("python-skip", "go", "blood")]
+    many = ["hundred/python-skip/shared-parallel", "hundred/go/parallel", "hundred/blood/plain"]
+    change = [f"change/{s}" for s in ("python-skip", "go", "blood")]
+    lines = [
+        f"- **One test of one activity:** {times(*one)}. {versus(r, 'Python', one[0], one[2])} {versus(r, 'Go', one[1], one[2])}",
+        f"- **100 tests, with pytest-xdist and `t.Parallel()`:** {times(*many)}. {versus(r, 'Python', many[0], many[2])} {versus(r, 'Go', many[1], many[2])}",
+        f"- **One test after changing a line:** {times(*change)}. {versus(r, 'Python', change[0], change[2])} {versus(r, 'Go', change[1], change[2])}",
+        f"- **One test that wasn't selected before:** temporal-blood takes {number(r.median('another/blood'))} s, as it compiles for each new selection. The others don't.",
+    ]
+    return "## In short\n\n" + "\n".join(lines) + "\n\n0.50× is half as long, 2.00× twice as long."
+
+
 def one_test(r):
     rows = []
     for setup, name in SETUPS.items():
@@ -203,7 +227,7 @@ def faults(r):
     ]
     return f"""## Runs with faults
 
-This is another kind of test, so don't compare it with the tables above. The other setups have nothing like it. temporal-blood can run a workflow again and again while workers crash, calls fail and timers are late.
+This is another kind of test, so don't compare it with the tables above. Temporal's SDKs don't inject faults for you. temporal-blood can run a workflow again and again while workers crash, calls fail and timers are late.
 
 {says}
 
@@ -227,6 +251,8 @@ This compares whole test setups: the language, its test runner, the SDK and the 
 
 Each time is the median of {raw["rounds"]} rounds, with the middle half of them in brackets. In a round, every setup had its turn, in random order. What takes long ran in {few} of the rounds. Ratios are computed within each round, then their median is taken. A ratio is left out if it varied too much, or if the rounds disagree on which setup was faster.
 
+{short(r)}
+
 {one_test(r)}
 
 {hundred(r)}
@@ -237,7 +263,7 @@ Each time is the median of {raw["rounds"]} rounds, with the middle half of them 
 
 ## This run
 
-- {raw["date"]}, commit `{raw["commit"]}`
+- {raw["date"]}, commit {raw["commit"]}
 - {machine["cpu"]}, {machine["cores"]} cores, {memory} memory, {machine["system"]}{f", runner image {machine['image']}" if machine["image"] else ""}
 - {versions}
 - {raw["total_seconds"] / 60:.0f} minutes, order seed {raw["order_seed"]}
