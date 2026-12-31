@@ -97,7 +97,7 @@ A worker [keeps the histories](DESIGN.md#kept-histories) of its runs between the
 
 In the other half they keep none, because kept histories make some mistakes rarer: a run's tasks then stay with one worker, also while a new version is rolled out. Pass `max_cached_workflows: 0` if your workers have that.
 
-Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK or its test server.
+Each time a worker uses what it kept, `simulate` compares that with the server's history. If they differ, the run fails with `KeptHistoryDiffers`, which is a bug in this SDK or its test server. It also compares what the engine had read of the history with reading all of it again. `KeptReadingDiffers` is a bug in this SDK.
 
 ### Code that crashes its worker
 
