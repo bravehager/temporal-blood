@@ -322,7 +322,7 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 | `.Requested` | The workflow canceled the activity | The activity ends as canceled |
 | `.TimedOut` | The worker's own clock says that the attempt has timed out, without a heartbeat too. That is five seconds later than on the server, which goes first | Nothing. Whatever the activity answers is dropped |
 | `.NotFound` | The server no longer knows the attempt: the workflow has closed, or it has timed out or was reset | Nothing, as above |
-| `.WorkerShutdown` | The worker is shutting down, and its [grace period](#stopping-a-worker) is over | The attempt fails with the type `WorkerShutdown`, and is tried again |
+| `.WorkerShutdown` | The worker is shutting down, and its [grace period](#stopping-a-worker) is over | The attempt fails with the type `WorkerShutdown`, and is tried again. A [local activity](#stopping-a-worker) starts over |
 | `.Paused`, `.Reset` | Somebody paused or reset the activity | The attempt fails with the type `ActivityPaused` or `ActivityReset`, and is tried again when it may |
 
 The first reason stays. An activity that takes long can also ask
@@ -412,7 +412,8 @@ registered as usual, on every worker that runs the workflow.
   what takes long is better an ordinary activity.
 - `Activity.info().is_local` is true. Heartbeats do nothing: the worker knows
   whether the activity runs. `Activity.is_canceled()` is true once the
-  workflow canceled it, its time is up, or its workflow task is lost.
+  workflow canceled it, its time is up, its workflow task is lost, or its
+  worker [shuts down](#stopping-a-worker).
 - A worker runs up to 100 at once
   (`WorkerOptions.max_outstanding_local_activities`).
 
@@ -1552,7 +1553,13 @@ worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
   long as they take.
 - An activity that doesn't ask keeps the worker from stopping. The worker logs
   which ones it waits for, after ten seconds and then every minute.
-- Local activities aren't told. The worker finishes them, as in Rust.
+- Local activities are told too. One that raises `temporal.Canceled` for that
+  leaves nothing in history, and doesn't use up an attempt: the next worker
+  starts it over, from the first attempt. So does one that still waits for a
+  slot or for its next attempt then. A result is recorded, and so is a failure
+  that isn't tried again. Once none runs any more, the worker answers the
+  workflow task, so the next worker needn't wait for a timeout. Rust's worker
+  tells them nothing, and only waits for them.
 - Whoever stops the program often kills it after a while. Kubernetes does after 30
   seconds unless told otherwise. Choose a shorter period, so that activities have
   time to stop and the answers to get out.

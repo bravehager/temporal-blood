@@ -223,7 +223,8 @@ The thread that has a workflow task holds it while the code waits for local acti
 - When 80% of the workflow task's timeout has passed, the worker answers with what it has and asks for a new task in the reply. It goes on with the same attempts in that one. If the reply has none, the task was lost, or a reset came between. Then the worker tells the attempts to stop, and the next worker to get the workflow starts them over.
 - An attempt that has timed out keeps its slot until it returns, as Blood can't stop a thread. A retry can start meanwhile if there is another slot.
 - The slots are shared by all workflows of a worker. The run that has waited longest gets the next one.
-- A worker that is stopping finishes its local activities, with new tasks for them if need be, as Rust's core does.
+- A worker that is stopping goes on with its local activities, with new tasks for them if need be, as Rust's core does. Once its grace period is over, it tells them to stop and starts no more attempts. One that stops for that has no end, so the workflow still waits for it. When nothing runs any more, the worker answers with what has ended. It has the server make a new task but doesn't ask for it in the reply, so another worker gets it.
+- That is Temporal's [specification](https://github.com/temporalio/features/tree/57e79c636e13a487ffec8adf9207e4e51f5594b0/features/local_activity/shutdown_sends_cancellation), which Rust's core doesn't follow: at a shutdown it waits for local activities and doesn't tell them. Go's worker tells them after its stop timeout, but drops what they give and lets the task time out.
 
 ### Threads
 
@@ -251,7 +252,7 @@ The worker oversees its activities while the pollers run beside it ([`attempts.b
 
 - **It tells an activity that its time is up.** The server's timeouts are counted from when the task came, plus five seconds, as in Rust. The heartbeat timeout starts again whenever the server has taken a heartbeat. Rust leaves out schedule-to-close, since the clocks of worker and server may differ. Ours compares no clocks: how much of that timeout was gone when the attempt started is the difference between two times in the task, both the server's.
 - **It tells the server that the worker stops,** with `ShutdownWorker`. Every poll has the worker's key (`worker_instance_key`), so the server ends those that wait. The order matters: first the token is canceled, after which no poller starts another poll, and then the call is made. A poll that was just about to start comes back empty at once. The same call names the worker's sticky queue, if it has one. Answers that it sends after that no longer ask for that queue.
-- **It tells activities to stop** once the worker's grace period is over, and logs which ones it still waits for.
+- **It tells activities to stop** once the worker's grace period is over, and logs which ones it still waits for. This is all that it does for local activities, as the thread that holds their workflow task watches their timeouts.
 
 An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
 
