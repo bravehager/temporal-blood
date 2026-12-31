@@ -181,7 +181,7 @@ Times are of the whole command, compiled before. They are medians of {rounds} ro
 
 ## An order with an hour's wait
 
-Reserves, charges, waits an hour and ships, or undoes what it has done. Activities fail up to three times, before or after their work, or for good. Half of the customers cancel at a random minute.
+Reserves, charges, waits an hour and ships, or undoes what it has done. Activities fail up to three times, before or after their work, or for good. Half of the customers cancel at a random minute. All setups use all {machine['cores']} cores. They run the same workflow and the same activities, written out in each language and not mocked, on a store in memory. The random input, the cancellations and the checks are the same too. None of them has other faults here.
 
 {rates(raw, ORDERS)}
 

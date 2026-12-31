@@ -222,7 +222,7 @@ def prepare(work, seeds):
         def command(cases):
             first = seeds.randrange(1 << 40)
             if form == "check":
-                return ["blood", "test", "-k", selection, "--exact", *arguments], {"CASES": str(cases), "TEMPORAL_PROPERTY_SEED": str(first)}
+                return ["blood", "test", "-k", selection, "--exact", "--timeout", "300", *arguments], {"CASES": str(cases), "TEMPORAL_PROPERTY_SEED": str(first)}
             return ["blood", "test", "-k", selection, *arguments, "--seeds", f"{first}:{cases}"], {}
 
         own = {**env, "XDG_CACHE_HOME": str(cache)}
