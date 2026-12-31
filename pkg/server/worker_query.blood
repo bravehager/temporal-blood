@@ -1,0 +1,135 @@
+/// The language of queries for workers
+/// (service/matching/workers/worker_query_engine.go). It is read as a query for
+/// workflows is (visibility_query.blood), but has its own names and rules.
+///
+/// Only a query that can't be read is an error. One that asks for a name that
+/// isn't there, or compares in a way that isn't, matches no worker, as on
+/// Temporal's server: it looks at a condition once it has a worker, and takes a
+/// mistake for a no.
+namespace temporal.server
+
+struct WorkerQuery { priv filter: Option<Node> = .None }
+
+/// Fails with `InvalidArgument` if `query` can't be read. An empty one matches
+/// every worker.
+fn WorkerQuery.parse(query: str) -> WorkerQuery fails { temporal.Error } {
+    if query.is_empty() { return WorkerQuery {} }
+    let text = query.trim()
+    let low = lower(text)
+    if low.starts_with("where ") || low.starts_with("select ") { fail unknown_error("invalid filter: $text") }
+    let sql = if text.is_empty() { "" } else { "${STATEMENT}where $text" }
+    let c = Clauses.read_all(sql, "malformed query")?
+    if c.is_limited { fail error(.InvalidArgument, "operation is not supported: 'limit' clause") }
+    WorkerQuery { filter: c.filter }
+}
+
+fn WorkerQuery.matches(q: WorkerQuery, h: temporal.api.worker.v1.WorkerHeartbeat) -> bool { if q.filter is .Some(n) { holds(n, h) ?? false } else { true } }
+
+/// Whether condition `n` holds for `h`. `.None` if it makes no sense.
+priv fn holds(n: Node, h: temporal.api.worker.v1.WorkerHeartbeat) -> Option<bool> {
+    match n {
+        .Paren { of } => holds(of[0], h),
+        // The second condition only counts if the first leaves it open.
+        .And { of } => if holds(of[0], h)? { holds(of[1], h) } else { .Some(false) },
+        .Or { of } => if holds(of[0], h)? { .Some(true) } else { holds(of[1], h) },
+        .Is { what, of } => {
+            let .Column(name) = of[0] else { return .None }
+            let is_null = match worker_field(h, name)? { .Text(t) => t.is_empty(), .Time(t) => t.is_none() }
+            match what { "is null" => .Some(is_null), "is not null" => .Some(!is_null), _ => .None }
+        },
+        .Compare { op, of } => {
+            let .Column(name) = of[0] else { return .None }
+            match worker_field(h, name)? {
+                .Text(t) => compared_text(t, op, text_in(of[1])?),
+                .Time(t) => compared_time(t ?? google.protobuf.Timestamp {}, op, time_in(of[1])?),
+            }
+        },
+        .Range { negated, of } => {
+            let .Column(name) = of[0] else { return .None }
+            let .Time(at) = worker_field(h, name)? else { return .None }
+            let (from, to) = (time_in(of[1])?, time_in(of[2])?)
+            let .Some(t) = at else { return .Some(false) }
+            .Some((!is_before(t, from) && !is_before(to, t)) != negated)
+        },
+        _ => .None,
+    }
+}
+
+priv enum WorkerField {
+    Text(str)
+    /// `.None` if the worker didn't say.
+    Time(Option<google.protobuf.Timestamp>)
+}
+
+/// What `h` has for `name`. The parser writes `Status` in lower case, unless it
+/// is in backticks.
+priv fn worker_field(h: temporal.api.worker.v1.WorkerHeartbeat, name: str) -> Option<WorkerField> {
+    let version = h.deployment_version ?? temporal.api.deployment.v1.WorkerDeploymentVersion {}
+    .Some(match name {
+        "WorkerInstanceKey" => .Text(h.worker_instance_key.clone()),
+        "WorkerIdentity" => .Text(h.worker_identity.clone()),
+        "HostName" => .Text(if h.host_info is .Some(i) { i.host_name.clone() } else { "" }),
+        "TaskQueue" => .Text(h.task_queue.clone()),
+        "DeploymentName" => .Text(version.deployment_name.clone()),
+        "BuildId" => .Text(version.build_id.clone()),
+        "SdkName" => .Text(h.sdk_name.clone()),
+        "SdkVersion" => .Text(h.sdk_version.clone()),
+        "WorkerStatus" | "status" => .Text(status_name(h.status)),
+        "StartTime" => .Time(h.start_time.clone()),
+        "HeartbeatTime" => .Time(h.heartbeat_time.clone()),
+        _ => return .None,
+    })
+}
+
+priv fn status_name(s: temporal.api.enums.v1.WorkerStatus) -> str {
+    match s { .Unspecified => "Unspecified", .Running => "Running", .ShuttingDown => "ShuttingDown", .Shutdown => "Shutdown", .Unknown(n) => "$n" }
+}
+
+/// The text that `n` is. Temporal compares it as the parser writes it, so one
+/// with a quote or a backslash in it matches nothing (docs/TEMPORAL_BUGS.md).
+priv fn text_in(n: Node) -> Option<str> {
+    let .Text(t) = n else { return .None }
+    if t.is_empty() { return .None }
+    let shown = n.shown()
+    .Some(shown[1..shown.len() - 1].clone())
+}
+
+/// The time that `n` is: a text, or a number of nanoseconds since 1970.
+priv fn time_in(n: Node) -> Option<google.protobuf.Timestamp> {
+    match n {
+        .Text(t) => {
+            let (seconds, nanos) = read_rfc3339(t)?
+            .Some(google.protobuf.Timestamp { seconds, nanos: nanos.to_i32() })
+        },
+        .Whole(t) => {
+            let ns = std.num.max(whole_number(t)?, 0)
+            .Some(google.protobuf.Timestamp { seconds: ns / 1_000_000_000, nanos: (ns % 1_000_000_000).to_i32() })
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_before(a: google.protobuf.Timestamp, b: google.protobuf.Timestamp) -> bool { a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos) }
+
+priv fn compared_text(there: str, op: str, asked: str) -> Option<bool> {
+    match op {
+        "=" => .Some(there == asked),
+        "!=" => .Some(there != asked),
+        "starts_with" => .Some(there.starts_with(asked)),
+        "not starts_with" => .Some(!there.starts_with(asked)),
+        _ => .None,
+    }
+}
+
+priv fn compared_time(there: google.protobuf.Timestamp, op: str, asked: google.protobuf.Timestamp) -> Option<bool> {
+    let (less, more) = (is_before(there, asked), is_before(asked, there))
+    match op {
+        "=" => .Some(!less && !more),
+        "!=" => .Some(less || more),
+        "<" => .Some(less),
+        "<=" => .Some(!more),
+        ">" => .Some(more),
+        ">=" => .Some(!less),
+        _ => .None,
+    }
+}
