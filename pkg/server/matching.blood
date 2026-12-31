@@ -101,6 +101,7 @@ priv fn no_tasks() -> std.BTreeMap<u64, temporal.server.persistence.tasks.Queued
     /// The tasks that must have this version, and those that are routed to it.
     pinned: Backlog = Backlog {}
     routed: Backlog = Backlog {}
+    advice: PollAdvice = PollAdvice {}
 }
 
 /// When the worker with this identity last polled a queue.
@@ -133,13 +134,13 @@ priv fn no_tasks() -> std.BTreeMap<u64, temporal.server.persistence.tasks.Queued
     workers: KnownWorkers = KnownWorkers {}
 }
 
-/// The queue and the partition a poll went to.
-@derive(Copy) struct Poll { queue: u64, partition: u64 }
+/// The queue and the partition a poll went to, who polls, and since when.
+struct Poll { queue: u64, partition: u64, identity: str, since: std.time.Timestamp }
 
 /// A task a poll has got, if it can start: the place of its queue and
 /// partition, and the task. `revision` is that of the routing by which the task
-/// goes to the version that polled.
-struct Picked { queue: u64, partition: u64, task: temporal.server.persistence.tasks.QueuedTask, revision: u64 }
+/// goes to the version that polled. `advice` is for the worker, on its polls.
+struct Picked { queue: u64, partition: u64, task: temporal.server.persistence.tasks.QueuedTask, revision: u64, advice: Option<temporal.api.taskqueue.v1.PollerScalingDecision> }
 
 /// How a partition sends its tasks to versions.
 priv struct View {
@@ -212,6 +213,11 @@ priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue
     m.queues[i].read_all()
     if m.queues[i].partitions[p].unread { fail error(.Unavailable, "matching can't read its tasks") }
     let queued = temporal.server.persistence.tasks.QueuedTask { task: task.clone(), created_at: now, version: version.clone(), priority: priority.clone() }
+    // Counting mustn't read the store, or have the partition hear of a routing
+    // sooner. Before the first poll, a task counts as one without a version.
+    let is_known = m.data[m.queues[i].data].knows_all(kind, n)
+    let lane = m.queues[i].partitions[p].lane(if is_known && m.views(i) is .Some(v) { v.route(p, queued).to } else { .None })
+    m.queues[i].partitions[p].lanes[lane].advice.added(level_of(priority), now)
     match try temporal.server.persistence.tasks.Tasks.create_task(m.queues[i].key(p), queued) {
         .Ok(id) => {
             queued.id = id
@@ -225,11 +231,12 @@ priv fn Matching.take(mut m: Matching, kind: temporal.server.api.TaskKind, queue
     }
 }
 
-/// Sends a poll for tasks on `queue` to one of its partitions.
-fn Matching.poll(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str) -> Poll needs { Dispatch } {
+/// Sends a poll for tasks on `queue`, which the worker `identity` waits for since
+/// `since`, to one of its partitions.
+fn Matching.poll(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, identity: str, since: std.time.Timestamp) -> Poll needs { Dispatch } {
     let i = m.queue_index(kind, queue)
     let n = m.queues[i].partitions.len()
-    Poll { queue: i, partition: std.num.min(Dispatch.read_partition(n), n - 1) }
+    Poll { queue: i, partition: std.num.min(Dispatch.read_partition(n), n - 1), identity: identity.clone(), since }
 }
 
 /// How each partition of queue `i` sends its tasks to versions. `.None` if
@@ -263,7 +270,7 @@ priv fn Matching.learn(mut m: Matching, poll: Poll, version: Option<temporal.api
 /// The task the poll gets if that can start, or none if it would wait. The
 /// task stays in matching until `finish`. `version` is the worker's.
 fn Matching.pick(mut m: Matching, poll: Poll, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, now: std.time.Timestamp) -> Option<Picked> needs { temporal.server.persistence.tasks.Tasks, Dispatch, Bugs } {
-    let Poll { queue: i, partition: r } = poll
+    let (i, r) = (poll.queue, poll.partition)
     m.queues[i].read_all()
     m.learn(poll, version)
     let version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = if Bugs.planted(.WorkerVersionIgnored) { .None } else { version.clone() }
@@ -273,11 +280,39 @@ fn Matching.pick(mut m: Matching, poll: Poll, version: Option<temporal.api.deplo
     let (by, candidates) = m.queues[i].reachable(views, r, version)
     let lane = m.queues[i].partitions[r].lane(version)
     m.queues[i].partitions[r].lanes[lane].last_poll = .Some(now)
+    for x in [r, by] { let at = m.queues[i].partitions[x].lane(version); m.queues[i].partitions[x].lanes[at].advice.polled(poll.identity, now) }
     if candidates.is_empty() { return .None }
     let (p, id) = candidates[if candidates.len() == 1 { 0 } else { std.num.min(Dispatch.choose(candidates.len()), candidates.len() - 1) }]
     let task = m.queues[i].partitions[p].waiting.get_cloned(id) ?? return .None
     let revision = views.route(by, task).revision
-    .Some(Picked { queue: i, partition: p, task, revision })
+    let advice = m.advise(poll, by, version, Matched { polled_at: poll.since, created_at: task.created_at, at_once: poll.since < task.created_at, is_root: by == 0 }, if p == by { .Some(level_of(task.priority)) } else { .None }, now)
+    .Some(Picked { queue: i, partition: p, task, revision, advice })
+}
+
+/// The advice of partition `by`, where the poll got a task. That counts there
+/// only if it came there too, with priority `level`. If the poll was sent on, the
+/// partition it came to decides as well, which uses up some of what it may give,
+/// but the worker only hears the other's.
+priv fn Matching.advise(mut m: Matching, poll: Poll, by: u64, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, got: Matched, level: Option<u64>, now: std.time.Timestamp) -> Option<temporal.api.taskqueue.v1.PollerScalingDecision> {
+    if by != poll.partition {
+        let at = m.queues[poll.queue].partitions[poll.partition].lane(version)
+        let _ = m.queues[poll.queue].partitions[poll.partition].lanes[at].advice.decide(Matched { created_at: now, at_once: true, is_root: false, ..got }, now)
+    }
+    let at = m.queues[poll.queue].partitions[by].lane(version)
+    if got.at_once && level is .Some(l) { m.queues[poll.queue].partitions[by].lanes[at].advice.matched(l, now) }
+    m.queues[poll.queue].partitions[by].lanes[at].advice.decide(got, now)
+}
+
+/// The advice for the worker `identity` of `version`, whose poll of `queue` came at
+/// `polled_at` and gets a query, which waits since `created_at`. A query counts as
+/// a task that came and found a poll. It is in no partition, so the root's advice
+/// goes.
+fn Matching.advise_on_query(mut m: Matching, queue: str, identity: str, polled_at: std.time.Timestamp, version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>, priority: Option<temporal.api.common.v1.Priority>, created_at: std.time.Timestamp, now: std.time.Timestamp) -> Option<temporal.api.taskqueue.v1.PollerScalingDecision> needs { Dispatch } {
+    let poll = Poll { queue: m.queue_index(.Workflow, queue), partition: 0, identity: identity.clone(), since: polled_at }
+    let at = m.queues[poll.queue].partitions[0].lane(version)
+    m.queues[poll.queue].partitions[0].lanes[at].advice.polled(poll.identity, now)
+    m.queues[poll.queue].partitions[0].lanes[at].advice.added(level_of(priority), now)
+    m.advise(poll, 0, version, Matched { polled_at: poll.since, created_at, at_once: true, is_root: true }, .Some(level_of(priority)), now)
 }
 
 /// Forgets a task that has started, or can't. The forwarders act at once.
@@ -508,7 +543,10 @@ fn Matching.was_polled(m: Matching, queue: str, since: std.time.Timestamp) -> bo
 fn Matching.forget_polls(mut m: Matching, queue: str) {
     for i in 0..m.queues.len() {
         if !(m.queues[i].kind is .Workflow) || m.queues[i].name != queue { continue }
-        for p in 0..m.queues[i].partitions.len() { for l in 0..m.queues[i].partitions[p].lanes.len() { m.queues[i].partitions[p].lanes[l].last_poll = .None } }
+        for p in 0..m.queues[i].partitions.len() { for l in 0..m.queues[i].partitions[p].lanes.len() {
+            m.queues[i].partitions[p].lanes[l].last_poll = .None
+            m.queues[i].partitions[p].lanes[l].advice = PollAdvice {}
+        } }
     }
 }
 
@@ -524,7 +562,11 @@ fn Matching.saw_poller(mut m: Matching, queue: str, version: Option<temporal.api
 
 /// The worker has stopped.
 fn Matching.forget_poller(mut m: Matching, queue: str, identity: str) {
-    for i in 0..m.queues.len() { if m.queues[i].kind is .Workflow && m.queues[i].name == queue { m.queues[i].pollers.retain { p => p.identity != identity } } }
+    for i in 0..m.queues.len() {
+        if m.queues[i].name != queue { continue }
+        m.queues[i].pollers.retain { p => p.identity != identity }
+        for p in 0..m.queues[i].partitions.len() { for l in 0..m.queues[i].partitions[p].lanes.len() { m.queues[i].partitions[p].lanes[l].advice.stopped(identity) } }
+    }
 }
 
 /// Whether the workflow queue `queue` knows that `version` has drained, and no

@@ -728,7 +728,7 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 
 ### Batch operations
 
-`tests/batch_sim.blood` has a client start jobs that terminate, cancel, signal, delete or reset workflows, by a query or a list, some of them slowly and with small pages. Meanwhile workers complete some of the workflows, and the client terminates, deletes and starts others, stops a job, or tries a second one beside it. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+`tests/batch_sim.blood` has a client start jobs that terminate, cancel, signal, delete or reset workflows or change their options, by a query or a list, some of them slowly and with small pages. Meanwhile workers complete some of the workflows, and the client terminates, deletes and starts others, stops a job, or tries a second one beside it. The faults, shards and hosts are those of parents and children. Every run is checked for these:
 
 - Every job ends, and one that completes has done its operation to each workflow that was still there for it.
 - It does so once. Only a reset can be made again after a crash, if the run it made is no longer the current one, as on Temporal's server.
@@ -777,6 +777,7 @@ Every run is checked for these:
 - Every workflow finishes once the faults stop, and its history passes the checks above.
 - A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute, and a workflow task that waits for another of its run only if a newer one comes.
 - A worker never runs more activities, whether they come from a poll or with the answer to a workflow task, local activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
+- A worker whose number of polls changes never has more at a queue than the answers to its polls say. This is only in some of the runs.
 - A worker never does two tasks of one run at once.
 - A worker answers a workflow task before it times out, though local activities still run. One that has run out of time is told to stop, and each result in history comes from an attempt that succeeded.
 - Faults and outages don't stop a worker, and its report counts every task it took.
