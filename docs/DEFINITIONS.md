@@ -2625,9 +2625,9 @@ In `temporal.testing.simulate`, a test can't list or count workflows.
 ### Many workflows at once
 
 A batch operation does one thing to each workflow that a query finds, or to
-those of a list: it terminates, cancels, signals, deletes or resets them. The
-server does this in the background, no more than 50 a second. The calls are in a
-service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
+those of a list: it terminates, cancels, signals, deletes or resets them, or
+changes their versioning override and priority. The server does this in the
+background, no more than 50 a second. The calls are in a service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
 provides. As in the Rust SDK they are only the requests themselves:
 
 ```blood

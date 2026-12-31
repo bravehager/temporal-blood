@@ -728,7 +728,7 @@ It has the same two tests of the checks, with the planted bugs in `machine_bugs`
 
 ### Batch operations
 
-`tests/batch_sim.blood` has a client start jobs that terminate, cancel, signal, delete or reset workflows, by a query or a list, some of them slowly and with small pages. Meanwhile workers complete some of the workflows, and the client terminates, deletes and starts others, stops a job, or tries a second one beside it. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+`tests/batch_sim.blood` has a client start jobs that terminate, cancel, signal, delete or reset workflows or change their options, by a query or a list, some of them slowly and with small pages. Meanwhile workers complete some of the workflows, and the client terminates, deletes and starts others, stops a job, or tries a second one beside it. The faults, shards and hosts are those of parents and children. Every run is checked for these:
 
 - Every job ends, and one that completes has done its operation to each workflow that was still there for it.
 - It does so once. Only a reset can be made again after a crash, if the run it made is no longer the current one, as on Temporal's server.
