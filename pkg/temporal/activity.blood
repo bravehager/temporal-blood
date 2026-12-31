@@ -9,10 +9,15 @@ namespace temporal
 
 /// The attempt an activity is running.
 @derive(Eq, Show) pub struct ActivityInfo {
-    pub workflow_id: str
-    pub run_id: str
-    pub workflow_type: str
+    /// The workflow that runs it, and which run of it. `.None` for an activity
+    /// that a client started without one.
+    pub workflow_id: Option<str>
+    pub workflow_run_id: Option<str>
+    pub workflow_type: Option<str>
     pub activity_id: str
+    /// The run of an activity without a workflow, whose ID a client may use again
+    /// later. `.None` for all others.
+    pub activity_run_id: Option<str> = .None
     pub activity_type: str
     pub task_queue: str
     /// Stands for this attempt when something else finishes the activity: see
@@ -23,7 +28,7 @@ namespace temporal
     /// The worker runs it for a workflow task that it holds. Its heartbeats go
     /// nowhere.
     pub is_local: bool = false
-    /// When the workflow scheduled the activity.
+    /// When the workflow or the client scheduled the activity.
     pub scheduled_at: std.time.Timestamp
     /// When this attempt became ready to run.
     pub attempt_scheduled_at: std.time.Timestamp
@@ -82,6 +87,9 @@ pub shareable service Activity default Activity.Live {
     /// `look`th time whether to stop. For a simulation, where no time passes
     /// while an activity runs.
     priv fn shut_down_at(job: u64, look: u64) {}
+    /// Job `job` was canceled when the activity asks for the `look`th time, and
+    /// hears of it with its next heartbeat, as in `shut_down_at`.
+    priv fn cancel_at(job: u64, look: u64) {}
     /// What `cancel_reason` and `is_worker_shutdown` would say to job `job`,
     /// which doesn't count as asking.
     priv fn state(job: u64) -> (Option<ActivityCancelReason>, bool) { (.None, false) }
@@ -137,6 +145,7 @@ priv struct Slot {
     told: Option<ActivityCancelReason> = .None
     looks: u64 = 0
     shuts_down_at: Option<u64> = .None
+    canceled_at: Option<u64> = .None
     heard: u64 = 0
 }
 
@@ -155,6 +164,7 @@ priv fn slot_of(slots: [Slot], job: u64) -> u64 {
 priv fn look(mut s: Slot) {
     s.looks += 1
     if s.shuts_down_at is .Some(n) && s.looks >= n && s.told.is_none() { s.told = .Some(.WorkerShutdown) }
+    if s.canceled_at is .Some(n) && s.looks >= n && s.recorded.is_some() && s.told.is_none() { s.told = .Some(.Requested) }
 }
 
 pub layer Activity.Live: Activity {
@@ -182,6 +192,7 @@ pub layer Activity.Live: Activity {
         (told, told == .Some(.WorkerShutdown) || stopping.with { all => all.any { w => w == worker } })
     }
     fn shut_down_at(job: u64, look: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].shuts_down_at = .Some(look) } } }
+    fn cancel_at(job: u64, look: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].canceled_at = .Some(look) } } }
     fn looked(job: u64) -> (u64, bool) { slots.with { all => if all.find_index({ s => s.job == job }) is .Some(i) { (all[i].looks, all[i].shuts_down_at is .Some(n) && all[i].looks >= n) } else { (0, false) } } }
     fn cancel(job: u64, reason: ActivityCancelReason) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) && all[i].told.is_none() { all[i].told = .Some(reason) } } }
     fn beat(job: u64, now: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].heard = now } } }
@@ -217,10 +228,11 @@ priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueRespo
     let started_at = internal.from_wire_timestamp(task.started_time) ?? internal.epoch()
     let scheduled_at = internal.from_wire_timestamp(task.scheduled_time) ?? started_at
     ActivityInfo {
-        workflow_id: ex.workflow_id.clone(),
-        run_id: ex.run_id.clone(),
-        workflow_type: if task.workflow_type is .Some(t) { t.name.clone() } else { "" },
+        workflow_id: set_text(ex.workflow_id),
+        workflow_run_id: set_text(ex.run_id),
+        workflow_type: if task.workflow_type is .Some(t) { set_text(t.name) } else { .None },
         activity_id: task.activity_id.clone(),
+        activity_run_id: set_text(task.activity_run_id),
         activity_type: if task.activity_type is .Some(t) { t.name.clone() } else { "" },
         task_queue: queue.clone(),
         task_token: task.task_token.clone(),
@@ -326,7 +338,7 @@ priv fn run_attempt(info: ActivityInfo, args: Vec<Payload>) -> Attempted needs {
 /// Makes `a`, an attempt of a local activity, on this Blood task.
 pub fn temporal.internal.run_local_attempt(a: internal.LocalAttempt) -> internal.AttemptEnd needs { Activities, Activity } { internal.run_local_during_shutdown(a, .None).0 }
 
-/// `run_local_attempt` on a worker that shuts down, as `handle_during_shutdown`
+/// `run_local_attempt` on a worker that shuts down, as `handle_while`
 /// has it.
 pub fn temporal.internal.run_local_during_shutdown(a: internal.LocalAttempt, at: Option<u64>) -> (internal.AttemptEnd, u64, bool) needs { Activities, Activity } {
     open_attempt("", a.info, a.headers, [])
@@ -352,11 +364,14 @@ pub fn temporal.internal.handle_canceled_activity(task: temporal.api.workflowser
 }
 
 /// `handle_activity_task` on a worker that shuts down when the activity asks
-/// for the `at`th time whether to stop, if it does. Also says how often it
-/// asked, and whether the worker did shut down.
-pub fn temporal.internal.handle_during_shutdown(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, at: Option<u64>) -> (internal.ActivityReply, u64, bool) needs { Activities, Activity } {
+/// for the `shuts_down`th time whether to stop, if it does. If it was canceled,
+/// it hears of that when it asks for the `canceled`th time or later, and has sent
+/// a heartbeat. Also says how often it asked, and whether the worker did shut
+/// down.
+pub fn temporal.internal.handle_while(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, shuts_down: Option<u64>, canceled: Option<u64> = .None) -> (internal.ActivityReply, u64, bool) needs { Activities, Activity } {
     open_task("", task, queue)
-    if at is .Some(n) { shut_down_at(n) }
+    if shuts_down is .Some(n) { shut_down_at(n) }
+    if canceled is .Some(n) { cancel_at(n) }
     let (reply, _, (looks, shut_down)) = attempt_activity_task(task, queue, identity)
     (reply, looks, shut_down)
 }
@@ -364,6 +379,7 @@ pub fn temporal.internal.handle_during_shutdown(task: temporal.api.workflowservi
 /// Has the attempt on this Blood task be told of a shutdown when it looks for
 /// the `n`th time.
 priv fn shut_down_at(n: u64) needs { Activity } { Activity.shut_down_at(std.tasks.job_id(), n) }
+priv fn cancel_at(n: u64) needs { Activity } { Activity.cancel_at(std.tasks.job_id(), n) }
 
 /// `handle_activity_task` for an open attempt. Also says why it was told to
 /// stop, if it was, and what `Activity.looked` has.
@@ -373,13 +389,13 @@ priv fn attempt_activity_task(task: temporal.api.workflowservice.v1.PollActivity
         // Only a local activity is left unfinished, and has no reply.
         .WillCompleteAsync | .Unfinished => .WillCompleteAsync,
         .Canceled(details) => .Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
-            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: internal.to_wire_args(details), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of_activity(task), details: internal.to_wire_args(details), identity: identity.clone(),
         }),
         .Completed(p) => .Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
-            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), result: internal.Payload.to_wire_result(p), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of_activity(task), result: internal.Payload.to_wire_result(p), identity: identity.clone(),
         }),
         .Failed(f) => .Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
-            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(f.to_wire()), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of_activity(task), failure: .Some(f.to_wire()), identity: identity.clone(),
             last_heartbeat_details: if unsent is .Some(d) && unsendable(d.view_of()).is_none() { internal.to_wire_args(d) } else { .None },
         }),
     }
@@ -390,7 +406,7 @@ priv fn attempt_activity_task(task: temporal.api.workflowservice.v1.PollActivity
 /// encoded. It is tried again, as after any failure.
 priv fn unreadable_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, message: str, identity: str) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
     temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
-        task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(Failure.from_kind("PayloadConversionError", message).to_wire()), identity: identity.clone(),
+        task_token: task.task_token.clone(), resource_id: resource_of_activity(task), failure: .Some(Failure.from_kind("PayloadConversionError", message).to_wire()), identity: identity.clone(),
     }
 }
 
@@ -436,7 +452,7 @@ priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQu
         }
         if held is .Some(details) {
             match try Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
-                task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: internal.to_wire_args(details), identity: identity.clone(),
+                task_token: task.task_token.clone(), resource_id: resource_of_activity(task), details: internal.to_wire_args(details), identity: identity.clone(),
             }) {
                 .Ok(r) => {
                     Activity.beat(job, std.sys.Clock.now())

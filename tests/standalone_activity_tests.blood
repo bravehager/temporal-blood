@@ -1,0 +1,254 @@
+/// Activities that a client starts without a workflow, with our SDK's client and
+/// worker, on a real server and on ours.
+namespace temporal.standalone_activity_tests
+
+@derive(temporal.FailureType) pub enum ChargeError { Declined { cents: u64 } }
+
+@derive(temporal.ActivityDefinitions)
+pub service Payments {
+    fn charge(order: str, cents: u64) -> str fails { ChargeError };
+    fn whoami() -> str;
+    fn refund(order: str);
+    fn flaky(n: u64) -> str fails { temporal.Failure };
+    /// Goes on until it is asked to stop.
+    fn wait(order: str) -> str fails { temporal.Canceled };
+    fn ask(what: str) -> str fails { temporal.WillCompleteAsync };
+}
+pub layer Payments.Live: Payments needs { temporal.Activity, std.tasks.Tasks } {
+    fn charge(order: str, cents: u64) -> str fails { ChargeError } {
+        if cents > 1_000 { fail ChargeError.Declined { cents } }
+        "$order: $cents"
+    }
+    fn whoami() -> str {
+        let i = temporal.Activity.info()
+        "${i.activity_type} ${i.activity_id}, attempt ${i.attempt}, workflow ${i.workflow_id} ${i.workflow_run_id} ${i.workflow_type}, own run ${i.activity_run_id.is_some()}"
+    }
+    fn refund(order: str) {}
+    fn flaky(n: u64) -> str fails { temporal.Failure } {
+        let attempt = temporal.Activity.info().attempt
+        let before = temporal.heartbeat_details<u64>()? ?? 0
+        temporal.heartbeat(attempt)
+        if attempt < n { fail temporal.Failure.application("attempt $attempt") }
+        "attempt $attempt after $before"
+    }
+    fn wait(order: str) -> str fails { temporal.Canceled } {
+        for _ in 0..1_000 {
+            temporal.heartbeat(order)
+            if temporal.Activity.is_canceled() { fail temporal.Canceled { details: [temporal.text("tidied")] } }
+            std.tasks.sleep(std.time.millis(20)) ?? ()
+        }
+        "nobody asked"
+    }
+    fn ask(what: str) -> str fails { temporal.WillCompleteAsync } { fail temporal.WillCompleteAsync {} }
+}
+
+priv const SOON: temporal.ActivityCloseTimeouts = temporal.ActivityCloseTimeouts.StartToClose(std.time.seconds(20))
+
+/// How it ended, in one line.
+priv fn ending<O: std.Json + std.Show>(h: temporal.ActivityExecutionHandle<O>) -> str needs { temporal.Frontend, std.tasks.Tasks } {
+    try { "${h.result()?}" } catch {
+        temporal.Error { kind, .. } => "$kind",
+        temporal.Failure { message, kind, .. } => "$kind: $message",
+        temporal.Canceled { details, .. } => "canceled: ${[p.json.clone() for p in details]}",
+    }
+}
+
+/// What a client sees of a few activities on the queue `queue`, whose worker
+/// runs. `id` begins their IDs.
+priv fn seen_by_client(id: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error, temporal.Failure } {
+    let out: Vec<str> = []
+    let charge = temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 500u64), id: "$id-charge", task_queue: id.clone(), close_timeouts: SOON, summary: .Some("charges a card"))?
+    out.push("charge: ${ending(charge)}")
+    let again = try temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 500u64), id: "$id-charge", task_queue: id.clone(), close_timeouts: SOON, id_reuse_policy: .RejectDuplicate)
+    out.push("again: ${if again is .Err(e) && e.activity_already_started is .Some(a) { "${e.kind} ${a.run_id == (charge.run_id.clone() ?? "")}" } else { "started" }}")
+    let same = temporal.Client.get_activity_handle(Payments.activity_charge(), "$id-charge")
+    out.push("by its ID: ${ending(same)}")
+    out.push("untyped: ${ending(temporal.Client.get_untyped_activity_handle("$id-charge"))}")
+
+    let declined = temporal.Client.start_activity(Payments.activity_charge(), ("order-2", 5_000u64), id: "$id-declined", task_queue: id.clone(), close_timeouts: SOON, retry_policy: .Some(temporal.RetryPolicy { non_retryable_error_types: ["Declined"] }))?
+    let why = try { "paid ${declined.result()?}" } catch {
+        temporal.Canceled { .. } => "canceled",
+        temporal.Error { message, .. } => "error: $message",
+        f => if ChargeError.from_failure(f) is .Some(.Declined { cents }) { "declined $cents" } else { "undeclared" },
+    }
+    out.push("declined: $why")
+    out.push("whoami: ${ending(temporal.Client.start_activity(Payments.activity_whoami(), temporal.NoValue {}, id: "$id-who", task_queue: id.clone(), close_timeouts: SOON)?)}".replace(id, "ID"))
+    out.push("refund: ${ending(temporal.Client.start_activity(Payments.activity_refund(), "order-1", id: "$id-refund", task_queue: id.clone(), close_timeouts: SOON)?)}")
+    out.push("without a definition: ${ending(temporal.Client.start_activity_untyped("charge", [temporal.text("order-3"), temporal.Payload.encode(7u64)], id: "$id-untyped", task_queue: id.clone(), close_timeouts: SOON)?)}")
+
+    let flaky = temporal.Client.start_activity(Payments.activity_flaky(), 3, id: "$id-flaky", task_queue: id.clone(), close_timeouts: SOON, retry_policy: .Some(temporal.RetryPolicy { initial_interval: std.time.millis(20) }))?
+    out.push("flaky: ${ending(flaky)}")
+    let d = flaky.describe(include_input: true, include_outcome: true, include_heartbeat_details: true, include_last_failure: true)?
+    let result = match d.outcome()? { .Some(.Ok(said)) => said, _ => "none" }
+    let beat: Option<u64> = d.heartbeat_details()?
+    out.push("described: ${d.activity_type()} ${d.status()}, attempt ${d.attempt()}, input ${[p.json.clone() for p in d.input()]}, $result, heartbeat ${beat.is_some()}")
+    out
+}
+
+/// The rest: what a client does to one that runs.
+priv fn stopped_by_client(id: str) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error, temporal.Failure } {
+    let out: Vec<str> = []
+    // No worker asks this queue.
+    let waiting = temporal.Client.start_activity(Payments.activity_wait(), "order-1", id: "$id-waiting", task_queue: "$id-nobody", close_timeouts: SOON)?
+    let d = waiting.describe()?
+    out.push("waiting: ${d.status()} ${d.run_state()}, ${d.start_to_close_timeout()}, ends ${d.close_time()}")
+    waiting.cancel("not needed")?
+    out.push("canceled before it ran: ${ending(waiting)}")
+    out.push("why: ${waiting.describe()?.canceled_reason()}")
+    out.push("again: ${kind_of(try waiting.cancel("late"))}")
+
+    let stopped = temporal.Client.start_activity(Payments.activity_wait(), "order-1", id: "$id-stopped", task_queue: id.clone(), close_timeouts: SOON, heartbeat_timeout: .Some(std.time.seconds(1)))?
+    until_started(stopped)?
+    stopped.cancel("enough")?
+    out.push("canceled while it ran: ${ending(stopped)}")
+
+    let ended = temporal.Client.start_activity(Payments.activity_wait(), "order-1", id: "$id-ended", task_queue: id.clone(), close_timeouts: SOON, heartbeat_timeout: .Some(std.time.seconds(1)))?
+    until_started(ended)?
+    ended.terminate("stuck")?
+    out.push("terminated: ${ending(ended)}")
+
+    let asked = temporal.Client.start_activity(Payments.activity_ask(), "price?", id: "$id-asked", task_queue: id.clone(), close_timeouts: SOON)?
+    until_started(asked)?
+    let h = temporal.Client.get_async_activity_handle(.ByIdStandalone { activity_id: "$id-asked" })
+    out.push("asked to stop: ${h.heartbeat("half")?.cancel_requested}")
+    h.complete("42")?
+    out.push("finished from outside: ${ending(asked)}")
+    out.push("once more: ${kind_of(try h.complete("43"))}")
+    out.push("unknown: ${ending(temporal.Client.get_activity_handle(Payments.activity_ask(), "$id-none"))}")
+    out
+}
+
+priv fn kind_of(r: Result<(), temporal.Error>) -> str { match r { .Ok(_) => "done", .Err(e) => "${e.kind}" } }
+
+/// Waits until a worker has the activity.
+priv fn until_started<O>(h: temporal.ActivityExecutionHandle<O>) needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for _ in 0..500 {
+        if h.describe()?.run_state() is .Started { return }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    fail temporal.Error { kind: .Internal, message: "${h.activity_id} never started" }
+}
+
+/// What a real server gives.
+priv const SEEN: [str; 10] = [
+    "charge: order-1: 500",
+    "again: Kind.AlreadyExists true",
+    "by its ID: order-1: 500",
+    "untyped: \"order-1: 500\"",
+    "declined: declined 5000",
+    "whoami: whoami ID-who, attempt 1, workflow Option.None Option.None Option.None, own run true",
+    "refund: NoValue {}",
+    "without a definition: \"order-3: 7\"",
+    "flaky: attempt 3 after 2",
+    "described: flaky ActivityExecutionStatus.Completed, attempt 3, input [3], attempt 3 after 2, heartbeat true",
+]
+priv const STOPPED: [str; 10] = [
+    "waiting: ActivityExecutionStatus.Running PendingActivityState.Scheduled, Option.Some { value: Duration { ns: 20000000000 } }, ends Option.None",
+    "canceled before it ran: canceled: [\"not needed\"]",
+    "why: Option.Some { value: not needed }",
+    "again: Kind.NotFound",
+    "canceled while it ran: canceled: [\"tidied\"]",
+    "terminated: TerminatedFailure: stuck",
+    "asked to stop: false",
+    "finished from outside: 42",
+    "once more: Kind.FailedPrecondition",
+    "unknown: Kind.NotFound",
+]
+
+/// Either, or how it failed.
+priv fn told(id: str, stops: bool) -> Vec<str> needs { temporal.Frontend, std.tasks.Tasks, std.sys.Random } {
+    try { if stops { stopped_by_client(id)? } else { seen_by_client(id)? } } catch { temporal.Error { message, .. } => ["error: $message"].to_vec(), temporal.Failure { message, .. } => ["failure: $message"].to_vec() }
+}
+
+/// Both, with a worker beside the client.
+priv fn at_server(at: temporal.ClientOptions, id: str) -> (Vec<str>, Vec<str>) needs { std.Log, temporal.Metrics, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, temporal.Activity, temporal.Activities } fails { temporal.Error } {
+    provide { temporal.Client.Live(at), Payments.Live, Payments.Worker } { scope {
+        let stop = std.tasks.scope_token()
+        let worker = fork { temporal.Worker.new(id).register_activities(Payments.activities()).run_until(stop)? }
+        let seen = told(id, false)
+        let stopped = told(id, true)
+        stop.cancel()
+        let _ = worker.join().is_ok()
+        (seen, stopped)
+    } }
+}
+
+priv fn check(got: (Vec<str>, Vec<str>)) needs { std.test.Asserts } {
+    if got.0 != SEEN.to_vec() { std.test.fail_msg(std.text.join(got.0, "\n")) }
+    if got.1 != STOPPED.to_vec() { std.test.fail_msg(std.text.join(got.1, "\n")) }
+}
+
+@tag("live")
+test "a client starts activities without a workflow on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check(at_server(at, "alone${std.sys.Clock.wall().ns}")?)
+    }
+}
+
+test "a client starts activities without a workflow on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try at_server(at, "alone")
+            stop.cancel()
+            server.join()?
+            check(got?)
+        }
+    }
+}
+
+/// Hides payloads, each for the whole context it is sent in, and refuses to read
+/// them in another.
+priv layer temporal.PayloadCodec.ForContext: temporal.PayloadCodec {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        [temporal.api.common.v1.Payload {
+            metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "for", value: std.bytes.of_str("$context") }], data: [b ^ 0x5a for b in p.encode()],
+        } for p in payloads]
+    }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        let out: Vec<temporal.api.common.v1.Payload> = []
+        for p in payloads {
+            let sent = if p.metadata.is_empty() { "nobody" } else { std.text.from_utf8_lossy(p.metadata[0].value.view_of()) }
+            if sent != "$context" { fail temporal.PayloadConversionError { message: "for $sent, not $context" } }
+            let plain: Vec<u8> = [b ^ 0x5a for b in p.data]
+            out.push(temporal.api.common.v1.Payload.decode(plain.view_of(), proto.Options {}) catch { _ => fail temporal.PayloadConversionError { message: "broken" } })
+        }
+        out
+    }
+    fn encode_common_attributes() -> bool { true }
+}
+
+test "with a codec nothing of an activity without a workflow can be read on the server" {
+    provide { std.Log.Null, std.tasks.Tasks.Deterministic, std.sys.Clock.Test, temporal.Worker.Live, Payments.Live, Payments.Worker, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } {
+        let w = temporal.Worker.new("q").register_activities(Payments.activities())
+        provide { temporal.PayloadCodec.ForContext, temporal.Frontend.Encoded } {
+            let paid = temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 500u64), id: "paid", task_queue: "q", close_timeouts: SOON, summary: .Some("order-1 again"))?
+            let declined = temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 5_000u64), id: "declined", task_queue: "q", close_timeouts: SOON, retry_policy: .Some(temporal.RetryPolicy { maximum_attempts: .Some(1) }))?
+            let asked = temporal.Client.start_activity(Payments.activity_ask(), "order-1", id: "asked", task_queue: "q", close_timeouts: SOON)?
+            temporal.registry_tests.work(w)?
+            let h = temporal.Client.get_async_activity_handle(.ByIdStandalone { activity_id: "asked" }).with_context(temporal.SerializationContext {
+                temporal_namespace: "default", workflow_id: "", activity: .Some(temporal.ActivitySerializationContext { activity_id: "asked", activity_type: "ask", task_queue: "q" }),
+            })
+            let _ = h.heartbeat("order-1 half")?
+            h.complete("order-1 for 42")?
+            std.test.assert_eq("paid", ending(paid), "order-1: 500")
+            std.test.assert_eq("declined", ending(declined), "Declined: Declined")
+            std.test.assert_eq("asked", ending(asked), "order-1 for 42")
+            let d = asked.describe(include_input: true, include_outcome: true, include_heartbeat_details: true)?
+            let beat: Option<str> = d.heartbeat_details()?
+            std.test.assert_eq("described", "${[p.json.clone() for p in d.input()]} $beat ${paid.describe()?.static_summary()?}", "[\"order-1\"] Option.Some { value: order-1 half } Option.Some { value: order-1 again }")
+        }
+        // What the server has of them.
+        for id in ["paid", "declined", "asked"] {
+            let raw = temporal.Frontend.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { activity_id: id.clone(), include_input: true, include_outcome: true, include_heartbeat_details: true, include_last_failure: true })?
+            let said = std.text.from_utf8_lossy(raw.encode().view_of())
+            assert !said.contains("order-1") && !said.contains("Declined\"") && !said.contains("json/plain")
+        }
+    }
+}
