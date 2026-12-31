@@ -27,6 +27,13 @@ priv const FAILING_ATTEMPT: u64 = 3
 /// How long `Frontend.InProcess` keeps a query: what a client waits.
 pub const QUERY_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
 
+/// `matching.queryPollerUnavailableWindow`: a query fails if no worker that
+/// could answer has polled for this long.
+priv const POLLER_WINDOW: std.time.Duration = std.time.Duration { ns: 20_000_000_000 }
+
+/// `returnEmptyTaskTimeBudget`: how long before its client gives up.
+priv const TIME_TO_ANSWER: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
 /// How a query ended.
 priv enum Ending {
     Answered(Option<temporal.api.common.v1.Payloads>)
@@ -57,6 +64,8 @@ priv struct HeldQuery {
     version: temporal.server.api.TaskVersion
     /// The run's sticky queue, and until when only that one may have it.
     sticky: Option<(str, std.time.Timestamp)> = .None
+    /// The queue's user data by which `fail_unserved` last looked at it.
+    checked_by: Option<u64> = .None
 }
 fn HeldQuery.get_ready(mut q: HeldQuery, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) {
     q.state = .Ready
@@ -70,6 +79,8 @@ fn HeldQuery.get_ready(mut q: HeldQuery, state: temporal.server.persistence.exec
 pub struct Queries {
     priv held: Vec<HeldQuery> = []
     priv updates: Vec<UpdateWait> = []
+    /// Clients that wait for a run to close (deletion.blood).
+    closes: Vec<CloseWait> = []
     /// What history has of each shard (shards.blood). Empty until it is first
     /// used.
     shards: Vec<Shard> = []
@@ -77,6 +88,10 @@ pub struct Queries {
     matching: Matching = Matching {}
     /// The server has commands for workers (worker_commands.blood).
     worker_commands: bool = false
+    /// The server takes heartbeats of workers (workers.blood).
+    worker_heartbeats: bool = true
+    /// How many targets a batch operation reads at a time (batches.blood).
+    batch_page: i32 = BATCH_PAGE
     priv next: u64 = 1
     /// What had an ID below this was lost in a restart.
     priv lost_below: u64 = 0
@@ -171,8 +186,9 @@ priv fn Queries.has_workflow_task(qs: Queries, state: temporal.server.persistenc
 
 /// How query `query_id` went, or `.Waiting`. The query is forgotten once it
 /// has ended.
-pub fn query_outcome(mut qs: Queries, query_id: str, now: std.time.Timestamp) -> temporal.QueryProgress fails { temporal.Error } {
+pub fn query_outcome(mut qs: Queries, query_id: str, now: std.time.Timestamp) -> temporal.QueryProgress needs { temporal.server.persistence.tasks.Tasks } fails { temporal.Error } {
     let .Some(i) = qs.held.find_index { q => q.id == query_id } else { fail qs.unknown("query", query_id) }
+    qs.fail_unserved(i, now)
     let q = qs.held[i].clone()
     match q.state {
         .Ended(.Answered(answer)) => {
@@ -193,6 +209,40 @@ pub fn query_outcome(mut qs: Queries, query_id: str, now: std.time.Timestamp) ->
     }
 }
 
+/// Ends query `i` if it waits for workers that aren't there:
+///
+/// - It is for a pinned run whose version has drained, and no worker polls the
+///   queue. As in Temporal, this looks when the query gets to the normal queue,
+///   and again when the queue hears something new of its versions, but not when
+///   its last worker is forgotten.
+/// - Its client gives up in a second, and no worker of the version that it goes
+///   to has polled the queue lately.
+priv fn Queries.fail_unserved(mut qs: Queries, i: u64, now: std.time.Timestamp) needs { temporal.server.persistence.tasks.Tasks } {
+    let q = qs.held[i].clone()
+    if !(q.state is .Ready) || q.until <= now { return }
+    // What can't be read now is looked at the next time.
+    if q.sticky is .Some((name, until)) && until > now {
+        let .Ok(false) = try qs.stays_with(name, q.task_queue, q.workflow_id, q.version, now) else { return }
+    }
+    let .Ok(newest) = try qs.matching.data_version(q.task_queue) else { return }
+    if q.version is .Pinned { version, .. } && q.checked_by != .Some(newest) {
+        let .Ok(deserted) = try qs.matching.is_deserted(q.task_queue, version, now) else { return }
+        qs.held[i].checked_by = .Some(newest)
+        if deserted { qs.held[i].state = .Ended(.Failed(error(.FailedPrecondition, deserted_text(version.build_id)))); return }
+    }
+    if temporal.internal.later(now, TIME_TO_ANSWER) < q.until { return }
+    let .Ok(route) = try qs.matching.workflow_route(q.task_queue, q.workflow_id, q.version) else { return }
+    if !qs.matching.has_worker(q.task_queue, route.to, std.time.Timestamp { ns: now.ns - POLLER_WINDOW.ns }) {
+        qs.held[i].state = .Ended(.Failed(error(.FailedPrecondition, "no poller seen for task queue recently, worker may be down")))
+    }
+}
+
+/// Temporal names the version by its build ID only, and says "closed" of an open
+/// run too.
+priv fn deserted_text(build_id: str) -> str {
+    "You are trying to query a closed Workflow that is PINNED to Worker Deployment Version $build_id, but $build_id is drained and has no pollers to answer the query. Immediately: You can re-deploy Workers in this Deployment Version to take those queries, or you can workflow update-options to change your workflow to AUTO_UPGRADE. For the future: In your infrastructure, consider waiting longer after the last queried timestamp as reported in Describe Deployment before you sunset Workers. Or mark this workflow as AUTO_UPGRADE."
+}
+
 /// Drops a query nobody is waiting on.
 pub fn forget_query(mut qs: Queries, query_id: str) { qs.held.retain { q => q.id != query_id } }
 
@@ -202,6 +252,7 @@ pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice
     let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
     let version = qs.polling_version(req.deployment_options, req.worker_version_capabilities, req.task_queue.clone(), .Workflow, now)?
     let own = is_sticky(req.task_queue)
+    if !own { qs.matching.saw_poller(queue, version, req.identity, now) }
     let sticky: Option<str> = if own { .Some(queue.clone()) } else { .None }
     for i in 0..qs.held.len() {
         let q = qs.held[i].clone()
@@ -312,6 +363,11 @@ fn Queries.lose_direct_queries(mut qs: Queries) {
 fn Queries.clear_buffered(mut qs: Queries, id: u64) {
     let total = qs.shard_total()
     for run_id in [q.run_id.clone() for q in qs.held if q.state is .Buffered && temporal.server.persistence.executions.shard_of(q.workflow_id, total) == id] { drop_buffered(mut qs, run_id) }
+}
+
+/// Ends the queries of run `run_id` that no worker has yet with `e`.
+fn Queries.fail_queries(mut qs: Queries, run_id: str, e: temporal.Error) {
+    for i in 0..qs.held.len() { if qs.held[i].run_id == run_id && qs.held[i].state is .Buffered | .Ready { qs.held[i].state = .Ended(.Failed(e.clone())) } }
 }
 
 priv fn drop_buffered(mut qs: Queries, run_id: str) {

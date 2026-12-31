@@ -1,0 +1,305 @@
+/// Workers that tell the server how they are: on the worker's real loops, with
+/// virtual time, and over gRPC on Temporal's server and on ours. When a call is
+/// due and what is in it is in pkg/temporal/worker_heartbeats_tests.blood.
+/// Workers whose heartbeats get lost are in worker_sim.blood, too.
+namespace temporal.worker_heartbeats_tests
+
+// ---------------------------------------------------------------------------
+// On virtual time
+
+/// What the server gets to hear of workers.
+priv shareable service Calls {
+    fn note(call: temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest);
+    fn all() -> Vec<temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest>;
+    fn note_last(heartbeat: Option<temporal.api.worker.v1.WorkerHeartbeat>);
+    fn last() -> Vec<Option<temporal.api.worker.v1.WorkerHeartbeat>>;
+}
+priv fn no_calls() -> std.sync.Mutex<Vec<temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest>> { std.sync.Mutex.new([]) }
+priv fn none_last() -> std.sync.Mutex<Vec<Option<temporal.api.worker.v1.WorkerHeartbeat>>> { std.sync.Mutex.new([]) }
+priv layer Calls.Memory: Calls {
+    let calls: std.sync.Mutex<Vec<temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest>> = no_calls()
+    let lasts: std.sync.Mutex<Vec<Option<temporal.api.worker.v1.WorkerHeartbeat>>> = none_last()
+    fn note(call: temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest) { calls.with { mut c => c.push(call.clone()) } }
+    fn all() -> Vec<temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest> { calls.with { c => c.clone() } }
+    fn note_last(heartbeat: Option<temporal.api.worker.v1.WorkerHeartbeat>) { lasts.with { mut l => l.push(heartbeat.clone()) } }
+    fn last() -> Vec<Option<temporal.api.worker.v1.WorkerHeartbeat>> { lasts.with { l => l.clone() } }
+}
+
+/// How the server takes heartbeats.
+@derive(Copy, Eq, Show) priv enum Ways {
+    Usual
+    /// The call fails, as in an outage.
+    Fails
+    /// The call never comes back.
+    Hangs
+    /// The server doesn't know the call, though it says that it does.
+    Unknown
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+
+/// The server as a worker sees it. A poll that finds nothing takes a moment.
+priv layer temporal.Frontend.Heard(ways: Ways): temporal.Frontend needs { temporal.Frontend, Calls, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_workflow_task_queue(req)?
+        if r.is_none() { pause(1_000) }
+        r
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_activity_task_queue(req)?
+        if r.is_none() { pause(1_000) }
+        r
+    }
+    fn poll_nexus_task_queue(req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> fails { temporal.Error } {
+        let r = temporal.Frontend.poll_nexus_task_queue(req)?
+        if r.is_none() { pause(1_000) }
+        r
+    }
+    fn record_worker_heartbeat(req: temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest) fails { temporal.Error } {
+        Calls.note(req)
+        match ways {
+            .Usual => temporal.Frontend.record_worker_heartbeat(req)?,
+            .Fails => fail temporal.Error { kind: .Unavailable, message: "not now" },
+            .Hangs => { pause(3_600_000); fail temporal.Error { kind: .Unavailable, message: "it took too long" } },
+            .Unknown => fail temporal.internal.Error.from_status(grpc.Status.unimplemented("no such method")),
+        }
+    }
+    fn shutdown_worker(req: temporal.api.workflowservice.v1.ShutdownWorkerRequest) fails { temporal.Error } {
+        Calls.note_last(req.worker_heartbeat)
+        temporal.Frontend.shutdown_worker(req)?
+    }
+    ..
+}
+
+/// Each activity takes six seconds.
+priv layer temporal.Activities.Slow: temporal.Activities needs { std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled } { pause(6_000); temporal.text("done") }
+}
+
+priv layer Around = { temporal.testing.internal.SeededRandom, std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.Log.Null, temporal.Metrics.None, temporal.Activity.Live, temporal.Activities.Slow, Calls.Memory, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
+
+/// Starts workflow `id`, which has one activity.
+priv fn start(id: str = "w", queue: str = "q") needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "hello" }), task_queue: temporal.internal.task_queue(queue), request_id: "start-$id",
+        input: temporal.internal.to_wire_args([temporal.text("x")]),
+    })?
+}
+
+/// Runs workers `keys` for `s` seconds, all on one client.
+priv fn run_for(s: u64, keys: [str]) -> Vec<temporal.WorkerReport> needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.Log, temporal.Metrics } {
+    let stop = std.tasks.CancelSource.new()
+    let reports = scope {
+        let workers = [fork { temporal.internal.poll_tasks(temporal.tests.demo.Workflows {}, "q", "me", stop.token(), temporal.WorkerOptions { max_concurrent_activities: 3, workflow_task_poller_behavior: .SimpleMaximum(2) }, key) } for key in keys]
+        for _ in 0..s { pause(1_000) }
+        stop.cancel()
+        let reports: Vec<temporal.WorkerReport> = []
+        for w in move workers { reports.push(w.join_ok()) }
+        reports
+    }
+    stop.close()
+    reports
+}
+
+priv fn activities_of(h: temporal.api.worker.v1.WorkerHeartbeat) -> Vec<i32> {
+    let s = h.activity_task_slots_info ?? temporal.api.worker.v1.WorkerSlotsInfo {}
+    [s.current_available_slots, s.current_used_slots, s.total_processed_tasks, s.last_interval_processed_tasks]
+}
+priv fn workflow_tasks_of(h: temporal.api.worker.v1.WorkerHeartbeat) -> Vec<i32> {
+    let s = h.workflow_task_slots_info ?? temporal.api.worker.v1.WorkerSlotsInfo {}
+    [s.current_available_slots, s.current_used_slots, s.total_processed_tasks, s.last_interval_processed_tasks]
+}
+
+test "a worker says at once that it is there, and then every five seconds how it is" {
+    provide { Around, temporal.Frontend.Heard(.Usual), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } {
+        scope {
+            let client = fork { pause(1_000); start()? }
+            let _ = run_for(17, ["k"])
+            client.join()?
+        }
+        let calls = Calls.all()
+        assert calls.len() == 4
+        // The activity runs from about the second second to the eighth.
+        std.test.assert_eq("activities", [activities_of(c.worker_heartbeat[0]) for c in calls], [[3, 0, 0, 0], [2, 1, 0, 0], [3, 0, 1, 1], [3, 0, 1, 0]])
+        std.test.assert_eq("workflow tasks", [workflow_tasks_of(c.worker_heartbeat[0]) for c in calls], [[100, 0, 0, 0], [100, 0, 1, 1], [100, 0, 2, 1], [100, 0, 2, 0]])
+        for c in calls { assert c.worker_heartbeat.len() == 1 && c.worker_heartbeat[0].status is .Running && c.worker_heartbeat[0].worker_identity == "me" }
+        assert calls[1].worker_heartbeat[0].activity_poller_info is .Some(p) && p.current_pollers == 1 && p.last_successful_poll_time.is_some()
+        assert calls[1].worker_heartbeat[0].workflow_poller_info is .Some(p) && p.target_pollers == 2
+        assert Calls.last().len() == 1 && Calls.last()[0] is .Some(h) && h.status is .ShuttingDown
+        // The server lists it as it said last.
+        let listed = temporal.server.list_workers(temporal.api.workflowservice.v1.ListWorkersRequest {})?
+        assert listed.workers.len() == 1 && listed.workers[0].worker_instance_key == "k" && listed.workers[0].status is .ShuttingDown && listed.workers[0].worker_grouping_key == "g"
+    }
+}
+
+test "workers of one client share its calls, and one that has ended is no longer in them" {
+    provide { Around, temporal.Frontend.Heard(.Usual), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } {
+        scope {
+            let short = fork { let _ = run_for(7, ["short"]) }
+            let _ = run_for(17, ["a", "b"])
+            short.join_ok()
+        }
+        let said: Vec<str> = []
+        for c in Calls.all() {
+            let keys = [h.worker_instance_key.clone() for h in c.worker_heartbeat]
+            keys.sort()
+            said.push(std.text.join(keys, " "))
+        }
+        std.test.assert_eq("who is in each call", said, ["a b short", "a b short", "a b", "a b"])
+    }
+}
+
+test "a worker sends no heartbeats if the server says that it takes none, or the client is told so" {
+    provide { Around, temporal.Frontend.Heard(.Usual) } {
+        temporal.server.set_worker_heartbeats(false)
+        provide { temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } { let _ = run_for(12, ["k"]) }
+        temporal.server.set_worker_heartbeats(true)
+        let _ = run_for(12, ["k"])
+        assert Calls.all().is_empty() && Calls.last() == [.None, .None]
+    }
+}
+
+test "heartbeats that fail or never come back change nothing for the worker's tasks" {
+    for (ways, calls) in [(Ways.Fails, 4u64), (.Hangs, 1), (.Unknown, 1)] {
+        provide { Around, temporal.Frontend.Heard(ways), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } {
+            start()?
+            let from = std.sys.Clock.now()
+            let reports = run_for(17, ["k"])
+            // It stops with its last poll, though a call is still on its way.
+            assert std.sys.Clock.now() - from <= 18_000_000_000
+            assert reports[0].workflow.errors.is_empty() && reports[0].activity.errors.is_empty()
+            assert temporal.server.describe_run("w")?.status == .Completed
+            std.test.assert_eq("calls if it $ways", Calls.all().len(), calls)
+            // Not even with the last call, if the server doesn't know heartbeats.
+            assert Calls.last()[0].is_some() == (ways != .Unknown)
+        }
+    }
+}
+
+test "a worker with a payload codec sends heartbeats and takes commands" {
+    provide { Around, temporal.Frontend.Heard(.Usual), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g"), temporal.PayloadCodec.Stamp("k1"), temporal.Frontend.Encoded } {
+        temporal.server.set_worker_commands(true)
+        let _ = run_for(3, ["k"])
+        assert Calls.all().len() == 1
+        let on = temporal.Frontend.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest {})?
+        assert on.namespace_info is .Some(n) && n.capabilities is .Some(c) && c.worker_commands
+    }
+}
+
+/// A machine that gets busier.
+priv layer temporal.internal.Machine.Made: temporal.internal.Machine needs { std.sys.Clock } {
+    fn reading() -> Option<temporal.internal.MachineReading> {
+        let s = std.sys.Clock.now() / 1_000_000_000
+        .Some(temporal.internal.MachineReading { at: s * 1_000_000_000, used_memory: 25 + s, total_memory: 100, busy: s * s, elapsed: s * 40 })
+    }
+    fn description() -> Option<temporal.internal.MachineDescription> { .Some(temporal.internal.MachineDescription { host_name: "made", process_id: "7", environment: temporal.api.worker.v1.EnvironmentInfo { runtimes: [temporal.api.worker.v1.EnvironmentInfo_Runtime { r#type: .Native }] } }) }
+}
+
+test "heartbeats have what the machine says, if a program provides that" {
+    provide { Around, temporal.internal.Machine.Made, temporal.internal.OnMachine, temporal.Frontend.Heard(.Usual), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } {
+        let _ = run_for(12, ["k"])
+        let calls = [c.worker_heartbeat[0].clone() for c in Calls.all()]
+        assert calls.len() == 3
+        for h in calls { assert h.host_info is .Some(i) && i.host_name == "made" && i.process_id == "7" }
+        assert calls[0].environment.is_some() && calls[1].environment.is_none()
+        // From 25 to 100 busy of 200, five seconds later.
+        assert calls[2].host_info is .Some(i) && i.current_host_mem_usage == 0.35f32 && i.current_host_cpu_usage == 0.375f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Over gRPC
+
+priv fn open(at: temporal.ClientOptions) -> temporal.api.workflowservice.v1.WorkflowServiceClient needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let port = (std.num.parse_u64(at.target.split(":")[1]) ?? 0u64).to_u16()
+    temporal.api.workflowservice.v1.WorkflowServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?)
+}
+
+/// The workers on `queue`, and all that the server knows of each.
+priv fn workers_on(at: temporal.ClientOptions, queue: str) -> Vec<temporal.api.worker.v1.WorkerHeartbeat> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { grpc.Status } {
+    let c = open(at)?
+    defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
+    let all: Vec<temporal.api.worker.v1.WorkerHeartbeat> = []
+    for w in c.list_workers(temporal.api.workflowservice.v1.ListWorkersRequest { r#namespace: "default", query: "TaskQueue = '$queue' AND SdkName = 'temporal-blood'" })?.workers {
+        let d = c.describe_worker(temporal.api.workflowservice.v1.DescribeWorkerRequest { r#namespace: "default", worker_instance_key: w.worker_instance_key.clone() })?
+        if d.worker_info is .Some(i) && i.worker_heartbeat is .Some(h) { all.push(h.clone()) }
+    }
+    all
+}
+
+/// Two workers of one client run a workflow. What the server knows of them then,
+/// and once they have stopped.
+priv fn watch_two(at: temporal.ClientOptions, id: str) -> (Vec<temporal.api.worker.v1.WorkerHeartbeat>, Vec<temporal.api.worker.v1.WorkerHeartbeat>)
+    needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error, grpc.Status } {
+    let running = provide { temporal.Client.Live(temporal.ClientOptions { worker_heartbeat_interval: .Some(std.time.seconds(1)), ..at.clone() }), temporal.Activities.Demo } {
+        scope {
+            let stop = std.tasks.scope_token()
+            let first = fork { temporal.tests.demo.worker(id).run_until(stop)? }
+            let second = fork { temporal.tests.demo.worker(id).run_until(stop)? }
+            let went: Result<Vec<temporal.api.worker.v1.WorkerHeartbeat>, temporal.Error> = try {
+                start(id, id)?
+                let _ = temporal.internal.wait_closed(id)?
+                // Until a heartbeat of each has come after that.
+                loop (tries: u64 = 0) {
+                    pause(100)
+                    let seen = workers_on(at, id) catch { s => fail temporal.internal.Error.from_status(s) }
+                    let done: i32 = 0
+                    for w in seen { done += workflow_tasks_of(w)[2] }
+                    if (seen.len() == 2 && done >= 2) || tries == 60 { break seen }
+                    continue(tries + 1)
+                }
+            }
+            stop.cancel()
+            let (one, other) = (first.join(), second.join())
+            if one is .Err(e) { fail e.clone() }
+            if other is .Err(e) { fail e.clone() }
+            went?
+        }
+    }
+    (running, workers_on(at, id)?)
+}
+
+priv fn check(at: temporal.ClientOptions, id: str) needs { std.test.Asserts, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error, grpc.Status } {
+    let (running, stopped) = watch_two(at, id)?
+    assert running.len() == 2 && stopped.len() == 2
+    assert running[0].worker_instance_key != running[1].worker_instance_key
+    let groups = [if w.host_info is .Some(i) { i.worker_grouping_key.clone() } else { "" } for w in running]
+    assert !groups[0].is_empty() && groups[0] == groups[1]
+    for w in running { assert w.status is .Running && w.worker_identity.len() > 0 && w.workflow_sticky_poller_info is .Some(p) && p.target_pollers == 4 }
+    let (tasks, activities) = (0i32, 0i32)
+    for w in stopped {
+        assert w.status is .ShuttingDown
+        tasks += workflow_tasks_of(w)[2]
+        activities += activities_of(w)[2]
+    }
+    std.test.assert_eq("tasks done", [tasks, activities], [2, 1])
+}
+
+priv layer Real = { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+@tag("live")
+@timeout(ms: 60_000)
+test "a real server lists our workers, and knows how they are" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check(at, "beats-${std.time.format_rfc3339(std.sys.Clock.wall())}")?
+    }
+}
+
+@timeout(ms: 60_000)
+test "our server lists workers over gRPC, and knows how they are" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let why = try { check(at, "ours")?; "" } catch { temporal.Error { message, .. } | grpc.Status { message, .. } => message.clone() }
+            stop.cancel()
+            server.join()?
+            assert why == ""
+        }
+    }
+}
