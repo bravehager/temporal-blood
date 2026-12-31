@@ -9,7 +9,8 @@ is. At each size: what a workflow writes over 20 seconds, what checkpoints
 write, and how long until a new server has answered a client's first start of a
 workflow, after the one before was killed (`start`) and while it is still busy
 (`takeover`). With $ALSO, a path to another build of the server, that one starts
-first each time, on the same data, for comparison.
+first each time, on the same data, for comparison. $CACHE_MB is how much memory
+unchanged pages may take, 256 by default.
 """
 import os
 import re
@@ -61,7 +62,7 @@ def file_mb():
 def serve(program=str(BUILD / "temporal-bucket-server")):
     port = str(free_port())
     log = f"{folder.name}/{port}.log"
-    p = subprocess.Popen(["taskset", "-c", "0,1", program, port, f"{os.environ['TEMPORAL_BLOOD_BUCKET']}/{prefix}", "none"], stdout=subprocess.DEVNULL, stderr=open(log, "w"))
+    p = subprocess.Popen(["taskset", "-c", "0,1", program, port, f"{os.environ['TEMPORAL_BLOOD_BUCKET']}/{prefix}", "none", "4", os.environ.get("CACHE_MB", "256")], stdout=subprocess.DEVNULL, stderr=open(log, "w"))
     servers.append(p)
     return p, f"127.0.0.1:{port}", log
 
