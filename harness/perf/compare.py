@@ -3,8 +3,8 @@
 
     harness/perf/compare.py [--server SERVER] [ROUNDS [SCENARIO...]]
 
-SERVER is `ours`, which keeps everything in memory, `ours-bucket`, `ours-file`
-or `temporal-file`. The last two keep it in a new SQLite file. Temporal's dev server
+SERVER is `ours`, which keeps everything in memory, `ours-file` or
+`temporal-file`. The last two keep it in a new SQLite file. Temporal's dev server
 is the one that tools/dev-server.sh downloads.
 
 Needs Linux with four cores or more, and these programs in build/:
@@ -23,7 +23,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from pathlib import Path
 
 BUILD = Path(__file__).resolve().parents[2] / "build"
@@ -36,8 +35,6 @@ OURS = str(BUILD / "temporal-blood-server")
 SERVERS = {
     "ours": lambda port, file: [OURS, port],
     "ours-file": lambda port, file: [OURS, port, "--db-filename", file],
-    # A new prefix in $TEMPORAL_BLOOD_BUCKET, on the server that docs/TESTING.md says how to start.
-    "ours-bucket": lambda port, file: [OURS, port, "--bucket", f"{os.environ['TEMPORAL_BLOOD_BUCKET']}/perf/{uuid.uuid4()}"],
     "temporal-file": lambda port, file: [
         str(BUILD / "temporal-cli/temporal"), "server", "start-dev", "--headless", "--ip", "127.0.0.1", "--port", port, "--db-filename", file, "--sqlite-pragma", "journal_mode=wal", "--log-level", "error"
     ],

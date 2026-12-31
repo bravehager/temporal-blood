@@ -1,6 +1,6 @@
 # Temporal's state as records in a bucket
 
-What we know about keeping all of a Temporal server's state natively in object storage: every change is a record in one log, and the log is laid out again for reading. It goes on from [the study](object-storage.md). The thing to compare with is [SQLite's file in a bucket](../BUCKET.md), which we built.
+What we know about keeping all of a Temporal server's state natively in object storage: every change is a record in one log, and the log is laid out again for reading. It goes on from [the study](object-storage.md). We chose this design. The numbers for the other one, SQLite's file in the bucket, come from a server that we built, measured and removed. It is in the history of this repository before the commit that removed it.
 
 Each statement below is one of these:
 
@@ -80,7 +80,7 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 ## Piece by piece
 
-**The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the present disk, whose log doesn't care what is in an object, with ten planted mistakes. *Reasoned*: that records in it change nothing. *Smallest experiment*: run the same simulation with records.
+**The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the disk that we removed, whose log doesn't care what is in an object, with ten planted mistakes. *Reasoned*: that records in it change nothing. *Smallest experiment*: run the same simulation with records.
 
 **Tickets.** The server goes on from what isn't saved, and every answer waits for its commit. *Proven* in `serve_grpc` and in a simulation of whole servers. Measured over 40 seconds, two runs each, one activity, S3 Standard's latency, 4 objects of the log on their way at once:
 
@@ -107,7 +107,7 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one number, so no task leaves a tombstone, and most are done before memory is written out: 0 to 1.2 KB a workflow (modeled). Tasks that live long do cost. Timers cut into pieces of 5 minutes by due time, each merged once just before it is due, take 5.6 KB with timeouts of an hour, against 44 KB when all are merged together. That leaves about 100 small runs. With their pieces listed in the manifest, 29 KB more of it, a takeover needs one GET for the piece that is due, or 100 GETs and 0.2 s if that wasn't merged yet.
 
-**Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the present disk. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
+**Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
 **Retention.** One record says that a run is gone, and merging drops its rows. *Reasoned.* The model takes it to be three small rows.
 
@@ -142,7 +142,7 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 - **More code.** SQLite gives transactions, indexes and queries. Records need a memory table, four layouts, merging, a cache with misses set aside, and a query planner for visibility.
 - **More risk.** Every one of these can lose or resurrect a row. Against that stand the stores in memory and SQLite, which every test can be compared with.
-- **The order by risk:** misses that don't stop the server, then executions and history in runs under the present simulation, then tasks by due time, then visibility.
+- **The order by risk:** misses that don't stop the server, then executions and history in runs under the simulation, then tasks by due time, then visibility.
 
 ## Verdict so far
 
