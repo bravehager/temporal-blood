@@ -707,7 +707,7 @@ blood test --release --seeds 1000 -k "with a mutex" --self-profile
 ```
 
 **Expected vs actual**
-- Wish: a sweep over many seeds takes about as long as its work, divided by the cores. A process for each seed can stay, since a trap then stops only that seed. But several could run at a time.
+- Wish: a sweep over many seeds takes about as long as its work, divided by the cores. Either several processes run at a time, or one takes many seeds, as for `plain`.
 - Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
 
 It is the same if the test's code can reach a `Cell`, `Atomic`, `Semaphore`, `Channel`, `WaitFlag` or `Shared`, real stdio, `dbg` or `std.perf.now_ns`, even if it never runs. `std.sys.Clock.Test` and `std.sim.SimTapeStore` count too, so no test that simulates something on a tape gets around it. A layer has no other place for state that changes.
