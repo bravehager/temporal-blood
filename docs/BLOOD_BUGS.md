@@ -11,7 +11,7 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
-| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
+| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 
 ## 1. Values in a `Mutex` are never freed
@@ -585,7 +585,7 @@ pub fn main() needs { std.sys.Stdio } {
 - Expected: an option of bproto, or a rule of its own, puts large messages of a `oneof` in a `Box`. It already does that for messages that contain themselves. `BoxedEvent` takes 24 bytes.
 - Actual: `Event` takes 1456 bytes, whatever is in it.
 
-In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event takes 3,416. By profile, a fifth to a quarter of our worker's CPU goes to `memmove`, though not all of that is events.
+In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event took 3,416. We now change bproto's code to put the four largest in a box. An event takes 1,240 bytes since, and a simulated workflow with its worker and server a sixth less CPU.
 
 **Cause**
 A Blood enum has room for its largest case, and bproto puts each message into its case directly.
