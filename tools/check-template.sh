@@ -156,6 +156,16 @@ blood test
 blood build hello.worker.main -o worker
 blood build hello.starter.main -o starter
 
+# The tests of the benchmark, which run each week in projects like this one.
+mkdir "$work/bench"
+sed '/^ *entry: /d' package.blood > "$work/bench.package"
+for app in "$root"/benchmarks/testing/blood/*; do
+  rm -f "$work"/bench/*.blood
+  cp "$app"/*.blood "$work/bench"
+  cp "$work/bench.package" "$work/bench/package.blood"
+  (cd "$work/bench" && blood pkg lock && blood check)
+done
+
 # The worker again, with runners. They are in a package that calls C functions,
 # and nobody has to allow that who doesn't use it.
 cp package.blood without-runners
