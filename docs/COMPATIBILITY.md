@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 96 | 0 | 37 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 99 | 1 | 26 | 3 |
-| Rust tests, one by one | 285 | 237 | 1 | 44 | 3 |
+| Rust tests, in groups | 129 | 101 | 1 | 24 | 3 |
+| Rust tests, one by one | 285 | 239 | 1 | 42 | 3 |
 
 ## Blockers
 
@@ -36,7 +36,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| worker execution and options | SDK | Surviving a panic, canceling local activities at shutdown, canceling activities without a heartbeat, and a hook for when a worker stops | 2 | 2 | 8 | 7 |
+| worker execution and options | SDK | Catching a panic without losing the worker, canceling local activities at shutdown, canceling activities without a heartbeat, and a hook for when a worker stops | 2 | 2 | 6 | 5 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
@@ -234,7 +234,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | workflow_tests.rs: Timer summary | works | "a summary goes out with the command" | `pass_timer_summary_to_metadata` |
 | activities.rs: Run activities, with several arguments or untyped | works | demo `hello`; "a workflow and an activity take two arguments each" | `multi_arg_activity`, `one_activity_only`, `untyped_activity_only`, `activity_workflow` |
 | activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
-| activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
+| activities.rs: A panicking activity fails the attempt and is retried | works | `tools/check-restarts.sh`: with `with_restarts`, in a new worker process. The other activities of the worker lose an attempt too | `activity_panics_are_retryable` |
 | activities.rs: An activity type the worker does not serve | works | "a worker runs only the activities registered on it" | `unregistered_activity_type_fails_activity_task_not_worker` |
 | activities.rs: An argument that fails to serialize | works | "a workflow task fails if the workflow sends what can't be converted"; "a workflow can go on after a value that can't be converted" | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
 | activities.rs: Start-to-close timeout reaches the workflow | works | "a timeout keeps saying which timeout it was" | `started_activity_timeout` |
@@ -279,7 +279,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: A changed activity ID or type | works | "a changed activity ID isn't deterministic"; "every kind of code change is caught on replay"; "code that no longer matches its history is told" | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | works | "code that starts another child than history has isn't deterministic" | `child_wf_id_or_type_change_is_nondeterministic` |
 | determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
-| determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
+| determinism.rs: A panicking workflow fails the task | works | `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-determinism.sh` | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" | `eager_wf_start`, `eager_wf_start_different_clients` |

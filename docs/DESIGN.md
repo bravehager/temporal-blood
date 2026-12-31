@@ -199,7 +199,9 @@ A worker keeps the histories of up to `max_cached_workflows` runs between their 
 - A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
 - If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
 - A query uses what is there, and changes nothing.
-- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 3 KB once decoded, whatever it says, so 64 MiB are some 20,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself isn't kept, and stays on the normal queue.
+- The worker also keeps what the engine has read of the history, `internal.Past` ([`read_history.blood`](../pkg/temporal/read_history.blood)), and reads only the new events into it. The code changes nothing there: what it does is in the rest of `internal.Context`, which begins anew each time that it runs. If the task that was in flight never got its answer, or a reset is among the new events, all is read again.
+- `simulate` compares both with the server's history for each task: the events, and what the engine has read with reading all of them.
+- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 3 KB once decoded, whatever it says, and up to 1.5 KB more for what the engine reads of it. So 64 MiB are some 14,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself has only its history kept, or nothing. Then it stays on the normal queue.
 - One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
 - As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
 
@@ -252,6 +254,24 @@ The worker oversees its activities while the pollers run beside it ([`attempts.b
 
 An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
 
+### Restarting a worker
+
+`temporal.with_restarts` ([`restarts.blood`](../pkg/temporal/restarts.blood)) starts its own program again, with an environment variable that says it is the worker and where its notes go. The parent runs none of the caller's block, has no threads, and opens a client only to report.
+
+**The notes** ([`crash_notes.blood`](../pkg/temporal/crash_notes.blood)) are a file with a line for each task, written before any code runs for it, and one once the worker is done with it. It has to be there first, as a trap leaves no time. A file needs nobody to read it while all is well. Once it is long, the worker writes it anew with only what is still open. The first line says that a worker has taken the file. A program that an activity starts gets the same environment, finds the line, and leaves the file alone.
+
+The worker writes its server's address, namespace and identity into the notes, for the parent's client. Whatever `ClientOptions` may have beside those, such as a key, has to stay out of the file: the parent would have to get it from the environment, as the worker does. The file has the mode 600 from the start, as the worker's runs and activities are named in it. The parent removes it when it ends.
+
+A layer around `temporal.Frontend` notes the tasks as they come. That a worker is done with one it can't see in the answers, as some tasks get none: a workflow task that fails again is left to time out. So the worker's loops say it, with `Frontend.task_ended`. A workflow that never ends still counts as in progress. A layer around `temporal.Activities` drops the note of an activity as soon as it raises `WillCompleteAsync`. Its token stays good, so the server would accept a report and fail an activity that is going well.
+
+**A report** is an ordinary failed task. The server refuses it if the task is over, so one report too many does no harm. Only a workflow task's first attempt is reported, as a worker does: the server gives a failed one out again at once, and the next would crash without a pause. The parent also sends `ShutdownWorker` for the worker that is gone, so that no task waits on its sticky queue.
+
+**A run is suspect** if its workflow task was in progress in an earlier crash. Crashes count together as long as no worker has run for a minute in between, and the last one always counts. So workflows that take turns in crashing the worker are found too.
+
+**The worker notices that its parent is gone** because its stdin, a pipe, has hung up. `std.sys.Poll` says so without reading. `Worker.run` knows of the parent from `temporal.Activity`, a service that it has in any case, so it needs no access to the environment.
+
+`tests/restarts_tests.blood` crashes workers at random moments on our server in memory, and plants mistakes that its rules have to find. `tools/check-restarts.sh` does it with real processes.
+
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
@@ -290,9 +310,19 @@ A write names the version of the run it expects, and fails if the stored one dif
 
 There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do. The file has a write-ahead log, and only one server can have it open.
 
+**When a write is safe.** `serve_grpc` works in passes. Each takes what has come in on every connection, does it, commits all of it at once, and only then answers. `pass` in `pkg/server/commits.blood` is the one place that lets answers out. With 20 clients at a time, a workflow with one activity so takes 0.6 waits for the disk, where a commit for each write took 11.
+
+Temporal commits each write by itself: every request has a goroutine and a transaction of its own ([execution.go](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/sql/execution.go#L351)). Ours is as safe, for these reasons:
+
+- Nobody is told of anything that isn't on the disk, as with Temporal. A crash undoes the last pass, which nobody was told of.
+- A store refuses a write for itself alone. It is undone, and the rest of the pass stays.
+- After a commit that fails, such as on a full disk, what is in memory is ahead of the file. So `serve_grpc` drops all of it, closes its connections without an answer and ends with `Unsaved`. The server program then starts again from the file, as after a crash. Clients see a lost connection and ask again.
+
+`Frontend.InProcess` has no passes. There each write is safe once it returns.
+
 `Executions` also has what the namespace defines, which is its search attributes. As on Temporal's SQL stores, each is a name for one of a fixed number of columns, such as `Int01` (`pkg/server/custom_attributes.blood`). Everything stored has the column's name, and requests and answers are translated where they enter and leave. So a removed attribute disappears from every answer at once, and a new one that gets its column shows the values that are still there.
 
-The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed.
+The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
 
 History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
@@ -326,7 +356,7 @@ History decides whether a task starts (`pkg/server/worker_versioning.blood`). A 
 
 ### gRPC
 
-`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
+`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. It takes up to 64 frames from each in a pass, so that a busy connection doesn't hold up the others' answers. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
 
 It serves plaintext connections on one core. All namespaces share one set of runs.
 

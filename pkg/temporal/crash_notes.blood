@@ -1,0 +1,340 @@
+/// What a worker writes down about the tasks it has, so that the program that
+/// started it can tell the server if it crashes (restarts.blood). A trap ends
+/// a Blood program at once, so a task's note has to be there before any code
+/// runs for it.
+///
+/// The notes are a file of lines. Its first character says what a line is:
+///
+/// - `@`: a worker has the file, so that no other program takes it for its own.
+/// - `=`: the server that it is connected to.
+/// - `*`: a worker, as the server knows it.
+/// - `+`: a task that it has, and `-` that it is done with one.
+namespace temporal
+
+/// The server of a worker, as `ClientOptions` has it.
+@derive(Eq, Show, std.Json) pub struct temporal.internal.NotedServer { target: str, temporal_namespace: str, identity: str }
+
+/// What the server knows a worker by, and where it leaves tasks for it.
+@derive(Eq, Show, std.Json) pub struct temporal.internal.NotedWorker {
+    key: str
+    task_queue: str
+    /// The queue of the runs whose histories it keeps. Empty if there is none.
+    own_queue: str = ""
+}
+
+/// A task that a worker has.
+@derive(Eq, Show, std.Json) pub struct temporal.internal.NotedTask {
+    /// The task's token, in hexadecimal.
+    token: str
+    /// An activity task, or else a workflow task.
+    is_activity: bool
+    workflow_id: str
+    run_id: str
+    workflow_type: str
+    /// Empty for a workflow task, as is `activity_type`.
+    activity_id: str = ""
+    activity_type: str = ""
+    attempt: u64
+    /// Whether its retry policy tries it again after a timeout.
+    retries_timeouts: bool = true
+}
+
+pub fn temporal.internal.NotedTask.fields(t: internal.NotedTask) -> Vec<internal.LogField> {
+    let out: Vec<internal.LogField> = [
+        internal.LogField { key: "workflow_id", value: .Str(t.workflow_id.clone()) },
+        internal.LogField { key: "run_id", value: .Str(t.run_id.clone()) },
+        internal.LogField { key: "workflow_type", value: .Str(t.workflow_type.clone()) },
+    ]
+    if t.is_activity {
+        out.push(internal.LogField { key: "activity_id", value: .Str(t.activity_id.clone()) })
+        out.push(internal.LogField { key: "activity_type", value: .Str(t.activity_type.clone()) })
+    }
+    out.push(internal.LogField { key: "attempt", value: .Uint(t.attempt) })
+    out
+}
+
+/// Where a worker writes its notes.
+pub shareable service temporal.internal.CrashNotes {
+    fn server(s: internal.NotedServer);
+    /// Notes a worker once, however often it is told.
+    fn worker(w: internal.NotedWorker);
+    /// The worker has got this task, and has run no code for it yet.
+    fn add(t: internal.NotedTask);
+    /// No more code runs for it, or somebody else gives its answer.
+    fn done(token: Vec<u8>);
+}
+
+/// What the file has to say, and how many lines it takes to say it.
+@derive(Eq, Show) pub struct temporal.internal.NotesKept {
+    /// The lines about the server and the worker.
+    about: Vec<str> = []
+    workers: Vec<internal.NotedWorker> = []
+    open: Vec<internal.NotedTask> = []
+    lines: u64 = 0
+}
+priv fn nothing_kept() -> std.sync.Mutex<internal.NotesKept> { std.sync.Mutex.new(internal.NotesKept {}) }
+
+/// The file is written anew once it has this many lines, and four times as
+/// many as are of use.
+priv const MANY_LINES: u64 = 1_000
+
+/// Notes in the file `path`. If a line can't be written the worker says so in
+/// its log and goes on: that task has to time out if the worker crashes.
+pub layer temporal.internal.CrashNotes.File(path: str): internal.CrashNotes needs { std.sys.Fs, std.Log } {
+    let kept: std.sync.Mutex<internal.NotesKept> = nothing_kept()
+    fn server(s: internal.NotedServer) { kept.with { mut k => k.add_about(path, "=${Payload.encode(s).json}") } }
+    fn worker(w: internal.NotedWorker) {
+        kept.with { mut k =>
+            if k.workers.contains(w) { return }
+            k.workers.push(w.clone())
+            k.add_about(path, "*${Payload.encode(w).json}")
+        }
+    }
+    fn add(t: internal.NotedTask) {
+        kept.with { mut k =>
+            put_task(mut k.open, t)
+            k.write(path, line_of(t))
+        }
+    }
+    fn done(token: Vec<u8>) {
+        let name = std.text.to_hex(token)
+        kept.with { mut k =>
+            let before = k.open.len()
+            k.open.retain { t => t.token != name }
+            if k.open.len() < before { k.write(path, "-$name") }
+        }
+    }
+}
+
+priv fn line_of(t: internal.NotedTask) -> str { "+${Payload.encode(t).json}" }
+
+priv fn temporal.internal.NotesKept.add_about(mut k: internal.NotesKept, path: str, line: str) needs { std.sys.Fs, std.Log } {
+    k.about.push(line.clone())
+    k.write(path, line)
+}
+
+/// Adds `line` to the file, or writes the file anew if it has grown long.
+priv fn temporal.internal.NotesKept.write(mut k: internal.NotesKept, path: str, line: str) needs { std.sys.Fs, std.Log } {
+    k.lines += 1
+    let of_use = 1 + k.about.len() + k.open.len()
+    let wrote = if k.lines < MANY_LINES || k.lines < 4 * of_use { try append_line(path, line) } else {
+        let all: Vec<str> = [TAKEN.clone()]
+        for l in k.about { all.push(l.clone()) }
+        for t in k.open { all.push(line_of(t)) }
+        k.lines = of_use
+        try write_notes(path, "${std.text.join(all, "\n")}\n")
+    }
+    if wrote is .Err(e) {
+        let why = "$e"
+        std.Log.log(.Error, WORKER_LOG_TARGET, "Can't note which tasks run, so those lost in a crash will have to time out", [.Str("path", path), .Str("error", why)])
+    }
+}
+
+/// The line that says that a worker has the file.
+priv const TAKEN: str = "@"
+
+/// A run has one workflow task at a time, and an activity one attempt. So a
+/// new one says that the server has given up on the last.
+priv fn put_task(mut open: Vec<internal.NotedTask>, t: internal.NotedTask) {
+    open.retain { o => o.run_id != t.run_id || o.is_activity != t.is_activity || o.activity_id != t.activity_id }
+    open.push(t.clone())
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(file, std.bytes.of_str("$line\n").view_of())
+    std.sys.Fs.close(move file)?
+    wrote?
+}
+
+/// Writes all of the file at once, readable by this user alone: it names
+/// workflows. A crash leaves the old file or the new one.
+priv fn write_notes(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote = try std.sys.AtomicFile.write_all(file, std.bytes.of_str(text).view_of())
+    if wrote is .Err(e) { std.sys.AtomicFile.abort(move file); fail e.clone() }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+/// What a worker that has ended left in its notes.
+@derive(Eq, Show) pub struct temporal.internal.LeftBehind {
+    server: Option<internal.NotedServer> = .None
+    workers: Vec<internal.NotedWorker> = []
+    /// The tasks it had, in the order it got them.
+    open: Vec<internal.NotedTask> = []
+    /// Lines that can't be read. A last line without an end isn't one: the
+    /// worker crashed while it wrote it, so it had run no code for that task.
+    unreadable: u64 = 0
+}
+
+pub fn temporal.internal.LeftBehind.read(text: str) -> internal.LeftBehind {
+    let left = internal.LeftBehind {}
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() - 1 {
+        let line = lines[i]
+        if line == TAKEN { continue }
+        if line.is_empty() { left.unreadable += 1; continue }
+        let rest = line[1..].clone()
+        if line.starts_with("-") { left.open.retain { t => t.token != rest }; continue }
+        let json = Payload { json: rest }
+        if line.starts_with("+") {
+            if (try json.decode<internal.NotedTask>()) is .Ok(t) { put_task(mut left.open, t); continue }
+        } else if line.starts_with("*") {
+            if (try json.decode<internal.NotedWorker>()) is .Ok(w) { left.workers.push(w); continue }
+        } else if line.starts_with("=") {
+            if (try json.decode<internal.NotedServer>()) is .Ok(s) { left.server = .Some(s); continue }
+        }
+        left.unreadable += 1
+    }
+    left
+}
+
+/// The type of the failure that an attempt ends with whose worker crashed. It
+/// says that the activity may have done its work, which other failures don't.
+priv const WORKER_CRASHED: str = "WorkerCrashed"
+
+/// What to tell the server about a task that a crash ended.
+pub enum temporal.internal.CrashReport {
+    Activity(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
+    WorkflowTask(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest)
+    /// Nothing. A failed workflow task is given out again at once, so only its
+    /// first attempt is reported, as a worker does. Later ones time out, or a
+    /// workflow that crashes its worker would do so without a pause.
+    Leave
+}
+
+/// `why` says how the worker ended.
+pub fn temporal.internal.CrashReport.of(t: internal.NotedTask, why: str, identity: str) -> internal.CrashReport {
+    let token = std.text.from_hex(t.token) catch { std.Malformed { .. } => return .Leave }
+    if t.is_activity {
+        let f = Failure { message: "the worker crashed while it ran ${t.activity_type}, which may have done its work: $why", kind: WORKER_CRASHED, non_retryable: !t.retries_timeouts }
+        return .Activity(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: token, resource_id: "workflow:${t.workflow_id}", identity: identity.clone(), failure: .Some(f.to_wire()) })
+    }
+    if t.attempt > 1 { return .Leave }
+    let f = Failure { message: "the worker crashed during this workflow task: $why", kind: WORKER_CRASHED }
+    .WorkflowTask(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest { task_token: token, resource_id: "workflow:${t.workflow_id}", identity: identity.clone(), cause: .WorkflowWorkerUnhandledFailure, failure: .Some(f.to_wire()) })
+}
+
+/// Sends `r`. False if the server says that the task is over, which is fine:
+/// it had the answer, and the worker crashed before it could note that.
+pub fn temporal.internal.CrashReport.send(r: internal.CrashReport) -> bool needs { Frontend } fails { Error } {
+    let sent = match r {
+        .Activity(a) => try Frontend.respond_activity_task_failed(a),
+        .WorkflowTask(w) => try Frontend.respond_workflow_task_failed(w),
+        .Leave => return false,
+    }
+    match sent { .Ok(_) => true, .Err(e) => if e.kind == .NotFound { false } else { fail e } }
+}
+
+/// The runs whose workflow tasks were in progress when workers crashed. A
+/// workflow whose own code traps is in every crash that it causes. Another is
+/// there by chance, and rarely twice.
+@derive(Eq, Show) pub struct temporal.internal.Suspects {
+    /// Those of the last crash.
+    last: Vec<str> = []
+    /// Those of all crashes that came soon after one another.
+    seen: Vec<str> = []
+    /// Those that no worker runs any more.
+    set_aside: Vec<str> = []
+}
+
+/// Takes note of a crash that left `open`. `is_new` says that the worker had
+/// been well for a while, so that only the last crash still counts. Gives the
+/// tasks whose runs are set aside from now on.
+pub fn temporal.internal.Suspects.crashed(mut s: internal.Suspects, open: [internal.NotedTask], is_new: bool) -> Vec<internal.NotedTask> {
+    if is_new { s.seen = s.last.clone() }
+    let out: Vec<internal.NotedTask> = []
+    s.last = []
+    for t in open {
+        if t.is_activity || s.set_aside.contains(t.run_id) { continue }
+        if s.seen.contains(t.run_id) { s.set_aside.push(t.run_id.clone()); out.push(t.clone()); continue }
+        s.last.push(t.run_id.clone())
+    }
+    for id in s.last { s.seen.push(id.clone()) }
+    out
+}
+
+pub fn temporal.internal.noted_activity(t: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse) -> internal.NotedTask {
+    let run = t.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
+    let last: Vec<str> = if t.retry_policy is .Some(p) { p.non_retryable_error_types.clone() } else { [] }
+    internal.NotedTask {
+        token: std.text.to_hex(t.task_token), is_activity: true, workflow_id: run.workflow_id.clone(), run_id: run.run_id.clone()
+        workflow_type: if t.workflow_type is .Some(w) { w.name.clone() } else { "" }
+        activity_id: t.activity_id.clone(), activity_type: if t.activity_type is .Some(a) { a.name.clone() } else { "" }
+        attempt: t.attempt.to_u64()
+        retries_timeouts: !last.any { k => k == "TemporalTimeout:StartToClose" || k == "TemporalTimeout:Heartbeat" }
+    }
+}
+
+pub fn temporal.internal.noted_workflow_task(t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> internal.NotedTask {
+    let run = t.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
+    internal.NotedTask {
+        token: std.text.to_hex(t.task_token), is_activity: false, workflow_id: run.workflow_id.clone(), run_id: run.run_id.clone(), workflow_type: type_of(t), attempt: t.attempt.to_u64()
+    }
+}
+
+/// Notes `t` unless it only asks a query, which changes nothing and which its
+/// client asks again.
+priv fn note_workflow_task(t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { internal.CrashNotes } {
+    if t.query.is_none() { internal.CrashNotes.add(internal.noted_workflow_task(t)) }
+}
+
+/// Notes each task before the worker sees it, whichever way it comes, and once
+/// the worker is done with it. The tasks of the runs `set_aside` it keeps from
+/// the worker. They time out, and the server gives them out again later each
+/// time.
+pub layer temporal.internal.Frontend.Noted(set_aside: Vec<str>): Frontend needs { Frontend, internal.CrashNotes, std.Log } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
+        if req.task_queue is .Some(q) {
+            let is_own = q.kind == .Sticky
+            internal.CrashNotes.worker(internal.NotedWorker { key: req.worker_instance_key.clone(), task_queue: if is_own { q.normal_name.clone() } else { q.name.clone() }, own_queue: if is_own { q.name.clone() } else { "" } })
+        }
+        let r = Frontend.poll_workflow_task_queue(req)?
+        if r is .Some(t) {
+            if set_aside.contains(run_of(t)) { log_not_run(t); return .None }
+            note_workflow_task(t)
+        }
+        r
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
+        if req.task_queue is .Some(q) { internal.CrashNotes.worker(internal.NotedWorker { key: req.worker_instance_key.clone(), task_queue: q.name.clone() }) }
+        let r = Frontend.poll_activity_task_queue(req)?
+        if r is .Some(t) { internal.CrashNotes.add(internal.noted_activity(t)) }
+        r
+    }
+    fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
+        let r = Frontend.respond_workflow_task_completed(req)?
+        if r.workflow_task is .Some(t) { note_workflow_task(t) }
+        for a in r.activity_tasks { internal.CrashNotes.add(internal.noted_activity(a)) }
+        r
+    }
+    fn task_ended(token: Vec<u8>) { internal.CrashNotes.done(token) }
+    // A task that comes with the start of a workflow doesn't pass here. So the
+    // worker takes none, and gets it from a poll.
+    fn add_eager_worker(move w: internal.EagerWorker) -> u64 { internal.EagerWorker.close(move w); 0 }
+    fn remove_eager_worker(number: u64) {}
+    ..
+}
+
+priv fn log_not_run(t: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) needs { std.Log } {
+    let run = t.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
+    let kind = type_of(t)
+    std.Log.log(.Error, WORKER_LOG_TARGET, "Not running a workflow that is set aside, as it was in progress in two crashes", [.Str("workflow_id", run.workflow_id), .Str("run_id", run.run_id), .Str("workflow_type", kind)])
+}
+
+/// An activity that something else finishes sends no answer, and its token
+/// stays good. Reported after a crash it would fail although all is well, and
+/// the server couldn't tell. So its note goes as soon as it says so.
+pub layer temporal.internal.Activities.Noted: Activities needs { Activities, Activity, internal.CrashNotes } {
+    fn execute(activity_type: str, args: Vec<Payload>, attempt: u64) -> Payload fails { Failure, Canceled, WillCompleteAsync } {
+        Activities.execute(activity_type, args, attempt) catch {
+            WillCompleteAsync {} => {
+                let info = Activity.info()
+                if !info.is_local { internal.CrashNotes.done(info.task_token) }
+                fail WillCompleteAsync {}
+            },
+            _ => ?,
+        }
+    }
+    fn has(activity: str) -> bool { Activities.has(activity) }
+}

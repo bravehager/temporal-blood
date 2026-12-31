@@ -1557,6 +1557,92 @@ worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
   seconds unless told otherwise. Choose a shorter period, so that activities have
   time to stop and the answers to get out.
 
+### When a worker crashes
+
+A trap, such as an index out of bounds or a failed `assert`, ends a Blood
+program at once. No code can catch it, and `defer` doesn't run. Everything the
+worker had in progress is lost, and the server only notices when it times out.
+If a workflow's own code traps, every worker that takes the workflow ends too.
+
+`temporal.with_restarts` runs the worker in a process of its own, and starts a
+new one if it crashes:
+
+```blood
+pub fn main() -> u8 {
+    provide { temporal.Host } {
+        temporal.with_restarts() {
+            provide { Greetings.Live, Greetings.Worker } {
+                // The client and the worker, as before.
+            }
+        }
+    }
+}
+```
+
+**Code before the block runs twice**, once in each process, because the second
+runs the program from its start. So put everything into the block. The first
+process, the parent, runs none of it, and opens none of your connections. The
+block has to start its worker with `run`: `run_until` is refused.
+
+After a crash, the parent:
+
+- **Fails the tasks that were lost,** so that the server gives them out again
+  without waiting for a timeout. The failure has the type `WorkerCrashed`, and
+  says where the code trapped. The parent has no [payload codec](#payload-codecs),
+  so this is in plain text: the kind of trap, the function, the file and the line,
+  and the type of the activity. Numbers that Blood adds, such as an index, are only
+  in the program's own log.
+- **Starts the next worker** after a second. The wait doubles with each crash, up to
+  five minutes, until a worker has run for a minute.
+- **Sets a workflow aside** whose task was in progress in two crashes. No worker of
+  this program runs it any more, so the others can go on.
+
+A signal that nobody sent through the parent is a crash too, as when the system
+ends the worker because memory runs out. Any other exit code is the program's
+own, and ends it.
+
+**Releasing a workflow.** The parent logs which workflow it set aside and why, and
+the worker logs it again each time it is offered one of its tasks. Fix the code
+first. Then:
+
+- Start the program anew, for example with the new version. That releases every
+  workflow, as the list is only in the parent's memory.
+- Or release one alone. `temporal workflow show` lists its history. Give the ID of
+  the last `WorkflowTaskFailed` or `WorkflowTaskTimedOut` to
+  `temporal workflow reset --event-id`. That starts a new run, which the parent
+  doesn't know. Don't use `--type LastWorkflowTask`: it goes further back, and
+  activities that had finished run again.
+
+A workflow can be set aside by chance, because it was in progress each time
+another one crashed. The log shows that if several are set aside at once, or if
+the trap is in the code of another workflow. Only a person can tell.
+
+**What this can't save:**
+
+- Every activity that ran on the worker loses an attempt, not only the one that
+  crashed. It may have done its work, so activities have to be safe to run twice, as
+  always. If its retry policy lists `TemporalTimeout:StartToClose` or
+  `TemporalTimeout:Heartbeat`, it isn't tried again after a crash either.
+- An activity on its last attempt fails with `WorkerCrashed`, not with a timeout.
+- Heartbeat details that weren't sent yet are lost, and local activities of the
+  workflow task run again.
+- A task that was on its way to the worker has to time out. So has a workflow task
+  after its first attempt.
+- If the parent is killed, nothing is reported or started again. The worker notices,
+  finishes its tasks and stops.
+- A program with several workers can't use this yet. The block needs `run`, which
+  runs one, and `run_until` fails there with an error that says so.
+- Each program has its own list. With ten copies of it, a workflow can crash each
+  of them twice.
+
+The parent needs a directory to write to, `/tmp` or what `TMPDIR` says, and doesn't
+start without one. Its file has the server's address and the IDs of workflows, but no arguments and no
+secrets. Only the user that runs the program can read it, and it is removed when the
+program ends, unless that is killed. The worker
+reads nothing from stdin, and takes no first tasks with
+`enable_eager_workflow_start`. This was tried on Linux. It should work on macOS, but
+nobody has tested it there.
+
 ### Code that doesn't fit its history
 
 A workflow whose code was changed in a way that
