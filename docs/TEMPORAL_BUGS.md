@@ -1,6 +1,6 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last one is in the Rust SDK.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
 We looked for each in Temporal's issues and pull requests on 2026-12-30.
 
@@ -15,6 +15,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | not looked for |
+| [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | not looked for |
 
 ## An update that a reset carried over never ends
 
@@ -149,7 +150,7 @@ A schedule starts workflows with a search attribute that the namespace defines. 
 
 ## The Rust SDK hides the last worker of an activity
 
-Read in temporalio-client 1.4.0. We haven't run it.
+Seen with temporalio-client 1.4.0, on v1.33.0 and on our server.
 
 `ActivityExecutionDescription::last_worker_identity` returns `None` if the server names a worker, and `Some("")` if it doesn't.
 
@@ -162,3 +163,19 @@ self.raw_info.last_worker_identity.is_empty().then_some(self.raw_info.last_worke
 `canceled_reason`, further down in the same file, has it right: `(!reason.is_empty()).then_some(reason)`. To see it, start an activity without a workflow, let a worker fail it once, and describe it. Until it is fixed, `raw_info().last_worker_identity` has the name. Ours returns the name.
 
 **How we found it.** By reading the file for the names of our own functions.
+
+## The Rust SDK gives an activity an empty workflow
+
+Seen with temporalio-sdk 1.4.0, on v1.33.0 and on our server.
+
+In an activity that a client started without a workflow, `ctx.info()` has `workflow_id: Some("")`, `workflow_run_id: Some("")` and `activity_run_id: None`. Its documentation says that the first two are `None` then, and that the last is set. So an activity can't tell that it has no workflow, or which run it is, and an idempotency key made of the workflow's ID is the same for all of them.
+
+**Cause.** The server sends such a task with a `workflow_execution` that is there and empty. The SDK asks only whether it is there (`src/activities.rs`):
+
+```rust
+let activity_run_id = (workflow_id.is_none() && !run_id.is_empty()).then_some(run_id);
+```
+
+To see it, print `ctx.info()` in such an activity. Our SDK takes an empty ID for none.
+
+**How we found it.** By running the Rust SDK's client and worker against our server and Temporal's.
