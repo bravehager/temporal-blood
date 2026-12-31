@@ -2,7 +2,7 @@
 
 In the other SDKs a panic in a workflow or an activity fails that one task. In Blood a trap ends the program. What could close that gap?
 
-**Status, 2026-12-31.** An exploration with a prototype, [`runners.blood`](../../tests/runners.blood). Nothing of it is part of the SDK. Traps were tried with Blood 0.0.28, the prototype was measured with 0.0.26, both on Linux x86_64 with 4 CPUs. Nothing was tried on macOS.
+**Status, 2026-12-31.** An exploration with a prototype, [`runners.blood`](runners/runners.blood). Nothing of it is part of the SDK. Traps were tried with Blood 0.0.28, the prototype was measured with 0.0.26, both on Linux x86_64 with 4 CPUs. Nothing was tried on macOS.
 
 ## Summary
 
