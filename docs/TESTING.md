@@ -590,8 +590,10 @@ Local activities that run at once also end in every order, and calls come betwee
 
 [A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
 
-Two things make a difference on your side:
+Four things make a difference on your side:
 
+- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
+- **Keep long activities and handlers in functions.** If the operation in the `layer` only calls a plain function, a test after a change in that function takes 1.6 seconds there, not 5. The price is that the signature is written once more, so it isn't worth it for a few lines. This tip can go once Blood has fixed that bug.
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
 - **Use `--release` for hundreds of seeds.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
 
@@ -782,6 +784,7 @@ Every run is checked for these:
 - Every workflow finishes once the faults stop, and its history passes the checks above.
 - A worker answers every task it takes. It may drop an answer only if the server no longer wants it, or after trying for half a minute, and a workflow task that waits for another of its run only if a newer one comes.
 - A worker never runs more activities, whether they come from a poll or with the answer to a workflow task, local activities or workflow tasks than its limits, never polls for one without a free slot, and never has more polls for workflow tasks waiting than it may.
+- The tasks and polls of a worker with a tuner never need more threads than there are. This is only in some of the runs, on a machine that is full now and then.
 - A worker whose number of polls changes never has more at a queue than the answers to its polls say. This is only in some of the runs.
 - A worker never does two tasks of one run at once.
 - A worker answers a workflow task before it times out, though local activities still run. One that has run out of time is told to stop, and each result in history comes from an attempt that succeeded.
@@ -855,7 +858,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), looks at containers with limits as a tuner does (`tools/check-tuner.sh`, which needs Docker), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 The tests that need nothing run in four parts (`tools/test-part.sh`), since compiling and running all of them at once takes about 14 GB of memory.
 

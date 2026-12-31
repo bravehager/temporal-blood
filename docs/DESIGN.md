@@ -168,7 +168,7 @@ A definition has one input type, and a last type parameter that says how many ar
 
 ## The worker
 
-`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
+`Worker.run` keeps five polls for workflow tasks and five for activities, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
 
 Workflow tasks and activities run at once, up to these limits:
 
@@ -180,14 +180,28 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 |---|---|---|
 | `max_outstanding_workflow_tasks` | 100 | Rust's core |
 | `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
-| `activity_task_poller_behavior` | `.SimpleMaximum(1)` | Rust |
+| `activity_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
 | `max_cached_workflows` | 1,000 | Rust's core |
 | `max_cached_bytes` | 64 MiB | ours |
 
-The defaults are Rust's, but Rust has 5 polls for activities. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
+The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
+
+### Slots by the machine's load
+
+With `tuner` ([DEFINITIONS.md](DEFINITIONS.md#how-many-tasks-at-once)) the three limits on tasks depend on the machine. [`worker_tuner.blood`](../pkg/temporal/worker_tuner.blood) decides, by the rules of the Rust SDK. It is a value without a clock or readings, so tests make up both.
+
+- A slot is given out at once below the minimum. Above it, `ramp_throttle` must have passed since the last one, and two controllers, for memory and for processors, must both see room. Each takes 5 times the distance to its target, less what the use has grown since the last look. Memory also has to be at or below its target.
+- The machine is read every 100 ms ([`machine.blood`](../pkg/temporal/machine.blood)), by one more thread. If that fails while the worker runs, only the minimums are given out.
+- A poll takes its slot first, as with fixed limits. If there is none, it asks again after 10 ms, and then less and less often, up to every 100 ms. The Rust SDK stays at 10 ms.
+- Until `minimum` workflow tasks run, a queue without a poll always gets one. Otherwise the polls at one of a worker's two queues could take every slot, and nobody would ask the other. The Rust SDK does the same by whose tasks have slots, not by polls.
+- **No slot without a thread.** The threads of the tasks and polls stay below what the process has, less what the worker needs for itself (`standing_threads` counts that) and 8 for the program. The minimums that aren't in use yet keep theirs. The Rust SDK's tasks need no threads, so it goes on to 2,000 activities.
+- **A container's memory** is what its programs have allocated, not the files that Linux keeps in memory. Linux says so in `memory.stat`, but there it can be two seconds late. In some runs a tuner that should have stopped at 27 activities took all 45 that there were in that time. So it adds what the sum of all memory, which is always right, has beyond that file. The Rust SDK reads only the file.
+- **A container's processor time** is given out in periods of 100 ms, and many threads use up theirs within a few of them. So one reading can see two bursts and the next none, though the container is as busy as can be. The tuner takes the higher of the last 100 ms and the last second. The Rust SDK takes only the last reading.
+- The Rust SDK also has metrics for what the controllers say. Ours are whole numbers, which can't show those.
+- Without a tuner each kind of task has a semaphore, as before, and nothing is read.
 
 ### Workflow tasks at once
 
@@ -236,7 +250,7 @@ This differs from Rust:
 
 ### Tasks without a poll
 
-The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold.
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities`, or its tuner's `maximum`, no higher than its polls gets no activities this way while all of those wait.
 
 - A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
 - A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.
@@ -254,13 +268,15 @@ The thread that has a workflow task holds it while the code waits for local acti
 
 ### Threads
 
+`standing_threads` in [`worker_tuner.blood`](../pkg/temporal/worker_tuner.blood) counts what a worker takes beside its tasks, and `tests/worker_tuner_tests.blood` compares that with a real one. The rest is explained here.
+
 A process has 254 threads for Blood's tasks on a machine with up to 16 cores, and 16 for each core on a larger one. As many run code at once as there are cores. A task that waits keeps its thread, so the threads limit how many tasks there can be:
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
+- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to read the machine if it has a tuner, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
-Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
+Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities, or use a [tuner](#slots-by-the-machines-load), which knows this limit.
 
 A failed poll is retried after a delay that grows from 100 ms to 5 s. An answer is sent again while the server is unavailable or answers `Internal`, for about a minute. `NotFound` for an answer means the task timed out or was already answered, and the worker drops it. If the namespace doesn't exist, or the server refuses the poll, the worker stops with the error.
 

@@ -27,8 +27,8 @@ namespace temporal
     /// How many polls for workflow tasks wait at once. Each takes one of the
     /// process's threads, and a connection.
     pub workflow_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
-    /// The same for activities. The Rust SDK has 5 here.
-    pub activity_task_poller_behavior: PollerBehavior = .SimpleMaximum(1)
+    /// The same for activities.
+    pub activity_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
     /// How many of the activities that a workflow task schedules on the
     /// worker's own task queue the worker may take at once with the answer,
     /// rather than from a poll. That is faster. Each needs a free slot first.
@@ -56,6 +56,9 @@ namespace temporal
     pub max_cached_bytes: u64 = internal.CACHED_BYTES
     /// Which version of the worker this is. `.None` doesn't tell the server.
     pub deployment_options: Option<WorkerDeploymentOptions> = .None
+    /// Has the numbers of tasks above depend on how busy the machine is. They
+    /// are set in there then, and not here.
+    pub tuner: Option<ResourceBasedTuner> = .None
 }
 
 /// What a poll loop did, and saw that a worker can't act on.
@@ -136,7 +139,7 @@ priv fn with_unsent(move r: PollerReport, move unsent: std.sync.Mutex<Vec<Error>
 /// Sends `reply`. The server may have another task of the same workflow ready
 /// and answer with it, as the Rust SDK's worker asks it to. It may also answer
 /// with activities, which the worker then runs.
-priv fn send_workflow_reply(reply: internal.WorkflowReply) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Frontend, internal.ActivityWork, std.tasks.Tasks, std.Log } fails { Error } {
+priv fn send_workflow_reply(reply: internal.WorkflowReply) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Frontend, internal.ActivityWork, std.tasks.Tasks, std.sys.Clock, std.Log } fails { Error } {
     let .Completed(c) = reply else { return try_workflow_reply(reply)?.workflow_task }
     let answer = c.clone()
     let asked = internal.ask_for_activities(mut answer)
@@ -276,7 +279,7 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// activities still running, however long they take, and sends their answers.
 pub fn temporal.internal.poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
     requires options.max_concurrent_activities > 0 && mistake_in_polls(options.activity_task_poller_behavior).is_none() {
-    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key) } {
+    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key, shape_of(options, false, true, false)) } {
         internal.ActivityWork.shut()
         introduce_worker(queue, identity, tally_of(options, .None, [.Activity]), options)
         let can = first_ask(true, options)
@@ -303,7 +306,7 @@ priv fn activity_poller(queue: str, identity: str, stop: std.tasks.CancelToken, 
         loop {
             // The slot comes before the poll: a task's timeout runs from when
             // the server hands it out.
-            if !eager { internal.ActivityWork.take_slot() }
+            if !eager { wait_for_activity_slot() }
             let next = if eager { internal.ActivityWork.next_eager() } else { next_activity_task(mut r, queue, identity, stop) }
             let .Some(task) = next else { break }
             if eager { r.tasks += 1; count_received(task, true) }
@@ -380,10 +383,15 @@ priv fn run_checked<W: WorkflowSet + Registrable>(w: Worker<W>, stop: std.tasks.
     if options.max_concurrent_activities == 0 { fail error(.InvalidArgument, "max_concurrent_activities must be at least 1") }
     if options.max_outstanding_workflow_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_workflow_tasks must be at least 1") }
     if options.max_outstanding_local_activities == 0 { fail error(.InvalidArgument, "max_outstanding_local_activities must be at least 1") }
+    let polls = Polls { workflows: has_workflows(w.workflows), activities: !w.activities.is_empty() }
+    if options.tuner is .Some(t) {
+        if mistake_in_tuner(t, options) is .Some(why) { fail error(.InvalidArgument, why) }
+        if lack_of_threads(options, polls.workflows, polls.activities) is .Some(why) { fail error(.InvalidArgument, why) }
+        if reads_machine(t) && machine_reading().is_none() { fail error(.FailedPrecondition, "the tuner needs to know how busy the machine is, and nothing here can read that: provide temporal.Host, on Linux, or give the tuner .FixedSize for each kind of task") }
+    }
     for b in [options.workflow_task_poller_behavior, options.activity_task_poller_behavior] { if mistake_in_polls(b) is .Some(why) { fail error(.InvalidArgument, why) } }
     if options.deployment_options is .Some(d) && mistake_in(d, w.workflows.names(), w.workflows.dynamic_count() > 0) is .Some(why) { fail error(.InvalidArgument, why) }
     for (name, _) in options.workflow_types_to_failure_errors { if w.workflows.dynamic_count() == 0 && !w.workflows.names().any({ n => n == name }) { fail error(.InvalidArgument, "workflow_types_to_failure_errors has $name, and this worker has no such workflow") } }
-    let polls = Polls { workflows: has_workflows(w.workflows), activities: !w.activities.is_empty() }
     let at = Connection.options()
     let identity = at.identity ?? ""
     let where: [std.log.Field; 3] = [.Str("task_queue", w.task_queue), .Str("namespace", at.temporal_namespace), .Str("server", at.target)]
@@ -431,8 +439,8 @@ priv const NO_RUNNERS: str = "all processes that start runners for workflow code
 priv fn tally_of(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>) -> internal.WorkerTally {
     let t = internal.WorkerTally {}
     if types.any({ x => x is .Workflow }) {
-        t.workflow_tasks.limit = options.max_outstanding_workflow_tasks
-        t.local_activities.limit = options.max_outstanding_local_activities
+        t.workflow_tasks = first_slots(options, .WorkflowTask)
+        t.local_activities = first_slots(options, .LocalActivity)
         if options.workflow_task_poller_behavior is .Autoscaling { .. } {
             t.workflow_polls = first_polls(options.workflow_task_poller_behavior)
             if own.is_some() { t.sticky_polls = t.workflow_polls }
@@ -442,27 +450,32 @@ priv fn tally_of(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.T
             t.sticky_polls.most = polls - t.workflow_polls.most
         }
     }
-    if has_activities(types) { t.activities.limit = options.max_concurrent_activities; t.activity_polls = first_polls(options.activity_task_poller_behavior) }
+    if has_activities(types) { t.activities = first_slots(options, .Activity); t.activity_polls = first_polls(options.activity_task_poller_behavior) }
     t
 }
 
+/// The slots of one kind that a worker begins with.
+priv fn first_slots(options: WorkerOptions, kind: internal.SlotKind) -> internal.SlotTally { let limit = limit_of(options, kind); internal.SlotTally { limit: limit ?? 0, is_tuned: limit.is_none() } }
+
 /// The polls that a worker begins with at one queue.
 priv fn first_polls(b: PollerBehavior) -> internal.PollTally { internal.PollTally { most: match b { .SimpleMaximum(n) => n, .Autoscaling { initial, .. } => initial }, is_autoscaling: is_autoscaling(b) } }
+
+/// The slots that a worker has, or with `up` false no longer. As in the Rust
+/// SDK, there are none to tell of where their number changes.
+priv fn note_all_slots(options: WorkerOptions, polls: Polls, up: bool) needs { Metrics } {
+    if polls.workflows {
+        if limit_of(options, .WorkflowTask) is .Some(n) { note_slots(WORKFLOW_WORKER, n, up) }
+        if limit_of(options, .LocalActivity) is .Some(n) { note_slots(LOCAL_ACTIVITY_WORKER, n, up) }
+    }
+    if polls.activities && limit_of(options, .Activity) is .Some(n) { note_slots(ACTIVITY_WORKER, n, up) }
+}
 
 /// `Worker.run_until`, once what it was given is checked.
 priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
     needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } fails { Error } {
     count_one("temporal_worker_start")
-    if polls.workflows {
-        note_slots(WORKFLOW_WORKER, options.max_outstanding_workflow_tasks, true)
-        note_slots(LOCAL_ACTIVITY_WORKER, options.max_outstanding_local_activities, true)
-    }
-    defer if polls.workflows {
-        note_slots(WORKFLOW_WORKER, options.max_outstanding_workflow_tasks, false)
-        note_slots(LOCAL_ACTIVITY_WORKER, options.max_outstanding_local_activities, false)
-    }
-    if polls.activities { note_slots(ACTIVITY_WORKER, options.max_concurrent_activities, true) }
-    defer if polls.activities { note_slots(ACTIVITY_WORKER, options.max_concurrent_activities, false) }
+    note_all_slots(options, polls, true)
+    defer note_all_slots(options, polls, false)
     let WorkerReport { workflow, activity } = if polls.workflows && polls.activities { internal.poll_tasks(w, queue, identity, stop, options, key) }
         else if polls.workflows { WorkerReport { workflow: internal.poll_workflow_tasks(w, queue, identity, stop, options, key), activity: PollerReport {} } }
         else if polls.activities { WorkerReport { workflow: PollerReport {}, activity: internal.poll_activity_tasks(queue, identity, stop, options, key) } }
@@ -482,7 +495,7 @@ pub fn temporal.internal.poll_tasks<W: WorkflowSet>(w: W, queue: str, identity: 
     let own = queue_of_its_own(queue, identity, options)
     let activities_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move activities_done)
-    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key) } {
+    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key, shape_of(options, true, true, own.is_some())) } {
         introduce_worker(queue, identity, tally_of(options, own, [.Workflow, .Activity]), options)
         let can = first_ask(true, options)
         scope {
