@@ -66,7 +66,32 @@ Users have met [the missing list](https://community.temporal.io/t/inability-to-l
 
 So a second, smaller comparison is a delivery whose child workflow keeps a locker until the delivery is over, which only works if the parent close policy does ([Python](python/family), [Blood](blood/family)). There Python needs Temporal's dev server, which waits in real time. The waits in the workflow are short, and 100 deliveries run at once, as that server has no trouble with it. Don't compare it with the order: nobody has to use the dev server for that one.
 
-PROBLEMS
+### Two problems with the time-skipping server
+
+Both came up while we wrote the Python test, with version 1.42.0 and the Python SDK 1.38.0, and the test avoids them. This runs into each of them:
+
+```python
+@workflow.defn
+class Wait:
+    @workflow.run
+    async def run(self) -> str:
+        try:
+            # Fails twice. Its retry policy has an initial interval of a minute.
+            await workflow.execute_activity(flaky, start_to_close_timeout=timedelta(seconds=10), retry_policy=policy)
+        except ActivityError:
+            return "canceled"
+        return "done"
+
+handle = await env.client.start_workflow(Wait.run, id=str(uuid.uuid4()), task_queue="q")
+await env.sleep(30)
+await handle.cancel()
+await handle.result()
+print(await env.get_current_time())
+```
+
+- **The clock leaves the calendar.** The workflow is canceled and over after half a minute. But the clock then stands ten years later, which seems to be the longest that a workflow may take. After about 800 such cases, at the year 9999, the server doesn't answer any more. With `execution_timeout=timedelta(days=1)`, the clock goes on by a day each time.
+- **A cancellation at the wrong moment.** With that timeout, and `env.sleep(60)` or `env.sleep(180)` in turn, so that the cancellation comes in the same moment as a retry, the fourth case never ends here. With 30 and 150 seconds, 1,500 cases do. That is why the orders are canceled half a minute before a whole minute.
+
 ## Plain tests
 
 ### What is compared
