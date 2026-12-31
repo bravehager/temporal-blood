@@ -32,7 +32,12 @@ hear() { within "$1" has "$2" || fail "no '$2'"; }
 # has ended but that nobody asked for counts too.
 processes() { pgrep -f "^$program $1" || true; }
 none_left() { [ -z "$(processes "$1")" ]; }
-begin() { : > "$log"; setsid "$program" "$1" "$2" 2>> "$log" & worker=$!; hear 10 "Worker starting"; }
+# Some that start programs ignore SIGCHLD, and then so does the program.
+begin() {
+  : > "$log"
+  if [ "$1" = work ]; then (trap '' CHLD; exec setsid "$program" "$1" "$2" 2>> "$log") & else setsid "$program" "$1" "$2" 2>> "$log" & fi
+  worker=$!; hear 10 "Worker starting"
+}
 ended() { status=0; wait "$worker" || status=$?; }
 # Waits for workflow $2 of queue $1, which has to end with $3.
 ends() {
