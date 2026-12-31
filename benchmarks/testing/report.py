@@ -44,7 +44,8 @@ APP = {
     "workflow-changed": "One test, after a change to its workflow, a plain function",
     "handlers-changed": "One test, after a change to its workflow, which takes updates",
     "activity-changed": "One test, after a change to its activity",
-    "restored": "All tests, first run in CI, with the compiler cache of the commit before",
+    "restored-workflow": "All tests, first run in CI, with the compiler cache of the commit before, and a workflow changed that is a plain function",
+    "restored-activity": "The same, and an activity changed",
     "first": "All tests, first run in CI, without a cache",
 }
 INSIDE = {
@@ -171,14 +172,14 @@ def app(r):
         for language in LANGUAGES:
             key = f"app/{language}/{what}"
             if key not in r.samples:
-                row.append("no compiler, so as below" if (language, what) == ("python-skip", "restored") else "as above" if what == "all-parallel" else "-")
+                row.append("no compiler, so as below" if language == "python-skip" and what.startswith("restored") else "as above" if what == "all-parallel" else "-")
             else:
                 base = ours if ours in r.samples else "app/blood/all"
                 compared = "" if language == "blood" or what == "all-own" and language == "go" else f"<br>{r.ratio(key, base)}"
                 row.append(r.time(key) + compared)
         rows.append(row)
     compiling = [
-        [LANGUAGES[s], *(added(r, f"app/{s}/{what}", f"app/{s}/{base}") for what, base in (("workflow-changed", "one"), ("handlers-changed", "one"), ("activity-changed", "one"), ("restored", "all"), ("first", "all")))]
+        [LANGUAGES[s], *(added(r, f"app/{s}/{what}", f"app/{s}/{base}") for what, base in (("workflow-changed", "one"), ("handlers-changed", "one"), ("activity-changed", "one"), ("restored-workflow", "all"), ("restored-activity", "all"), ("first", "all")))]
         for s in ("go", "blood")
     ]
     bars = [(f"{name}: {words}", r.median(f"app/{s}/{what}")) for what, words in (("all", "all tests"), ("activity-changed", "one, activity changed")) for s, name in (("python-skip", "Python"), ("go", "Go"), ("blood", "temporal-blood"))]
@@ -192,9 +193,9 @@ The second line of a cell compares it with temporal-blood in the same situation:
 
 {chart("The app", bars)}
 
-What compiling adds is the difference to the same command with nothing changed, in the same round. For the first three columns that is one test, for the last two all of them:
+What compiling adds is the difference to the same command with nothing changed, in the same round. For the first three columns that is one test, for the last three all of them:
 
-{table(["Setup", "A workflow changed", "One that takes updates", "An activity changed", "First run, with a cache", "First run, without"], compiling)}
+{table(["Setup", "A workflow changed", "One that takes updates", "An activity changed", "First run with a cache, a workflow changed", "The same, an activity changed", "First run without a cache"], compiling)}
 
 Python and Go also have tests that temporal-blood can't write yet, because the client in its tests can neither wait nor query. They aren't measured: {"; ".join(MISSING)}."""
 

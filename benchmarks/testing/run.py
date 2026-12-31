@@ -393,8 +393,9 @@ def prepare_go(work, cells, checks):
     again, cache = project("app-again", "app"), work / "go-cache-again"
     own = {**env, "GOCACHE": str(cache)}
     sh(*test(), cwd=again, env=own)
-    change = Changed(again / "workflows.go", Changed.WORKFLOW)
-    cells.append(Cell("app/go/restored", test(), again, own, APP_TESTS, slow=True, prepare=restored(work / "go-cache-kept", cache, again, change)))
+    for what, change in (("workflow", Changed(again / "workflows.go", Changed.WORKFLOW)), ("activity", Changed(again / "activities.go", Changed.ACTIVITY))):
+        prepare = restored(work / "go-cache-kept", cache, again, change)
+        cells.append(Cell(f"app/go/restored-{what}", test(), again, own, APP_TESTS, slow=True, prepare=prepare))
 
     long = project("long", "long")
     cells.append(Cell("long/go", test(), long, env, 1))
@@ -493,10 +494,10 @@ def prepare_blood(work, cells, checks):
         shutil.rmtree(empty, ignore_errors=True)
 
     cells.append(Cell("app/blood/first", test(""), path, own, APP_TESTS, slow=True, prepare=forget))
-    path, own, cache = project("app-again", "app", "", empty=True)
-    change = Changed(path / "workflows.blood", Changed.WORKFLOW)
-    kept = cache.with_name("app-again-kept")
-    cells.append(Cell("app/blood/restored", test(""), path, own, APP_TESTS, slow=True, prepare=restored(kept, cache, path, change)))
+    for what, file, line in (("workflow", "workflows.blood", Changed.WORKFLOW), ("activity", "activities.blood", Changed.ACTIVITY)):
+        path, own, cache = project(f"app-again-{what}", "app", "", empty=True)
+        prepare = restored(cache.with_name(f"app-again-{what}-kept"), cache, path, Changed(path / file, line))
+        cells.append(Cell(f"app/blood/restored-{what}", test(""), path, own, APP_TESTS, slow=True, prepare=prepare))
 
     path, own, _ = project("long", "long", "")
     cells.append(Cell("long/blood", test(""), path, own, 1))
