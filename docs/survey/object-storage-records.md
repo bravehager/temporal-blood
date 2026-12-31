@@ -40,10 +40,22 @@ For a workflow with 10 activities in turn:
 | Rows that change | 44 KB, measured | the same |
 | Sent to the bucket in all | 82 KB, modeled at 10 workflows a second | 720 to 790 KB, measured at 29 to 57 a second |
 | Of that in the background | 36 KB | 52 to 86 KB |
-| Start with a database of 110 MB | manifest, log and indexes: under a second, modeled | about 30 s, measured |
+| Start with a database of 115 MB, after a quiet time | manifest, log and indexes: under a second, modeled | 0.2 s, measured |
+| The same right after a load | the same, reasoned | 9 s, measured |
 | Move a part of the work to another server | a group of runs, reasoned | only the whole database |
 
-Records win by about nine times in bytes. The two loads differ, so the factor isn't final. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. The time to start is not the disk's fault alone: our server reads all of its SQLite file before it answers, on a local disk too.
+Records win by about nine times in bytes. The two loads differ, so the factor isn't final. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. 
+
+**What a start waits for** (measured on a local MinIO, one run each):
+
+| Database | How SQLite's file is opened | Right after a load | After 40 quiet seconds |
+|---|---|---|---|
+| 46 MB | `open_rw` | 17.9 s | 5.8 s |
+| | `open_rw_trusted` | 13.8 s | 0.17 s |
+| 115 MB | `open_rw` | 27.0 s | 22.1 s |
+| | `open_rw_trusted` | 8.9 s | 0.18 s |
+
+The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before. With records it needn't be so: how far a queue is done is one number and can go along with every commit (reasoned).
 
 **Bytes cost little at S3.** Sending data in is free, and 700 KB is some 8 ms of a PUT. What the difference buys is less to replay, less to merge, and far less traffic for a busy server: at 1,000 of these workflows a second, 82 MB/s against some 750 MB/s.
 
@@ -104,7 +116,7 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 ## Verdict so far
 
-Records are the better fit, for reasons that don't depend on the exact factor: a start that doesn't grow with history, work that can move in parts, and history that is written once and hardly touched again. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough, once the start no longer reads all of it.
+Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough.
 
 Still open: the disk at 1 GB, both at the same load, and polls over longer runs.
 

@@ -180,7 +180,7 @@ async fn main() -> anyhow::Result<()> {
                             tokio::time::sleep(due.saturating_sub(from.elapsed())).await;
                         }
                         let begun = Instant::now();
-                        one(&c, &queue, &kind, n, format!("{kind}-{k}-{}", took.len())).await?;
+                        one(&c, &queue, &kind, n, format!("{kind}-{}-{k}-{}", std::process::id(), took.len())).await?;
                         took.push(begun.elapsed());
                     }
                     anyhow::Ok(took)
@@ -207,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     let mut took = vec![];
                     while from.elapsed() < Duration::from_secs(seconds) || took.is_empty() {
-                        took.push(calls(&c, &queue, format!("calls-{k}-{}", took.len())).await?);
+                        took.push(calls(&c, &queue, format!("calls-{}-{k}-{}", std::process::id(), took.len())).await?);
                     }
                     anyhow::Ok(took)
                 })

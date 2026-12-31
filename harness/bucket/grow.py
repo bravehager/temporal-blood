@@ -8,7 +8,8 @@ $MINIO_BUCKET_FOLDER, to see the sizes of objects. The bucket is as near as it
 is. At each size: what a workflow writes over 20 seconds, what checkpoints
 write, and how long until a new server has answered a client's first start of a
 workflow, after the one before was killed (`start`) and while it is still busy
-(`takeover`).
+(`takeover`). With $ALSO, a path to another build of the server, that one starts
+first each time, on the same data, for comparison.
 """
 import os
 import re
@@ -57,10 +58,10 @@ def file_mb():
     return 0
 
 
-def serve():
+def serve(program=str(BUILD / "temporal-bucket-server")):
     port = str(free_port())
     log = f"{folder.name}/{port}.log"
-    p = subprocess.Popen(["taskset", "-c", "0,1", str(BUILD / "temporal-bucket-server"), port, f"{os.environ['TEMPORAL_BLOOD_BUCKET']}/{prefix}", "none"], stdout=subprocess.DEVNULL, stderr=open(log, "w"))
+    p = subprocess.Popen(["taskset", "-c", "0,1", program, port, f"{os.environ['TEMPORAL_BLOOD_BUCKET']}/{prefix}", "none"], stdout=subprocess.DEVNULL, stderr=open(log, "w"))
     servers.append(p)
     return p, f"127.0.0.1:{port}", log
 
@@ -117,6 +118,18 @@ try:
             p.send_signal(signal.SIGKILL)
             p.wait()
         logged = objects("log")
+        programs = {"this build": str(BUILD / "temporal-bucket-server")}
+        if os.environ.get("ALSO"):
+            programs = {"the other build": os.environ["ALSO"], **programs}
+        for when in ("right after a load", "after 40 quiet seconds"):
+            for name, program in programs.items():
+                begun = time.time()
+                other, address, _ = serve(program)
+                print(f"  start {when}, {name}: {until_answer(address, begun):.2f} s", flush=True)
+                if when == "right after a load" and name == "this build":
+                    time.sleep(42)  # it deletes the tasks that are done
+                other.kill()
+                other.wait()
         begun = time.time()
         server, address, log = serve()
         took = until_answer(address, begun)
@@ -127,6 +140,21 @@ try:
         busy = subprocess.Popen(["taskset", "-c", "2", CLIENT, "load", address, "q", "steps", "10", "20", "4"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         servers.append(busy)
         time.sleep(2)
+        if os.environ.get("ALSO"):
+            begun = time.time()
+            other, there, _ = serve(os.environ["ALSO"])
+            print(f"  takeover by the other build: {until_answer(there, begun):.2f} s", flush=True)
+            other.kill()
+            other.wait()
+            busy.kill()
+            server.wait()
+            # Back to this one, busy again.
+            server, address, log = serve()
+            until_answer(address, time.time())
+            servers.append(worker(address))
+            busy = subprocess.Popen(["taskset", "-c", "2", CLIENT, "load", address, "q", "steps", "10", "20", "4"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            servers.append(busy)
+            time.sleep(2)
         begun = time.time()
         former, _ = server, log
         server, address, log = serve()
