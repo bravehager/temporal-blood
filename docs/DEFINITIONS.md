@@ -2041,7 +2041,12 @@ workflow does what its worker says again. Left out, the override stays as it is,
 and the call only returns the options that the workflow has. The names are the Go
 SDK's, as the Rust SDK has none.
 
-It fails with `NotFound` if the workflow has closed, and with
+A query of a pinned workflow needs a worker of its version, also once it has
+closed: if none has polled for 20 seconds, the query fails with
+`FailedPrecondition` just before the client would give up, and it fails at once if
+the version has drained and no worker polls the task queue at all.
+
+A change of the override fails with `NotFound` if the workflow has closed, and with
 `FailedPrecondition` if no worker of the version has polled the task queue. The
 priority of an open workflow and the options of a reset can only be changed with
 `temporal.Frontend`, or with the `temporal` command.
