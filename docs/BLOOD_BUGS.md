@@ -12,6 +12,7 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
 | [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
+| [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -591,3 +592,65 @@ A Blood enum has room for its largest case, and bproto puts each message into it
 
 **Kind**
 - Slow code
+
+## 9. `..` in a layer leaves out `priv` operations
+
+Title: [compiler] A layer with `..` doesn't forward the service's `priv` operations, and nothing says so
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+shareable service Store {
+    fn size() -> u64 { 0 }
+    priv fn limit() -> u64 { 0 }
+    fn name() -> str { "" }
+}
+
+layer Store.Live: Store {
+    fn size() -> u64 { 7 }
+    fn limit() -> u64 { 7 }
+}
+
+layer Store.Named: Store needs { Store } {
+    fn name() -> str { "named" }
+    ..
+}
+
+test "what the layer below says comes through" {
+    provide { Store.Live, Store.Named } {
+        assert Store.size() == 7
+        assert Store.limit() == 7
+    }
+}
+
+pub fn main() -> u8 { 0 }
+```
+
+`blood check`, `blood lint` and `blood test .`.
+
+**Expected vs actual**
+- Expected: `Store.limit()` is 7, as `Store.size()` is. `Store.Named` only changes `name`. If `..` isn't meant for `priv` operations, `blood check` refuses the layer or `blood lint` warns, since it is in the namespace that may name them.
+- Actual: `Store.limit()` is 0, the default in the service. `check` and `lint` find nothing.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Wrong result

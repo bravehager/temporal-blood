@@ -359,7 +359,7 @@ them. With the second, the server sends them. Our server has one option for both
 `--worker-commands`, and so has [`simulate`](TESTING.md#attempts-that-hang),
 `worker_commands: true`.
 
-Without this, a worker asks the namespace once and does nothing else, and an
+Without this, a worker asks the namespace once and takes no commands, and an
 activity has to send heartbeats to hear of anything but the time and a shutdown.
 
 - A command can be lost, or come late. So an activity that runs for long and can
@@ -1688,6 +1688,45 @@ worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
 - Whoever stops the program often kills it after a while. Kubernetes does after 30
   seconds unless told otherwise. Choose a shorter period, so that activities have
   time to stop and the answers to get out.
+
+### Seeing the workers
+
+A worker tells the server about itself every minute, so the `temporal` CLI can
+say which ones are connected:
+
+```sh
+temporal worker list
+temporal worker list --query "TaskQueue = 'orders' AND Status = 'Running'"
+temporal worker describe --worker-instance-key <key from the list>
+```
+
+`describe` shows how many slots are in use and polls are waiting, how many tasks
+were done and failed, how many histories are kept, and how busy the computer is.
+Temporal calls this worker heartbeats. They have nothing to do with those of an
+activity. Temporal's server v1.33.0 takes them, and so does ours. A worker asks the
+namespace, and sends none to a server that doesn't.
+
+Two of the client's options are about this:
+
+```blood
+provide { temporal.Host, temporal.Client.Live(target: "temporal:7233", worker_heartbeat_interval: .Some(std.time.seconds(10)), disable_environment_info: true), .. } {
+```
+
+| Option | Default | |
+|---|---|---|
+| `worker_heartbeat_interval` | 60 s | From 1 s to 60 s. `.None` sends none |
+| `disable_environment_info` | `false` | Leaves out the operating system, the processor and where the program runs, such as Kubernetes or AWS Lambda |
+
+- All workers of a client share one call, however many there are.
+- A worker that stops is listed as `ShuttingDown`. The server forgets a worker
+  that it hasn't heard of for five minutes, so one that stopped or crashed stays
+  in the list that long.
+- A heartbeat that fails is logged, and the worker goes on as if nothing had
+  happened. The next one has what it would have said.
+- **A program without `temporal.Host` sends heartbeats that say nothing about the
+  computer**: no name, process ID, memory, processor or environment. It is
+  `temporal.Host` that reads them. Memory and processor are read on Linux only.
+  In a container with limits, they are shares of those limits.
 
 ### When a worker crashes
 

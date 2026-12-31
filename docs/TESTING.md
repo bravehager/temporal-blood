@@ -695,6 +695,7 @@ Every run is checked for these:
 - Faults and outages don't stop a worker, and its report counts every task it took.
 - An activity finds out that it should stop once a heartbeat's reply or a command from the server has said so, and not otherwise. One of the activities sends no heartbeats, so it depends on the command. If it then stops, it is reported as canceled, and no other is.
 - A worker that knows that the server has commands says with each poll where it takes them, and asks for them there and nowhere else.
+- One heartbeat speaks for all workers of a client, only for those that run, and only to a server that takes them. The slots that it reports fit what the worker does, and one that fails changes nothing for the tasks.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
 - Once its grace period is over, a worker starts no local activity. It records nothing of one that stopped for that.
 
