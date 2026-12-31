@@ -13,6 +13,7 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
 | [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
+| [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -654,3 +655,65 @@ Not traced.
 
 **Kind**
 - Wrong result
+
+## 10. `--seeds` starts a process for each seed
+
+Title: [test] Run the seeds of `--seeds` on all cores, or several in one process, when the test can reach a `Mutex`
+
+Labels: `enhancement`, `performance`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+Both tests do a tenth of a millisecond of work for each seed. Only the second has a `Mutex`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn work(seed: u64) -> u64 {
+    let x = seed + 1
+    for _ in 0..50_000 { x = x ^ x.wrapping_mul(6364136223846793005u64) >> 7 }
+    x
+}
+
+test "plain" (seed: u64, mut t: std.Tape) { assert work(seed) != 1 }
+
+test "with a mutex" (seed: u64, mut t: std.Tape) {
+    let m = std.sync.Mutex.new(seed)
+    assert work(m.with { x => x }) != 1
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+```
+
+**Command**
+```sh
+export BLOOD_NO_VERDICT_CACHE=1
+blood test --release --seeds 1000 -k "plain" --self-profile
+blood test --release --seeds 1000 -k "with a mutex" --self-profile
+```
+
+**Expected vs actual**
+- Wish: a sweep over many seeds takes about as long as its work, divided by the cores. A process for each seed can stay, since a trap then stops only that seed. But several could run at a time.
+- Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
+
+Real stdio and `std.sys.Clock.Test` do the same. A layer keeps its state in a `Mutex`, so it is so for any test with a layer that has state, and those are the ones that simulate something. In our case 500 seeds of a simulated workflow take 2.3 s with `--release`, and 1.0 s in a loop inside one test. On four cores, with `std.tasks.par_map_dynamic`, it is 0.3 s, but then Blood doesn't shrink a failure, a trap doesn't say which seed it was, and `--seed` can't repeat it. Four `blood test` commands at once, each with a quarter of the seeds, take longer than one, as they wait for each other.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Slow code
