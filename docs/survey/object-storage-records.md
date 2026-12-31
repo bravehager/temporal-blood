@@ -38,13 +38,15 @@ For a workflow with 10 activities in turn:
 | | Records | SQLite's file in the bucket |
 |---|---|---|
 | Rows that change | 44 KB, measured | the same |
-| Sent to the bucket in all | 82 KB, modeled at 10 workflows a second | 720 to 790 KB, measured at 29 to 57 a second |
-| Of that in the background | 36 KB | 52 to 86 KB |
+| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 65 KB, modeled | 642 KB, measured |
+| The same with a bucket close by, so that hardly any commits share an object | the log's part is the same, its small overhead for each object aside | 1,359 KB, measured |
+| Over an hour, with more merging | 82 KB, modeled | not measured |
+| Of that in the background | 36 KB | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
 | Start with a database of 115 MB, after a quiet time | manifest, log and indexes: under a second, modeled | 0.2 s, measured |
 | The same right after a load | the same, reasoned | 9 s, measured |
 | Move a part of the work to another server | a group of runs, reasoned | only the whole database |
 
-Records win by about nine times in bytes. The two loads differ, so the factor isn't final. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. 
+At the same load records send about a tenth of the bytes. One side of that is a model and the other a measurement. PUTs don't favor records: they depend on how many commits share an object, which is the same for both.
 
 **What a start waits for** (measured on a local MinIO, one run each):
 
@@ -54,16 +56,44 @@ Records win by about nine times in bytes. The two loads differ, so the factor is
 | | `open_rw_trusted` | 13.8 s | 0.17 s |
 | 115 MB | `open_rw` | 27.0 s | 22.1 s |
 | | `open_rw_trusted` | 8.9 s | 0.18 s |
+| 1 GB | `open_rw` | 540 s | 532 s |
+| | `open_rw_trusted` | 0.26 s | 0.26 s |
 
-The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before. With records it needn't be so: how far a queue is done is one number and can go along with every commit (reasoned).
+The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before, not with the database. At 1 GB there was hardly anything to do again, probably because the server did so little there. Taking over from a busy server took 0.4 to 0.5 s at all three sizes. With records it needn't be so: how far a queue is done is one number and can go along with every commit (reasoned).
+
+**What happens when the data doesn't fit in memory** (measured, 20 workflows at a time with 10 activities each, a bucket on the same machine):
+
+| Database | Memory for pages | Workflows a second | GETs a workflow | Sent for a workflow |
+|---|---|---|---|---|
+| 46 MB | 256 MB | 60 | 0.03 | 712 KB |
+| 115 MB | 256 MB | 53 | 0.04 | 785 KB |
+| 1 GB | 256 MB | 11 | 35 | 994 KB |
+| 105 MB | 28 MB | 12.5 | 57 | 793 KB |
+
+The last row shows that it is the memory and not the size. Every miss stops the whole server. That bucket is close by. At the 25 ms that S3 Standard takes at the median, 35 GETs in turn are about 0.9 s, so the server would do about one workflow a second (calculated).
 
 **Bytes cost little at S3.** Sending data in is free, and 700 KB is some 8 ms of a PUT. What the difference buys is less to replay, less to merge, and far less traffic for a busy server: at 1,000 of these workflows a second, 82 MB/s against some 750 MB/s.
+
+## The largest risk, for both
+
+**A read that isn't in memory stops the server.** One task serves everything. With SQLite's file this is measured above, and SQLite can't set a query aside in the middle. The read would have to fail, and all that the pass did would be undone and done again. The simple way out is memory for all pages in use. With records our own code does the read, so only the one request has to be set aside, before it has changed anything. Nothing has tested either. What records have for them (reasoned): the state of open workflows stays in memory, and a new workflow only needs to know whether its ID was used before, which a filter answers mostly without a read. *Smallest experiment*: `GetWorkflowExecutionHistory` alone, with the request set aside until the block is there.
 
 ## Piece by piece
 
 **The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the present disk, whose log doesn't care what is in an object, with ten planted mistakes. *Reasoned*: that records in it change nothing. *Smallest experiment*: run the same simulation with records.
 
-**Tickets.** The server goes on from what isn't saved, and every answer waits for its commit. *Proven* in `serve_grpc` and in a simulation of whole servers. Polls share writes: with 20 workflows at a time on S3 Standard's latency, 40 polls came to 1.4 PUTs for a workflow with one activity and 49 workflows a second, 5 polls to 3.8 PUTs and 17 a second. Measured, but in runs of only 4 to 5 seconds.
+**Tickets.** The server goes on from what isn't saved, and every answer waits for its commit. *Proven* in `serve_grpc` and in a simulation of whole servers. Measured over 40 seconds, two runs each, one activity, S3 Standard's latency, 4 objects of the log on their way at once:
+
+| Workflows at once | Polls | Workflows a second | Median | PUTs a workflow | PUTs a second |
+|---|---|---|---|---|---|
+| 20 | 5 | 18 | 1.1 s | 3.8 | 66 |
+| 20 | 10 | 32 | 0.61 s | 2.1 | 68 |
+| 20 | 20 | 55 | 0.35 s | 1.2 | 66 |
+| 20 | 40 | 65 | 0.30 s | 1.0 | 67 |
+| 20 | 80 | 65 | 0.30 s | 1.0 | 65 |
+| 100 | 100 | 120 | 0.81 s | 0.5 | 62 |
+
+The log writes as fast as it may, some 66 objects a second, whatever the polls do. More polls bring more work into each object, so answers to several polls do share a write. Beyond as many polls as workflows at once nothing is gained. 16 objects at once instead of 4 brought 10% more workflows in the last row and a third more PUTs for each. The worker has to send enough answers at once too: with at most 10, ours got no further than about 145 tasks a second.
 
 **Fencing and takeover.** Seals at the end of the old log, then a manifest replaced by compare-and-set. As in SlateDB, except for the row of seals and for seals that are kept. *Proven* by simulation and by takeovers on MinIO.
 
@@ -71,7 +101,7 @@ The first call checks every page of the file, which grows with the database. The
 
 **Memory not yet in runs.** The newest rows, by key. Written out at 16 MB, *and* after some hundred objects of the log: after a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
 
-**The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. *Reasoned, and the riskiest part of the server's code*: one task serves everything, so a miss may not stop it. The request has to be set aside and done again when the block is there. *Smallest experiment*: that, for `GetWorkflowExecutionHistory` alone.
+**The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss may not stop the server: see the largest risk.
 
 **Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It can run in the same process. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
@@ -116,9 +146,9 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 ## Verdict so far
 
-Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough.
+Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough. It needs memory for all pages in use, though: at 1 GB with 256 MB for them it does a fifth of the work.
 
-Still open: the disk at 1 GB, both at the same load, and polls over longer runs.
+Still open: a miss that doesn't stop the server. Until that works, records have the same weakness on paper.
 
 ## Sources
 
