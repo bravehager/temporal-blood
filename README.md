@@ -197,8 +197,8 @@ blood test --tag live --skip-tag record
 | [`pkg/server`](pkg/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
 | [`pkg/server/sqlite`](pkg/server/sqlite) | The server's stores in an SQLite file |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
+| [`pkg/temporal/runners`](pkg/temporal/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
 | [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
-| [`pkg/runners`](pkg/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
 | [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
 | [`pkg/protobuf`](pkg/protobuf) | Protobuf's own types, such as `google.protobuf.Timestamp`, generated the same way |
 | [`cmd/server`](cmd/server) | The server as a program |
