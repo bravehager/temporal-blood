@@ -1,0 +1,179 @@
+/// Changing the options of a workflow that runs: which version of the workers it
+/// gets, and its priority. Modeled on Temporal v1.33.0's
+/// service/history/api/updateworkflowoptions and
+/// `ApplyWorkflowExecutionOptionsUpdatedEvent` in its mutable state.
+///
+/// A change is an event, `WorkflowExecutionOptionsUpdated`, that says what the
+/// options are from then on, and not only what is new. The run goes by it at
+/// once, though the event waits if a worker has a workflow task. That worker may
+/// still complete the task. What waits for a worker goes to matching again, for
+/// the new version or with the new priority.
+///
+/// A reset can change the options of the run that it makes, once that has
+/// everything from the run before it (reset.blood).
+namespace temporal.server
+
+// ---------------------------------------------------------------------------
+// What a request says
+
+/// The fields of the options that a mask can name.
+priv const OPTION_PATHS: [str; 29] = [
+    "versioning_override", "versioning_override.behavior", "versioning_override.pinned_version", "versioning_override.auto_upgrade",
+    "versioning_override.deployment", "versioning_override.deployment.series_name", "versioning_override.deployment.build_id",
+    "versioning_override.pinned", "versioning_override.pinned.behavior", "versioning_override.pinned.version", "versioning_override.pinned.version.build_id", "versioning_override.pinned.version.deployment_name",
+    "versioning_override.one_time", "versioning_override.one_time.target_deployment_version", "versioning_override.one_time.target_deployment_version.build_id", "versioning_override.one_time.target_deployment_version.deployment_name",
+    "priority", "priority.priority_key", "priority.fairness_key", "priority.fairness_weight",
+    "time_skipping_config", "time_skipping_config.enabled", "time_skipping_config.disable_propagation", "time_skipping_config.max_session_skip_count",
+    "time_skipping_config.fast_forward_config", "time_skipping_config.fast_forward_config.id", "time_skipping_config.fast_forward_config.duration", "time_skipping_config.fast_forward_config.duration.seconds", "time_skipping_config.fast_forward_config.duration.nanos",
+]
+
+/// What is wrong with a mask, if anything.
+priv fn wrong_mask(paths: [str]) -> Option<str> {
+    for p in paths { if !listed(OPTION_PATHS[..], p) { return .Some("proto: invalid path ${std.json.encode(p)} for message \"temporal.api.workflow.v1.WorkflowExecutionOptions\"") } }
+    .None
+}
+
+/// Refuses options that ask for time skipping, which this server doesn't have.
+fn check_no_skipping(asked: temporal.api.workflow.v1.WorkflowExecutionOptions, mask: Option<google.protobuf.FieldMask>) fails { temporal.Error } {
+    let .Some(c) = asked.time_skipping_config else { return }
+    if c.enabled || c.fast_forward_config.is_some() || mask is .Some(m) && listed(m.paths.view_of(), "time_skipping_config") {
+        fail error(.InvalidArgument, "unsupported workflow option: time_skipping_config asks for something the temporal-blood server does not do")
+    }
+}
+
+/// The options that the run has now.
+priv fn options_of(state: temporal.server.persistence.executions.MutableState) -> temporal.api.workflow.v1.WorkflowExecutionOptions {
+    temporal.api.workflow.v1.WorkflowExecutionOptions { versioning_override: versioning_info(state).versioning_override, priority: state.priority.clone() }
+}
+
+/// `has` with what `asked` says of the fields that `paths` names. An override is
+/// replaced as a whole.
+priv fn merged_options(has: temporal.api.workflow.v1.WorkflowExecutionOptions, asked: temporal.api.workflow.v1.WorkflowExecutionOptions, paths: [str]) -> temporal.api.workflow.v1.WorkflowExecutionOptions fails { temporal.Error } {
+    if wrong_mask(paths) is .Some(why) { fail bad_options(why) }
+    let out = has.clone()
+    // Clients before Temporal's API v1.46 name these two.
+    let (deployment, behavior) = (listed(paths, "versioning_override.deployment"), listed(paths, "versioning_override.behavior"))
+    if deployment != behavior { fail bad_options("versioning_override fields must be updated together") }
+    if deployment || listed(paths, "versioning_override") { out.versioning_override = asked.versioning_override.clone() }
+    if paths.any({ p => p.starts_with("versioning_override.") && p != "versioning_override.deployment" && p != "versioning_override.behavior" }) { fail bad_options("versioning_override doesn't support partial updates") }
+
+    if listed(paths, "priority") { out.priority = asked.priority.clone() }
+    let wanted = asked.priority ?? temporal.api.common.v1.Priority {}
+    let p = out.priority.clone() ?? temporal.api.common.v1.Priority {}
+    if listed(paths, "priority.priority_key") { p.priority_key = wanted.priority_key; out.priority = .Some(p.clone()) }
+    if listed(paths, "priority.fairness_key") { p.fairness_key = wanted.fairness_key.clone(); out.priority = .Some(p.clone()) }
+    if listed(paths, "priority.fairness_weight") { p.fairness_weight = wanted.fairness_weight; out.priority = .Some(p.clone()) }
+
+    if paths.any({ p => p.starts_with("time_skipping_config.") }) { fail bad_options("time_skipping_config doesn't support partial update") }
+    out
+}
+
+priv fn bad_options(why: str) -> temporal.Error { error(.InvalidArgument, "error applying update_options: $why") }
+
+// ---------------------------------------------------------------------------
+// The run
+
+/// The run has the options that the event says. Returns whether a workflow task
+/// that waits has to go to matching again for that.
+fn apply_options(mut state: temporal.server.persistence.executions.MutableState, a: temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes) -> bool {
+    let again = changes_override(a) && set_override(mut state, if a.unset_versioning_override { .None } else { a.versioning_override.clone() })
+    // An event can't say that the priority is gone (docs/TEMPORAL_BUGS.md).
+    if a.priority.is_some() && a.priority != state.priority { state.priority = a.priority.clone(); again = true }
+    again
+}
+
+priv fn changes_override(a: temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes) -> bool { a.unset_versioning_override || a.versioning_override.is_some() }
+
+/// Gives the run this override, or none. Returns whether that changes its version
+/// or how it is versioned. As on Temporal's server, it doesn't while the run moves
+/// to another version: that goes on, and the override counts afterwards.
+priv fn set_override(mut state: temporal.server.persistence.executions.MutableState, to: Option<temporal.api.workflow.v1.VersioningOverride>) -> bool {
+    let before = (behavior_of(state), version_of(state))
+    let v = versioning_info(state)
+    v.versioning_override = to.clone()
+    if to is .Some(o) {
+        if override_target(o) is .Some(w) { state.worker_deployment_name = w.deployment_name.clone() }
+    } else {
+        state.worker_deployment_name = if v.deployment_version is .Some(w) { w.deployment_name.clone() } else { "" }
+    }
+    if to.is_some() || state.versioning.is_some() { state.versioning = .Some(std.Box.new(v)) }
+    if before == (behavior_of(state), version_of(state)) { return false }
+    leave_sticky(mut state)
+    state.search_attributes = with_versions(state, .None, state.worker_deployment_name, .None)
+    true
+}
+
+/// Writes that the options of the run are what `a` says, and has the run go by
+/// them.
+fn Transaction.update_options(mut t: Transaction, a: temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes, links: Vec<temporal.api.common.v1.Link>) needs { Bugs } {
+    let now = t.now
+    let was = t.state.search_attributes.clone()
+    let (own, timeout) = (t.state.sticky_task_queue.clone(), t.state.sticky_timeout)
+    let again = apply_options(mut t.state, a)
+    if Bugs.planted(.UpdateKeepsSticky) { t.state.sticky_task_queue = own; t.state.sticky_timeout = timeout }
+    if t.state.search_attributes != was { t.record_change() }
+    if changes_override(a) && !Bugs.planted(.UpdateLeavesActivities) { t.transfer_activities(now) }
+    // A speculative workflow task isn't given again, though its worker may not get
+    // it now. Then it is timed out, and an ordinary one follows.
+    let was_speculative = t.speculative
+    if was_speculative && t.state.workflow_task is .Scheduled { scheduled_at, .. } && t.state.sticky_task_queue.is_empty() { t.start_by = .Some(temporal.internal.later(scheduled_at, SPECULATIVE_WAIT)) }
+    t.settle("")
+    t.arrive([options_updated(now, a, links)])
+    if again && !was_speculative && !Bugs.planted(.UpdateLeavesTask) { t.give_again() }
+}
+
+/// Changes those options of the run that `mask` names to what `asked` says.
+/// Returns what they are then, and whether that is a change.
+fn Transaction.change_options(mut t: Transaction, asked: temporal.api.workflow.v1.WorkflowExecutionOptions, paths: [str], identity: str) -> (temporal.api.workflow.v1.WorkflowExecutionOptions, bool) needs { Bugs } fails { temporal.Error } {
+    let has = options_of(t.state)
+    let next = merged_options(has, asked, paths)?
+    if next == has { return (next, false) }
+    t.update_options(temporal.api.history.v1.WorkflowExecutionOptionsUpdatedEventAttributes {
+        versioning_override: if next.versioning_override is .Some(o) { .Some(current_form(o)) } else { .None }, unset_versioning_override: next.versioning_override.is_none(),
+        identity: identity.clone(), priority: next.priority.clone(),
+    }, [])
+    (next, true)
+}
+
+/// `asked`, with the version that the run is pinned to if it asks to pin the run
+/// and doesn't say where.
+priv fn with_own_version(state: temporal.server.persistence.executions.MutableState, asked: temporal.api.workflow.v1.WorkflowExecutionOptions) -> temporal.api.workflow.v1.WorkflowExecutionOptions fails { temporal.Error } {
+    let .Some(o) = asked.versioning_override else { return asked.clone() }
+    let .Some(.Pinned(p)) = o.override else { return asked.clone() }
+    if p.behavior is .Unspecified || p.version.is_some() { return asked.clone() }
+    let behavior = behavior_of(state)
+    if !(behavior is .Pinned) {
+        fail error(.FailedPrecondition, "must specify a specific pinned override version because workflow with id ${state.workflow_id} has behavior ${"$behavior".replace("VersioningBehavior.", "")} and is not yet pinned to any version")
+    }
+    let override = temporal.api.workflow.v1.VersioningOverride_Override.Pinned(temporal.api.workflow.v1.VersioningOverride_PinnedOverride { version: version_of(state), ..p.clone() })
+    temporal.api.workflow.v1.WorkflowExecutionOptions { versioning_override: .Some(temporal.api.workflow.v1.VersioningOverride { override: .Some(override), ..o.clone() }), ..asked.clone() }
+}
+
+/// `UpdateWorkflowExecutionOptions`. If nothing changes, nothing is written.
+pub fn Queries.update_workflow_execution_options(mut qs: Queries, req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse
+    needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let ex = req.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
+    if ex.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
+    let mask = req.update_mask ?? fail error(.InvalidArgument, "UpdateMask is required")
+    let asked = req.workflow_execution_options ?? fail error(.InvalidArgument, "WorkflowExecutionOptions is required")
+    let paths = mask.paths.view_of()
+    if wrong_mask(paths) is .Some(why) { fail error(.InvalidArgument, "error parsing UpdateMask: $why") }
+    if wrong_priority(asked.priority) is .Some(why) { fail error(.InvalidArgument, why) }
+    check_no_skipping(asked, req.update_mask)?
+    // The frontend service doesn't check this: the history service does.
+    if !ex.run_id.is_empty() { let _ = std.Uuid.parse(ex.run_id) catch { _ => fail error(.InvalidArgument, "RunId is not valid UUID.") } }
+
+    let t = qs.load_named(.Some(ex.clone()), now)?
+    // Nothing has changed yet, so what is in memory stays.
+    let next = try {
+        if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
+        if t.refuses_machine(.None) is .Some(why) { fail why }
+        let wanted = with_own_version(t.state, asked)?
+        // Also if the mask leaves it out.
+        qs.check_override(wanted.versioning_override, temporal.internal.task_queue(t.state.task_queue))?
+        t.change_options(wanted, paths, req.identity)?
+    } catch { e => { qs.keep(move t); fail e } }
+    let (options, changed) = next
+    if changed { qs.commit(move t)?; qs.note_override(options.versioning_override, now) } else { qs.keep(move t) }
+    temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse { workflow_execution_options: .Some(options) }
+}
