@@ -2021,8 +2021,30 @@ any other goes where the deployment sends new workflows.
 it, by a continue-as-new, a retry or a cron schedule. A child or a run on another
 task queue only keeps the version if a worker of that version polls the queue. A
 start fails if its override names a version that no worker of the task queue has
-had. A workflow keeps the override that it started with: a client can't change it
-later, and our server has no `UpdateWorkflowExecutionOptions`.
+had.
+
+A client can change the override of a workflow that is open. That moves a run to a
+version with a fix, or lets one that is pinned upgrade:
+
+```blood
+trial.update_workflow_execution_options(versioning_override: .Set(.Pinned(version)))?
+trial.update_workflow_execution_options(versioning_override: .Set(.AutoUpgrade))?
+trial.update_workflow_execution_options(versioning_override: .Remove)?
+```
+
+The next workflow task goes to the new version, and so do the activities that no
+worker has yet. A task that a worker has already goes on where it is. The code of
+the new version has to run the history of the old one, so it needs patches
+([Changing a workflow](#changing-a-workflow)), and `simulate` can
+[test that](TESTING.md#moving-open-runs). `.Remove` takes the override away: the
+workflow does what its worker says again. Left out, the override stays as it is,
+and the call only returns the options that the workflow has. The names are the Go
+SDK's, as the Rust SDK has none.
+
+It fails with `NotFound` if the workflow has closed, and with
+`FailedPrecondition` if no worker of the version has polled the task queue. The
+priority of an open workflow and the options of a reset can only be changed with
+`temporal.Frontend`, or with the `temporal` command.
 
 ### Names
 
