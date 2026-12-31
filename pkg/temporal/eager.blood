@@ -8,7 +8,7 @@ namespace temporal
 /// the worker polls.
 pub linear struct temporal.internal.EagerWorker {
     pub task_queue: str
-    pub slots: std.sync.Shared<std.sync.Semaphore>
+    pub slots: internal.Slots
     pub tasks: std.sync.Sink<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>
     /// What its client calls it.
     pub number: u64 = 0
@@ -18,7 +18,7 @@ pub linear struct temporal.internal.EagerWorker {
 /// A free slot of a worker, for one workflow task. As long as this is there,
 /// the worker waits for the task, even if it was told to stop.
 pub linear struct temporal.internal.EagerSlot {
-    pub slots: std.sync.Shared<std.sync.Semaphore>
+    pub slots: internal.Slots
     pub tasks: std.sync.Sink<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>
     /// The version of the worker.
     pub deployment_options: Option<WorkerDeploymentOptions> = .None
@@ -26,13 +26,13 @@ pub linear struct temporal.internal.EagerSlot {
 
 pub fn temporal.internal.EagerWorker.close(move w: internal.EagerWorker) {
     let internal.EagerWorker { slots, tasks, .. } = w
-    std.sync.Shared.release(move slots)
+    internal.Slots.drop(move slots)
     std.sync.Sink.release(move tasks)
 }
 
 /// Takes a slot, if one is free.
-priv fn temporal.internal.EagerWorker.reserve(w: internal.EagerWorker) -> Option<internal.EagerSlot> {
-    if !w.slots.with({ s => s.try_acquire(1) }) { return .None }
+priv fn temporal.internal.EagerWorker.reserve(w: internal.EagerWorker, now: u64) -> Option<internal.EagerSlot> {
+    if !w.slots.try_take(now) { return .None }
     .Some(internal.EagerSlot { slots: w.slots.share(), tasks: w.tasks.share(), deployment_options: w.deployment_options.clone() })
 }
 
@@ -40,8 +40,8 @@ priv fn temporal.internal.EagerWorker.reserve(w: internal.EagerWorker) -> Option
 fn temporal.internal.EagerSlot.fill(move s: internal.EagerSlot, task: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) {
     let internal.EagerSlot { slots, tasks, .. } = s
     let taken = if task is .Some(t) { tasks.try_send(t.clone()).is_ok() } else { false }
-    if !taken { slots.with { s => s.release(1) } }
-    std.sync.Shared.release(move slots)
+    if !taken { slots.free() }
+    internal.Slots.drop(move slots)
     std.sync.Sink.release(move tasks)
 }
 
@@ -70,10 +70,10 @@ fn temporal.internal.EagerWorkers.remove(mut e: internal.EagerWorkers, number: u
 }
 
 /// A free slot of a worker for `task_queue`, if any has one.
-fn temporal.internal.EagerWorkers.reserve(e: internal.EagerWorkers, task_queue: str) -> Option<internal.EagerSlot> {
+fn temporal.internal.EagerWorkers.reserve(e: internal.EagerWorkers, task_queue: str, now: u64) -> Option<internal.EagerSlot> {
     for w in e.all.view_linear() {
         if w.task_queue != task_queue { continue }
-        let got = w.reserve()
+        let got = w.reserve(now)
         if move got is .Some(s) { return .Some(s) }
     }
     .None
@@ -102,13 +102,21 @@ priv fn received<T: std.Portable>(ch: std.sync.Channel<T>) -> Option<T> {
 /// A worker's slots for activities, and the way in for those that come with
 /// the answer to a workflow task.
 service temporal.internal.ActivityWork {
-    /// Waits for a slot. Each activity has one until it is answered, and each
-    /// poll until it has a task.
-    fn take_slot();
+    /// Takes a slot, or says after how many nanoseconds to ask again: see
+    /// `wait_for_activity_slot`. Each activity has one until it is answered,
+    /// and each poll until it has a task.
+    fn ask_slot(now: u64) -> Option<u64>;
     fn free_slot();
     /// Takes slots for up to `max_eager_activity_reservations_per_workflow_task`
     /// of these activities, by their task queues, and says which got one.
-    fn reserve(queues: Vec<str>) -> Vec<bool>;
+    fn reserve(queues: Vec<str>, now: u64) -> Vec<bool>;
+    /// `tuned_slots`, for all kinds.
+    fn tuned() -> std.sync.Shared<std.sync.Mutex<internal.TunedSlots>>;
+    /// Whether there is a fixed number of them.
+    fn has_limit(kind: internal.SlotKind) -> bool;
+    /// What the machine says now, for a worker with a tuner. Gives how much of its
+    /// memory and its processors is in use, if that is known.
+    fn hear_machine(reading: Option<internal.MachineReading>) -> Option<(f64, f64)>;
     /// Keeps the way in open for whoever has slots, or `.None` if it is shut.
     fn way_in() -> Option<std.sync.Sink<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>>;
     /// Shuts it, for all but those.
@@ -157,8 +165,10 @@ priv fn close_way(move m: std.sync.Mutex<Option<std.sync.Sink<temporal.api.workf
 }
 
 /// For a worker of `queue`, known by `key`.
-layer temporal.internal.ActivityWork.Of(queue: str, options: WorkerOptions, key: str): internal.ActivityWork {
+layer temporal.internal.ActivityWork.Of(queue: str, options: WorkerOptions, key: str, shape: internal.WorkerShape): internal.ActivityWork {
     let slots: std.sync.Semaphore = activity_slots(options)
+    let tuned: std.sync.Shared<std.sync.Mutex<internal.TunedSlots>> = tuned_slots(options, shape)
+    defer drop_tuned(move tuned)
     let tasks: std.sync.Channel<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> = new_activities()
     defer close_activities(move tasks)
     let way: std.sync.Mutex<Option<std.sync.Sink<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>>> = way_into(tasks)
@@ -171,13 +181,16 @@ layer temporal.internal.ActivityWork.Of(queue: str, options: WorkerOptions, key:
     let control: std.sync.Mutex<str> = no_control_queue()
     let advice: std.sync.Atomic<bool> = not_over()
 
-    fn take_slot() { slots.acquire(1) }
-    fn free_slot() { slots.release(1) }
-    fn reserve(queues: Vec<str>) -> Vec<bool> {
+    fn ask_slot(now: u64) -> Option<u64> { if options.tuner.is_some() { ask_tuned(tuned, .Activity, now) } else { slots.acquire(1); .None } }
+    fn free_slot() { if options.tuner.is_some() { free_tuned(tuned, .Activity) } else { slots.release(1) } }
+    fn tuned() -> std.sync.Shared<std.sync.Mutex<internal.TunedSlots>> { tuned.share() }
+    fn has_limit(kind: internal.SlotKind) -> bool { limit_of(options, kind).is_some() }
+    fn hear_machine(reading: Option<internal.MachineReading>) -> Option<(f64, f64)> { tuned.with_mutex { mut all => { all.hear(reading); all.usage() } } }
+    fn reserve(queues: Vec<str>, now: u64) -> Vec<bool> {
         let taken: u64 = 0
         let out: Vec<bool> = []
         for q in queues {
-            let got = q == queue && taken < options.max_eager_activity_reservations_per_workflow_task && slots.try_acquire(1)
+            let got = q == queue && taken < options.max_eager_activity_reservations_per_workflow_task && (if options.tuner.is_some() { ask_tuned(tuned, .Activity, now).is_none() } else { slots.try_acquire(1) })
             if got { taken += 1 }
             out.push(got)
         }
@@ -207,7 +220,7 @@ linear struct temporal.internal.AskedFor {
 
 /// Has `answer` ask for the activities it schedules on the worker's own queue,
 /// as far as the worker has room for them.
-fn temporal.internal.ask_for_activities(mut answer: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> internal.AskedFor needs { internal.ActivityWork } {
+fn temporal.internal.ask_for_activities(mut answer: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> internal.AskedFor needs { internal.ActivityWork, std.sys.Clock } {
     let way = internal.ActivityWork.way_in()
     if way.is_none() { return internal.AskedFor { count: 0, way } }
     let places: Vec<u64> = []
@@ -219,7 +232,7 @@ fn temporal.internal.ask_for_activities(mut answer: temporal.api.workflowservice
         }
     }
     let count: u64 = 0
-    let got = internal.ActivityWork.reserve(queues)
+    let got = internal.ActivityWork.reserve(queues, std.sys.Clock.now())
     for k in 0..places.len() {
         if !got[k] { continue }
         count += 1

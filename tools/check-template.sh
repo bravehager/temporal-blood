@@ -4,7 +4,8 @@
 # HEAD, and checks, tests and builds it. Functions of its own around those of
 # the packages show that public names are enough for such wrappers. If a Temporal server is on port 7233,
 # it also runs the worker and the starter, which find it by name, and stops
-# the worker with SIGTERM.
+# the worker with SIGTERM. That worker runs its workflows with `temporal.runners`,
+# which only a project that adds the package has to allow anything for.
 #
 # usage: tools/check-template.sh
 set -eu
@@ -141,6 +142,23 @@ blood test
 blood build hello.worker.main -o worker
 blood build hello.starter.main -o starter
 
+# The worker again, with runners. They are in a package that calls C functions,
+# and nobody has to allow that who doesn't use it.
+cp package.blood without-runners
+runners="Dep { name: \"temporal.runners\", source: .Git { url: \"file://$work/temporal-blood.git\", branch: \"main\", path: \"pkg/runners\" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+add_runners() { awk -v dep="        $runners$1 }" '{ print } /^    deps: \[/ { print dep }' without-runners > package.blood; }
+sed -i.bak 's/provide { temporal.Host,/provide { temporal.Host, temporal.runners.Forked,/' worker.blood
+rm worker.blood.bak
+add_runners ""
+if said=$(blood pkg lock 2>&1) || ! echo "$said" | grep -q "'temporal.runners' requires allow_ffi: true"; then
+  echo "check-template: it doesn't say that the runners need allow_ffi, but: $said" >&2
+  exit 1
+fi
+add_runners ", allow_ffi: true"
+blood pkg lock
+blood check
+blood build hello.worker.main -o worker
+
 if ! nc -z 127.0.0.1 7233; then
   echo "check-template: no Temporal server on 127.0.0.1:7233, so the worker and the starter were not run" >&2
   exit 0
@@ -148,6 +166,9 @@ fi
 export TEMPORAL_ADDRESS=localhost:7233
 ./worker &
 worker=$!
+# A keeper and its runner for each processor.
+for _ in $(seq 100); do [ "$(pgrep -P "$worker" | wc -l)" -gt 0 ] && break; sleep 0.1; done
+[ "$(pgrep -P "$worker" | wc -l)" -gt 0 ]
 said=$(timeout 60 ./starter 2>&1)
 echo "$said"
 [ "$said" = "Hello Temporal!" ]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lists what users of `temporal` and `temporal.testing` see, in public-names.txt.
+"""Lists what users of `temporal`, `temporal.testing` and `temporal.runners` see, in public-names.txt.
 
 With --check, changes nothing and fails if the list is out of date.
 """
@@ -20,7 +20,7 @@ def names(package):
     }
 
 
-now = sorted(names("temporal") | names("temporal.testing"))
+now = sorted(names("temporal") | names("temporal.testing") | names("temporal.runners"))
 if "--check" not in sys.argv:
     LIST.write_text("\n".join(now) + "\n")
     sys.exit()

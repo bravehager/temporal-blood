@@ -1770,12 +1770,75 @@ worker.run(workflow_task_poller_behavior: polls, activity_task_poller_behavior: 
 - For workflow tasks the numbers count twice, as in Rust: once for the task queue,
   and once for the worker's own queue, where the next tasks of the workflows come
   that it keeps in memory. With `max_cached_workflows: 0` there is only the first.
-- A poll also needs a free slot, so `max_outstanding_workflow_tasks` and
-  `max_concurrent_activities` are limits too.
+- A poll also needs room for the task that it may bring, so the
+  [limits on tasks](#how-many-tasks-at-once) are limits on polls too. While a tuner
+  finds the machine full, there are fewer.
 - Each poll takes a thread, of which a process has about 250
   ([DESIGN.md](DESIGN.md#threads)). Keep `maximum` well below that.
 - `.SimpleMaximum(n)` has the same number of polls all the time. For workflow tasks
   both queues share it.
+
+### How many tasks at once
+
+A worker runs up to 100 workflow tasks, 100 activities and 100 local activities at
+once. `max_outstanding_workflow_tasks`, `max_concurrent_activities` and
+`max_outstanding_local_activities` change that. If you can't say how many the
+machine can take, let the worker find out:
+
+```blood
+worker.run(tuner: .Some(temporal.ResourceBasedTuner { target_memory_usage: 0.8, target_cpu_usage: 0.9 }))?
+```
+
+It then takes more tasks while memory and processors are used less than that, and
+no more once they are used as much. What already runs goes on. Each kind of task can have
+its own rules, or a fixed number:
+
+```blood
+worker.run(
+    tuner: .Some(temporal.ResourceBasedTuner {
+        target_memory_usage: 0.8
+        target_cpu_usage: 0.9
+        workflow_task_slots: .FixedSize(50)
+        activity_task_slots: .ResourceBased { minimum: .Some(2), maximum: .Some(60), ramp_throttle: .Some(std.time.millis(200)) }
+    }),
+    activity_task_poller_behavior: .Autoscaling { minimum: 1, maximum: 20, initial: 5 },
+)?
+```
+
+| | Workflow tasks | Activities, local ones too | |
+|---|---|---|---|
+| `minimum` | 2 | 1 | So many run however busy the machine is |
+| `maximum` | none | none | Never more than this |
+| `ramp_throttle` | 10 ms | 50 ms | The wait before one more is taken, so that the last one's load can show |
+
+- **Many short activities need a shorter `ramp_throttle`.** With 50 ms a worker takes
+  at most 20 activities a second beyond the minimum, as in Rust. If they take a
+  tenth of a second or less, set it to 0 or use a fixed number.
+- A long throttle is for activities that take much memory, but not at once. Until it
+  shows, the worker takes more of them.
+- **There is a third limit: threads.** A process has about 250, and an activity takes
+  two. A tuner takes no task that would have none
+  ([DESIGN.md](DESIGN.md#slots-by-the-machines-load)). It only counts its own
+  worker's, so with several workers in a process give each a `maximum`.
+- Which one decides depends on the activities. On a machine with 4 processors and
+  16 GB, activities of 10 seconds that hold 200 MB each stopped at 58 at once, by
+  memory. Those that only wait stopped at 114, by threads. Processors rarely decide,
+  since Blood runs only as many tasks at a time as there are processors, and
+  the others wait for their turn.
+- In a container with limits, memory and processors are those of the container. A
+  limit that is set elsewhere isn't seen, such as `MemoryMax` of a systemd service.
+  Then choose the target so that it stays below that limit.
+- **The target for memory isn't a hard limit.** Activities that were just taken can
+  still grow, and those that run aren't stopped. So leave room above it, and more if
+  yours take their memory late.
+- A poll that waits has its place already. So up to as many activities as there are
+  polls, five, may still come after the machine has got full.
+- With a tuner the three fixed limits aren't used. The worker doesn't start if one
+  of them is set too, and says what to write in the tuner.
+- **It needs `temporal.Host`, on Linux.** Nothing else reads the machine, so without
+  it the worker doesn't start, unless each kind has a `FixedSize`.
+- The metrics `temporal_resource_slots_mem_usage` and
+  `temporal_resource_slots_cpu_usage` say what the tuner sees, in percent.
 
 ### Stopping a worker
 
@@ -1849,6 +1912,78 @@ program at once. No code can catch it, and `defer` doesn't run. Everything the
 worker had in progress is lost, and the server only notices when it times out.
 If a workflow's own code traps, every worker that takes the workflow ends too.
 
+There are two ways to go on after a trap. Both are off unless you ask for them, and
+a program can use both:
+
+| | `temporal.runners.Forked` | `temporal.with_restarts` |
+|---|---|---|
+| **Use it if** | one workflow must not get in the way of the others | activities may trap, or the system may end the worker |
+| **Helps if** | a workflow, a handler, a validator or a query traps or never ends | anything on the worker traps |
+| **What is lost** | only that workflow task, update or query | the worker, with an attempt of each activity it ran |
+| **How** | workflow code runs in processes of its own | the whole worker does, and a new one is started |
+| **Costs** | [0.2 to 1.4 ms](DESIGN.md#workflow-code-in-runners) for each workflow task, and memory | nothing until there is a crash |
+| **Needs** | the package `temporal.runners`, with `allow_ffi: true` | a directory to write to |
+
+Without either, use a supervisor that starts the program again.
+
+#### Workflow code in processes of its own
+
+```blood
+pub fn main() {
+    provide { temporal.Host, temporal.runners.Forked } {
+        // The client and the worker, as before.
+    }
+}
+```
+
+The layer is in a package of its own, as it calls C functions to fork processes. Add
+that package to the `deps` of your `package.blood`, and allow it to do so:
+
+```blood
+Dep { name: "temporal.runners", source: .Git { url: "https://github.com/bravehager/temporal-blood", branch: "main", path: "pkg/runners" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+```
+
+If `allow_ffi` is missing, `blood pkg lock` says "direct dependency 'temporal.runners'
+requires allow_ffi: true". Nobody else has to allow anything: `temporal` itself calls no C
+functions. Provide the layer in the body of `main` itself, as only `main` may do that.
+
+`Worker.run` then starts a few processes, the runners, which run the code of
+workflows for it. Activities, local ones too, stay in the worker. If code traps, its
+runner ends, and the next is there in less than a millisecond:
+
+- **In a workflow, or in a signal's or update's handler:** the workflow task fails, as in
+  the Rust SDK. The workflow stays open, the server tries the task again, and it
+  goes on once a worker has code that is put right. The failure says what kind of trap
+  it was, and the function, the file and the line. Numbers that Blood adds, such as
+  an index, are only in the worker's log.
+- **In an update's validator:** the update is rejected.
+- **In a query:** the query fails.
+
+What else came with the same workflow task goes on as if nothing had happened.
+
+A workflow may compute for two seconds for one workflow task. Then its runner is
+ended too, and the task fails. The time that it waits for the processor doesn't
+count. The Rust SDK has no such limit. In Go it is one second and in Python two.
+
+**What to know:**
+
+- Call `run` before the program starts tasks, and before it provides a layer that has a
+  thread of its own. A program can't be copied once it has threads, so `run` fails
+  then, and says so. `run_until` works too, if it comes first.
+- Files, connections and a logger that are open before `run` are safe: each
+  runner closes its copies, which does nothing to the worker's.
+- There are as many runners as processors, or `max_outstanding_workflow_tasks` if that is
+  less. They keep [histories](DESIGN.md#kept-histories) as the worker does, so with many
+  open workflows both together take up to twice as much memory.
+- The runners stop with the worker, also if that is killed.
+- It is for one worker in a program at a time.
+- Should something end the processes that start the runners, `run` fails once none is
+  left, rather than run the code in the worker.
+- This was tried on Linux only. On macOS, copying a program is risky if the system's
+  own libraries have started threads, and nobody has tested it.
+
+#### Starting a worker again
+
 `temporal.with_restarts` runs the worker in a process of its own, and starts a
 new one if it crashes:
 
@@ -1880,7 +2015,15 @@ After a crash, the parent:
 - **Starts the next worker** after a second. The wait doubles with each crash, up to
   five minutes, until a worker has run for a minute.
 - **Sets a workflow aside** whose task was in progress in two crashes. No worker of
-  this program runs it any more, so the others can go on.
+  this program runs it any more, so the others can go on. With
+  `temporal.runners.Forked` only a workflow whose local activities ran on the worker can be
+  the cause, so the others are never set aside.
+
+To have both, provide the runners around it:
+
+```blood
+provide { temporal.Host, temporal.runners.Forked } { temporal.with_restarts() { .. } }
+```
 
 A signal that nobody sent through the parent is a crash too, as when the system
 ends the worker because memory runs out. Any other exit code is the program's
