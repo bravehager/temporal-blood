@@ -174,9 +174,8 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Headers | yes | on every call, from the start to the next run ([DEFINITIONS.md](DEFINITIONS.md#headers)). Those of a local activity aren't in its marker, as in Rust |
 | Interceptors | yes | layers around `temporal.Frontend`, `temporal.Workflow` and `temporal.Activities` ([DEFINITIONS.md](DEFINITIONS.md#interceptors)). A workflow names its own; a worker has no list of them |
 | Workflow type names | yes | the name as written; no case changes |
-| Typed workflow inputs (`@derive(temporal.WorkflowInput)`) | partial | one enum variant per workflow type, one argument per field |
-| No-argument workflows in a derived enum | no | a variant needs at least one field; refused at compile time |
-| Names on the wire for workflows, signals, queries, updates and activities | yes | the name in Blood, unless given another ([DEFINITIONS.md](DEFINITIONS.md#names)). A variant of `temporal.WorkflowInput` can't have another |
+| None to six arguments for workflows, signals, queries, updates and validators | yes | A tuple in generic calls, one by one in the functions the derives write ([DEFINITIONS.md](DEFINITIONS.md#several-arguments)). As in Rust, several are read only if the number is exact |
+| Names on the wire for workflows, signals, queries, updates and activities | yes | the name in Blood, unless given another ([DEFINITIONS.md](DEFINITIONS.md#names)). |
 | Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |
@@ -189,7 +188,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Typed queries | yes | `temporal.Query`, `Workflow.answer`, `WorkflowHandle.query` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | `temporal workflow metadata` | partial | A workflow's current details, and not which handlers it has, as in the Rust SDK ([DEFINITIONS.md](DEFINITIONS.md#current-details)) |
 | `temporal workflow stack` | yes | Says what each part of the workflow waits for, without lines of code ([DEFINITIONS.md](DEFINITIONS.md#what-a-workflow-waits-for)) |
-| Starting multi-argument workflows from other SDKs | yes | `temporal.Client.start_workflow_spread`, `temporal.Client.start_workflow_untyped` |
+| Workflows of other SDKs with several arguments | yes | `temporal.Args2` to `Args6` in the definition, or `temporal.Client.start_workflow_untyped` |
 | Activity info and heartbeats | yes | `temporal.Activity` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Failure details | yes | `Failure.details`, one payload each, `cause` and `next_retry_delay` ([DEFINITIONS.md](DEFINITIONS.md#failures)). A stack trace of another SDK is kept and can be read, and ours have none, as Blood can't tell where a failure is raised. An application failure's category isn't read, but is passed on |
 | Failure converters | yes | `PayloadCodec.encode_failure` and `decode_failure` for all failures, and `temporal.FailureType` for one type ([DEFINITIONS.md](DEFINITIONS.md#payload-codecs)) |
