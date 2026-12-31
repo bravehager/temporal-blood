@@ -1,6 +1,11 @@
 # Testing
 
-`temporal.testing` runs workflows on our own server, inside the test. This page covers testing your workflows, then how we test the server and SDK.
+`temporal.testing` runs workflows on our own server, inside the test. That has two benefits:
+
+- **A test can decide what goes wrong, and when.** It can lose a reply, stop a worker at any moment or change the order of tasks, and then repeat a failure exactly.
+- **It is fast.** Nothing goes over a network and no time is spent waiting, so [thousands of random tests](#performance) take a second or so.
+
+This page covers testing your workflows, then how we test the server and SDK.
 
 ## Run a workflow
 
@@ -676,13 +681,35 @@ Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for 
 
 Local activities that run at once also end in every order, and calls come between them. With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
 
-## How long a test takes
+## Performance
 
-[A benchmark](../benchmarks/testing/README.md) measures the whole test command for a small app and for tiny workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
+### Random tests
+
+How many random tests of one workflow finish in a minute? [The benchmark](../benchmarks/testing/README.md) runs the same workflow with Temporal's Python, Go and Rust SDKs on Temporal's dev server, and here with `check`. GitHub runs it every week, and shows the numbers in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml).
+
+### What each SDK has for tests
+
+| | Tests that skip time | Where that runs | Dev server | Replays histories |
+|---|---|---|---|---|
+| Go | Simulated, without a server | Inside the test | Yes, also with time skipping (experimental) | Yes |
+| Java | Test server | Inside the test | Yes | Yes |
+| Python | Test server | A separate program | Yes, also with time skipping (experimental) | Yes |
+| TypeScript, .NET, Ruby, PHP | Test server | A separate program | Yes | Yes |
+| Rust | No | | Yes | Yes |
+| temporal-blood | Our server | Inside the test | [`cmd/server`](../cmd/server) | Yes |
+
+Temporal has two servers for tests:
+
+- **The test server** is part of the Java SDK, and other SDKs download it as a program. It is a simpler server than the real one, keeps everything in memory, and has one clock for all workflows. The Python SDK calls it legacy: it gets no new features.
+- **The dev server** is the real server, written in Go, in a version for your computer. It waits in real time, unless the test asks it to skip. The Python and Go SDKs can ask for that, and call it experimental.
+
+Our server isn't Temporal's either. We [compare it](#conformance) with the real one.
+
+### Make your tests faster
 
 Four things make a difference on your side:
 
-- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
+- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. The same goes for CI: with a restored compiler cache, all tests after such a change take about 5 seconds instead of 14 if the job that saved the cache also ran `blood check`. Blood goes by the project's path, so a cache copied to another path doesn't count as checked. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
 - **Keep long activities and handlers in functions.** If the operation in the `layer` only calls a plain function, a test after a change in that function takes 1.6 seconds there, not 5. The price is that the signature is written once more, so it isn't worth it for a few lines. This tip can go once Blood has fixed that bug.
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
 - **Use `--release` for hundreds of seeds, or many thousand cases of a property.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
