@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 97 | 0 | 36 | 8 |
+| Features | 141 | 98 | 0 | 35 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
 | Rust tests, in groups | 129 | 104 | 1 | 21 | 3 |
 | Rust tests, one by one | 285 | 242 | 1 | 39 | 3 |
@@ -38,7 +38,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
 | worker execution and options | SDK | Catching a panic without losing the worker, and a hook for when a worker stops | 1 | 1 | 5 | 4 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
-| standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
@@ -55,7 +54,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity/retry_on_error | works | demo `exhausted`: retries run out and the workflow sees the failure |
 | activity/running_concurrently (specification only) | works | demo `parallel` |
 | activity/shutdown | works | "activities have the grace period to finish, and are then told to stop"; "activities are told to stop on a real server" |
-| activity/standalone | blocked | standalone activities |
+| activity/standalone | works | "a client starts activities without a workflow on a real server"; "our server runs activities without a workflow as the recorded real one did" |
 | bugs/go/activity_start_race | not planned | Reproduces a Go SDK replay bug |
 | bugs/go/child_workflow_cancel_panic | not planned | Reproduces a Go SDK panic |
 | build_id_versioning/activity_and_child_on_correct_version | blocked | worker versioning |

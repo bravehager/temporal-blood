@@ -1,6 +1,6 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last one is in the Rust SDK.
 
 We looked for each in Temporal's issues and pull requests on 2026-12-30.
 
@@ -14,6 +14,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
+| [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | not looked for |
 
 ## An update that a reset carried over never ends
 
@@ -145,3 +146,19 @@ A schedule starts workflows with a search attribute that the namespace defines. 
 **Cause.** `DescribeSchedule` looks up the columns of the attributes that the schedule's workflows start with, and fails if one has none (`annotateSearchAttributes` in `service/frontend/workflow_handler.go`). Elsewhere, such an attribute is left out.
 
 **How we found it.** By comparing our server with a real one after an attribute was removed (`tests/custom_attributes_tests.blood`).
+
+## The Rust SDK hides the last worker of an activity
+
+Read in temporalio-client 1.4.0. We haven't run it.
+
+`ActivityExecutionDescription::last_worker_identity` returns `None` if the server names a worker, and `Some("")` if it doesn't.
+
+**Cause.** The condition is the wrong way around (`src/activity/activity_execution_info.rs`):
+
+```rust
+self.raw_info.last_worker_identity.is_empty().then_some(self.raw_info.last_worker_identity.as_str())
+```
+
+`canceled_reason`, further down in the same file, has it right: `(!reason.is_empty()).then_some(reason)`. To see it, start an activity without a workflow, let a worker fail it once, and describe it. Until it is fixed, `raw_info().last_worker_identity` has the name. Ours returns the name.
+
+**How we found it.** By reading the file for the names of our own functions.

@@ -22,6 +22,7 @@ The model is ahead of the code.
 | Activities, typed failures, heartbeats | built |
 | Local activities | built |
 | Finishing an activity later, from elsewhere | built |
+| Activities that a client starts without a workflow | built |
 | Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
@@ -128,7 +129,8 @@ the compiler checks that a layer matches its service, and the layer can
   several activities can run at once;
 - for workers, `Greetings.activities()` and `Greetings.activity_greet()` to
   register, and `Greetings.Worker`, a layer that decodes an activity task's
-  arguments, calls the operation and encodes the result.
+  arguments, calls the operation and encodes the result. A client starts
+  `Greetings.activity_greet()` [without a workflow](#without-a-workflow).
 
 Each parameter of an operation is one activity argument, as it is on the
 wire in every SDK. That lets us declare activities written in Go or Java,
@@ -396,7 +398,9 @@ else { h.complete("yes")? }
   retry policy says whether there is another, which runs the function again.
 - A token stands for one attempt. `.ById { workflow_id, activity_id }` stands for
   the one that runs when the call arrives, and needs nothing but the
-  `activity_id` in the activity's info.
+  `activity_id` in the activity's info. For an activity
+  [without a workflow](#without-a-workflow), that is
+  `.ByIdStandalone { activity_id }`.
 - The timeouts still count, so set a `StartToClose` that is long enough. With a
   `heartbeat_timeout`, whoever finishes the activity has to send the heartbeats
   too. They are sent as they come.
@@ -409,6 +413,85 @@ else { h.complete("yes")? }
 - The type of the result isn't checked against the activity's.
 - A [local activity](#local-activities) can't be finished later. It fails for
   good.
+
+### Without a workflow
+
+A client can start an activity by itself. For a single step that has to be
+retried, that is less to write and to run than a workflow:
+
+```blood
+let h = temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 500),
+    id: "charge-order-1", task_queue: "payments", close_timeouts: .StartToClose(std.time.seconds(10)))?
+let receipt = h.result()?
+```
+
+The activity and its worker are the same as for a workflow, and need no change.
+The input is checked against the operation: a tuple for several arguments, and
+`temporal.NoValue {}` for none.
+
+`temporal.ActivityStartOptions` has the options of a workflow's activity, and
+these:
+
+| Option | |
+|---|---|
+| `id` | What the activity is called. Required. Use what it is about, such as an order |
+| `task_queue` | Required, as no workflow has one to pass on |
+| `id_conflict_policy` | While an activity with this ID is open, a start fails with `AlreadyExists`. `.UseExisting` returns a handle for that one |
+| `id_reuse_policy` | Once it is over, the ID can be used again. `.AllowDuplicateFailedOnly` allows that unless it completed, and `.RejectDuplicate` never does |
+| `retry_policy` | `.None`, the default, is the server's: again and again, with a growing wait |
+| `start_delay` | A wait before the first attempt. The timeouts count from its end |
+| `search_attributes`, `summary`, `static_details` | As for [a workflow](#clients). An activity has no memo |
+
+An activity and a workflow may have the same ID.
+
+The handle, a `temporal.ActivityExecutionHandle`, waits, asks and stops:
+
+| Call | |
+|---|---|
+| `h.result()` | Waits for the end. Fails with `temporal.Canceled` if the activity stopped because it was asked to, and with `temporal.Failure` if it failed, ran out of time or was terminated |
+| `h.describe()` | Its status, attempt, times and more. What can be large has to be asked for: `h.describe(include_outcome: true, include_last_failure: true)` |
+| `h.cancel("not needed")` | Asks it to stop. If a worker has it, it hears of that [with a heartbeat](#stopping-when-asked). If none has, it is over at once |
+| `h.terminate("stuck")` | Ends it at once. A worker that has it goes on until its next heartbeat, and its answer comes to nothing |
+
+`result` raises a declared failure as a `temporal.Failure`, since a client's call
+can't name the operation's failures. `ChargeError.from_failure(f)` gives it back as
+it was declared.
+
+Any program can get a handle by the ID, and find activities as it finds
+[workflows](#finding-workflows):
+
+```blood
+let same = temporal.Client.get_activity_handle(Payments.activity_charge(), "charge-order-1")
+for a in temporal.Client.list_activities("ActivityType = 'charge' AND ExecutionStatus = 'Failed'")? {
+    std.Log.warn("${a.activity_id()} failed", [])
+}
+let open = temporal.Client.count_activities("ExecutionStatus = 'Running'")?.count
+```
+
+`scan_activities` is there for very many. Lists of workflows don't have these
+activities. `start_activity_untyped` and `get_untyped_activity_handle` do without a
+definition.
+
+In the activity, `Activity.info()` has no `workflow_id`, `workflow_run_id` and
+`workflow_type`. They are optional, as in the Rust SDK, and `activity_run_id` is
+set instead.
+
+**An idempotency key** has to be the same for each attempt, and another for
+another charge. The IDs of a workflow's activities are numbers that begin again in
+each run. An activity without a workflow has an ID of its own. So this key is right
+for both:
+
+```blood
+let i = temporal.Activity.info()
+let key = if i.workflow_run_id is .Some(run) { "$run/${i.activity_id}" } else { i.activity_id.clone() }
+```
+
+Don't put `activity_run_id` in it, unless a second start with the same ID is to
+charge once more. [Tests](TESTING.md#activities-without-a-workflow) find both
+mistakes.
+
+The names are the Rust SDK's, but for the handle: `ActivityHandle` is what a
+workflow has here. Rust can't delete such an activity, and neither can we.
 
 ### Local activities
 

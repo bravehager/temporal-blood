@@ -124,6 +124,33 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Stale-attempt rejection | yes | attempt checked against the task token | same |
 | Local activities | yes | in the SDK ([DEFINITIONS.md](DEFINITIONS.md#local-activities)), with the Rust SDK's markers and rules. The schedule-to-close timeout ends one when it falls due; Rust's core can run past it while one waits for a slot or a retry. Go and Java write other markers, which aren't read | markers (`RecordMarker`) |
 
+## Activities without a workflow
+
+A client starts these by themselves ([DEFINITIONS.md](DEFINITIONS.md#without-a-workflow)). Attempts, timeouts, heartbeats and tokens are those above. `tests/fixtures/standalone_activities` has a real server's answers to seven scenarios, field by field, and ours gives the same.
+
+| Feature | Status | Ours | Temporal |
+|---|---|---|---|
+| Start, with `request_id` dedupe | yes | `start_activity_execution`, `Client.start_activity` | `StartActivityExecution` (`chasm/lib/activity`) |
+| ID reuse and conflict policies | yes | `id_reuse_policy`, `id_conflict_policy`; the links of a start that finds one open are kept | same |
+| Start delay | yes | `start_delay`. The timeouts count from its end | same, `activity.startDelayEnabled`, on by default |
+| Eager start | server only | the first attempt comes with the answer. The Rust SDK's client doesn't ask for it either | `activity.enableEagerStart`, on by default |
+| Waiting for the outcome | yes | `ActivityExecutionHandle.result`; the server holds the call for up to a minute | `PollActivityExecution` |
+| Describing, and waiting for the next change | yes | `ActivityExecutionHandle.describe`. The wait, by `long_poll_token`, is on the server only | `DescribeActivityExecution` |
+| Cancel, terminate | yes | `ActivityExecutionHandle.cancel` and `terminate`. Terminating sends no command to the worker, as on Temporal | same |
+| Finishing it later, by token and by ID | yes | `ActivityIdentifier.ByIdStandalone` | same |
+| Lists, counts and search attributes | yes | `Client.list_activities`, `scan_activities`, `count_activities`. Queries know `ActivityId`, `ActivityType` and `ExecutionStatus` | `ListActivityExecutions`, `CountActivityExecutions` |
+| Priority, headers, summary | yes | `ActivityStartOptions` | same |
+| Deleting one | no | `DeleteActivityExecution` answers `Unimplemented` | same |
+| Pause, unpause, reset, new options | no | refused with Temporal's own error, and `DescribeNamespace` says so | off by default (`history.enableStandaloneActivityOperatorCommands`), but on in `temporal server start-dev` |
+| Completion callbacks | no | refused with Temporal's own error | off by default (`activity.enableCallbacks`) |
+| Worker versions | partial | A task goes to the version that new workflows go to. It can't be pinned to one, as Temporal's code has that still to do | same |
+
+These differ:
+
+- `DescribeActivityExecution` gives no name and version of the worker's SDK, and no principals.
+- If a workflow's call names the run of such an activity, both answer `NotFound`. Temporal's message then names its internal archetypes.
+- Temporal shortens a failure of more than 4 KB when it tries an activity again, also a workflow's. We keep all of it.
+
 ## Timers and signals
 
 | Feature | Status | Ours | Temporal |
@@ -214,7 +241,8 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Per-item tables | yes | activities, timers, signal request IDs and buffered events |
 | Matching's tasks | yes | `tasks`, one queue for each partition. The database numbers them. How far a partition has been read isn't stored in `task_queues`: finished tasks are deleted, and a restart begins with the first one left |
 | An activity's attempt in its tasks | differs | A task for an earlier attempt never starts a later one. In Temporal it can, before the retry is due, unless `system.enableActivityRetryStampIncrement` is on, which it isn't by default. We put the attempt in the `stamp` field, as if it were |
-| CHASM nodes | no | Temporal stores an empty root node (`chasm_nodes`) with each new run. We leave it out, as nothing we have uses it |
+| CHASM nodes | partial | Schedules and activities without a workflow are in `chasm_node_maps`, and which run of such an activity is current is in `current_chasm_executions`, as in Temporal. Temporal also stores an empty root node (`chasm_nodes`) with each new run of a workflow. We leave it out, as nothing we have uses it |
+| An activity without a workflow | differs | Its nodes have the API's messages: the start, the request to cancel, the outcome, and an `ActivityExecutionInfo` for the rest. Temporal has records of its own there (`chasm/lib/activity/proto`). Neither server can read the other's |
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
 | Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
