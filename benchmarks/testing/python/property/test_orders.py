@@ -1,4 +1,4 @@
-import asyncio
+import logging
 import os
 import uuid
 from datetime import timedelta
@@ -8,14 +8,21 @@ import pytest_asyncio
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from temporalio.testing import WorkflowEnvironment
-from temporalio.worker import Worker
+from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
+from tally import counted
 from orders import Activities, FulfillOrder, Line, Order, Shop, Trouble
+
+
+CASES, PARTS = int(os.environ.get("CASES", "100")), int(os.environ.get("PARTS", "1"))
+# Each failed attempt would be logged with its stack, which takes time.
+logging.getLogger("temporalio.activity").setLevel(logging.CRITICAL)
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def running(env: WorkflowEnvironment):
-    """One worker for all cases, as starting one takes longer than a case."""
+    """One worker for all cases, as starting one takes longer than a case.
+    Without the sandbox, a case is a tenth quicker."""
     activities = Activities()
     async with Worker(
         env.client,
@@ -25,6 +32,7 @@ async def running(env: WorkflowEnvironment):
             activities.reserve_stock, activities.release_stock, activities.charge_card, activities.refund_card,
             activities.ship_parcel, activities.recall_parcel, activities.send_email,
         ],
+        workflow_runner=UnsandboxedWorkflowRunner(),
     ):
         yield env, activities
 
@@ -39,14 +47,19 @@ troubles = st.fixed_dictionaries(
         "release": trouble, "refund": trouble, "recall": trouble,
     }
 )
-# In minutes. Temporal's test server stands still if a cancellation comes in the
-# same moment as the end of an activity, so not at once.
+# In minutes, and half a minute before that. All else happens at whole minutes.
+# Temporal's test server can stand still if a cancellation comes in the same
+# moment as an attempt of an activity.
 cancel_after = st.none() | st.integers(1, 120)
 
 
-@settings(max_examples=int(os.environ.get("CASES", "100")), deadline=None)
+# Hypothesis runs one case after another, and the server has one clock for all.
+# So pytest-xdist runs the parts side by side, each with a server of its own.
+# In CI, Hypothesis would try the same cases each time, and in each part.
+@pytest.mark.parametrize("part", range(PARTS))
+@settings(max_examples=CASES // PARTS, deadline=None, database=None, derandomize=False)
 @given(lines=lines, troubles=troubles, cancel_after=cancel_after)
-async def test_an_order_is_never_left_half_done(running, lines, troubles, cancel_after):
+async def test_an_order_is_never_left_half_done(running, part, lines, troubles, cancel_after):
     env, activities = running
     order = Order(str(uuid.uuid4()), lines)
     shop = activities.shops[order.id] = Shop(troubles)
@@ -56,14 +69,15 @@ async def test_an_order_is_never_left_half_done(running, lines, troubles, cancel
         FulfillOrder.run, order, id=order.id, task_queue="orders", execution_timeout=timedelta(days=1)
     )
     if cancel_after is not None:
-        await env.sleep(timedelta(minutes=cancel_after))
+        await env.sleep(timedelta(minutes=cancel_after - 0.5))
         try:
             await handle.cancel()
         except Exception:
             pass  # it has ended
     end = await handle.result()
     del activities.shops[order.id]
-    check(order, shop, end)
+    with counted():
+        check(order, shop, end)
 
 
 def check(order: Order, shop: Shop, end: str) -> None:

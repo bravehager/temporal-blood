@@ -203,9 +203,14 @@ def check_same_tests():
         sys.exit(f"the app's tests aren't the same in each language: {names}")
 
 
-def copy_of(*sources, to):
-    """A project with the files of these directories."""
+def copy_of(*sources, to, only_files=False):
+    """A project with what is in these directories, or only their files."""
     for source in sources:
+        if only_files:
+            to.mkdir(parents=True, exist_ok=True)
+            for file in filter(Path.is_file, source.iterdir()):
+                shutil.copy(file, to)
+            continue
         shutil.copytree(source, to, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
     return to
 
@@ -242,7 +247,8 @@ def fetch_test_server(work):
     return work / name / "temporal-test-server"
 
 
-def prepare_python(work, cells, checks):
+def python_tools(work):
+    """The interpreter with its packages, and the environment with the servers."""
     log("Preparing Python")
     venv = work / "venv"
     sh(sys.executable, "-m", "venv", venv)
@@ -255,7 +261,18 @@ def prepare_python(work, cells, checks):
     env = dict(os.environ)
     env["TEMPORAL_TEST_SERVER"] = str(fetch_test_server(work))
     env["TEMPORAL_DEV_SERVER"] = str(ROOT / "build" / "temporal-cli" / "temporal")
+    return python, env
 
+
+def python_versions(env):
+    versions = {"Python": platform.python_version(), **{p: PINS["python_packages"][p] for p in ("temporalio", "pytest", "pytest-asyncio", "pytest-xdist", "hypothesis")}}
+    versions["Temporal test server"] = PINS["temporal_test_server"]["version"]
+    versions["Temporal CLI and dev server"] = sh(env["TEMPORAL_DEV_SERVER"], "--version").strip().removeprefix("temporal version ")
+    return versions
+
+
+def prepare_python(work, cells, checks):
+    python, env = python_tools(work)
     shared_files = work / "python" / "shared"
     shared_files.mkdir(parents=True)
     for file in ("conftest.py", "pytest.ini"):
@@ -322,15 +339,29 @@ def prepare_python(work, cells, checks):
     inside("hundred", pytest(skip), hundred, 4 * REPEATS)
     inside("app", pytest(skip), app, APP_TESTS)
     inside("long", pytest(skip), long, 1)
-    versions = {"Python": platform.python_version(), **{p: PINS["python_packages"][p] for p in ("temporalio", "pytest", "pytest-asyncio", "pytest-xdist")}}
-    versions["Temporal test server"] = PINS["temporal_test_server"]["version"]
-    versions["Temporal CLI and dev server"] = sh(env["TEMPORAL_DEV_SERVER"], "--version").strip().removeprefix("temporal version ")
-    return versions
+    return python_versions(env)
+
+
+def go_env(work):
+    log("Preparing Go")
+    return {**os.environ, "GOCACHE": str(work / "go-cache"), "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": ""}
+
+
+def go_module(path, env, modules):
+    """Pins these modules in the project at `path`, and downloads them."""
+    sh("go", "mod", "init", "bench", cwd=path, env=env)
+    sh("go", "get", *(f"{m}@{PINS['go_modules'][m]}" for m in modules), cwd=path, env=env)
+    sh("go", "mod", "tidy", cwd=path, env=env)
+    env["GOPROXY"] = "off"
+
+
+def go_versions():
+    names = {"go.temporal.io/sdk": "Go SDK", "github.com/stretchr/testify": "testify", "pgregory.net/rapid": "rapid"}
+    return {"Go": sh("go", "env", "GOVERSION").strip().removeprefix("go"), **{name: PINS["go_modules"][m] for m, name in names.items()}}
 
 
 def prepare_go(work, cells, checks):
-    log("Preparing Go")
-    env = {**os.environ, "GOCACHE": str(work / "go-cache"), "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": ""}
+    env = go_env(work)
     module = work / "go" / "module"
 
     def project(name, kind, repeat=False, parallel=False):
@@ -346,13 +377,10 @@ def prepare_go(work, cells, checks):
         return path
 
     few = project("few", "small")
-    sh("go", "mod", "init", "bench", cwd=few, env=env)
-    sh("go", "get", *(f"{m}@{v}" for m, v in PINS["go_modules"].items()), cwd=few, env=env)
-    sh("go", "mod", "tidy", cwd=few, env=env)
+    go_module(few, env, ["go.temporal.io/sdk", "github.com/stretchr/testify"])
     module.mkdir()
     for file in ("go.mod", "go.sum"):
         shutil.copy(few / file, module)
-    env["GOPROXY"] = "off"
 
     def test(*arguments):
         return ["go", "test", "-count=1", *arguments, "."]
@@ -410,10 +438,11 @@ def prepare_go(work, cells, checks):
         passed = sh(*test("-v"), cwd=path, env=env).count("--- PASS: ")
         if passed != tests:
             sys.exit(f"{path}: {passed} tests ran")
-    return {"Go": sh("go", "env", "GOVERSION").strip().removeprefix("go"), "Go SDK": PINS["go_modules"]["go.temporal.io/sdk"], "testify": PINS["go_modules"]["github.com/stretchr/testify"]}
+    return go_versions()
 
 
-def prepare_blood(work, cells, checks):
+def blood_base(work):
+    """A project that uses this repository's packages, and its environment."""
     log("Preparing Blood")
     # The packages come from a clone of HEAD, fetched with Git as in any
     # project that uses them. tools/check-template.sh does the same.
@@ -427,7 +456,15 @@ def prepare_blood(work, cells, checks):
     env = {**os.environ, "BLOOD_PKG_ALLOW_LOCAL": "1", "BLOOD_PKG_CACHE": str(work / "blood-packages"), "BLOOD_NO_VERDICT_CACHE": "1"}
     sh("blood", "pkg", "lock", cwd=base, env=env)
     env["BLOOD_OFFLINE"] = "1"
+    return base, env
 
+
+def blood_versions():
+    return {"Blood": sh("blood", "--version").strip().removeprefix("blood ")}
+
+
+def prepare_blood(work, cells, checks):
+    base, env = blood_base(work)
     pool, compiling = ThreadPoolExecutor(3), []
 
     def test(selection, *arguments):
@@ -483,14 +520,13 @@ def prepare_blood(work, cells, checks):
     path, own, _ = project("app-one", "app", SUCCEEDS[2], checked=True)
     cells.append(Cell("app/blood/one", test(SUCCEEDS[2]), path, own, 1))
     for what, name, file, line in (
-        ("workflow", SUCCEEDS[2], "workflows.blood", Changed.WORKFLOW),
-        ("handlers", NOBODY[2], "workflows.blood", Changed.HANDLERS),
-        ("activity", DECLINED[2], "activities.blood", Changed.ACTIVITY),
+        ("workflow-changed", SUCCEEDS[2], "workflows.blood", Changed.WORKFLOW),
+        ("handlers-changed", NOBODY[2], "workflows.blood", Changed.HANDLERS),
+        ("activity-changed", DECLINED[2], "activities.blood", Changed.ACTIVITY),
+        ("activity-changed-unchecked", DECLINED[2], "activities.blood", Changed.ACTIVITY),
     ):
-        for state, checked in (("changed", True), ("changed-unchecked", False)):
-            path, own, _ = project(f"app-{what}-{state}", "app", name, checked=checked)
-            slow = (what, checked) != ("workflow", True)
-            cells.append(Cell(f"app/blood/{what}-{state}", test(name), path, own, 1, slow=slow, prepare=Changed(path / file, line)))
+        path, own, _ = project(f"app-{what}", "app", name, checked=not what.endswith("unchecked"))
+        cells.append(Cell(f"app/blood/{what}", test(name), path, own, 1, slow=what != "workflow-changed", prepare=Changed(path / file, line)))
     # All tests have run, and then one of them. Nothing has changed since.
     for what, name in (("same", DECLINED[2]), ("other", YEAR[2])):
         path, own, cache = project(f"app-another-{what}", "app", "", SUCCEEDS[2], checked=True)
@@ -532,7 +568,7 @@ def prepare_blood(work, cells, checks):
     checks.append(("blood app", test(""), path, own, r"passed=33 failed=2"))
     for work_done in compiling:
         work_done.result()
-    return {"Blood": sh("blood", "--version").strip().removeprefix("blood ")}
+    return blood_versions()
 
 
 # Measuring
@@ -556,9 +592,16 @@ def machine():
     }
 
 
+def measured_commit():
+    commit = sh("git", "rev-parse", "HEAD", cwd=ROOT).strip()
+    if sh("git", "status", "--porcelain", cwd=ROOT).strip():
+        commit += " with changes that aren't committed (only those to the benchmark count)"
+    return commit
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--seed", type=int, default=None, help="of the order within each round")
     parser.add_argument("--work", type=Path, default=None, help="an empty directory for the projects, kept afterward")
     parser.add_argument("--out", type=Path, default=ROOT / "build" / "benchmark")
@@ -566,9 +609,7 @@ def main():
     if options.rounds < SLOW_ROUNDS:
         parser.error(f"--rounds has to be at least {SLOW_ROUNDS}")
     seed = options.seed if options.seed is not None else random.SystemRandom().randrange(1_000_000)
-    commit = sh("git", "rev-parse", "HEAD", cwd=ROOT).strip()
-    if sh("git", "status", "--porcelain", cwd=ROOT).strip():
-        commit += " with changes that aren't committed (only those to the benchmark count)"
+    commit = measured_commit()
     work = options.work or Path(tempfile.mkdtemp(prefix="workflow-benchmark-"))
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -584,13 +625,12 @@ def main():
             if status == 0 or not re.search(expected, output):
                 sys.exit(f"{setup}: the broken workflow wasn't noticed\n{output[-6000:]}")
 
-        log("Warming up: every command once, not counted")
+        log("Warming up: what isn't slow once, and first runs, not counted")
         samples, counts = {cell.key: {} for cell in cells}, {}
         for cell in cells:
-            output, times = measure(cell)
-            log(f"  {times['seconds']:7.2f} s  {cell.key}")
-            if cell.key.startswith("faults/each/"):
-                counts[cell.key] = int(re.search(r"faults_tests\.blood:\d+: (\d+)", output)[1])
+            if not cell.slow or cell.key.endswith("/first"):
+                _, times = measure(cell)
+                log(f"  {times['seconds']:7.2f} s  {cell.key}")
         prepared = time.monotonic() - BEGAN
 
         order = random.Random(seed)
@@ -600,7 +640,9 @@ def main():
             turn = [cell for cell in cells if not cell.slow or number in slow_rounds]
             order.shuffle(turn)
             for place, cell in enumerate(turn):
-                _, times = measure(cell)
+                output, times = measure(cell)
+                if cell.key.startswith("faults/each/"):
+                    counts[cell.key] = int(re.search(r"faults_tests\.blood:\d+: (\d+)", output)[1])
                 samples[cell.key][number] = {**times, "place": place}
     finally:
         if options.work is None:

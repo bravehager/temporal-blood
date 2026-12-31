@@ -1,6 +1,8 @@
 package bench
 
 import (
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -22,9 +24,31 @@ func trouble(canRefuse bool) *rapid.Generator[Trouble] {
 	})
 }
 
-func TestAnOrderIsNeverLeftHalfDone(t *testing.T) { rapid.Check(t, neverHalfDone) }
+// rapid runs one case after another, so the parts run side by side.
+func TestAnOrderIsNeverLeftHalfDone(t *testing.T) {
+	parts, _ := strconv.Atoi(os.Getenv("PARTS"))
+	for part := range max(parts, 1) {
+		t.Run(strconv.Itoa(part), func(t *testing.T) {
+			t.Parallel()
+			rapid.Check(t, neverHalfDone)
+		})
+	}
+}
+
+// tally counts the cases that ran: a dot in the file TALLY for each that
+// passed, and an F for each that failed.
+var tally, _ = os.OpenFile(os.Getenv("TALLY"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+
+func count(t *rapid.T) {
+	if t.Failed() {
+		tally.WriteString("F")
+	} else {
+		tally.WriteString(".")
+	}
+}
 
 func neverHalfDone(t *rapid.T) {
+	defer count(t)
 	order := Order{ID: "order-1", Lines: lines.Draw(t, "lines")}
 	troubles := map[string]Trouble{}
 	for _, name := range []string{"reserve", "charge", "ship"} {
@@ -39,7 +63,7 @@ func neverHalfDone(t *rapid.T) {
 	env.RegisterActivity(shop)
 	if rapid.Bool().Draw(t, "is canceled") {
 		after := rapid.IntRange(1, 120).Draw(t, "canceled after minutes")
-		env.RegisterDelayedCallback(env.CancelWorkflow, time.Duration(after)*time.Minute)
+		env.RegisterDelayedCallback(env.CancelWorkflow, time.Duration(after)*time.Minute-30*time.Second)
 	}
 	env.ExecuteWorkflow(FulfillOrder, order)
 	require.True(t, env.IsWorkflowCompleted())

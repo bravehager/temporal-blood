@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Measures how many random cases of a workflow each setup tries in a given
+time, and how soon it finds a planted bug. README.md says what is compared.
+
+usage: benchmarks/testing/property.py [--rounds N] [--starts N] [--seed N] [--work DIR] [--out DIR]
+
+Needs what run.py needs. Writes property.json, property.csv and property.md.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import property_report
+import run as bench
+from run import HERE, ROOT, change_first, copy_of, log, sh
+
+CORES = os.cpu_count()
+# More processes than cores, as each waits for its server part of the time.
+PYTHON_PARTS = 2 * CORES
+FIRST_BUG = 100_000  # more cases than any setup needs to find a planted bug
+PATIENCE = 180  # seconds for a planted bug
+SHRINKING = 3  # starts in which the whole command is waited for
+OURS = "an order is never left half done"
+OUR_STEPS = "an order canceled at any step"
+OUR_FAULTS = "whatever fails, no order is left half done"
+OUR_FAMILY = "a delivery never leaves a locker taken"
+
+
+class Setup:
+    """How a setup tries `cases` random cases. `command` gives the arguments and
+    what to add to the environment. Blood says how many cases ran. The others
+    keep a tally."""
+
+    def __init__(self, cwd, env, command, blood=False):
+        self.cwd, self.env, self.command, self.blood = cwd, env, command, blood
+
+    def start(self, cases, tally, out):
+        command, extra = self.command(cases)
+        tally.write_bytes(b"")
+        env = {**self.env, **extra, "TALLY": str(tally)}
+        return subprocess.Popen(command, cwd=self.cwd, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def stop(process):
+    """Ends a command and all that it started."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def all_pass(setup, cases, work):
+    """Seconds until the whole command is over, after `cases` cases that pass."""
+    tally = work / "tally"
+    with tempfile.TemporaryFile("w+") as out:
+        start = time.perf_counter()
+        status = setup.start(cases, tally, out).wait()
+        seconds = time.perf_counter() - start
+        out.seek(0)
+        output = out.read()
+    if setup.blood:
+        ran = sum(int(n) for n in re.findall(r"pass cases=(\d+)", output))
+    else:
+        ran = tally.stat().st_size
+    if status != 0 or ran != cases:
+        raise SystemExit(f"exit status {status}, and {ran} of {cases} cases ran\n{output[-6000:]}")
+    return seconds
+
+
+def first_failure(setup, work, whole=False):
+    """Seconds and cases until a case fails, counted over all processes. Blood
+    ends there by itself. The others go on to look for a smaller case, and are
+    stopped, unless the `whole` command is wanted."""
+    tally = work / "tally"
+    with tempfile.TemporaryFile("w+") as out:
+        start = time.perf_counter()
+        process = setup.start(FIRST_BUG, tally, out)
+        while process.poll() is None:
+            took = time.perf_counter() - start
+            if took > PATIENCE or not setup.blood and not whole and b"F" in tally.read_bytes():
+                break
+            time.sleep(0.005)
+        took, over = time.perf_counter() - start, process.poll() is not None
+        stop(process)
+        out.seek(0)
+        output = out.read()
+    if whole:
+        return {"seconds": took, "over": over}
+    if setup.blood:
+        found = re.search(r"fail cases=(\d+) ", output)
+        if not found:
+            raise SystemExit(f"no planted bug was found\n{output[-6000:]}")
+        return {"seconds": took, "cases": int(found[1])}
+    said = tally.read_bytes()
+    if b"F" not in said:
+        raise SystemExit(f"no planted bug was found\n{output[-6000:]}")
+    return {"seconds": took, "cases": said.index(b"F") + 1}
+
+
+def prepare(work, seeds):
+    """The setups by name, those with a planted bug, and the versions."""
+    setups, planted, versions = {}, {}, {}
+
+    python, env = bench.python_tools(work)
+    versions.update(bench.python_versions(env))
+
+    def python_project(name, kind):
+        return copy_of(HERE / "python" / kind, to=copy_of(HERE / "python", to=work / "python" / name, only_files=True))
+
+    def pytest(parts, server="time-skipping", at_once=1):
+        side_by_side = ["-n", str(parts)] if parts > 1 else []
+        command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--workflow-environment={server}", *side_by_side]
+        return lambda cases: (command, {"CASES": str(cases), "PARTS": str(parts), "AT_ONCE": str(at_once)})
+
+    orders = python_project("orders", "property")
+    setups["python-skip"] = Setup(orders, env, pytest(PYTHON_PARTS))
+    setups["python-skip-one"] = Setup(orders, env, pytest(1))
+    broken = python_project("orders-broken", "property")
+    change_first(broken / "orders.py", r" *undo\.append\(Activities\.recall_parcel\)\n", "")
+    planted["python-skip"] = Setup(broken, env, pytest(PYTHON_PARTS))
+    deliveries = python_project("deliveries", "family")
+    setups["python-local"] = Setup(deliveries, env, pytest(1, "local", at_once=100))
+    setups["python-local-one"] = Setup(deliveries, env, pytest(1, "local"))
+
+    env = bench.go_env(work)
+
+    def go_project(name):
+        path = copy_of(HERE / "go" / "property", to=work / "go" / name)
+        if name != "orders":
+            for file in ("go.mod", "go.sum"):
+                shutil.copy(work / "go" / "orders" / file, path)
+        return path
+
+    def go(parts):
+        return lambda cases: (["go", "test", "-count=1", ".", "-args", f"-rapid.checks={cases // parts}", "-rapid.nofailfile"], {"PARTS": str(parts)})
+
+    orders = go_project("orders")
+    bench.go_module(orders, env, bench.PINS["go_modules"])
+    versions.update(bench.go_versions())
+    setups["go"], setups["go-one"] = Setup(orders, env, go(CORES)), Setup(orders, env, go(1))
+    broken = go_project("orders-broken")
+    change_first(broken / "orders.go", r".*undo = append\(undo, shop\.RecallParcel\)\n", "")
+    planted["go"] = Setup(broken, env, go(CORES))
+    late = go_project("orders-late")
+    change_first(late / "orders.go", r'.*s\.closed\["charge"\] = true\n', "")
+    setups["go-late-charge"] = Setup(late, env, go(CORES))
+
+    base, env = bench.blood_base(work)
+    versions.update(bench.blood_versions())
+
+    def checked(kind):
+        """A project in which `blood check` and `blood lint` pass."""
+        path, own = copy_of(base, HERE / "blood" / kind, to=work / "blood" / kind), {**env, "XDG_CACHE_HOME": str(work / "blood-cache" / kind)}
+        for command in ("check", "lint"):
+            sh("blood", command, cwd=path, env=own)
+
+    def blood(name, kind, selection, *arguments, without=None):
+        """Has a project of its own for each command, as Blood would compile
+        again each time that the selection changes."""
+        path = copy_of(work / "blood" / kind, to=work / "blood" / name)
+        cache = shutil.copytree(work / "blood-cache" / kind, work / "blood-cache" / name, symlinks=True)
+        if without:
+            change_first(path / without[0], without[1], "")
+
+        def command(cases):
+            return ["blood", "test", "-k", selection, *arguments, "--seeds", f"{seeds.randrange(1 << 40)}:{cases}"], {}
+
+        return Setup(path, {**env, "XDG_CACHE_HOME": str(cache)}, command, blood=True)
+
+    no_recall = ("orders.blood", r".*Work\.execute_recall_parcel.*\n")
+    late_charge = ("orders_tests.blood", r"s\.no_more_charging = true; ")
+    checked("property")
+    checked("family")
+    for how, arguments in (("", []), ("-release", ["--release"])):
+        for name, kind, selection in (("blood", "property", OURS), ("blood-steps", "property", OUR_STEPS), ("blood-faults", "property", OUR_FAULTS), ("blood-family", "family", OUR_FAMILY)):
+            if name + how in CASES:
+                setups[name + how] = blood(name + how, kind, selection, *arguments)
+        planted[f"blood{how}"] = blood(f"no-recall{how}", "property", OURS, *arguments, without=no_recall)
+    planted["blood-faults-release"] = blood("late-charge", "property", OUR_FAULTS, "--release", without=late_charge)
+    setups["blood-late-charge"] = blood("late-charge-plain", "property", OURS, "--release", without=late_charge)
+    return setups, planted, versions
+
+
+# How many cases each setup tries. The first number shows what starting costs.
+CASES = {
+    "python-skip": (100, 1000),
+    "python-skip-one": (300,),
+    "go": (100, 1000, 10_000),
+    "go-one": (1000,),
+    "blood": (100, 1000),
+    "blood-release": (100, 1000, 10_000),
+    "blood-steps-release": (1000,),
+    "blood-faults": (1000,),
+    "blood-faults-release": (100, 1000, 10_000),
+    "python-local": (100, 300),
+    "blood-family": (100, 300),
+    "blood-family-release": (100, 300),
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--starts", type=int, default=20, help="searches for each planted bug")
+    parser.add_argument("--seed", type=int, default=None, help="of the order, and of Blood's cases")
+    parser.add_argument("--work", type=Path, default=None, help="an empty directory for the projects, kept afterward")
+    parser.add_argument("--out", type=Path, default=ROOT / "build" / "benchmark")
+    options = parser.parse_args()
+    seed = options.seed if options.seed is not None else random.SystemRandom().randrange(1_000_000)
+    order = random.Random(seed)
+    commit = bench.measured_commit()
+    work = (options.work or Path(tempfile.mkdtemp(prefix="property-benchmark-"))).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        setups, planted, versions = prepare(work, random.Random(seed))
+        # Compiles, and warms up. The late charge has to go unnoticed without faults.
+        for name, setup in setups.items():
+            cases = 5 if name.endswith("local-one") else 100 if name.startswith("python") else 1000
+            log(f"  {all_pass(setup, cases, work):7.2f} s  {name}, {cases} cases, not counted")
+        for name, setup in planted.items():
+            found = first_failure(setup, work)
+            log(f"  {found['seconds']:7.2f} s  {name} finds its bug, not counted")
+
+        rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items()}
+        for number in range(options.rounds):
+            log(f"Round {number + 1} of {options.rounds}")
+            turn = [(name, n) for name, counts in CASES.items() for n in counts]
+            order.shuffle(turn)
+            for name, n in turn:
+                rates[name][str(n)].append(all_pass(setups[name], n, work))
+        # In real time, one after another: once is enough to see it.
+        rates["python-local-one"] = {"20": [all_pass(setups["python-local-one"], 20, work)]}
+
+        found, whole = {name: [] for name in planted}, {name: [] for name in planted if not planted[name].blood}
+        for number in range(options.starts):
+            log(f"Start {number + 1} of {options.starts}")
+            turn = list(planted)
+            order.shuffle(turn)
+            for name in turn:
+                found[name].append(first_failure(planted[name], work))
+                if name in whole and number < SHRINKING:
+                    whole[name].append(first_failure(planted[name], work, whole=True))
+        log("Trying what the time-skipping server can do")
+        python, env = Path(setups["python-skip"].command(1)[0][0]), setups["python-skip"].env
+        can = json.loads(sh(python, HERE / "python" / "capabilities.py", env=env).splitlines()[-1])
+    finally:
+        if options.work is None:
+            shutil.rmtree(work, ignore_errors=True)
+
+    results = {
+        "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "commit": commit,
+        "machine": bench.machine(),
+        "versions": versions,
+        "seed": seed,
+        "rates": rates,
+        "found": found,
+        "whole": whole,
+        "patience": PATIENCE,
+        "python_parts": PYTHON_PARTS,
+        "capabilities": can,
+        "total_seconds": time.monotonic() - bench.BEGAN,
+    }
+    options.out.mkdir(parents=True, exist_ok=True)
+    (options.out / "property.json").write_text(json.dumps(results, indent=1))
+    (options.out / "property.csv").write_text(property_report.as_csv(results))
+    (options.out / "property.md").write_text(property_report.render(results))
+    log(f"Done in {results['total_seconds'] / 60:.0f} minutes. See {options.out / 'property.md'}")
+
+
+if __name__ == "__main__":
+    main()

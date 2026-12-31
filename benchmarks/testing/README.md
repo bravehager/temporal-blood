@@ -1,16 +1,75 @@
 # How long does testing a workflow take?
 
-This benchmark runs the same tests in several setups and measures the whole test command, as you would wait for it. There is a small app with 35 tests, one long workflow, and the smallest tests there can be. GitHub runs it every Saturday and on demand ([benchmark.yml](../../.github/workflows/benchmark.yml)). The result is in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml), with the raw numbers as an artifact.
+This benchmark runs the same tests in several setups and measures the whole test command, as you would wait for it. It has two parts:
+
+- [Property tests](#property-tests): how many random cases of a workflow each setup tries in a given time, and how soon it finds a bug.
+- [Plain tests](#plain-tests): a small app with 35 tests, one long workflow, and the smallest tests there can be.
+
+GitHub runs both every Saturday and on demand ([benchmark.yml](../../.github/workflows/benchmark.yml)), each in a job of its own. The results are in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml), with the raw numbers as artifacts. Machines there differ by half, so compare numbers only within one job.
 
 ## Run it
 
 ```sh
+benchmarks/testing/property.py
 benchmarks/testing/run.py
 ```
 
-It takes under 30 minutes, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The report goes to `build/benchmark/report.md`, and its numbers to `summary.csv` beside it. `--rounds 3` is quicker and less certain.
+Each takes about half an hour, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
 
-## What is compared
+## Property tests
+
+A property test runs a workflow with random input and random trouble, and checks what must hold each time. Temporal's SDKs have no such tests of their own, so Python uses [Hypothesis](https://hypothesis.readthedocs.io) and Go [rapid](https://pkg.go.dev/pgregory.net/rapid), the usual libraries.
+
+### The order
+
+The workflow reserves stock, charges, waits an hour in which the customer can cancel, ships and sends an email. If it fails or is canceled before it knows that the parcel is on its way, it undoes each step that it has begun. It is the same in [Python](python/property), [Go](go/property) and [Blood](blood/property), and so are the cases:
+
+- 1 to 20 lines, each with a random article, quantity and price.
+- Each activity fails 0 to 3 times first, before it does anything or after its work, so that only the reply is lost. Retries start after a minute. One in eight of the activities that reserve, charge and ship refuses for good.
+- Half of the orders are canceled, half a minute before a random minute from 1 to 120.
+
+The property: nothing is charged or shipped twice. If the order shipped, it is paid and its stock is gone. If not, all is as before.
+
+The libraries draw in their own ways. Hypothesis prefers small and extreme values, so more of its orders ship: about 54% here, against 40% with the other two.
+
+### The setups
+
+- **Python with the time-skipping server** is the main comparison, as this is what Temporal offers to test a workflow with long waits outside Go and Java. We looked for its quickest form. pytest-xdist runs twice as many processes as there are cores, each with its own server, worker and share of the cases. More processes gave little more. The worker is shared by all cases of a process and keeps workflows in its cache. The sandbox for workflow code is off, which saves a tenth, and so is the log of failed attempts. Hypothesis has no database.
+- **temporal-blood** as [our documentation](../../docs/TESTING.md#simulate-faults-at-random) writes such a test, with `--seeds`, in the default build and with `--release`. The client in our tests can't wait, so a small workflow in the test cancels the order at its minute. A second row lets `simulate` cancel between any two steps instead, which finds more but isn't the same draw.
+- **Go's test environment** has no server, no history and no replay: it calls the workflow's code and moves a clock. It is there because Go users would use it.
+- **Runs with faults** are a row of their own. Only temporal-blood injects them, and each case does more.
+
+Where the time goes with the time-skipping server: an order takes 6 workflow tasks and 9 attempts of activities on average, and each is a round trip between the server and the worker, of about 3 ms. In a profile, the test's process waits for the server for half of the time. The rest is spread over the SDK: running workflow tasks and activities, turning failures into messages, and starting the sandbox. No single thing stands out.
+
+### Why not several cases at once on one server
+
+The time-skipping server has one clock for all its workflows, and the [SDK's reference](https://python.temporal.io/temporalio.testing.WorkflowEnvironment.html#start_time_skipping) says "not concurrently". We tried anyway. With 8 orders at once, some never end: the clock jumps ahead for one workflow, and the activities and workflow tasks of the others time out. The last row of the table of [what the server can do](#what-the-time-skipping-server-cant-do) shows it with 50 small workflows. Several servers side by side work, and that is what we measure.
+
+### Finding a bug
+
+Two bugs were chosen before anything was measured:
+
+1. **A parcel is forgotten.** The workflow plans to call the parcel back only once it knows that it has left. If the reply of the attempt to ship is lost and the customer cancels before the next attempt, a canceled order is delivered. Every setup can find it. There are 20 starts, each with new random cases. We take the time and the number of cases until one fails, counted over all processes. The time to look for a smaller case after that is apart, as Hypothesis and rapid do that and `--seeds` doesn't.
+2. **A late charge.** The payment provider takes a charge that comes after the refund. That needs an attempt that hangs, and does its work once another has long taken its place. Nothing in Temporal's SDKs does that in a test, so the Python and Go tests can't find it unless one writes such an activity for it. Only temporal-blood with faults is measured.
+
+A failed test prints a small case with Hypothesis and rapid, and a way to run it again: `@reproduce_failure`, or the seed. temporal-blood prints what happened in the case, step by step, and a command that repeats it. It doesn't look for a smaller one with `--seeds`.
+
+### What the time-skipping server can't do
+
+[capabilities.py](python/capabilities.py) tries what a workflow and its client can ask for, on that server and on the dev server, and the report has the table. With version 1.42.0:
+
+- Child workflows, continue-as-new, signals, queries, updates, starts with either, and search attributes work.
+- It ignores the parent close policy: a child goes on although its parent is over and the policy says to terminate or cancel it. The server then also stops skipping time.
+- It refuses to list workflows, to reset one, and schedules, batch operations, worker versions and activities without a workflow.
+
+Users have met [the missing list](https://community.temporal.io/t/inability-to-list-workflow-executions-with-test-environment/7471) and [the clock that stands still after an abandoned child](https://community.temporal.io/t/how-can-i-start-and-abandon-a-child-workflow-but-still-make-it-a-skip-time-in-unit-tests/11007) too. Most apps need none of this in a test of a workflow.
+
+So a second, smaller comparison is a delivery whose child workflow keeps a locker until the delivery is over, which only works if the parent close policy does ([Python](python/family), [Blood](blood/family)). There Python needs Temporal's dev server, which waits in real time. The waits in the workflow are short, and 100 deliveries run at once, as that server has no trouble with it. Don't compare it with the order: nobody has to use the dev server for that one.
+
+PROBLEMS
+## Plain tests
+
+### What is compared
 
 | Setup | What runs the workflow |
 |---|---|
@@ -20,7 +79,7 @@ It takes under 30 minutes, as on GitHub. You need Python and Go in the versions 
 | Go, in memory | `go test` and `testsuite.WorkflowTestSuite`: no server, and it skips waits |
 | temporal-blood, in memory | `blood test` and `temporal.testing.execute_locally`, which runs the workflow once without faults, on our server inside the test |
 
-### The app
+#### The app
 
 Five workflows use eleven activities. The activities have real bodies that work on a store in memory, and the inputs are a few kilobytes of JSON. The app and its tests are the same in each language: [Python](python/app), [Go](go/app) and [Blood](blood/app). `run.py` stops if the names of the tests differ.
 
@@ -42,29 +101,29 @@ Out of stock and card declined need none of that: the activities themselves refu
 
 **What temporal-blood can't test yet.** The client in its tests can neither wait nor query. So five tests that Python and Go can write are in none of the three, and aren't measured: a subscription canceled after its third payment, one whose plan changes after the second payment, the status of one during its trial and after its first payment, and an expense approved after the reminder. In its tests a cancellation, a signal or an update also comes as soon as the workflow waits. In the other two, signals and cancellations come half an hour to a day later.
 
-The app is measured as people use it: all tests, one test, a test that was run before only together with all others, one test after a change to its workflow, to a workflow that takes updates, or to an activity, and the first run on a new machine in CI, with the compiler's cache of the commit before and without one. The change is to a text that no test looks at. The two kinds of workflow are apart because Blood treats them differently: a workflow with handlers and every activity is in a `layer`, and after a change in one, Blood 0.0.28 checks more again than after a change to a plain function. How much depends on whether `blood check` has run in the project before. Our documentation asks for it after edits, so the main rows start from a project where it has run once, before the first edit and untimed. The rows beside them are for one where it never has, and take about twice as long for a `layer`. In CI, the restored cache comes from a job that ran only the tests, and in one row from a job that ran `blood check` too.
+The app is measured as people use it: all tests, one test, a test that was run before only together with all others, one test after a change to its workflow, to a workflow that takes updates, or to an activity, and the first run on a new machine in CI, with the compiler's cache of the commit before and without one. The change is to a text that no test looks at. The two kinds of workflow are apart because Blood treats them differently: a workflow with handlers and every activity is in a `layer`, and after a change in one, Blood 0.0.28 checks more again than after a change to a plain function. How much depends on whether `blood check` has run in the project before. Our documentation asks for it after edits, so the main rows start from a project where it has run once, before the first edit and untimed. The row beside the change to an activity is for one where it never has, and takes about twice as long. In CI, the restored cache comes from a job that ran only the tests, and in one row from a job that ran `blood check` too.
 
-### The long workflow
+#### The long workflow
 
 One test of a workflow that runs 500 activities in a row.
 
-### The smallest tests
+#### The smallest tests
 
 Four workflows: one activity, ten activities in a row, an activity that fails twice and then works under the default retry policy, and a sleep of a day. Each test mocks its activities. They are measured alone, and 25 times each in one command. The two setups with Temporal's dev server are measured only here, and the experimental one only alone: it takes a second or more for each wait, so 100 tests take over 20 seconds.
 
 The versions are those that this repository names elsewhere, or else the latest. They are all in [versions.json](versions.json), except for Temporal's CLI ([dev-server.sh](../../tools/dev-server.sh)) and Blood (`workspace.blood`).
 
-## How the tests share a server
+### How the tests share a server
 
 - **Python, in one process.** Tests can share a time-skipping server, but not at the same time: the [SDK's reference](https://python.temporal.io/temporalio.testing.WorkflowEnvironment.html#start_time_skipping) says "not concurrently", because time is global to it. pytest runs one test after another, so one server for the session is safe. Temporal's Python samples do that. Its documentation starts one in each test. Both are measured.
 - **Python, in parallel.** With pytest-xdist, each process has a server of its own. The Python SDK tests itself that way, with `-n auto --dist=worksteal`, so we do too.
 - **Go.** Each test has its own environment, so `t.Parallel()` is safe. Both ways are measured.
 - **temporal-blood.** Each test has its own server in memory.
 
-## How it is measured
+### How it is measured
 
-- Everything runs on one machine in one job. There are ten rounds. In each, every setup has its turn, in a new random order, so that a slow moment of the machine doesn't always hit the same one.
-- Before that, every command runs once without being counted.
+- Everything runs on one machine in one job. There are seven rounds. In each, every setup has its turn, in a new random order, so that a slow moment of the machine doesn't always hit the same one.
+- Before that, every command that isn't slow runs once without being counted.
 - What takes long runs in three of the rounds: Temporal's dev server with and without time skipping, a time-skipping server for each test without xdist, first runs, tests that weren't run alone before, runs after a change to an activity or a workflow with handlers, and runs with faults. So does the time inside the test program.
 - The report gives the median and the middle half of the rounds. Ratios are computed within each round. If the middle half of a ratio spreads by more than half, or more than one round in ten disagrees on which setup was faster, the report says so instead of giving a number.
 - A run counts only if all its tests passed and none of the results came from a cache. `-count=1` turns Go's cache off, and `BLOOD_NO_VERDICT_CACHE=1` Blood's. Both tools say when they use it anyway, and then the benchmark stops.
