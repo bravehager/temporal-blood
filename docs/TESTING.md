@@ -539,6 +539,10 @@ Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for 
 
 Local activities that run at once also end in every order, and calls come between them. With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
 
+## How long a test takes
+
+[A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
+
 ## Which test to write
 
 | To check | Use |
