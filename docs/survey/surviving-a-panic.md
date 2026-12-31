@@ -135,27 +135,16 @@ A trap in a test is handled well today. Only that test fails. `blood test` print
 
 ## A user's code
 
-Before:
+As built it differs from the proposal. A project outside our workspace has to allow C functions for every package that declares some, used or not. So they are in a package of their own, and `temporal` declares none. Blood fetches only packages with lower-case names, and those may declare only names under their own. So the layer is `temporal.runners.Forked`, not `temporal.WorkflowRunners.Forked`:
 
 ```blood
 // package.blood
 Dep { name: "temporal", source: .., caps: [..] }
+Dep { name: "temporal.runners", source: .., caps: [..], allow_ffi: true }
 
 // worker.blood
-provide { temporal.Host, Greetings.Live, Greetings.Worker } {
+provide { temporal.Host, temporal.runners.Forked, Greetings.Live, Greetings.Worker } {
 ```
-
-After:
-
-```blood
-// package.blood
-Dep { name: "temporal", source: .., caps: [..], allow_ffi: true }
-
-// worker.blood
-provide { temporal.Host, temporal.WorkflowRunners.Forked, Greetings.Live, Greetings.Worker } {
-```
-
-It could be in `Host`, so that everybody has it. Then every user needs the word in `package.blood`, and one who forgets it gets an error about a capability `.Ffi`.
 
 ## A note for Blood
 
