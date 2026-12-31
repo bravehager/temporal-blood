@@ -224,7 +224,13 @@ A crash of the worker ends the attempts of local activities that hang on it. Oth
 
 With `activities_fail`, an attempt can also fail once it goes on, before or after its work.
 
-An attempt that hangs has its own number and start time in `Activity.info()`. If the workflow cancels it meanwhile, or closes before it times out, `simulate` tells it so half of the time, as [a server may](DEFINITIONS.md#without-heartbeats): `Activity.is_canceled()` is true from the start then. The other half, and always in `each_fault`, it stays false. The command can be lost, the server may have none, and an attempt can hang after it last asked. So what your workflow does must be right either way.
+An attempt that hangs has its own number and start time in `Activity.info()`. If the workflow cancels it meanwhile, or closes before it times out, it isn't told: `Activity.is_canceled()` stays false, as on [a server without commands for workers](DEFINITIONS.md#without-heartbeats), which is Temporal's default. If yours has them, say so:
+
+```blood
+simulate(mut tape, checkout_workflow, "order-1", worker_commands: true)?
+```
+
+Half of the time, `Activity.is_canceled()` is then true from the start. The other half it stays false, since a command can be lost, and an attempt can hang after it last asked. So what your workflow does must be right either way.
 
 An attempt hangs before its code begins, and then runs in one go. So two attempts never run at the same time, and these tests don't find an activity that looks, waits, and then acts on what it saw.
 
@@ -587,7 +593,7 @@ Every run is checked for these:
 - Runs that follow one another say so, and name the first of them. A run that continues as new waits as long as it was asked to, and no signal or update is lost between two runs.
 - A run that a signal started has it before its first workflow task, and the run before it doesn't have that signal.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
-- A command to cancel an attempt goes to the worker that has it, and only if the workflow has asked for that or has closed. The workers ask for commands late or not at all, and calls, restarts and failed writes lose more of them. Every workflow ends as it would without.
+- The server has commands for workers here. One to cancel an attempt goes to the worker that has it, and only if the workflow has asked for that or has closed. The workers ask for commands late or not at all, and calls, restarts and failed writes lose more of them. Every workflow ends as it would without.
 - Replaying the history gives the same history.
 - A worker can go on with every history, unless its code is older than the history.
 - A workflow whose code changed ran either the old steps or the new ones, never some of each.
@@ -745,7 +751,17 @@ GitHub runs every test on each push to main and on pull requests ([ci.yml](../.g
 | Tag | Needs |
 |---|---|
 | none | Nothing. Time is simulated |
-| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, with commands to workers turned on; skipped without one |
+| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for one test another on port 7234 that has [commands for workers](#a-server-with-commands-for-workers); skipped without them |
 | `docker` | Docker, and a Temporal server; skipped without them |
 | `slow` | Nothing, but uses the real clock: it waits, or measures how much longer something takes (`tests/speed_tests.blood`) |
 | `record` | A Temporal server; rewrites the fixtures |
+
+### A server with commands for workers
+
+Temporal has [these](DEFINITIONS.md#without-heartbeats) off by default, so the live test that needs them has a server of its own:
+
+```sh
+tools/dev-server.sh --port 7234 \
+  --dynamic-config-value frontend.WorkerCommandsEnabled=true \
+  --dynamic-config-value system.enableCancelActivityWorkerCommand=true
+```

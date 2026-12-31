@@ -344,8 +344,8 @@ that a worker command. The worker takes commands if the server has them, so an
 activity that sends no heartbeats hears within a moment that the workflow
 canceled it or has closed.
 
-**Temporal's server v1.33.0 has this turned off by default.** Whoever runs it has
-to turn on two settings:
+**This is off by default, in Temporal's server v1.33.0 and in ours.** Whoever runs
+Temporal's has to turn on two settings:
 
 ```sh
 temporal server start-dev \
@@ -354,9 +354,12 @@ temporal server start-dev \
 ```
 
 With the first, the namespace says that it has commands, and the worker asks for
-them. With the second, the server sends them. Without the first, a worker does
-nothing that it didn't do before, and an activity has to send heartbeats to hear of
-anything but the time and a shutdown. Our own server always has commands.
+them. With the second, the server sends them. Our server has one option for both,
+`--worker-commands`, and so has [`simulate`](TESTING.md#attempts-that-hang),
+`worker_commands: true`.
+
+Without this, a worker asks the namespace once and does nothing else, and an
+activity has to send heartbeats to hear of anything but the time and a shutdown.
 
 - A command can be lost, or come late. So an activity that runs for long and can
   stop should send heartbeats all the same.
