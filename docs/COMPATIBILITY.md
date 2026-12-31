@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 96 | 0 | 37 | 8 |
+| Features | 141 | 97 | 0 | 36 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
 | Rust tests, in groups | 129 | 101 | 1 | 24 | 3 |
 | Rust tests, one by one | 285 | 239 | 1 | 42 | 3 |
@@ -36,7 +36,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| worker execution and options | SDK | Catching a panic without losing the worker, canceling local activities at shutdown, canceling activities without a heartbeat, and a hook for when a worker stops | 2 | 2 | 6 | 5 |
+| worker execution and options | SDK | Catching a panic without losing the worker, canceling activities without a heartbeat, and a hook for when a worker stops | 1 | 1 | 6 | 5 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
@@ -116,7 +116,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activity/one_success_one_fail (specification only) | works | "a failure that will be tried again leaves no marker" |
 | local_activity/retry_on_error (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/serial (specification only) | works | "local activities one after another share a workflow task, and workflow time goes on in it" |
-| local_activity/shutdown_sends_cancellation (specification only) | blocked | worker execution and options |
+| local_activity/shutdown_sends_cancellation (specification only) | works | "local activities have the grace period to finish, and are then told to stop and start over on the next worker"; "a local activity is told to stop, and starts over on the next worker, on a real server". They are told once the grace period is over, like other activities, also with `Abandon` |
 | nexus/async_cancellation | blocked | Nexus |
 | nexus/async_cancellation_abandon | blocked | Nexus |
 | nexus/async_cancellation_try_cancel | blocked | Nexus |

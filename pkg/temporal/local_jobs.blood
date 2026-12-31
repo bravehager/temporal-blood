@@ -23,6 +23,8 @@ pub struct temporal.internal.LocalAttempt {
     BacksOff(std.time.Timestamp)
     /// The attempt with this ID runs, since then.
     Runs(u64, std.time.Timestamp)
+    /// Its attempt stopped early, as the worker is shutting down.
+    Unfinished
 }
 
 /// A local activity that hasn't ended.
@@ -62,6 +64,8 @@ pub struct temporal.internal.LocalJobs {
     /// Those that the workflow has let go while an attempt ran.
     priv let_go: Vec<internal.LocalJob> = []
     priv attempts: u64 = 0
+    /// The worker starts no more attempts, as it is shutting down.
+    priv is_closing: bool = false
     /// What `take_tallies` hasn't given yet.
     priv tallies: Vec<internal.LocalTally> = []
 }
@@ -84,7 +88,7 @@ priv fn temporal.internal.LocalJob.tally_of(j: internal.LocalJob, end: internal.
     match end {
         .Completed(_) => .Completed { since_scheduled: std.time.between(j.scheduled_at, now) },
         .Failed(_) => .Failed,
-        .Canceled(_) => .Canceled,
+        .Canceled(_) | .Unfinished => .Canceled,
         .WillCompleteAsync => .Failed,
     }
 }
@@ -126,6 +130,17 @@ priv fn temporal.internal.LocalJobs.sync(mut l: internal.LocalJobs, wanted: [int
     l.tick(now)
 }
 
+/// Starts no more attempts, as the worker is shutting down and its grace
+/// period is over. What hasn't ended is left to another worker.
+fn temporal.internal.LocalJobs.close(mut l: internal.LocalJobs) { l.is_closing = true }
+
+/// Whether `j` is left to another worker, which starts it over. So nothing
+/// that comes of the wait, such as a timeout, may end it.
+priv fn temporal.internal.LocalJobs.leaves(l: internal.LocalJobs, j: internal.LocalJob) -> bool { j.state is .Unfinished || (l.is_closing && !(j.state is .Runs(_, _))) }
+
+/// Whether all that the workflow waits for is left to another worker.
+priv fn temporal.internal.LocalJobs.leaves_all(l: internal.LocalJobs) -> bool { !l.jobs.is_empty() && l.ended.is_empty() && !l.jobs.any { j => !l.leaves(j) } }
+
 /// Lets go of all of them: the workflow closed, or its task failed.
 pub fn temporal.internal.LocalJobs.drop_all(mut l: internal.LocalJobs) {
     for j in std.mem.take(mut l.jobs) { l.stop(j, .Requested); l.let_go_of(j) }
@@ -142,6 +157,7 @@ priv fn temporal.internal.LocalJob.closes_at(j: internal.LocalJob) -> Option<std
 /// timeout: another timeout, or the next attempt.
 priv fn temporal.internal.LocalJob.changes_at(j: internal.LocalJob) -> Option<std.time.Timestamp> {
     match j.state {
+        .Unfinished => .None,
         .Queued => if j.start.options.schedule_to_start_timeout is .Some(d) { .Some(internal.later(j.attempt_scheduled_at, d)) } else { .None },
         .BacksOff(until) => .Some(until),
         .Runs(_, since) => if start_to_close_of(j.start.options.close_timeouts) is .Some(d) { .Some(internal.later(since, d)) } else { .None },
@@ -151,6 +167,7 @@ priv fn temporal.internal.LocalJob.changes_at(j: internal.LocalJob) -> Option<st
 /// Does what is due at `now`.
 pub fn temporal.internal.LocalJobs.tick(mut l: internal.LocalJobs, now: std.time.Timestamp) {
     for j in std.mem.take(mut l.jobs) {
+        if l.leaves(j) { l.jobs.push(j.clone()); continue }
         let closes = j.closes_at() is .Some(t) && t <= now
         let changes = j.changes_at() is .Some(t) && t <= now
         if closes {
@@ -163,6 +180,7 @@ pub fn temporal.internal.LocalJobs.tick(mut l: internal.LocalJobs, now: std.time
             match j.state {
                 .Queued => l.end(j, now, .Failed(local_timeout(.ScheduleToStart))),
                 .BacksOff(_) => l.jobs.push(internal.LocalJob { state: .Queued, attempt_scheduled_at: now, ..j.clone() }),
+                .Unfinished => {},
                 .Runs(_, _) => { l.stop(j, .TimedOut); l.tally(j, now, .TimedOut); l.failed(j, now, "TemporalTimeout:StartToClose", false, local_timeout(.StartToClose)) },
             }
         }
@@ -172,7 +190,7 @@ pub fn temporal.internal.LocalJobs.tick(mut l: internal.LocalJobs, now: std.time
 /// When `tick` next has something to do, if nothing else happens before.
 priv fn temporal.internal.LocalJobs.next_change(l: internal.LocalJobs) -> Option<std.time.Timestamp> {
     let first: Option<std.time.Timestamp> = .None
-    for j in l.jobs { for at in [j.closes_at(), j.changes_at()] { if at is .Some(t) && !(first is .Some(f) && f <= t) { first = .Some(t) } } }
+    for j in l.jobs { if l.leaves(j) { continue }; for at in [j.closes_at(), j.changes_at()] { if at is .Some(t) && !(first is .Some(f) && f <= t) { first = .Some(t) } } }
     first
 }
 
@@ -191,6 +209,7 @@ priv fn temporal.internal.LocalJobs.failed(mut l: internal.LocalJobs, j: interna
 /// The next attempt to make at `now`, for which the caller has a slot: of job
 /// `which` among the `queued` ones. `task` is the workflow task that is held.
 pub fn temporal.internal.LocalJobs.begin(mut l: internal.LocalJobs, now: std.time.Timestamp, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, queue: str, which: u64 = 0) -> Option<internal.LocalAttempt> {
+    if l.is_closing { return .None }
     let queued = [i for i in 0..l.jobs.len() if l.jobs[i].state is .Queued]
     if which >= queued.len() { return .None }
     let i = queued[which]
@@ -209,7 +228,10 @@ pub fn temporal.internal.LocalJobs.begin(mut l: internal.LocalJobs, now: std.tim
 /// Whether the retry policy has no attempt after attempt `id`, which runs.
 pub fn temporal.internal.LocalJobs.is_last(l: internal.LocalJobs, id: u64) -> bool { l.jobs.any { j => j.is_attempt(id) && !internal.RetryPolicy.allows(j.start.options.retry, j.attempt + 1) } }
 /// How many `begin` can choose from.
-pub fn temporal.internal.LocalJobs.queued(l: internal.LocalJobs) -> u64 { l.jobs.filter({ j => j.state is .Queued }).len() }
+pub fn temporal.internal.LocalJobs.queued(l: internal.LocalJobs) -> u64 { if l.is_closing { 0 } else { l.jobs.filter({ j => j.state is .Queued }).len() } }
+/// Whether one waits that isn't running, so that it matters when the worker's
+/// grace period is over.
+fn temporal.internal.LocalJobs.has_waiting(l: internal.LocalJobs) -> bool { l.jobs.any { j => !l.leaves(j) && !(j.state is .Runs(_, _)) } }
 
 /// Attempt `id` ended. Nothing comes of it if it had timed out, or if the
 /// workflow no longer wanted it.
@@ -228,6 +250,8 @@ pub fn temporal.internal.LocalJobs.attempt_ended(mut l: internal.LocalJobs, id: 
         .Failed(f) => l.failed(j, now, f.kind, f.non_retryable, f.to_wire()),
         .Canceled(details) => if j.start.canceled { l.end(j, now, .Failed(local_cancellation(details.view_of()))) }
             else { let f = unrequested(Canceled { details: details.clone() }); l.failed(j, now, f.kind, false, f.to_wire()) },
+        // If the workflow asked it to stop too, that is what it did.
+        .Unfinished => if j.start.canceled { l.end(j, now, .Failed(local_cancellation([]))) } else { l.jobs.push(internal.LocalJob { state: .Unfinished, ..j }) },
         // `run_attempt` made a failure of it.
         .WillCompleteAsync => {},
     }
@@ -295,7 +319,7 @@ priv fn temporal.internal.HeldTask.settle(mut h: internal.HeldTask, wanted: Vec<
 
 /// Whether to answer the task at `now`. If not, there are attempts to make,
 /// or something to wait for until `next_change`.
-pub fn temporal.internal.HeldTask.is_done(h: internal.HeldTask, jobs: internal.LocalJobs, now: std.time.Timestamp) -> bool { !h.waits || (jobs.ended.is_empty() && h.answer_by <= now) }
+pub fn temporal.internal.HeldTask.is_done(h: internal.HeldTask, jobs: internal.LocalJobs, now: std.time.Timestamp) -> bool { !h.waits || (jobs.ended.is_empty() && h.answer_by <= now) || jobs.leaves_all() }
 
 /// When the task has something to do next, if no attempt ends before.
 pub fn temporal.internal.HeldTask.next_change(h: internal.HeldTask, jobs: internal.LocalJobs) -> std.time.Timestamp {
@@ -344,10 +368,12 @@ pub fn temporal.internal.HeldTask.take_logs(mut h: internal.HeldTask) -> Vec<int
 }
 
 /// The answer. If the code still waits, it asks for another workflow task at
-/// once, in which to go on waiting.
-pub fn temporal.internal.HeldTask.answer(h: internal.HeldTask) -> internal.WorkflowReply {
+/// once, in which to go on waiting. If the worker is shutting down and has
+/// nothing left that runs, the new task is for another worker, so it doesn't
+/// come with the reply.
+pub fn temporal.internal.HeldTask.answer(h: internal.HeldTask, jobs: internal.LocalJobs) -> internal.WorkflowReply {
     match h.reply {
-        .Completed(c) if h.waits => .Completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { force_create_new_workflow_task: true, return_new_workflow_task: true, ..c.clone() }),
+        .Completed(c) if h.waits => .Completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { force_create_new_workflow_task: true, return_new_workflow_task: !jobs.leaves_all(), ..c.clone() }),
         .Completed(c) => .Completed(c.clone()),
         .Failed(f) => .Failed(f.clone()),
         .Query(q) => .Query(q.clone()),
