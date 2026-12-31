@@ -89,7 +89,7 @@ The first four are `.Never`, `.Sometimes` or `.Often`. How often exactly differs
 
 Both start at a different moment for each seed, and in some runs the workflow finishes before they would. Use a few hundred seeds. Neither is part of "anything can go wrong", since how long they last decides what a workflow should do about it.
 
-`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). If your code traps, such as with an index out of bounds, the story ends with the line where it did. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### Workers that keep histories
 
@@ -715,6 +715,7 @@ Every run is checked for these:
 - Faults and outages don't stop a worker, and its report counts every task it took.
 - An activity finds out that it should stop once a heartbeat's reply or a command from the server has said so, and not otherwise. One of the activities sends no heartbeats, so it depends on the command. If it then stops, it is reported as canceled, and no other is.
 - A worker that knows that the server has commands says with each poll where it takes them, and asks for them there and nowhere else.
+- One heartbeat speaks for all workers of a client, only for those that run, and only to a server that takes them. The slots that it reports fit what the worker does, and one that fails changes nothing for the tasks.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
 - Once its grace period is over, a worker starts no local activity. It records nothing of one that stopped for that.
 

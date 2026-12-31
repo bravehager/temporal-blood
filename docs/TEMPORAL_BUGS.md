@@ -17,6 +17,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A reset without an update mask crashes](#a-reset-without-an-update-mask-crashes) | none found |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
+| [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for yet |
 
 ## An update that a reset carried over never ends
 
@@ -184,3 +185,22 @@ A schedule starts workflows with a search attribute that the namespace defines. 
 **Cause.** `DescribeSchedule` looks up the columns of the attributes that the schedule's workflows start with, and fails if one has none (`annotateSearchAttributes` in `service/frontend/workflow_handler.go`). Elsewhere, such an attribute is left out.
 
 **How we found it.** By comparing our server with a real one after an attribute was removed (`tests/custom_attributes_tests.blood`).
+
+## A list of workers hides a mistake in its query
+
+Seen on v1.33.0.
+
+`temporal worker list` finds nothing, and says nothing, if its query asks for a name that isn't there or compares in a way that isn't supported. A list of workflows is refused then. Two workers `a` and `b` are connected here:
+
+```
+Nope = 'x'                              finds nothing
+WorkerInstanceKey IN ('a', 'b')         finds nothing
+WorkerInstanceKey = 'a' OR Nope = 'x'   finds a
+Nope = 'x' OR WorkerInstanceKey = 'a'   finds nothing
+```
+
+Nor does a query find a text with a quote or a backslash in it. For a worker on the task queue `it's`, both `TaskQueue = 'it''s'` and `TaskQueue = 'it\'s'` find nothing.
+
+**Cause.** A query is only parsed before the workers are looked at. The rest is checked for each worker, and `buildQueryPredicate` (`service/matching/workers/registry_impl.go`) takes an error there for a no. The comment above `newWorkerQueryEngine` says that a query that isn't supported is an error. A text is compared as the parser writes it, which is with its escapes (`ExtractStringValue` in `common/sqlquery`).
+
+**How we found it.** By asking a real server the same queries as ours (`tests/workers_tests.blood`).
