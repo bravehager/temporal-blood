@@ -11,6 +11,7 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
+| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -536,3 +537,57 @@ Not traced. It may be on purpose, as with a failed `fsync`, after which nobody k
 
 **Kind**
 - Wrong result
+
+## 8. bproto makes a message as large as the largest part of its `oneof`
+
+Title: [bproto] A message with a `oneof` is as large as the largest message in it, and nothing can box that one
+
+Labels: `enhancement`, `performance`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+A `oneof` of a small message and a rare large one:
+
+```proto
+message Common { int64 n = 1; }
+message Rare { string s0 = 1; string s1 = 2; /* and so on */ string s59 = 60; }
+message Event { oneof any { Common common = 1; Rare rare = 2; } }
+```
+
+`repro.blood` has the types for it, written by hand in the shape that bproto gives `HistoryEvent.attributes`, and the same with the rare one in a box. `package.blood` is `Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio] }`.
+
+```blood
+namespace repro
+
+struct Rare { s0: str = "", s1: str = "", /* and so on */ s59: str = "" }
+struct Common { n: i64 = 0 }
+
+/// As bproto writes `message Event { oneof any { Common common = 1; Rare rare = 2; } }`.
+enum Any { Common(Common), Rare(Rare) }
+struct Event { any: Option<Any> = .None }
+
+/// With the rare one in a box.
+enum BoxedAny { Common(Common), Rare(Box<Rare>) }
+struct BoxedEvent { any: Option<BoxedAny> = .None }
+
+pub fn main() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Event: ${std.mem.size_of<Event>()} bytes. BoxedEvent: ${std.mem.size_of<BoxedEvent>()} bytes.")
+}
+```
+
+**Expected vs actual**
+- Expected: an option of bproto, or a rule of its own, puts large messages of a `oneof` in a `Box`. It already does that for messages that contain themselves. `BoxedEvent` takes 24 bytes.
+- Actual: `Event` takes 1456 bytes, whatever is in it.
+
+In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event takes 3,416. By profile, a fifth to a quarter of our worker's CPU goes to `memmove`, though not all of that is events.
+
+**Cause**
+A Blood enum has room for its largest case, and bproto puts each message into its case directly.
+
+**Kind**
+- Slow code
