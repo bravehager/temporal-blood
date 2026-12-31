@@ -5,7 +5,7 @@ says what is compared, and why this way.
 usage: benchmarks/testing/run.py [--rounds N] [--seed N] [--work DIR] [--out DIR]
 
 Needs Python, Go, and the Blood version of workspace.blood. Everything else is
-downloaded before the first measurement. Writes results.json and report.md.
+downloaded before the first measurement. Writes results.json, summary.csv and report.md.
 """
 
 import argparse
@@ -611,6 +611,7 @@ def main():
     options.out.mkdir(parents=True, exist_ok=True)
     text = json.dumps(results, indent=1)
     (options.out / "results.json").write_text(text)
+    (options.out / "summary.csv").write_text(report.as_csv(json.loads(text)))
     (options.out / "report.md").write_text(report.render(json.loads(text)))
     log(f"Done in {results['total_seconds'] / 60:.0f} minutes. See {options.out / 'report.md'}")
 

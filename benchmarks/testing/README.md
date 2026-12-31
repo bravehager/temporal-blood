@@ -8,7 +8,7 @@ This benchmark runs the same tests in several setups and measures the whole test
 benchmarks/testing/run.py
 ```
 
-It takes under 30 minutes, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The report goes to `build/benchmark/report.md`. `--rounds 3` is quicker and less certain.
+It takes under 30 minutes, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The report goes to `build/benchmark/report.md`, and its numbers to `summary.csv` beside it. `--rounds 3` is quicker and less certain.
 
 ## What is compared
 
@@ -40,7 +40,7 @@ A test checks the result, or how the workflow failed, and everything that the ac
 
 Out of stock and card declined need none of that: the activities themselves refuse them.
 
-**What temporal-blood can't test yet.** The client in its tests can neither wait nor query. So five tests that Python and Go can write are in none of the three, and aren't measured: a subscription canceled after its third payment, one whose plan changes after the second payment, the status of one during its trial and after its first payment, and an expense approved after the reminder. In its tests a cancellation, a signal or an update also comes as soon as the workflow waits, while the other two send most of them after some minutes or a day.
+**What temporal-blood can't test yet.** The client in its tests can neither wait nor query. So five tests that Python and Go can write are in none of the three, and aren't measured: a subscription canceled after its third payment, one whose plan changes after the second payment, the status of one during its trial and after its first payment, and an expense approved after the reminder. In its tests a cancellation, a signal or an update also comes as soon as the workflow waits. In the other two, signals and cancellations come half an hour to a day later.
 
 The app is measured as people use it: all tests, one test, one test after a change to its workflow, to a workflow that takes updates, or to an activity, and the first run on a new machine in CI, with the compiler's cache of the commit before and without one. The change is to a text that no test looks at. The two kinds of workflow are apart because Blood treats them differently: a workflow with handlers and every activity is in a `layer`, and when something in one changes, Blood 0.0.28 checks everything again.
 

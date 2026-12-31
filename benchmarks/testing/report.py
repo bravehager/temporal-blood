@@ -190,6 +190,8 @@ The second line of a cell compares it with temporal-blood in the same situation:
 
 {table(["Situation", *LANGUAGES.values()], rows)}
 
+In ten of the tests a client cancels, signals or updates the workflow. With temporal-blood that comes as soon as the workflow waits. With Python and Go a signal or a cancellation comes half an hour to a day later, so they also move the clock that far first. The updates come at once, or in Go within two minutes. What the tests check is the same.
+
 {chart("The app", bars)}
 
 What compiling adds is the difference to the same command with nothing changed, in the same round. For the first three columns that is one test, for the last three all of them:
@@ -315,6 +317,16 @@ This is another kind of test, so don't compare it with the tables above. Tempora
 {says}
 
 {table(["Test", "Runs of the workflow", "Time of the command"], rows)}"""
+
+
+def as_csv(raw):
+    """The quartiles of every command, for a chart or a spreadsheet."""
+    r = Results(raw)
+    lines = ["command,rounds,lower_quartile_seconds,median_seconds,upper_quartile_seconds,median_inside_seconds"]
+    for key, samples in r.samples.items():
+        inside = f"{statistics.median(r.inside(key)):.4f}" if key.startswith("inside/") else ""
+        lines.append(",".join([key, str(len(samples)), *(f"{x:.4f}" for x in quartiles(r.seconds(key))), inside]))
+    return "\n".join(lines) + "\n"
 
 
 def round_to(x):
