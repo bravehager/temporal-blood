@@ -11,8 +11,9 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
-| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
+| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` and `Activity.WithRunners` in `pkg/temporal/code_runners.blood` have to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
+| [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -585,7 +586,7 @@ pub fn main() needs { std.sys.Stdio } {
 - Expected: an option of bproto, or a rule of its own, puts large messages of a `oneof` in a `Box`. It already does that for messages that contain themselves. `BoxedEvent` takes 24 bytes.
 - Actual: `Event` takes 1456 bytes, whatever is in it.
 
-In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event takes 3,416. By profile, a fifth to a quarter of our worker's CPU goes to `memmove`, though not all of that is events.
+In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event took 3,416. We now change bproto's code to put the four largest in a box. An event takes 1,240 bytes since, and a simulated workflow with its worker and server a sixth less CPU.
 
 **Cause**
 A Blood enum has room for its largest case, and bproto puts each message into its case directly.
@@ -654,3 +655,69 @@ Not traced.
 
 **Kind**
 - Wrong result
+
+## 10. `--seeds` starts a process for each seed
+
+Title: [test] Run the seeds of `--seeds` on all cores, or several in one process, when the test can reach state such as a `Mutex`
+
+Labels: `enhancement`, `performance`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+Both tests do a tenth of a millisecond of work for each seed. Only the second has a `Mutex`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn work(seed: u64) -> u64 {
+    let x = seed + 1
+    for _ in 0..50_000 { x = x ^ x.wrapping_mul(6364136223846793005u64) >> 7 }
+    x
+}
+
+test "plain" (seed: u64, mut t: std.Tape) { assert work(seed) != 1 }
+
+test "with a mutex" (seed: u64, mut t: std.Tape) {
+    let m = std.sync.Mutex.new(seed)
+    assert work(m.with { x => x }) != 1
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+```
+
+**Command**
+```sh
+export BLOOD_NO_VERDICT_CACHE=1
+blood test --release --seeds 1000 -k "plain" --self-profile
+blood test --release --seeds 1000 -k "with a mutex" --self-profile
+```
+
+**Expected vs actual**
+- Wish: a sweep over many seeds takes about as long as its work, divided by the cores. Either several processes run at a time, or one takes many seeds, as for `plain`.
+- Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
+
+It is the same if the test's code can reach a `Cell`, `Atomic`, `Semaphore`, `Channel`, `WaitFlag` or `Shared`, real stdio, `dbg` or `std.perf.now_ns`, even if it never runs. `std.sys.Clock.Test` and `std.sim.SimTapeStore` count too, so no test that simulates something on a tape gets around it. A layer has no other place for state that changes.
+
+Sharing a process loses nothing here. When seed 57 of 200 traps, both kinds of test stop there, name the seed and print the same command to run it again.
+
+In our case 500 seeds of a simulated workflow take 2.3 s with `--release`, and 1.0 s in a loop inside one test. On four cores, with `std.tasks.par_map_dynamic`, it is 0.3 s, but then Blood doesn't shrink a failure, a trap doesn't say which seed it was, and `--seed` can't repeat it. Four `blood test` commands at once, each with a quarter of the seeds, take longer than one, as they wait for each other.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Slow code

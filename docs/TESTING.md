@@ -590,6 +590,11 @@ Local activities that run at once also end in every order, and calls come betwee
 
 [A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
 
+Two things make a difference on your side:
+
+- **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
+- **Use `--release` for hundreds of seeds.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
+
 ## Which test to write
 
 | To check | Use |
@@ -859,17 +864,18 @@ The tests that need nothing run in four parts (`tools/test-part.sh`), since comp
 | Tag | Needs |
 |---|---|
 | none | Nothing. Time is simulated |
-| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for one test another on port 7234 that has [commands for workers](#a-server-with-commands-for-workers); skipped without them |
+| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for two tests another on port 7234 that has [other settings](#the-second-server); skipped without them |
 | `docker` | Docker, and a Temporal server; skipped without them |
 | `slow` | Nothing, but uses the real clock: it waits, or measures how much longer something takes (`tests/speed_tests.blood`) |
 | `record` | A Temporal server; rewrites the fixtures |
 
-### A server with commands for workers
+### The second server
 
-Temporal has [these](DEFINITIONS.md#without-heartbeats) off by default, so the live test that needs them has a server of its own:
+Two live tests need a server with other settings. One is about [commands for workers](DEFINITIONS.md#without-heartbeats), which Temporal has off by default. The other lists workflows until the server turns it away, which would happen to other tests too:
 
 ```sh
 tools/dev-server.sh --port 7234 \
   --dynamic-config-value frontend.WorkerCommandsEnabled=true \
-  --dynamic-config-value system.enableCancelActivityWorkerCommand=true
+  --dynamic-config-value system.enableCancelActivityWorkerCommand=true \
+  --dynamic-config-value frontend.namespaceRPS.visibility=100
 ```
