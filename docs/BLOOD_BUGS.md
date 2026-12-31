@@ -11,9 +11,11 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
-| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
+| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
-| [Small blocks that another thread frees aren't used again](#10-small-blocks-that-another-thread-frees-arent-used-again) | A server on records in a bucket grew by 20 KB for each closed workflow. `State.written` in `pkg/server/persistence/records/store.blood` has the server's thread free what it made. `BLOOD_RT_NOCACHE=1` helps too |
+| [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
+| [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
+| [Small blocks that another thread frees aren't used again](#12-small-blocks-that-another-thread-frees-arent-used-again) | A server on records in a bucket grew by 20 KB for each closed workflow. `State.written` in `pkg/server/persistence/records/store.blood` has the server's thread free what it made. `BLOOD_RT_NOCACHE=1` helps too |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -586,7 +588,7 @@ pub fn main() needs { std.sys.Stdio } {
 - Expected: an option of bproto, or a rule of its own, puts large messages of a `oneof` in a `Box`. It already does that for messages that contain themselves. `BoxedEvent` takes 24 bytes.
 - Actual: `Event` takes 1456 bytes, whatever is in it.
 
-In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event takes 3,416. By profile, a fifth to a quarter of our worker's CPU goes to `memmove`, though not all of that is events.
+In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event took 3,416. We now change bproto's code to put the four largest in a box. An event takes 1,240 bytes since, and a simulated workflow with its worker and server a sixth less CPU.
 
 **Cause**
 A Blood enum has room for its largest case, and bproto puts each message into its case directly.
@@ -656,7 +658,176 @@ Not traced.
 **Kind**
 - Wrong result
 
-## 10. Small blocks that another thread frees aren't used again
+## 10. `--seeds` starts a process for each seed
+
+Title: [test] Run the seeds of `--seeds` on all cores, or several in one process, when the test can reach state such as a `Mutex`
+
+Labels: `enhancement`, `performance`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+Both tests do a tenth of a millisecond of work for each seed. Only the second has a `Mutex`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn work(seed: u64) -> u64 {
+    let x = seed + 1
+    for _ in 0..50_000 { x = x ^ x.wrapping_mul(6364136223846793005u64) >> 7 }
+    x
+}
+
+test "plain" (seed: u64, mut t: std.Tape) { assert work(seed) != 1 }
+
+test "with a mutex" (seed: u64, mut t: std.Tape) {
+    let m = std.sync.Mutex.new(seed)
+    assert work(m.with { x => x }) != 1
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+```
+
+**Command**
+```sh
+export BLOOD_NO_VERDICT_CACHE=1
+blood test --release --seeds 1000 -k "plain" --self-profile
+blood test --release --seeds 1000 -k "with a mutex" --self-profile
+```
+
+**Expected vs actual**
+- Wish: a sweep over many seeds takes about as long as its work, divided by the cores. Either several processes run at a time, or one takes many seeds, as for `plain`.
+- Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
+
+It is the same if the test's code can reach a `Cell`, `Atomic`, `Semaphore`, `Channel`, `WaitFlag` or `Shared`, real stdio, `dbg` or `std.perf.now_ns`, even if it never runs. `std.sys.Clock.Test` and `std.sim.SimTapeStore` count too, so no test that simulates something on a tape gets around it. A layer has no other place for state that changes.
+
+Sharing a process loses nothing here. When seed 57 of 200 traps, both kinds of test stop there, name the seed and print the same command to run it again.
+
+In our case 500 seeds of a simulated workflow take 2.3 s with `--release`, and 1.0 s in a loop inside one test. On four cores, with `std.tasks.par_map_dynamic`, it is 0.3 s, but then Blood doesn't shrink a failure, a trap doesn't say which seed it was, and `--seed` can't repeat it. Four `blood test` commands at once, each with a quarter of the seeds, take longer than one, as they wait for each other.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Slow code
+
+## 11. An edit in a layer has everything checked again
+
+Title: [compiler] After an edit in the body of a layer's operation, `blood test` checks all that the test uses again, unless `blood check` has run before
+
+Labels: `bug`, `compiler`, `performance`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+A test uses a layer, and 1,000 functions that have nothing to do with it.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+service Work { fn thick() -> str; fn thin() -> str; }
+
+layer Work.Live: Work {
+    fn thick() -> str { "in the layer 0" }
+    fn thin() -> str { behind() }
+}
+
+fn behind() -> str { "behind the layer 0" }
+
+test "works" {
+    provide { Work.Live } { assert Work.thick() != Work.thin() }
+    assert all() > 0
+}
+```
+
+`repro.sh`, which writes the 1,000 functions and makes the edits:
+
+```sh
+{
+  echo 'namespace repro'
+  for i in $(seq 1000); do echo "fn f$i(xs: [u64]) -> str { std.text.join([\"\${x + $i}\" for x in xs], \",\") }"; done
+  echo 'fn all() -> u64 { let xs: Vec<u64> = [1, 2]; let n: u64 = 0'
+  for i in $(seq 1000); do echo "n += f$i(xs).len()"; done
+  echo 'n }'
+} > many.blood
+export BLOOD_NO_VERDICT_CACHE=1
+run() { blood test --self-profile 2>&1 | grep -E 'profile: wall|query wave'; }
+run > /dev/null
+echo "no change"; run
+sed -i 's/behind the layer 0/behind the layer 1/' main.blood; echo "a function that the layer calls"; run
+sed -i 's/in the layer 0/in the layer 1/' main.blood; echo "the layer"; run
+blood check
+sed -i 's/in the layer 1/in the layer 2/' main.blood; echo "the layer, after a check"; run
+```
+
+**Command**
+```sh
+sh repro.sh
+```
+
+**Expected vs actual**
+- Expected: an edit in the body of `thick` costs about as much as one in `behind`. Neither changes a signature.
+- Actual:
+
+| Edit | Time | Checks |
+|---|---|---|
+| None | 0.2 s | 0 |
+| In `behind`, which the layer calls | 0.3 s | 1 |
+| In `thick`, in the layer | 4.4 s | 1,005, with "1 rebuilds" |
+| The same, after `blood check` | 0.75 s | 1 |
+
+Start with an empty cache (`XDG_CACHE_HOME`), or the last result is there from the beginning: once `blood check` has run, each later edit in the layer is quick, too.
+
+It happens for each layer of a service that the test's code uses, also if the test doesn't provide that layer.
+
+There is a second cost, which `blood check` doesn't take away. After an edit in any layer, `stage` and `emit` take much longer. In our case the test uses 6,350 functions, and they take 4 s more, though nothing or one thing is checked.
+
+In our case the test uses a workflow, an activity and a server in memory:
+
+| Edit | Time |
+|---|---|
+| None | 0.6 s |
+| In a function | 1.6 s |
+| In a layer | 14 s |
+| In a layer, after a `blood check` at any time before | 5.3 s |
+| In a layer, with `blood check` between the edit and the test | 2.4 s and 1.5 s |
+
+Go takes about a second. Activities are operations of a service for us, so this is the edit that people make most.
+
+**Cause**
+Not traced. `--self-profile` says `asks: 0 hit, 1 fresh, 0 stale` after the edit in the layer, and `1 stale` after the one in the function. So it seems that the stored result of a test can't be used in part after such an edit, and that of a check can.
+
+**Kind**
+- Slow compile
+
+## 12. Small blocks that another thread frees aren't used again
 
 Title: [runtime] A slab with one block in use never reuses the blocks that other threads freed, so memory grows with every survivor
 

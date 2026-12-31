@@ -168,7 +168,7 @@ A definition has one input type, and a last type parameter that says how many ar
 
 ## The worker
 
-`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
+`Worker.run` keeps five polls for workflow tasks and five for activities, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
 
 Workflow tasks and activities run at once, up to these limits:
 
@@ -180,6 +180,7 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 |---|---|---|
 | `max_outstanding_workflow_tasks` | 100 | Rust's core |
 | `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
+| `activity_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
@@ -206,15 +207,36 @@ A worker keeps the histories of up to `max_cached_workflows` runs between their 
 - A query uses what is there, and changes nothing.
 - The worker also keeps what the engine has read of the history, `internal.Past` ([`read_history.blood`](../pkg/temporal/read_history.blood)), and reads only the new events into it. The code changes nothing there: what it does is in the rest of `internal.Context`, which begins anew each time that it runs. If the task that was in flight never got its answer, or a reset is among the new events, all is read again.
 - `simulate` compares both with the server's history for each task: the events, and what the engine has read with reading all of them.
-- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 3 KB once decoded, whatever it says, and up to 1.5 KB more for what the engine reads of it. So 64 MiB are some 14,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself has only its history kept, or nothing. Then it stays on the normal queue.
+- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 1.2 KB once decoded, whatever it says, and up to 1.5 KB more for what the engine reads of it. So 64 MiB are some 24,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself has only its history kept, or nothing. Then it stays on the normal queue.
 - One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
 - As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
 
 `max_cached_workflows: 0` turns it off.
 
+### Polls that come and go
+
+With `.Autoscaling`, the server says how many polls a worker has. [`poll_scaling.blood`](../pkg/temporal/poll_scaling.blood) has the rules, which are those of the Rust SDK's core, and [`scaled_polls.blood`](../pkg/temporal/scaled_polls.blood) the polls. The rules have no clock and no threads, so tests drive them alone.
+
+- The answer to a poll can come with advice (`poller_scaling_decision`). Advice for fewer always counts. Advice for more only counts if at least about as many tasks came in the last 100 ms as in the 100 ms before. If not, the worker's own work is the limit, and more polls wouldn't help.
+- A poll that finds nothing means one less, if the namespace has the capability `poller_autoscaling` or advice has come before. Otherwise nothing would bring the polls back. A worker asks for the capability once, before it polls, in the same call as for [commands](#commands-from-the-server).
+- `ResourceExhausted` halves the number. The poll that got it keeps its place for a second, and longer each time.
+- The normal queue and the worker's own each have a number. With few slots, one queue doesn't take the last slot while the other has no poll. If more tasks wait at the worker's own queue than it polls for there, that queue goes first.
+- While tasks come fast, a poll waits for 10 seconds instead of 60, so that few are left waiting after a burst. `Client.Live` tells the server by the call's deadline.
+
+One task starts all polls. It waits until there is room for one, then for a slot, and looks again. A poll that brings a task runs it on the same thread. Nothing ends a poll early to have fewer, since a task may be on its way with it: when one comes back, none takes its place. When the worker stops, its polls end as they do with a fixed number.
+
+A fixed number of polls for workflow tasks has a loop for each poll, which begins the next one while another thread runs the task. A single poll for activities does the same.
+
+This differs from Rust:
+
+- A namespace can't turn it on for workers that don't ask for it (`poller_autoscaling_auto_enroll`, off by default at the server). The defaults here are the numbers that the options say.
+- A poll that can never succeed, as in a namespace that doesn't exist, stops the worker, as with fixed polls. Rust's goes on and logs a warning.
+- A poll that finds the server unavailable is sent again after 100 ms, and then up to 5 s, as with fixed polls. In Rust it is 200 ms to 10 s. No wait here has a random part.
+- If both queues could get the next poll, the one with fewer polls does. In Rust it is left to chance.
+
 ### Tasks without a poll
 
-The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold.
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities` no higher than its polls gets no activities this way while all of those wait.
 
 - A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
 - A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.
@@ -236,7 +258,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poller takes one. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
+- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
@@ -378,6 +400,8 @@ A task only names a run, an event and an attempt, and which version of a worker 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
 Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Fairness and rate limits aren't modeled either.
+
+**Advice on polls.** With each task, matching tells the worker whether one poll more or fewer would be better (`pkg/server/poller_scaling.blood`, after `MakePollerScalingDecision` in Temporal's `physical_task_queue_manager.go`): fewer if the poll waited for 5 seconds, more if the task waited for over 200 ms or if more tasks come than find a poll that waits. Over gRPC a poll that waits is asked for again and again, and says since when. A task that is newer than the poll that gets it counts as one that found a poll. Temporal decides that when the task arrives, which comes to the same. A query counts as a task when a worker gets it, though, and in Temporal when it arrives. The counts are only in memory, as there.
 
 **Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. A query goes to the sticky queue first too. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once. It does so too for a run that isn't pinned, if its queue now sends it to another version than the one it was on.
 

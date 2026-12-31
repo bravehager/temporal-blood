@@ -1751,6 +1751,32 @@ Tests that run activities without a worker, such as
 nothing. They fail at once if a workflow calls an activity nobody provides,
 as Go's test environment does, where a worker would retry it.
 
+### How many polls
+
+A worker keeps five polls for workflow tasks waiting at the server, and five
+for activities. Each brings one task at a time, so with a server that takes long to
+answer, they limit how much a busy worker gets to do. More of them cost threads
+and connections, also while there is nothing to do. The server can say how many it
+takes:
+
+```blood
+let polls: temporal.PollerBehavior = .Autoscaling { minimum: 1, maximum: 50, initial: 5 }
+worker.run(workflow_task_poller_behavior: polls, activity_task_poller_behavior: polls)?
+```
+
+- The worker begins with `initial` polls. While tasks wait at the server there are
+  more, up to `maximum`, and when polls wait for tasks there are fewer, down to
+  `minimum`.
+- For workflow tasks the numbers count twice, as in Rust: once for the task queue,
+  and once for the worker's own queue, where the next tasks of the workflows come
+  that it keeps in memory. With `max_cached_workflows: 0` there is only the first.
+- A poll also needs a free slot, so `max_outstanding_workflow_tasks` and
+  `max_concurrent_activities` are limits too.
+- Each poll takes a thread, of which a process has about 250
+  ([DESIGN.md](DESIGN.md#threads)). Keep `maximum` well below that.
+- `.SimpleMaximum(n)` has the same number of polls all the time. For workflow tasks
+  both queues share it.
+
 ### Stopping a worker
 
 A worker that is told to stop tells the server, which gives it no more tasks. It
@@ -2625,9 +2651,9 @@ In `temporal.testing.simulate`, a test can't list or count workflows.
 ### Many workflows at once
 
 A batch operation does one thing to each workflow that a query finds, or to
-those of a list: it terminates, cancels, signals, deletes or resets them. The
-server does this in the background, no more than 50 a second. The calls are in a
-service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
+those of a list: it terminates, cancels, signals, deletes or resets them, or
+changes their versioning override and priority. The server does this in the
+background, no more than 50 a second. The calls are in a service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
 provides. As in the Rust SDK they are only the requests themselves:
 
 ```blood

@@ -3,15 +3,6 @@
 /// result.
 namespace temporal
 
-/// How many polls for tasks a worker has waiting at once. A poll also needs a
-/// free slot, so there are fewer while most slots are taken.
-@derive(Copy, Eq, Show) pub enum PollerBehavior {
-    /// Up to this many, at least 1.
-    SimpleMaximum(u64)
-}
-
-priv fn polls_of(b: PollerBehavior) -> u64 { match b { .SimpleMaximum(n) => n } }
-
 /// A kind of trouble with a workflow that can fail the workflow itself.
 @derive(Copy, Eq, Show) pub enum WorkflowErrorType {
     /// The code does something else than its history says that it did.
@@ -36,6 +27,8 @@ priv fn polls_of(b: PollerBehavior) -> u64 { match b { .SimpleMaximum(n) => n } 
     /// How many polls for workflow tasks wait at once. Each takes one of the
     /// process's threads, and a connection.
     pub workflow_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
+    /// The same for activities.
+    pub activity_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
     /// How many of the activities that a workflow task schedules on the
     /// worker's own task queue the worker may take at once with the answer,
     /// rather than from a poll. That is faster. Each needs a free slot first.
@@ -282,15 +275,15 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// already waiting on the server is cut short. Then it waits for the
 /// activities still running, however long they take, and sends their answers.
 pub fn temporal.internal.poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
-    requires options.max_concurrent_activities > 0 {
+    requires options.max_concurrent_activities > 0 && mistake_in_polls(options.activity_task_poller_behavior).is_none() {
     provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key) } {
         internal.ActivityWork.shut()
         introduce_worker(queue, identity, tally_of(options, .None, [.Activity]), options)
-        let can = first_ask(true)
+        let can = first_ask(true, options)
         scope {
             let pollers = fork {
                 defer internal.ActivityWork.tell(.Over)
-                activity_poller(queue, identity, stop, false)
+                polled_activities(queue, identity, stop, options)
             }
             oversee(key, queue, .None, [.Activity], identity, can, stop, options)
             pollers.join_ok()
@@ -332,11 +325,17 @@ priv fn activity_poller(queue: str, identity: str, stop: std.tasks.CancelToken, 
     with_unsent(move r, move unsent)
 }
 
+/// Runs the activities that come from polls. A single poll needs no task beside
+/// it to say when there may be more.
+priv fn polled_activities(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if options.activity_task_poller_behavior == .SimpleMaximum(1) { activity_poller(queue, identity, stop, false) } else { scaled_activity_polls(queue, identity, stop, options) }
+}
+
 /// Runs activities that come from polls and those that come with the answers
 /// to workflow tasks, on the same slots.
-priv fn activity_pollers(queue: str, identity: str, stop: std.tasks.CancelToken) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+priv fn activity_pollers(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     scope {
-        let polled = fork { activity_poller(queue, identity, stop, false) }
+        let polled = fork { polled_activities(queue, identity, stop, options) }
         let given = activity_poller(queue, identity, stop, true)
         let all = polled.join_ok()
         // A fatal poll's error stays last.
@@ -379,7 +378,7 @@ priv fn run_checked<W: WorkflowSet + Registrable>(w: Worker<W>, stop: std.tasks.
     if options.max_concurrent_activities == 0 { fail error(.InvalidArgument, "max_concurrent_activities must be at least 1") }
     if options.max_outstanding_workflow_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_workflow_tasks must be at least 1") }
     if options.max_outstanding_local_activities == 0 { fail error(.InvalidArgument, "max_outstanding_local_activities must be at least 1") }
-    if polls_of(options.workflow_task_poller_behavior) == 0 { fail error(.InvalidArgument, "SimpleMaximum poller behavior must be at least 1") }
+    for b in [options.workflow_task_poller_behavior, options.activity_task_poller_behavior] { if mistake_in_polls(b) is .Some(why) { fail error(.InvalidArgument, why) } }
     if options.deployment_options is .Some(d) && mistake_in(d, w.workflows.names(), w.workflows.dynamic_count() > 0) is .Some(why) { fail error(.InvalidArgument, why) }
     for (name, _) in options.workflow_types_to_failure_errors { if w.workflows.dynamic_count() == 0 && !w.workflows.names().any({ n => n == name }) { fail error(.InvalidArgument, "workflow_types_to_failure_errors has $name, and this worker has no such workflow") } }
     let polls = Polls { workflows: has_workflows(w.workflows), activities: !w.activities.is_empty() }
@@ -404,16 +403,23 @@ priv fn new_worker_key() -> str needs { std.sys.Random } fails { Error } {
 priv fn tally_of(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>) -> internal.WorkerTally {
     let t = internal.WorkerTally {}
     if types.any({ x => x is .Workflow }) {
-        let polls = polls_with(options, own)
-        let normal = if own.is_some() { normal_polls(polls) } else { polls }
         t.workflow_tasks.limit = options.max_outstanding_workflow_tasks
         t.local_activities.limit = options.max_outstanding_local_activities
-        t.workflow_polls.most = normal
-        t.sticky_polls.most = polls - normal
+        if options.workflow_task_poller_behavior is .Autoscaling { .. } {
+            t.workflow_polls = first_polls(options.workflow_task_poller_behavior)
+            if own.is_some() { t.sticky_polls = t.workflow_polls }
+        } else {
+            let polls = polls_with(options, own)
+            t.workflow_polls.most = if own.is_some() { normal_polls(polls) } else { polls }
+            t.sticky_polls.most = polls - t.workflow_polls.most
+        }
     }
-    if has_activities(types) { t.activities.limit = options.max_concurrent_activities; t.activity_polls.most = 1 }
+    if has_activities(types) { t.activities.limit = options.max_concurrent_activities; t.activity_polls = first_polls(options.activity_task_poller_behavior) }
     t
 }
+
+/// The polls that a worker begins with at one queue.
+priv fn first_polls(b: PollerBehavior) -> internal.PollTally { internal.PollTally { most: match b { .SimpleMaximum(n) => n, .Autoscaling { initial, .. } => initial }, is_autoscaling: is_autoscaling(b) } }
 
 /// `Worker.run_until`, once what it was given is checked.
 priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
@@ -444,13 +450,13 @@ priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop
 /// limits.
 pub fn temporal.internal.poll_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> WorkerReport
     needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
-    requires options.max_concurrent_activities > 0 && options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && polls_of(options.workflow_task_poller_behavior) > 0 {
+    requires options.max_concurrent_activities > 0 && options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && mistake_in_polls(options.workflow_task_poller_behavior).is_none() && mistake_in_polls(options.activity_task_poller_behavior).is_none() {
     let own = queue_of_its_own(queue, identity, options)
     let activities_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move activities_done)
     provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key) } {
         introduce_worker(queue, identity, tally_of(options, own, [.Workflow, .Activity]), options)
-        let can = first_ask(true)
+        let can = first_ask(true, options)
         scope {
             let pollers = fork {
                 defer internal.ActivityWork.tell(.Over)
@@ -468,7 +474,7 @@ priv fn poll_both_kinds<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.a
         let wf = fork { workflow_pollers(w, queue, own, identity, stop, options, activities_done) }
         let act = fork {
             defer activities_done.notify_all()
-            activity_pollers(queue, identity, stop)
+            activity_pollers(queue, identity, stop, options)
         }
         let workflow = wf.join_ok()
         WorkerReport { workflow, activity: act.join_ok() }
@@ -521,7 +527,7 @@ pub fn temporal.internal.wait_closed(workflow_id: str, run_id: str = "") -> inte
             .Some(.WorkflowExecutionCompletedEventAttributes(a)) => a.new_execution_run_id.clone(),
             .Some(.WorkflowExecutionFailedEventAttributes(a)) => a.new_execution_run_id.clone(),
             .Some(.WorkflowExecutionTimedOutEventAttributes(a)) => a.new_execution_run_id.clone(),
-            .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) => a.new_execution_run_id.clone(),
+            .Some(.WorkflowExecutionContinuedAsNewEventAttributes(a)) => a.view().new_execution_run_id.clone(),
             _ => "",
         }
         if !next.is_empty() {

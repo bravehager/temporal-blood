@@ -101,7 +101,7 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 | 42,500 | 315 MB | 379 MB, 501 MB at most |
 
 - That is about 4 KB for each closed workflow, and visibility, which is all in memory, is part of it. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
-- At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#10-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
+- At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#12-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
 
 ## A read that isn't in memory
 

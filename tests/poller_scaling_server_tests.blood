@@ -1,0 +1,171 @@
+/// The advice that a server gives with each task, for the worker to have one poll
+/// more or fewer. The stories run on Temporal's server and on ours, and read the
+/// same on both.
+namespace temporal.poller_scaling_server_tests
+
+priv layer Real = { std.Log.Null, temporal.Metrics.None, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+priv fn rest(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+
+priv fn text_of(d: Option<temporal.api.taskqueue.v1.PollerScalingDecision>) -> str { if d is .Some(x) { "${x.poll_request_delta_suggestion}" } else { "nothing" } }
+
+priv fn begin(id: str, queue: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "by hand" }), task_queue: temporal.internal.task_queue(queue), request_id: "start-$id" })?
+}
+
+priv fn flow(queue: str) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: "w" })? ?? fail temporal.Error { kind: .Internal, message: "no task on $queue" }
+}
+
+priv fn answer(task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: [temporal.api.command.v1.Command]) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.to_vec(), identity: "w" })?
+}
+
+/// The task that starts `after_ms` after the poll for it.
+priv fn waited(queue: str, after_ms: i64) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    scope {
+        let poll = fork { flow(queue)? }
+        rest(after_ms)
+        let went = try begin(queue, queue)
+        let got = poll.join()
+        went?
+        got?
+    }
+}
+
+/// What comes with a query of a workflow that has closed, `after_ms` after the
+/// poll. The workflow's own task found a poll that waited, or the query would be
+/// one of two that came for one that did.
+priv fn queried(queue: str, after_ms: i64) -> str needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    answer(waited(queue, 300)?, [temporal.tests.complete()])?
+    scope {
+        let poll = fork { flow(queue)? }
+        rest(after_ms)
+        let asked = fork { temporal.Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: queue.clone() }), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) })? }
+        let got = poll.join()
+        let said: Option<temporal.Error> = if got is .Ok(task) { (try temporal.Frontend.respond_query_task_completed(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered, query_result: temporal.internal.to_wire_args([temporal.text("a")]) })).err() } else { .None }
+        let ended = asked.join()
+        let task = got?
+        if said is .Some(e) { fail e.clone() }
+        let _ = ended?
+        assert task.query.is_some()
+        text_of(task.poller_scaling_decision)
+    }
+}
+
+/// Four workflow tasks that had to wait, and three activities.
+priv fn backlog(queue: str) -> str needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for i in 0..4u64 { begin("$queue-$i", queue)? }
+    rest(300)
+    let said: Vec<str> = []
+    for i in 0..4u64 {
+        let task = flow(queue)?
+        said.push(text_of(task.poller_scaling_decision))
+        if i == 0 { answer(task, [temporal.tests.schedule_copy(queue, id, "a", [], 0) for id in ["a", "b", "c"]])? }
+    }
+    rest(300)
+    for _ in 0..3u64 {
+        let task = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: "w" })? ?? fail temporal.Error { kind: .Internal, message: "no activity" }
+        said.push(text_of(task.poller_scaling_decision))
+    }
+    std.text.join(said, " ")
+}
+
+priv fn stories(at: temporal.ClientOptions, suffix: str) needs { std.test.Asserts, temporal.Metrics, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Client.Live(at) } {
+        let said = scope {
+            let kept = fork { backlog("kept-$suffix")? }
+            let soon = fork { text_of(waited("soon-$suffix", 300)?.poller_scaling_decision) }
+            let late = fork { text_of(waited("late-$suffix", 5_300)?.poller_scaling_decision) }
+            let asked_soon = fork { queried("asked-soon-$suffix", 300)? }
+            let asked_late = fork { queried("asked-late-$suffix", 5_300)? }
+            let (a, b, c, d, e) = (kept.join(), soon.join(), late.join(), asked_soon.join(), asked_late.join())
+            [a?, b?, c?, d?, e?]
+        }
+        std.test.assert_eq("tasks that waited", said[0], "1 1 1 1 1 1 1")
+        std.test.assert_eq("a task soon after the poll", said[1], "nothing")
+        std.test.assert_eq("a task long after the poll", said[2], "-1")
+        std.test.assert_eq("a query soon after the poll", said[3], "nothing")
+        std.test.assert_eq("a query long after the poll", said[4], "-1")
+        let info = temporal.Frontend.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: "default" })?.namespace_info.clone() ?? temporal.api.namespace.v1.NamespaceInfo {}
+        let can = info.capabilities.clone() ?? temporal.api.namespace.v1.NamespaceInfo_Capabilities {}
+        std.test.assert_eq("the namespace says so, and turns it on for nobody", (can.poller_autoscaling, can.poller_autoscaling_auto_enroll), (true, false))
+    }
+}
+
+@tag("live")
+@timeout(ms: 60_000)
+test "a real server advises on the number of polls" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        stories(at, std.time.format_rfc3339(std.sys.Clock.wall()))?
+    }
+}
+
+/// Our server over gRPC, on stores that the caller provides.
+priv fn stories_on_ours() needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Commits, temporal.server.persistence.visibility.Visibility, std.test.Asserts, temporal.Metrics, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+    provide { temporal.server.Bugs.None, temporal.server.ColdReads.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc } {
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.server.serve_grpc(listener, stop) catch { temporal.server.Unsaved { message } => fail std.sys.io_of(std.os.EIO, message), _ => ? } }
+            let went = try stories(at, "ours")
+            stop.cancel()
+            server.join()?
+            if went is .Err(e) { std.test.fail_msg(e.message) }
+        }
+    }
+}
+
+@tag("slow")
+@timeout(ms: 60_000)
+test "our server advises on the number of polls over gRPC, in memory and in SQLite" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { temporal.server.Persistence.Memory } { stories_on_ours()? }
+        provide { std.sys.MemFs, temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.Persistence.Sqlite } { stories_on_ours()? }
+    }
+}
+
+priv fn at_ms(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+
+/// Our server's functions, in virtual time. A poll that waits asks again, and
+/// says since when.
+priv fn advice_at(mut qs: temporal.server.Queries, now: i64, since: i64, identity: str = "w") -> str needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), identity: identity.clone() }
+    if temporal.server.poll_workflow_or_query(mut qs, req, at_ms(now), .Some(at_ms(since)))? is .Some(task) { text_of(task.poller_scaling_decision) } else { "no task" }
+}
+priv fn start_at(mut qs: temporal.server.Queries, id: str, now: i64) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let _ = qs.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: temporal.internal.task_queue("q"), request_id: id.clone() }, at_ms(now))?
+    // Matching has the task from here on.
+    qs.tick(at_ms(now))?
+}
+
+priv fn check_advice() needs { std.test.Asserts, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, std.sys.Random } fails { temporal.Error } {
+    provide { temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc } {
+        let qs = temporal.server.Queries.new()
+        std.test.assert_eq("nothing yet", advice_at(mut qs, 0, 0)?, "no task")
+        start_at(mut qs, "a", 5_000)?
+        std.test.assert_eq("a poll of 5 seconds", advice_at(mut qs, 5_000, 0)?, "-1")
+        start_at(mut qs, "b", 6_000)?
+        std.test.assert_eq("one of a second", advice_at(mut qs, 6_000, 5_000)?, "nothing")
+        // This one came after the task, so 3 have come and 2 found a poll.
+        start_at(mut qs, "c", 7_000)?
+        std.test.assert_eq("more tasks than polls", advice_at(mut qs, 7_100, 7_100)?, "1")
+        // Long after that, a task that waited is all there is.
+        start_at(mut qs, "d", 100_000)?
+        std.test.assert_eq("a task that waited", advice_at(mut qs, 106_000, 100_001)?, "1")
+        for i in 0..12u64 { start_at(mut qs, "e$i", 200_000)? }
+        let said = [advice_at(mut qs, 201_000, 201_000)? for _ in 0..12u64]
+        std.test.assert_eq("ten at once", said.count({ s => s == "1" }), 10u64)
+    }
+}
+
+test "our server's advice follows how long polls and tasks have waited" {
+    provide { std.sys.MemFs, temporal.testing.internal.SeededRandom } {
+        provide { temporal.server.Persistence.Memory } { check_advice()? }
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.Persistence.Sqlite } { check_advice()? }
+    }
+}
