@@ -525,7 +525,7 @@ Each look is a query, and each step takes time to simulate. In the `each_*` func
 - `h.handle.send_update(..)` doesn't wait, so several updates can be open at once. Ask its handle for the `result()` later. If the server loses the update, it is sent again.
 - The client can't start, terminate, reset, describe or list workflows.
 
-The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`.
+The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`. One that takes a client as a closure and passes it on needs `@inline(always)`, as the compiler otherwise takes the closure for a task that can't fail.
 
 [acting_client_tests.blood](../pkg/testing/acting_client_tests.blood) and [client_tests.blood](../pkg/testing/client_tests.blood) have more.
 
