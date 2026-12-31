@@ -1745,7 +1745,7 @@ a program can use both:
 | **What is lost** | only that workflow task, update or query | the worker, with an attempt of each activity it ran |
 | **How** | workflow code runs in processes of its own | the whole worker does, and a new one is started |
 | **Costs** | about half a millisecond for each workflow task, and memory | nothing until there is a crash |
-| **Needs** | `allow_ffi: true` for `temporal` in `package.blood` | a directory to write to |
+| **Needs** | the package `temporal.runners`, with `allow_ffi: true` | a directory to write to |
 
 Without either, use a supervisor that starts the program again.
 
@@ -1759,17 +1759,16 @@ pub fn main() {
 }
 ```
 
-It calls C functions to fork processes, so the package that names the layer has to
-allow that in its `package.blood`:
+The layer is in a package of its own, as it calls C functions to fork processes. Add
+that package to the `deps` of your `package.blood`, and allow it to do so:
 
 ```blood
-Dep { name: "temporal", allow_ffi: true, caps: [.. as before ..] }
+Dep { name: "temporal.runners", source: .Git { url: "https://github.com/bravehager/temporal-blood", branch: "main", path: "pkg/runners" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
-Without it Blood refuses the program: "cannot provide
-`temporal.internal.CodeRunners.Forked`: package does not declare capability
-`.Ffi`". Provide the layer in the body of `main` itself. Programs that don't use it
-need none of this.
+If `allow_ffi` is missing, `blood pkg lock` says "direct dependency 'temporal.runners'
+requires allow_ffi: true". Nobody else has to allow anything: `temporal` itself calls no C
+functions. Provide the layer in the body of `main` itself, as only `main` may do that.
 
 `Worker.run` then starts a few processes, the runners, which run the code of
 workflows for it. Activities, local ones too, stay in the worker. If code traps, its
