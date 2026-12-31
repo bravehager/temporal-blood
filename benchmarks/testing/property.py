@@ -31,6 +31,7 @@ PYTHON_PARTS = 2 * CORES
 FIRST_BUG = 100_000  # more cases than any setup needs to find a planted bug
 PATIENCE = 180  # seconds for a planted bug
 SHRINKING = 3  # starts, in one process, whose search for a smaller case is waited for
+OTHER_ROUNDS = 3
 SMALLER = 120  # seconds for that
 OURS = "an order is never left half done"
 OUR_FAULTS = "whatever fails, no order is left half done"
@@ -189,7 +190,7 @@ def prepare(work, seeds):
         return path
 
     def go(parts):
-        return lambda cases: (["go", "test", "-count=1", ".", "-args", f"-rapid.checks={cases // parts}", "-rapid.nofailfile"], {"PARTS": str(parts)})
+        return lambda cases: (["go", "test", "-count=1", ".", "-args", f"-rapid.checks={cases // parts}", "-rapid.nofailfile"], {"PARTS": str(parts), "GOGC": "400"})
 
     orders = go_project("orders")
     bench.go_module(orders, env, bench.PINS["go_modules"])
@@ -264,7 +265,7 @@ CASES = {
     "check-faults": (100, 1000),
     "check-faults-release": (100, 1000, 10_000),
     "blood": (100, 1000),
-    "blood-release": (100, 1000, 10_000),
+    "blood-release": (100, 1000),
     "blood-faults": (1000,),
     "blood-faults-release": (100, 1000),
     # 200 at once for each core, so these are one and two examples of Hypothesis.
@@ -274,9 +275,13 @@ CASES = {
 }
 
 
+# What the main numbers come from is measured in more rounds.
+MAIN = ("python-skip", "check-release", "go")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--rounds", type=int, default=7, help="of the main setups. The others have three")
     parser.add_argument("--starts", type=int, default=20, help="searches for each planted bug")
     parser.add_argument("--seed", type=int, default=None, help="of the order, and of Blood's cases")
     parser.add_argument("--work", type=Path, default=None, help="an empty directory for the projects, kept afterward")
@@ -300,7 +305,7 @@ def main():
         rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items()}
         for number in range(options.rounds):
             log(f"Round {number + 1} of {options.rounds}")
-            turn = [(name, n) for name, counts in CASES.items() for n in counts]
+            turn = [(name, n) for name, counts in CASES.items() for n in counts if name in MAIN or number < OTHER_ROUNDS]
             order.shuffle(turn)
             for name, n in turn:
                 rates[name][str(n)].append(all_pass(setups[name], n, work))

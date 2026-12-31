@@ -74,6 +74,13 @@ def per_minute(sizes):
     return 60 * (cases_in(many) - cases_in(few)) / (median(seconds(many)) - median(seconds(few)))
 
 
+def rate_range(sizes):
+    """Cases a minute in each round, the lowest and the highest."""
+    few, many = (sizes[str(n)] for n in sorted(map(int, sizes))[-2:])
+    each = [60 * (m["cases"] - f["cases"]) / (m["seconds"] - f["seconds"]) for f, m in zip(few, many)]
+    return min(each), max(each)
+
+
 def seconds_for(sizes, cases):
     """What `cases` cases take, and whether that was calculated."""
     if str(cases) in sizes:
@@ -99,7 +106,7 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
     lines = []
     for key, (name, how) in rows.items():
         measured = raw["rates"][key]
-        line = [name, how.format(parts=raw["python_parts"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "")]
+        line = [name, how.format(parts=raw["python_parts"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "" if len(next(iter(measured.values()))) == 1 else " ({} to {})".format(*map(rounded, rate_range(measured))))]
         for cases in sizes:
             if cases < min(map(int, measured)):
                 line.append("-")
@@ -175,7 +182,7 @@ def render(raw):
 
 A property test runs a workflow with random input and random trouble, and checks what must hold each time. This compares how many cases each setup tries, and how soon it finds a bug. The [README](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md#property-tests) says how, and what the workflows do.
 
-Times are of the whole command, compiled before. They are medians of {rounds} rounds, with the middle half in brackets. A time that is only in brackets is calculated from the smaller runs. Cases per minute are counted once the tests run, or with starting where there is a *.
+Times are of the whole command, compiled before. They are medians of {rounds} rounds for Python in its main form, `check --release` without faults and Go on all cores, and of {len(raw["rates"]["check"]["100"])} for the rest, with the middle half in brackets. A time that is only in brackets is calculated from the smaller runs. Cases per minute are counted once the tests run, with the lowest and highest of the rounds in brackets, or with starting where there is a *.
 
 {short(raw)}
 

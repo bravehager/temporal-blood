@@ -45,18 +45,81 @@ Provide what the workflow uses inside the loop, so every run starts afresh. A wo
 
 ## Simulate faults at random
 
-`simulate` finds what takes several faults, or an unusual order of tasks:
+`simulate` finds what takes several faults, or an unusual order of tasks. Faults stop after a while, so a correct workflow always finishes. There are two ways to run it many times.
+
+### The same test in both ways
+
+With `check`, the test is a function that takes a tape, a property:
 
 ```blood
-test "an order is charged once" (seed: u64, mut tape: std.Tape) {
-    provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker }
+
+@derive(temporal.testing.Property)
+fn charged_once(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+    provide { Shop } {
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+        assert Ledger.charges("order-1") == 1
+    }
+}
+
+test "an order is charged once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property) }
+}
+```
+
+```sh
+blood test -k "an order is charged once"
+```
+
+With a seed, the test itself takes the tape:
+
+```blood
+test "an order is charged once, for each seed" (seed: u64, mut tape: std.Tape) {
+    provide { Shop } {
         let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
         assert Ledger.charges("order-1") == 1
     }
 }
 ```
 
-`blood test` runs the test for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--seeds 0:500 --release`, which [runs twice as many in the same time](#how-long-a-test-takes) as without `--release`. Faults stop after a while, so a correct workflow always finishes.
+```sh
+blood test --release -k "for each seed" --seeds 0:500
+```
+
+| | `check` | With a seed |
+|---|---|---|
+| Best for | What must always hold | A quick random test, or a look at one seed |
+| Cases | 1,000, or `cases: 10_000` | 8, or `--seeds 0:500` |
+| Cases per second, `--release` | 15,000 | 480 |
+| Cases per second, not optimized | 3,000 | 250 |
+| Cores | All | One |
+| A failure shows | The smallest case it finds, and what was wrong | The case as it was |
+| To repeat it | `replay: "bt1_.."`, which it prints | `--seeds 57:1`, which it prints |
+| To try new cases | `TEMPORAL_PROPERTY_SEED=5000` | `--seeds 5000:500` |
+
+The speed is for this test, on a virtual machine with 4 cores at 2.1 GHz.
+
+Take `check`, unless you want one quick random test or one exact seed.
+
+### More about `check`
+
+One property can have a quick test and a long one:
+
+```blood
+@tag("slow")
+test "an order is charged once, in many cases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property, cases: 10_000) }
+}
+```
+
+- **Input.** The tape gives a case its input too: `tape.pick(100)` is a number below 100, and `tape.vec(20) { mut t => .. }` a list of up to 20. Such a list gets shorter more easily than one from a loop up to `tape.pick(20)`.
+- **What fails a case.** An `assert`, a failure that it raises, a trap, or taking more than 10 seconds. What a case uses goes in a `provide` of its own, so each starts afresh.
+- **The smallest case.** `check` looks up to 10 seconds for a smaller case that fails too: with less input, fewer faults and round times. What it finds can still have a fault that isn't needed.
+- **The same cases each time**, so a test doesn't fail one day and pass the next. `TEMPORAL_PROPERTY_SEED` sets the first seed. A job in CI can try new ones each time with `TEMPORAL_PROPERTY_SEED=$((GITHUB_RUN_NUMBER * 100000))`.
+- **Time.** `blood test` stops a test after 30 seconds. For more cases than fit in that, add `--timeout 300`.
+- **Other processes.** An `assert` that fails ends its process. So `check` runs the cases in a second one, which runs the same test from its start. Do nothing before `check` that mustn't happen twice.
+
+### What goes wrong
 
 By default anything can go wrong with Temporal and the workers. In half of the runs, each seed picks a few of the faults and how often they strike. In the other half only workers fail, but often, because many mistakes show only after several lost attempts in a row. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
 
@@ -622,7 +685,7 @@ Four things make a difference on your side:
 - **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. The same goes for CI: with a restored compiler cache, all tests after such a change take about 5 seconds instead of 14 if the job that saved the cache also ran `blood check`. Blood goes by the project's path, so a cache copied to another path doesn't count as checked. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
 - **Keep long activities and handlers in functions.** If the operation in the `layer` only calls a plain function, a test after a change in that function takes 1.6 seconds there, not 5. The price is that the signature is written once more, so it isn't worth it for a few lines. This tip can go once Blood has fixed that bug.
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
-- **Use `--release` for hundreds of seeds.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
+- **Use `--release` for hundreds of seeds, or many thousand cases of a property.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
 
 ## Which test to write
 
@@ -632,7 +695,7 @@ Four things make a difference on your side:
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
 | What a workflow with handlers does in every order of signals and updates | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
-| What must hold when several do, in any order | `simulate` |
+| What must hold when several do, in any order | `simulate` in a [property](#the-same-test-in-both-ways) |
 | What must hold when Temporal is slow or down, or all your workers are | `simulate` with `during` |
 | What must hold when activities fail for good | `simulate` with `activities_fail` |
 | What must hold wherever the workflow is terminated | `each_termination` |
@@ -885,7 +948,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), looks at containers with limits as a tuner does (`tools/check-tuner.sh`, which needs Docker), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), looks at containers with limits as a tuner does (`tools/check-tuner.sh`, which needs Docker), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds and 2,000 cases of properties that are always the same, and as many that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 The tests that need nothing run in four parts (`tools/test-part.sh`), since compiling and running all of them at once takes about 14 GB of memory.
 

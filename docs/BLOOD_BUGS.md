@@ -16,6 +16,9 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 | [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
 | [Small blocks that another thread frees aren't used again](#12-small-blocks-that-another-thread-frees-arent-used-again) | Found in an experiment with a server that keeps its records in a bucket. It grew by 20 KB for each closed workflow, until the thread that made the records freed them too |
+| [An `assert` or a trap in a property isn't made smaller](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller) | A wish. `temporal.testing.check` runs the cases in a second process, and each try for a smaller one in a process of its own (`pkg/testing/property.blood`) |
+| [`verify.property` uses one core](#14-verifyproperty-uses-one-core) | A wish. It is why a property is a function with `@derive(temporal.testing.Property)` and not a closure: a type can go to another thread |
+| [A derive can't write a test](#15-a-derive-cant-write-a-test) | A wish. A property that is a function with a derive needs a `test` beside it that only calls it |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -906,3 +909,133 @@ The owner could take such blocks back when it runs out: `SLAB_RFREED` has a bit 
 
 **Kind**
 - Memory grows without a bound
+
+## 13. An `assert` or a trap in a property isn't made smaller
+
+Title: [verify] Treat a failed `assert` or a trap in the body of `verify.property` as a failed case: shrink it, and print its replay token
+
+Labels: `enhancement`, `verify`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", test_deps: [Dep { name: "verify", source: .Blood }] }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn small(n: u64) -> bool { n < 700 }
+
+test "says whether it held" { verify.property(trials: 100) { mut t => small(t.pick(1_000)) } }
+
+test "asserts" { verify.property(trials: 100) { mut t => assert small(t.pick(1_000)); true } }
+
+test "traps" {
+    verify.property(trials: 100) { mut t =>
+        let xs = [0u8; 700]
+        xs[t.pick(1_000)] == 0
+    }
+}
+```
+
+**Command**
+```sh
+blood test
+```
+
+**Expected vs actual**
+- Wish: each test names the smallest case, 700, and prints a token for it.
+- Actual: only the first does. `asserts` prints the line of the `assert`, and `traps` prints `index 748 out of bounds for len 700`. Neither says which case it was or gives a token.
+
+`assert` is what one writes first in a test, and it says what it compared. A `bool` doesn't. A trap ends the process, so to shrink one, each smaller case needs a process of its own. We do that with `std.sys.Process.self_path`. It relies on a test program doing the same test again when it gets the same arguments, which isn't documented.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Missing feature
+
+## 14. `verify.property` uses one core
+
+Title: [verify] Run the trials of `verify.property` on all cores
+
+Labels: `enhancement`, `performance`, `verify`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+With the `package.blood` of [the one above](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller), and in `main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn work(n: u64) -> u64 {
+    let x = n + 1
+    for _ in 0..1_000_000 { x = x ^ x.wrapping_mul(6364136223846793005u64) >> 7 }
+    x
+}
+
+test "slow cases" { verify.property(trials: 2_000) { mut t => work(t.pick_any() >> 1) != 1 } }
+```
+
+**Command**
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --release --self-profile
+```
+
+**Expected vs actual**
+- Wish: `test_run` takes the time of the work, divided by the cores.
+- Actual: 3.3 to 3.9 s, on one core.
+
+Each trial has a seed of its own, so they don't depend on each other. A caller can't spread them either: the body is a closure, and one that is a parameter can't go to `std.tasks.par_map_dynamic`. A named function can.
+
+**Cause**
+`verify.check` runs its trials in a loop.
+
+**Kind**
+- Slow code
+
+## 15. A derive can't write a test
+
+Title: [compiler] Let a derive write a `test`
+
+Labels: `enhancement`, `compiler`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+None: `std.meta.Item` has `Layer`, `Fn`, `Type`, `Struct`, `Impl` and `Const`, and nothing for a test.
+
+**Command**
+```sh
+blood show std.meta.Item
+```
+
+**Expected vs actual**
+- Wish: `@derive(Property) fn mailed_once(mut t: std.Tape) { ... }` is a test by itself, with the function's name.
+- Actual: one has to write `test "mailed once" { ... check(mailed_once_property) }` beside it. A derived function can't do that part either, as only `main` and a `test` may provide layers such as `std.tasks.PoolTasks`.
+
+**Kind**
+- Missing feature
