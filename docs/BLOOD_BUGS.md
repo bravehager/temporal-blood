@@ -1,17 +1,18 @@
 # Bugs found in Blood
 
-Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix.
+Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix. The links to Blood's source are to 0.0.26, where we found the first two.
 
 | Bug | What it means for us |
 |---|---|
 | [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
-| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes four to ten times as long |
+| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes five times as long |
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
 | [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
+| [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -20,7 +21,7 @@ Title: [compiler] On `--engine vm`, a value held in a `Mutex` is never reclaimed
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -101,7 +102,7 @@ Title: [compiler] On `--engine vm`, the 1,024 bytes reserved for each fiber are 
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -182,7 +183,7 @@ Title: [compiler] A closure passed straight to a call is refused as "unsupported
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -261,7 +262,7 @@ Title: [compiler] A function clears a temporary for every `match` arm that moves
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -318,14 +319,14 @@ pub fn main() needs { std.sys.Stdio } fails { Bad } {
 
 | Arms | Time per call | Calls of `memset` in `read` |
 |---|---|---|
-| 1 | 203 and 213 ns | 2 |
-| 4 | 251 and 260 ns | 12 |
-| 15 | 465 and 485 ns | 45 |
-| 60 | 2515 and 3200 ns | 181 |
+| 1 | 202 and 211 ns | 2 |
+| 4 | 287 and 298 ns | 12 |
+| 15 | 538 and 555 ns | 45 |
+| 60 | 2591 and 2603 ns | 181 |
 
 With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
 
-In our case it is `HistoryEvent.merge_reader`, which bproto wrote for a `oneof` of 60 messages. gdb counts 62 calls of `memset` with 2,936 bytes for each event read, which is 182 KB for an event of about 45 bytes. A history of 2405 events takes 12 ms to read. With each arm in its own function it takes 2.1 ms. Two fixes are possible: clear a temporary only in the arm that uses it, or have bproto write a function per arm.
+In our case it is the reader of `HistoryEvent`, which bproto wrote for a `oneof` of 60 messages. A history of 2400 events, with 26 bytes each, takes 15 ms to read. With each arm in its own function it takes 2.8 ms. With what bproto of 0.0.26 wrote, gdb counted 62 calls of `memset` with 2,936 bytes for each event. Two fixes are possible: clear a temporary only in the arm that uses it, or have bproto write a function per arm.
 
 **Cause**
 Seen in the machine code: the function begins with a row of `memset` calls, one per temporary, each as large as the field. Not traced in the compiler.
@@ -340,7 +341,7 @@ Title: [std] A program can't tell threads on one CPU from forks that take turns
 Labels: `enhancement`, `std`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -393,7 +394,7 @@ Title: [bsqlite] `exec_params` and `query_params` parse and plan the same SQL on
 Labels: `bug`, `performance`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -403,8 +404,8 @@ Linux x86_64
 
 ```blood
 Package {
-    name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Clock, .Fs, .Stdio]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
 ```
 
@@ -466,7 +467,7 @@ pub fn main() needs { std.sys.Stdio } fails { bsqlite.Error } {
 
 **Expected vs actual**
 - Expected: the second call with the same SQL takes about as long as a statement that is prepared once, because the connection keeps the last few plans. Many SQLite drivers do that.
-- Actual, three runs: 10.8 to 10.9 us a call with `exec_params`, and 4.8 us with one `Statement`.
+- Actual, three runs: 11.7 to 13.3 us a call with `exec_params`, and 5.2 to 5.6 us with one `Statement`.
 
 In our case the stores make a few dozen different calls, over and over. By profile, 16% of the server's CPU goes to parsing and planning them. A `Statement` for each would avoid that. But it is linear, needs the connection for `step`, `reset` and `finish`, and has to be ended on every path.
 
@@ -483,7 +484,7 @@ Title: [bsqlite] After one `Error.Full`, a connection answers `Error.Io` for goo
 Labels: `bug`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -493,8 +494,8 @@ Linux x86_64
 
 ```blood
 Package {
-    name: "repro", version: "0.1.0", caps: [.Clock, .Fs, .Stdio]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    name: "repro", version: "0.1.0", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
 ```
 
@@ -545,7 +546,7 @@ Title: [bproto] A message with a `oneof` is as large as the largest message in i
 Labels: `enhancement`, `performance`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -591,3 +592,65 @@ A Blood enum has room for its largest case, and bproto puts each message into it
 
 **Kind**
 - Slow code
+
+## 9. `..` in a layer leaves out `priv` operations
+
+Title: [compiler] A layer with `..` doesn't forward the service's `priv` operations, and nothing says so
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+shareable service Store {
+    fn size() -> u64 { 0 }
+    priv fn limit() -> u64 { 0 }
+    fn name() -> str { "" }
+}
+
+layer Store.Live: Store {
+    fn size() -> u64 { 7 }
+    fn limit() -> u64 { 7 }
+}
+
+layer Store.Named: Store needs { Store } {
+    fn name() -> str { "named" }
+    ..
+}
+
+test "what the layer below says comes through" {
+    provide { Store.Live, Store.Named } {
+        assert Store.size() == 7
+        assert Store.limit() == 7
+    }
+}
+
+pub fn main() -> u8 { 0 }
+```
+
+`blood check`, `blood lint` and `blood test .`.
+
+**Expected vs actual**
+- Expected: `Store.limit()` is 7, as `Store.size()` is. `Store.Named` only changes `name`. If `..` isn't meant for `priv` operations, `blood check` refuses the layer or `blood lint` warns, since it is in the namespace that may name them.
+- Actual: `Store.limit()` is 0, the default in the service. `check` and `lint` find nothing.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Wrong result

@@ -33,6 +33,12 @@ priv fn schema() -> str {
         PRIMARY KEY (shard_id, namespace_id, workflow_id)
     );
     CREATE INDEX IF NOT EXISTS current_executions_by_workflow ON current_executions (namespace_id, workflow_id);
+    CREATE TABLE IF NOT EXISTS current_chasm_executions (
+        shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, business_id TEXT NOT NULL, archetype_id INTEGER NOT NULL, run_id TEXT NOT NULL,
+        create_request_id TEXT NOT NULL, state INTEGER NOT NULL, status INTEGER NOT NULL, start_time INTEGER, last_write_version INTEGER NOT NULL,
+        data BLOB NOT NULL, data_encoding TEXT NOT NULL,
+        PRIMARY KEY (shard_id, namespace_id, business_id, archetype_id)
+    );
     CREATE TABLE IF NOT EXISTS activity_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, schedule_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, schedule_id));
     CREATE TABLE IF NOT EXISTS child_execution_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, initiated_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, initiated_id));
     CREATE TABLE IF NOT EXISTS request_cancel_info_maps (shard_id INTEGER NOT NULL, namespace_id TEXT NOT NULL, workflow_id TEXT NOT NULL, run_id TEXT NOT NULL, initiated_id INTEGER NOT NULL, data BLOB NOT NULL, data_encoding TEXT, PRIMARY KEY (shard_id, namespace_id, workflow_id, run_id, initiated_id));
@@ -243,7 +249,7 @@ priv fn sqlite_create(mut db: bsqlite.Database, mut kept: KeptRuns, at: ShardRef
     lock_shard(mut db, at)?
     let shard = at.id
     let p: Vec<bsqlite.OwnedVal> = [int(shard.to_i64()), txt(NAMESPACE_ID), txt(state.workflow_id)]
-    let cur = query(mut db, "SELECT run_id, status FROM current_executions WHERE shard_id = ? AND namespace_id = ? AND workflow_id = ?", move p)?
+    let cur = query(mut db, "SELECT run_id, status FROM ${if state.standalone.is_some() { CURRENT_ACTIVITY } else { "current_executions WHERE shard_id = ? AND namespace_id = ? AND workflow_id = ?" }}", move p)?
     if cur.len() > 0 && cell_int(cur, 0, 1) == temporal.api.enums.v1.WorkflowExecutionStatus.Running.to_i32().to_i64() {
         fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: cell_text(cur, 0, 0) }
     }
@@ -327,11 +333,18 @@ priv fn sqlite_complete_visibility_tasks(mut db: bsqlite.Database, shard: u64, l
     let _ = exec(mut db, "DELETE FROM visibility_tasks WHERE shard_id = ? AND task_id <= ?", [int(shard.to_i64()), int(last.to_i64())])?
 }
 
+/// Selects the current run of an activity without a workflow.
+priv const CURRENT_ACTIVITY: str = "current_chasm_executions WHERE shard_id = ? AND namespace_id = ? AND business_id = ? AND archetype_id = $ACTIVITY_ARCHETYPE"
+
 /// Makes `state`'s run its workflow ID's current one, or notes its new state.
 priv fn set_current(mut db: bsqlite.Database, shard: u64, state: MutableState, r: RunRecord) needs { std.sys.Fs } fails { Executions.Error } {
     let p = of_run(shard, state.workflow_id, state.run_id, [
         txt(r.state.create_request_id), int(r.state.state.to_i32().to_i64()), int(r.state.status.to_i32().to_i64()), int(state.start_time.ns), int(0), blob(r.state.encode()), txt(ENCODING),
     ])
+    if state.standalone.is_some() {
+        let _ = exec(mut db, "INSERT OR REPLACE INTO current_chasm_executions (shard_id, namespace_id, business_id, archetype_id, run_id, create_request_id, state, status, start_time, last_write_version, data, data_encoding) VALUES (?, ?, ?, $ACTIVITY_ARCHETYPE, ?, ?, ?, ?, ?, ?, ?, ?)", move p)?
+        return
+    }
     let _ = exec(mut db, "INSERT OR REPLACE INTO current_executions (shard_id, namespace_id, workflow_id, run_id, create_request_id, state, status, start_time, last_write_version, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", move p)?
 }
 
@@ -362,11 +375,12 @@ priv fn write_parts(mut db: bsqlite.Database, shard: u64, state: MutableState, o
         let p = of_run(shard, state.workflow_id, state.run_id, [txt(t.timer_id), blob(t.encode()), txt(ENCODING)])
         let _ = exec(mut db, "INSERT OR REPLACE INTO timer_info_maps (shard_id, namespace_id, workflow_id, run_id, timer_id, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?)", move p)?
     }
-    // A run keeps its machine.
-    if new.machine is .Some(n) && old.machine != new.machine {
-        let metadata = n.metadata.clone() ?? temporal.server.api.persistence.v1.ChasmNodeMetadata {}
-        let data = if n.data is .Some(b) { b.data.clone() } else { [] }
-        let p = of_run(shard, state.workflow_id, state.run_id, [txt(""), blob(metadata.encode()), txt(ENCODING), blob(data), txt(ENCODING)])
+    // None ever goes.
+    for n in new.nodes {
+        if old.nodes.contains(n) { continue }
+        let metadata = n.node.metadata.clone() ?? temporal.server.api.persistence.v1.ChasmNodeMetadata {}
+        let data = if n.node.data is .Some(b) { b.data.clone() } else { [] }
+        let p = of_run(shard, state.workflow_id, state.run_id, [txt(n.path), blob(metadata.encode()), txt(ENCODING), blob(data), txt(ENCODING)])
         let _ = exec(mut db, "INSERT OR REPLACE INTO chasm_node_maps (shard_id, namespace_id, workflow_id, run_id, chasm_path, metadata, metadata_encoding, data, data_encoding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", move p)?
     }
     // Signals are only ever added, but a machine forgets the oldest.
@@ -441,7 +455,7 @@ priv fn update_run(mut db: bsqlite.Database, mut kept: KeptRuns, shard: u64, mov
     insert_transfers(mut db, shard, transfers)?
     if visibility is .Some(t) { insert_visibility(mut db, shard, t)? }
     // Its row has nothing else of the run.
-    if r.state != old.state && sqlite_current(mut db, state.workflow_id)? == .Some(state.run_id.clone()) { set_current(mut db, shard, state, r)? }
+    if r.state != old.state && sqlite_current_of(mut db, state)? == .Some(state.run_id.clone()) { set_current(mut db, shard, state, r)? }
     append_events(mut db, shard, state, move events)?
 }
 
@@ -459,6 +473,8 @@ priv fn sqlite_delete_current(mut db: bsqlite.Database, at: ShardRef, workflow_i
     errdefer rollback(mut db)
     lock_shard(mut db, at)?
     let _ = exec(mut db, "DELETE FROM current_executions WHERE $RUN", of_run(at.id, workflow_id, run_id, []))?
+    // A run ID is of one of the two.
+    let _ = exec(mut db, "DELETE FROM $CURRENT_ACTIVITY AND run_id = ?", of_run(at.id, workflow_id, run_id, []))?
     let _ = exec(mut db, "RELEASE w", [])?
 }
 
@@ -544,10 +560,10 @@ priv fn sqlite_load(mut db: bsqlite.Database, run_id: str) -> MutableState needs
     r.timers.sort_by { (a: temporal.server.api.persistence.v1.TimerInfo, b: temporal.server.api.persistence.v1.TimerInfo) -> Ordering => a.started_event_id.cmp(b.started_event_id) }
     let signals = query(mut db, "SELECT signal_id FROM signals_requested_sets WHERE $RUN ORDER BY rowid", of_run(shard, workflow_id, run_id, []))?
     r.signal_requested_ids = [cell_text(signals, i, 0) for i in 0..signals.len()]
-    let nodes = query(mut db, "SELECT metadata, data FROM chasm_node_maps WHERE $RUN", of_run(shard, workflow_id, run_id, []))?
-    if nodes.len() > 0 {
-        let metadata = temporal.server.api.persistence.v1.ChasmNodeMetadata.decode(cell_blob(nodes, 0, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable machine") }
-        r.machine = .Some(temporal.server.api.persistence.v1.ChasmNode { metadata: .Some(metadata), data: .Some(temporal.api.common.v1.DataBlob { encoding_type: .Proto3, data: cell_blob(nodes, 0, 1) }) })
+    let nodes = query(mut db, "SELECT metadata, data, chasm_path FROM chasm_node_maps WHERE $RUN ORDER BY chasm_path", of_run(shard, workflow_id, run_id, []))?
+    for i in 0..nodes.len() {
+        let metadata = temporal.server.api.persistence.v1.ChasmNodeMetadata.decode(cell_blob(nodes, i, 0).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable node") }
+        r.nodes.push(NamedNode { path: cell_text(nodes, i, 2), node: temporal.server.api.persistence.v1.ChasmNode { metadata: .Some(metadata), data: data_blob(cell_blob(nodes, i, 1)) } })
     }
     let buffered = query(mut db, "SELECT data FROM buffered_events WHERE $RUN ORDER BY id", of_run(shard, workflow_id, run_id, []))?
     for i in 0..buffered.len() {
@@ -592,6 +608,15 @@ priv fn sqlite_current(mut db: bsqlite.Database, workflow_id: str) -> Option<str
     if rows.len() == 0 { .None } else { .Some(cell_text(rows, 0, 0)) }
 }
 
+priv fn sqlite_current_activity(mut db: bsqlite.Database, activity_id: str) -> Option<str> needs { std.sys.Fs } fails { Executions.Error } {
+    let shard = shard_of(activity_id, decided_shard_count(mut db, 1)?)
+    let rows = query(mut db, "SELECT run_id FROM $CURRENT_ACTIVITY", [int(shard.to_i64()), txt(NAMESPACE_ID), txt(activity_id)])?
+    if rows.len() == 0 { .None } else { .Some(cell_text(rows, 0, 0)) }
+}
+
+/// The current run of the ID that `state`'s run has.
+priv fn sqlite_current_of(mut db: bsqlite.Database, state: MutableState) -> Option<str> needs { std.sys.Fs } fails { Executions.Error } { if state.standalone.is_some() { sqlite_current_activity(mut db, state.workflow_id)? } else { sqlite_current(mut db, state.workflow_id)? } }
+
 priv fn sqlite_runs(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { Executions.Error } {
     let rows = query(mut db, "SELECT run_id FROM executions ORDER BY rowid", [])?
     [cell_text(rows, i, 0) for i in 0..rows.len()]
@@ -626,6 +651,7 @@ pub layer Executions.Sqlite: Executions needs { temporal.server.persistence.sqli
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_history_by_batch(mut d, run_id)? } }
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => joined(read_batches(mut d, branch, from.to_i64(), upto.to_i64())?) } }
     fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_current(mut d, workflow_id)? } }
+    fn current_activity(activity_id: str) -> Option<str> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_current_activity(mut d, activity_id)? } }
     fn runs() -> Vec<str> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_runs(mut d)? } }
     fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_timer_tasks(mut d, shard_id, after, upto, limit)? } }
     fn complete_timer_tasks(shard_id: u64, last: TimerKey) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_complete_timer_tasks(mut d, shard_id, last)? } }

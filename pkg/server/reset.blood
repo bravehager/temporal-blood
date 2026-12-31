@@ -9,16 +9,23 @@ priv const RESETTER: str = "history-resetter"
 /// The request ID Temporal gives a workflow task that no worker took.
 priv const NO_REQUEST: str = "emptyUuid"
 
-/// Why something a reset should do to the new run is refused, if it is.
-priv fn unsupported_operation(ops: [temporal.api.workflow.v1.PostResetOperation]) -> Option<str> {
+/// The changes to its options that a reset asks for in the new run. Temporal's
+/// server refuses everything else that it could do there.
+priv fn Queries.wanted_changes(mut qs: Queries, ops: [temporal.api.workflow.v1.PostResetOperation], task_queue: str) -> Vec<temporal.api.workflow.v1.PostResetOperation_UpdateWorkflowOptions> needs { temporal.server.persistence.tasks.Tasks, Dispatch } fails { temporal.Error } {
+    let out: Vec<temporal.api.workflow.v1.PostResetOperation_UpdateWorkflowOptions> = []
     for op in ops {
-        return .Some(match op.variant {
-            .None => "unsupported post reset operation: <nil>",
-            .Some(.SignalWorkflow(_)) => "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_",
-            .Some(.UpdateWorkflowOptions(_)) => "unsupported post reset operation: the temporal-blood server does not update workflow options",
-        })
+        match op.variant {
+            .None => fail error(.InvalidArgument, "unsupported post reset operation: <nil>"),
+            .Some(.SignalWorkflow(_)) => fail error(.InvalidArgument, "unsupported post reset operation: *workflow.PostResetOperation_SignalWorkflow_"),
+            .Some(.UpdateWorkflowOptions(u)) => {
+                // Temporal v1.33.0 crashes on it (docs/TEMPORAL_BUGS.md).
+                if u.update_mask.is_none() { fail error(.InvalidArgument, "UpdateMask is required") }
+                if u.workflow_execution_options is .Some(asked) { qs.check_override(asked.versioning_override, temporal.internal.task_queue(task_queue))? }
+                out.push(u.clone())
+            },
+        }
     }
-    .None
+    out
 }
 
 /// What came after the point and is sent to the new run too.
@@ -43,14 +50,15 @@ priv fn reapplied(req: temporal.api.workflowservice.v1.ResetWorkflowExecutionReq
 /// the workflow from there. Activities and timers that were pending are
 /// pending again: the activities start over, and the timers fire when they
 /// would have. Signals that came later are sent again, and so are the updates
-/// accepted later. Child workflows started before the point now belong to the
+/// accepted later, and what clients changed of its options. Then the request can
+/// change those once more. Child workflows started before the point now belong to the
 /// new run, which is told what became of them since.
-fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest, execution: temporal.api.common.v1.WorkflowExecution, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let base = load_named(.Some(execution.clone()))?
     if base.machine.is_some() { fail not_for_clients(base) }
     let finish = req.workflow_task_finish_event_id
     if finish <= 1 || finish >= base.next_event_id.to_i64() { fail error(.InvalidArgument, "Workflow task finish ID must be > 1 && <= workflow last event ID.") }
-    if unsupported_operation(req.post_reset_operations.view_of()) is .Some(why) { fail error(.InvalidArgument, why) }
+    let changes = qs.wanted_changes(req.post_reset_operations.view_of(), base.task_queue)?
 
     // `.None`: the run that was the current one is deleted.
     let current_id = temporal.server.persistence.executions.Executions.current_run(execution.workflow_id) catch { e => fail error_from_executions(e) }
@@ -82,9 +90,15 @@ fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Reset
     t.state.owner = base_owner
     t.fail_for_reset(base_run_id, req.reason, finish)?
     t.reapply_all(reapplied(req), base_run_id, batches, finish.to_u64(), current_id ?? "", closing)?
+    for c in changes {
+        let mask = c.update_mask ?? google.protobuf.FieldMask {}
+        let _ = t.change_options(c.workflow_execution_options ?? temporal.api.workflow.v1.WorkflowExecutionOptions {}, mask.paths.view_of(), "")?
+    }
     // At once, also in a run that began with a backoff.
     if t.state.workflow_task == .Idle { t.schedule_workflow_task(1) }
-    for a in t.state.activities.clone() { t.transfer(.Activity, a.task_queue, a.scheduled_id, a.attempt) }
+    // Those that a change of the options has given to matching are among them.
+    t.transfers.retain { x => !(x.kind is .Activity) }
+    for a in t.state.activities.clone() { t.transfer(.Activity, a.task_queue, a.scheduled_id, a.task_stamp()) }
     // One that has started may still wait for its first workflow task.
     if !Bugs.planted(.ResetForgetsChildren) { for c in t.state.children.clone() { t.transfer(.StartChild, "", c.initiated_id, 0) } }
     // Passed on again, as on Temporal's server, if the answer came after the reset point.
@@ -100,6 +114,7 @@ fn Queries.reset_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Reset
         },
         .None => { let from = qs.take_base(move base, run_id, now)?; qs.create_again(move from, move new, now)? },
     }
+    for c in changes { if c.workflow_execution_options is .Some(asked) { qs.note_override(asked.versioning_override, now) } }
     temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse { run_id }
 }
 
@@ -216,7 +231,7 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
             state.children[i].started_id = id
         },
         .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => state.cancel_requested = true,
-        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => state.attach(a.attached_request_id, id),
+        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => { let _ = apply_options(mut state, a); state.attach(a.attached_request_id, id) },
         .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) => set_update(mut state, requested_id(a.request), .Admitted { admitted_id: id, batch_id }),
         .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => set_update(mut state, a.protocol_instance_id, .Accepted { accepted_id: id }),
         .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => set_update(mut state, if a.meta is .Some(m) { m.update_id.clone() } else { "" }, .Completed { completed_id: id, batch_id }),
@@ -301,10 +316,7 @@ priv fn Transaction.reapply(mut t: Transaction, what: Reapplied, e: temporal.api
             t.events[t.events.len() - 1].links = e.links.clone()
         },
         // Whatever the request leaves out.
-        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => {
-            let now = t.now
-            t.arrive([options_updated(now, a, e.links)])
-        },
+        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => if !Bugs.planted(.ResetForgetsOptions) { t.update_options(a, e.links) },
         .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) if what.updates => t.add_admitted(a.request, a.origin)?,
         // One without its request was admitted by an event before it.
         .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) if what.updates && a.accepted_request.is_some() => t.add_admitted(a.accepted_request, .Reapply)?,
