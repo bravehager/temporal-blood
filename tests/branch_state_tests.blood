@@ -1,0 +1,292 @@
+/// Branches of `temporal.all` and `temporal.both` that share the workflow's
+/// state, wait for it, and receive signals. In what order they do is part of
+/// the promise: a replay has to find the same.
+namespace temporal.branch_state_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Bell { fn ring(who: str) -> str; }
+pub layer Bell.Live: Bell { fn ring(who: str) -> str { who.clone() } }
+
+/// What the branches do.
+@derive(std.Json, Copy, Eq, Show) pub enum Play {
+    /// One waits for what the next one changes later.
+    WaitForEachOther
+    /// Each writes its name whenever its timer fires, and they fire together.
+    WriteTogether
+    /// Each waits until it is its turn, last item first, all in one step.
+    CountDown
+    /// Each waits for a signal handler and an update handler.
+    WaitForHandlers
+    /// Each receives the same signal.
+    Receive
+    /// Groups in groups, which wait for one another.
+    Nest
+    /// The branches are a handler's.
+    InHandler
+    /// They use the memo, the current details and whether handlers are done.
+    ReadAll
+    /// They wait with a time limit, and one for another's timer to be canceled.
+    Limits
+    /// Local activities and others, taking turns.
+    Ring
+    /// One fails after it has changed the state.
+    Fail
+    /// One changes the state and then begins a group of its own, and so does a
+    /// handler. Who waits for that sees it in the same workflow task.
+    AtOnce
+}
+
+pub struct Board { pub log: Vec<str> = [], pub turn: u64 = 0, pub calls: u64 = 0, pub done: bool = false, pub since: std.time.Timestamp = std.time.Timestamp { ns: 0 } }
+
+@derive(temporal.WorkflowDefinition)
+pub service BoardWorkflow {
+    @temporal.run    fn run(state: temporal.State<Board>, play: Play) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn say(state: temporal.State<Board>, what: str) fails { temporal.Suspend };
+    @temporal.update fn ask(mut b: Board, what: str) -> u64;
+}
+priv const note: temporal.Signal<BoardWorkflow.Workflow, str> = temporal.Signal { name: "note" }
+
+priv fn secs(n: i64) -> std.time.Duration { std.time.seconds(n) }
+priv fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(secs(10)) } }
+priv fn soon() -> temporal.LocalActivityOptions { temporal.LocalActivityOptions { close_timeouts: .StartToClose(secs(5)) } }
+priv fn write(state: temporal.State<Board>, what: str) needs { temporal.Workflow } { state.update { mut b => b.log.push(what.clone()) } }
+
+/// It begins branches in the workflow task in which it changes the state.
+priv fn change_and_split(state: temporal.State<Board>, turn: u64) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let now = temporal.Workflow.now()
+    state.update { mut b => b.turn = turn; b.since = now }
+    let _ = temporal.both({ => temporal.Workflow.sleep(secs(1))? }, { => temporal.Workflow.sleep(secs(2))? })?
+}
+
+priv fn play(state: temporal.State<Board>, how: Play) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    match how {
+        .WaitForEachOther => {
+            let _ = temporal.both({ =>
+                state.wait_until { b => b.done }?
+                write(state, "seen")
+            }, { =>
+                temporal.Workflow.sleep(secs(1))?
+                state.update { mut b => b.log.push("done"); b.done = true }
+                temporal.Workflow.sleep(secs(1))?
+                write(state, "later")
+            })?
+        },
+        .WriteTogether => { let _ = temporal.all(["a", "b", "c"]) { who =>
+            for i in 1..=3u64 { write(state, "$who$i"); temporal.Workflow.sleep(secs(1))? }
+        }? },
+        .CountDown => { let _ = temporal.all([2u64, 1, 0]) { mine =>
+            state.wait_until { b => b.turn == mine }?
+            state.update { mut b => b.log.push("$mine"); b.turn += 1 }
+        }? },
+        .WaitForHandlers => { let _ = temporal.all([1u64, 2]) { n =>
+            state.wait_until { b => b.calls >= n }?
+            write(state, "$n of ${state.read { b => b.calls }}")
+            state.update { mut b => b.turn += 1 }
+        }? },
+        .Receive => {
+            let got = temporal.all([1u64, 2]) { n =>
+                if n == 1 { temporal.Workflow.sleep(secs(1))? }
+                let one = temporal.Workflow.recv(note)?
+                write(state, "$n $one")
+                one
+            }?
+            write(state, std.text.join(got, "+"))
+        },
+        .Nest => { let _ = temporal.both({ =>
+            let rows = temporal.all([0u64, 1]) { i =>
+                state.wait_until { b => b.turn > i }?
+                let _ = temporal.all([0u64, 1]) { j => temporal.Workflow.sleep(secs((2 - j).to_i64()))?; write(state, "$i.$j") }?
+                state.update { mut b => b.turn += 1 }
+                state.read { b => b.turn }
+            }?
+            write(state, "rows ${std.text.join(["$r" for r in rows], " ")}")
+        }, { =>
+            temporal.Workflow.sleep(secs(1))?
+            state.update { mut b => b.log.push("go"); b.turn += 1 }
+            state.wait_until { b => b.turn == 3 }?
+            write(state, "end")
+        })? },
+        .InHandler => state.wait_until { b => b.done }?,
+        .ReadAll => {
+            let seen = temporal.all([2u64, 1]) { n =>
+                temporal.Workflow.sleep(secs(n.to_i64()))?
+                let before = temporal.Workflow.memo().get<u64>("n")? ?? 0
+                temporal.Workflow.upsert_memo([("n", .Some(temporal.Payload.encode(before + n)))])
+                let details = temporal.Workflow.current_details()
+                temporal.Workflow.set_current_details("$details$n")
+                state.wait_until { _ => temporal.Workflow.all_handlers_finished() }?
+                "$before$details"
+            }?
+            write(state, "${std.text.join(seen, " ")} ${temporal.Workflow.current_details()}")
+        },
+        .Limits => {
+            let late = temporal.Workflow.start_timer(secs(60))?
+            let _ = temporal.all([0u64, 1, 2]) { n => match n {
+                0 => write(state, "in time ${state.wait_until_within(secs(2), { b => b.done })?}"),
+                1 => {
+                    write(state, "in time ${state.wait_until_within(secs(5), { b => b.done })?}")
+                    late.cancel()
+                },
+                _ => {
+                    let first = temporal.Workflow.wait_any([late, temporal.Workflow.start_timer(secs(30))?])?
+                    write(state, "first $first")
+                },
+            } }?
+        },
+        .Ring => { let _ = temporal.all(["a", "b", "c"]) { who =>
+            for i in 0..2u64 {
+                state.wait_until { b => !b.done }?
+                state.update { mut b => b.done = true }
+                let got = if who == "b" { Bell.execute_ring("$who$i", quick())? } else { Bell.execute_local_ring("$who$i", soon())? }
+                state.update { mut b => b.log.push(got.clone()); b.done = false }
+                if who == "a" { temporal.Workflow.sleep(secs(1))? }
+            }
+        }? },
+        .AtOnce => { let _ = temporal.all([0u64, 1, 2]) { n =>
+            if n == 1 { temporal.Workflow.sleep(secs(1))?; change_and_split(state, 1)?; return }
+            state.wait_until { b => b.turn > n / 2 }?
+            write(state, "$n after ${std.time.between(state.read { b => b.since }, temporal.Workflow.now()).ns} ns")
+        }? },
+        .Fail => { let _ = temporal.all([1u64, 2, 3]) { n =>
+            temporal.Workflow.sleep(secs(n.to_i64()))?
+            write(state, "$n")
+            if n < 3 { fail temporal.Failure.application("branch $n") }
+        }? },
+    }
+}
+
+pub layer BoardWorkflow.Live: BoardWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Board>, how: Play) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let why = try { play(state, how)?; "" } catch { temporal.Failure { message, .. } => " failed: $message", _ => ? }
+        "${state.read { b => std.text.join(b.log, ", ") }}$why"
+    }
+    fn say(state: temporal.State<Board>, what: str) fails { temporal.Suspend } {
+        if what == "wait" {
+            state.wait_until { b => b.turn > 0 } catch { temporal.Canceled { .. } => return, _ => ? }
+            write(state, "handler")
+        }
+        if what == "follow" {
+            state.wait_until { b => b.turn == 1 } catch { temporal.Canceled { .. } => return, _ => ? }
+            change_and_split(state, 2) catch { temporal.Canceled { .. } => return, _ => ? }
+        }
+        if what == "split" {
+            let _ = temporal.all([1u64, 0]) { mine =>
+                state.wait_until { b => b.turn == mine }?
+                temporal.Workflow.sleep(secs(1))?
+                state.update { mut b => b.log.push("$mine"); b.turn += 1 }
+            } catch { temporal.Canceled { .. } => [], _ => ? }
+            state.update { mut b => b.done = true }
+        }
+        state.update { mut b => b.calls += 1 }
+    }
+    fn ask(mut b: Board, what: str) -> u64 { b.calls += 1; b.done = what == "done"; b.calls }
+}
+@derive(temporal.WorkflowWorker)
+pub fn board(state: temporal.State<Board>) -> BoardWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { BoardWorkflow.Live } { BoardWorkflow.serve(state)? } }
+
+/// The calls a play needs to end.
+priv fn calls(h: BoardWorkflow.Handle, how: Play) needs { temporal.Frontend, std.sys.Random } fails { temporal.Error } {
+    match how {
+        // The server may refuse an update for good, and the play would never end.
+        .WaitForHandlers => { h.say("wait")?; h.say("hi")? },
+        .Receive => { h.handle.signal(note, "x")?; h.handle.signal(note, "y")? },
+        .InHandler => h.say("split")?,
+        .ReadAll => h.say("hi")?,
+        .AtOnce => h.say("follow")?,
+        _ => {},
+    }
+}
+
+/// How the plays end, whatever the order of calls and tasks.
+priv const ENDS: [(Play, str); 12] = [
+    (.AtOnce, "0 after 0 ns, 2 after 0 ns"),
+    (.WaitForEachOther, "done, seen, later"),
+    (.WriteTogether, "a1, b1, c1, a2, b2, c2, a3, b3, c3"),
+    (.CountDown, "0, 1, 2"),
+    (.WaitForHandlers, "1 of 1, handler, 2 of 2"),
+    (.Receive, ""),
+    (.Nest, "go, 0.1, 0.0, 1.1, 1.0, rows 2 3, end"),
+    (.InHandler, "0, 1"),
+    (.ReadAll, "11 0 12"),
+    (.Limits, "in time false, in time false, first 0"),
+    (.Ring, ""),
+    (.Fail, "1, 2, 3 failed: branch 1"),
+]
+
+priv fn sorted(got: str) -> str { let all = std.text.split(got, ", "); all.sort(); std.text.join(all, " ") }
+
+/// Whether a play ended as it may. Where the calls come in between, there is more
+/// than one way.
+priv fn is_right(how: Play, got: str) -> bool {
+    match how {
+        .Receive => got == "2 x, 1 y, y+x" || got == "1 x, 2 y, x+y",
+        // A server that is late can fire the timers of a pair, or of all, at once.
+        .Nest => got.starts_with("go, 0.") && got.ends_with("rows 2 3, end") && sorted(got) == "0.0 0.1 1.0 1.1 end go rows 2 3",
+        .WriteTogether => got.starts_with("a1, b1, c1") && sorted(got) == "a1 a2 a3 b1 b2 b3 c1 c2 c3",
+        .ReadAll => got == "11 0 12" || got == "0 22 21",
+        .Ring => got.starts_with("a0") && sorted(got) == "a0 a1 b0 b1 c0 c1",
+        _ => ENDS.any { e => e.0 == how && e.1 == got },
+    }
+}
+
+/// Each play's result in every order of calls and tasks. `finish` also replays
+/// the history.
+test "in every order of calls and tasks" {
+    for (how, _) in ENDS {
+        let orders = temporal.testing.each_order()
+        let exactly = ENDS.find_index { e => e.0 == how && e.1 != "" }
+        while orders.next() && orders.count() <= 400 {
+            provide { temporal.testing.AnyOrder, Bell.Live, Bell.Worker } {
+                let w = temporal.Worker.new("q").register_workflow(board_workflow).register_activities(Bell.activities())
+                let h = temporal.Client.start_workflow(board_workflow, how, id: "b", task_queue: "q")?
+                orders.meanwhile(w)?
+                match how {
+                    .WaitForHandlers => { h.say("wait")?; orders.meanwhile(w)?; let _ = h.handle.send_update(BoardWorkflow.updates().ask, "tea")?; orders.meanwhile(w)? },
+                    .Receive => { h.handle.signal(note, "x")?; orders.meanwhile(w)?; h.handle.signal(note, "y")?; orders.meanwhile(w)? },
+                    _ => { calls(h, how)?; orders.meanwhile(w)? },
+                }
+                orders.finish(w, "b")?
+                let got = h.result()?
+                if !is_right(how, got) || (exactly is .Some(i) && ENDS[i].1 != got) { std.test.fail_msg("$how: $got") }
+            }
+        }
+        assert orders.count() > 1
+    }
+}
+test "whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    for (how, _) in ENDS {
+        provide { temporal.testing.Simulated, Bell.Live, Bell.Worker } {
+            let h = temporal.testing.simulate_with_client(mut tape, board_workflow, how) { h => calls(h, how)? }?
+            let got = h.result()?
+            if !is_right(how, got) { std.test.fail_msg("$how: $got") }
+        }
+    }
+}
+
+/// Two branches that hand over to each other in one workflow task, far more
+/// often than the main function lets branches run in a row, and a list outside
+/// of them.
+@derive(temporal.WorkflowDefinition)
+pub service RallyWorkflow { @temporal.run fn run(state: temporal.State<Board>, hits: u64) -> str fails { temporal.Suspend, temporal.Canceled }; }
+priv fn play_rally(state: temporal.State<Board>, hits: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let players: Vec<str> = []
+    let counts = temporal.all(["a", "b"]) { who =>
+        for _ in 0..hits {
+            state.wait_until { b => (b.turn % 2 == 0) == (who == "a") }?
+            state.update { mut b => b.turn += 1 }
+        }
+        temporal.Workflow.sleep(secs(1))?
+        players.push(who.clone())
+        state.read { b => b.turn }
+    }?
+    "$players $counts"
+}
+pub layer RallyWorkflow.Live: RallyWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Board>, hits: u64) -> str fails { temporal.Suspend, temporal.Canceled } { play_rally(state, hits)? }
+}
+@derive(temporal.WorkflowWorker)
+pub fn rally(state: temporal.State<Board>) -> RallyWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { RallyWorkflow.Live } { RallyWorkflow.serve(state)? } }
+
+test "branches hand over to each other many times in one workflow task" {
+    provide { temporal.Worker.Live } { std.test.assert_eq("rally", temporal.testing.execute_locally(rally_workflow, 700)?, "[a, b] [1400, 1400]") }
+}

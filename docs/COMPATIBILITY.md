@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 96 | 0 | 37 | 8 |
+| Features | 141 | 97 | 0 | 36 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 101 | 1 | 24 | 3 |
-| Rust tests, one by one | 285 | 239 | 1 | 42 | 3 |
+| Rust tests, in groups | 129 | 103 | 1 | 22 | 3 |
+| Rust tests, one by one | 285 | 241 | 1 | 40 | 3 |
 
 ## Blockers
 
@@ -36,14 +36,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| worker execution and options | SDK | Catching a panic without losing the worker, canceling local activities at shutdown, canceling activities without a heartbeat, and a hook for when a worker stops | 2 | 2 | 6 | 5 |
+| worker execution and options | SDK | Catching a panic without losing the worker, canceling activities without a heartbeat, and a hook for when a worker stops | 1 | 1 | 6 | 5 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
@@ -116,7 +114,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activity/one_success_one_fail (specification only) | works | "a failure that will be tried again leaves no marker" |
 | local_activity/retry_on_error (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/serial (specification only) | works | "local activities one after another share a workflow task, and workflow time goes on in it" |
-| local_activity/shutdown_sends_cancellation (specification only) | blocked | worker execution and options |
+| local_activity/shutdown_sends_cancellation (specification only) | works | "local activities have the grace period to finish, and are then told to stop and start over on the next worker"; "a local activity is told to stop, and starts over on the next worker, on a real server". They are told once the grace period is over, like other activities, also with `Abandon` |
 | nexus/async_cancellation | blocked | Nexus |
 | nexus/async_cancellation_abandon | blocked | Nexus |
 | nexus/async_cancellation_try_cancel | blocked | Nexus |
@@ -345,11 +343,11 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signals.rs: Cancel a signal before it is sent | works | "a signal canceled in the task that sends it is never sent" | `cancels_before_sending` |
 | signals.rs: A signal that fails to serialize | works | "a workflow can go on after a value that can't be converted" | `signal_serialization_failure` |
 | stickyness.rs: A workflow that never sticks, and one replayed after a cache miss | works | "every demo scenario completes with its expected result" (every task replays the whole history here, so each is a cache miss) | `timer_workflow_not_sticky`, `cache_miss_ok` |
-| stickyness.rs: Task timeout on a sticky queue | blocked | sticky execution | `timer_workflow_timeout_on_sticky` |
+| stickyness.rs: A task that fails or times out, after which the run leaves its sticky queue | works | "sticky queues work as on a real server", "a real server has sticky queues that work in the same way": the stories "failed" and "not answered" | `timer_workflow_timeout_on_sticky` |
 | timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |
 | timers.rs: A history whose timer does not match the code | works | "a timer that isn't the code's, or fires without having started, is told" | `mismatched_timer_ids_errors` |
 | timers.rs: Cancel a timer | works | "canceling a scope stops what is in it, and what is in scopes inside it", "canceling what has ended does nothing", "what is canceled in the workflow task that started it is never sent" | `timer_cancel_workflow`, `timer_immediate_cancel_workflow`, `cancel_unpolled_timer_after_both_timers_fire_same_activation`, `incremental_cancellation`, `cancel_before_sent_to_server` |
-| timers.rs: Several branches each waiting on a condition | blocked | state in branches | `wait_condition_waker_in_futures_unordered` |
+| timers.rs: Several branches each waiting on a condition | works | "wait_condition_waker_in_futures_unordered: a branch waits for what another changes"; "in every order of calls and tasks" | `wait_condition_waker_in_futures_unordered` |
 | upsert_search_attrs.rs: Upsert search attributes | works | "a workflow reads and changes them, and sends only what differs"; "search attributes on a real server, from their definition to a list" | `sends_upsert`, `upsert_search_attrs_from_workflow` |
 
 ## Gaps no row shows

@@ -77,7 +77,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Activities run at once | yes | `WorkerOptions.max_concurrent_activities`, and `max_outstanding_local_activities` for local ones, both 100 by default ([DESIGN.md](DESIGN.md#the-worker)) | in the SDKs |
 | Workflow tasks run at once | yes | `WorkerOptions.max_outstanding_workflow_tasks`, 100 by default, and `workflow_task_poller_behavior`, 5 polls; no resource-based slots or poller autoscaling | in the SDKs |
 | Tasks without a poll | yes | `StartWorkflowOptions.enable_eager_workflow_start` for a workflow's first task, and up to `WorkerOptions.max_eager_activity_reservations_per_workflow_task` activities, 3 by default, with the answer to a workflow task ([DESIGN.md](DESIGN.md#tasks-without-a-poll)) | in the SDKs |
-| Graceful shutdown | yes | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers, and tells activities to stop after `graceful_shutdown_period` ([DEFINITIONS.md](DEFINITIONS.md#stopping-a-worker)) | in the SDKs |
+| Graceful shutdown | yes | `Worker.run` stops at Ctrl-C and SIGTERM: it waits for running tasks and sends their answers, and tells activities, local ones too, to stop after `graceful_shutdown_period` ([DEFINITIONS.md](DEFINITIONS.md#stopping-a-worker)) | in the SDKs |
 | Surviving a crash of the worker | yes | `temporal.with_restarts` starts it again in a process of its own, fails the tasks it had, and sets a workflow aside that was in progress in two crashes ([DEFINITIONS.md](DEFINITIONS.md#when-a-worker-crashes)). Not tested on macOS | in the SDKs, which catch a panic |
 | Logs from workflows, activities and the worker | yes | `std.Log`, silent on replay ([DEFINITIONS.md](DEFINITIONS.md#logs)) | in the SDKs |
 | Metrics | yes | `temporal.Metrics`, with Prometheus text ([DEFINITIONS.md](DEFINITIONS.md#metrics)): of the worker, activities and the calls to the server, and a workflow's own, silent on replay | in the SDKs |
@@ -177,7 +177,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | Typed activity calls | yes | `@derive(temporal.ActivityDefinitions)`; declared failures are typed ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Typed signals | yes | `temporal.Signal`, `Workflow.recv`, `WorkflowHandle.signal` ([DEFINITIONS.md](DEFINITIONS.md)) |
 | Signal and query handlers with shared state | yes | `@derive(temporal.WorkflowDefinition)`, `temporal.State` ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) |
-| Several sequences of steps at once | partial | `temporal.all`, `temporal.both`; a branch can't use the state or receive signals ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
+| Several sequences of steps at once | yes | `temporal.all`, `temporal.both`. They share the workflow's state and signals, and take turns in the Rust SDK's order. A branch can't continue the workflow as new ([DEFINITIONS.md](DEFINITIONS.md#several-things-at-once)) |
 | Waiting for the state with a time limit | yes | `State.wait_until_within` |
 | Waiting for all handlers, and a warning when a workflow ends before them | yes | `Workflow.all_handlers_finished`, `unfinished_policy` ([DEFINITIONS.md](DEFINITIONS.md#waiting-for-handlers)) |
 | Update handlers and validators | yes | `@temporal.update`, `@temporal.validator` ([DEFINITIONS.md](DEFINITIONS.md#updates)) |
