@@ -401,7 +401,7 @@ It serves plaintext connections on one core. All namespaces share one set of run
 
 | | Version |
 |---|---|
-| Blood | 0.0.26 |
+| Blood | 0.0.28 |
 | Temporal server | v1.33.0 |
 | Temporal CLI, which contains that server | v1.11.0 |
 | Temporal API protos | v1.64.3 |
