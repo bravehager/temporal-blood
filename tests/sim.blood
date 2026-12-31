@@ -103,9 +103,12 @@ namespace temporal.tests.sim
     TasksHaveNews
     /// A workflow task, or an activity's attempt, goes to one worker.
     AttemptsStartOnce
+    /// A command to cancel an attempt goes to the worker that has it, and only
+    /// if the workflow has asked for that or has closed.
+    CommandsWanted
 }
 
-pub fn all_invariants() -> [Invariant; 44] {
+pub fn all_invariants() -> [Invariant; 45] {
     [.ClientCallsSucceed, .NoUnexpectedErrors, .Liveness, .EventIdsContiguous, .ExactlyOneCloseEvent, .TimersNeverFireEarly,
      .CompletedActivitiesRan, .CompletionsAcceptedOnce, .AcceptedAttemptRecorded, .RetriesWaitForBackoff,
      .HeartbeatDetailsKept, .HeartbeatTimeoutsFire, .ScheduleToStartTimeoutsFire, .ScheduleToCloseTimeoutsFire, .ResultsMatch,
@@ -114,7 +117,7 @@ pub fn all_invariants() -> [Invariant; 44] {
      .RunTimeoutsFire, .WorkflowRetriesWait, .WorkflowAttemptsLimited, .RunsLinked, .ExecutionTimeoutSpansRuns, .OneOpenRun, .IdPoliciesKept,
      .UpdatesRunOnce, .UpdatesComplete, .RejectionsLeaveNoTrace, .ContinuedRunsWait, .StartedWithSignal,
      .LocalResultsRan, .LocalTimeoutsFire, .LocalRetriesWait, .LocalAttemptsOnce,
-     .TimeoutsNeverEarly, .TasksHaveNews, .AttemptsStartOnce]
+     .TimeoutsNeverEarly, .TasksHaveNews, .AttemptsStartOnce, .CommandsWanted]
 }
 
 /// Something a campaign must make happen at least once, checked as a
@@ -148,6 +151,10 @@ pub fn all_invariants() -> [Invariant; 44] {
     ActivityCancelRequested
     /// One stopped for that, before it ran or between attempts.
     ActivityCanceled
+    /// A command came while its worker had the attempt, and that stopped.
+    CommandInTime
+    /// One came after the worker was done with the attempt.
+    CommandTooLate
     /// A query asked while a workflow task was scheduled or running was answered.
     QueryWaitedForTask
     /// A query asked after the workflow closed was answered.
@@ -236,10 +243,10 @@ pub fn all_invariants() -> [Invariant; 44] {
     QueuedTasksRepeated
 }
 
-pub fn all_coverage() -> [Coverage; 68] {
+pub fn all_coverage() -> [Coverage; 70] {
     [.SignalDuringWorkflowTask, .CancelDuringWorkflowTask, .ActivityRetried, .WorkflowTaskTimedOut, .ActivityTimedOut, .ScheduleToStartTimedOut, .ScheduleToCloseTimedOut, .HeartbeatResumed, .UnhandledCommand,
      .StaleCompletionRejected, .WorkflowTerminated, .WorkflowCanceled, .CleanedUp, .TerminatedWithBufferedEvents, .RetriedCallDeduped, .QueryWaitedForTask, .QueryAfterClose,
-     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .OldRunKept, .NewRunRefused,
+     .PollMissedTaskInAnotherPartition, .ActivityCancelRequested, .ActivityCanceled, .CommandInTime, .CommandTooLate, .OldRunKept, .NewRunRefused,
      .ResetWhileOpen, .ResetAfterClose, .ResetKeptSignal, .ResetKeptTimer,
      .WorkflowRetried, .RunTimedOut, .WorkflowAttemptsRanOut, .WorkflowOutOfTime, .SignalDuringBackoff, .CancelDuringBackoff, .ExistingRunUsed, .ExistingRunTerminated, .ReuseRefused,
      .UpdateRejected, .UpdateLost, .UpdateAcceptedFirst, .UpdateAborted, .UpdateCutShort, .UpdateShared, .ResetKeptUpdate,
@@ -389,6 +396,8 @@ priv struct Sim {
     priv last_tasks: Map<str, Vec<u8>> = Map.new()
     /// The last attempt a worker got, and since when it can have had it.
     priv attempts: Map<ActivityKey, (u64, std.time.Timestamp)> = Map.new()
+    /// Which worker got it.
+    priv takers: Map<ActivityKey, (u64, u64)> = Map.new()
     /// Attempts whose failure the server may have accepted.
     priv maybe_failed: Set<(ActivityKey, u64)> = Set.new()
     priv beats: Map<ActivityKey, Beats>
@@ -1398,7 +1407,7 @@ priv fn Sim.send_heartbeat(mut s: Sim, key: ActivityKey, task_token: [u8]) needs
 }
 
 priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal.Activities, temporal.Activity, temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.Memory, std.sys.Clock } {
-    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "worker-$worker" }
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "worker-$worker", worker_control_task_queue: "control-$worker" }
     let task = match try temporal.Frontend.poll_activity_task_queue(req) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => {
@@ -1438,6 +1447,7 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
         },
     }
     s.attempts.insert(key.clone(), (t.attempt, now()))
+    s.takers.insert(key.clone(), (t.attempt, worker))
     if temporal.internal.from_wire_duration(task.schedule_to_close_timeout) is .Some(limit) && limit == temporal.tests.demo.deadline_limit() {
         s.close_due.insert(key.clone(), temporal.internal.later(temporal.internal.from_wire_timestamp(task.scheduled_time) ?? now(), limit))
         s.check_close_due(key, "started attempt ${t.attempt}")
@@ -1470,6 +1480,44 @@ priv fn Sim.poll_activity_task(mut s: Sim, worker: u64) -> bool needs { temporal
     }
     s.deliver(.Activity(reply))
     true
+}
+
+/// Worker `worker` asks for commands, and stops the attempts that they are
+/// about. It may be about to, or be done with them.
+priv fn Sim.take_commands(mut s: Sim, worker: u64) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.Memory, std.sys.Clock } {
+    let on = temporal.api.taskqueue.v1.TaskQueue { name: "control-$worker", kind: .WorkerCommands }
+    let task = match try temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: .Some(on), identity: "worker-$worker" }) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return,
+        .Err(e) => { let _ = s.outcome("PollNexusTaskQueue", e); return },
+    }
+    for token in temporal.internal.canceled_by(task) {
+        let .Some(t) = token_of(token.view_of()) else { s.violate(.NoUnexpectedErrors, "a command with a malformed token"); continue }
+        let key = key_of(t)
+        s.note("worker-$worker is to cancel $key attempt ${t.attempt}")
+        if s.takers.get_cloned(key) is .Some((attempt, taker)) && attempt == t.attempt && taker != worker { s.violate(.CommandsWanted, "$key: attempt $attempt is at worker-$taker, and worker-$worker is to cancel it") }
+        if was_wanted(t) == .Some(false) { s.violate(.CommandsWanted, "$key: nobody asked for attempt ${t.attempt} to be canceled") }
+        let .Some(i) = s.pending.find_index { p => p.what is .Activity(reply) && token_answered(reply) == token } else { s.cover(.CommandTooLate); continue }
+        if temporal.testing.internal.Chaos.pick(2) == 0 { continue }
+        s.cover(.CommandInTime)
+        s.pending[i] = Pending { due: now(), what: .Activity(.Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest { task_token: token.clone(), identity: "worker-$worker" })) }
+    }
+    // The server may have restarted since, or its answer be lost: no matter.
+    let _ = try temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: task.task_token.clone() })
+}
+
+/// The task that `reply` answers.
+priv fn token_answered(reply: temporal.internal.ActivityReply) -> Vec<u8> {
+    match reply { .Completed(r) => r.task_token.clone(), .Failed(r) => r.task_token.clone(), .Canceled(r) => r.task_token.clone(), .WillCompleteAsync => [] }
+}
+
+/// Whether the activity of `t` was asked to stop or its run has closed. `.None`
+/// if a fault hides it.
+priv fn was_wanted(t: temporal.server.TaskToken) -> Option<bool> needs { temporal.server.persistence.executions.Executions } {
+    let .Ok(run) = try temporal.server.persistence.executions.Executions.load(t.run_id) else { return .None }
+    if run.status != .Running { return .Some(true) }
+    let .Ok(events) = try temporal.server.persistence.executions.Executions.history(t.run_id) else { return .None }
+    .Some(events.any { e => e.attributes is .Some(.ActivityTaskCancelRequestedEventAttributes(a)) && a.scheduled_event_id == t.scheduled_id.to_i64() })
 }
 
 /// Delivers one pending item that is due. True if there was one.
@@ -1623,6 +1671,8 @@ pub fn run(chaos_steps: u64, max_steps: u64, change: temporal.tests.demo.Change 
         if moves.step(s.step > chaos_steps) is .Some(what) { s.note(what) }
         s.read_answers()
         s.read_changes()
+        // One may be late, or never be asked for.
+        if temporal.server.has_commands() && temporal.testing.internal.Chaos.pick(4) == 0 { s.take_commands(temporal.testing.internal.Chaos.pick(3)) }
         if temporal.testing.internal.Chaos.strikes(.LateTimers) && temporal.testing.internal.Chaos.pick(20) == 19 { s.leave_alone() }
         // Try the actors in a random order; advance time when none can act.
         let first = temporal.testing.internal.Chaos.pick(4)
