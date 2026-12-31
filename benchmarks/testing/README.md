@@ -35,7 +35,7 @@ The main comparison is Python, Rust and temporal-blood. All three run the workfl
 
 **What isn't, and whom it favors.**
 
-- *Ours has no network.* Temporal's server is another program, and each task goes to it and back. Ours is called in the same process and doesn't encode a message for the network. That is most of the difference, and it favors us. It is also the point: this is what a user of each gets.
+- *Ours has no network.* Temporal's server is another program, and each task goes to it and back. Ours is called in the same process. That favors us. It is also the point: this is what a user of each gets. We haven't measured how much of the difference is the way between the programs, and how much the servers themselves.
 - *Ours isn't Temporal's server.* It is our own, written to behave the same, and [compared with it](../../docs/TESTING.md#conformance) in tests. The time-skipping server isn't the real one either, but it is Temporal's.
 - *Ours shuffles.* `simulate` picks the order in which tasks arrive, and replays the history to check the workflow. The others do neither. That favors them.
 - *Python runs without its sandbox* for workflow code and without logs of failed attempts. That favors Python: most projects have both.
