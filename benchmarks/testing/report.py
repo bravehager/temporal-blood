@@ -13,7 +13,7 @@ SETUPS = {
     "python-skip-v2": "Python, time skipping v2 (experimental)",
     "python-local": "Python, dev server (real time)",
     "go": "Go, in memory",
-    "blood": "temporal-blood, in memory",
+    "blood": "temporal-blood, in-process",
 }
 WORKFLOWS = {
     "one": "One activity",
@@ -33,7 +33,7 @@ HUNDRED = {
 }
 
 
-LANGUAGES = {"python-skip": "Python, time-skipping server", "go": "Go, in memory", "blood": "temporal-blood, in memory"}
+LANGUAGES = {"python-skip": "Python, time-skipping server", "go": "Go, in memory", "blood": "temporal-blood, in-process"}
 APP = {
     "all": "All 35 tests",
     "all-parallel": "The same, with pytest-xdist or `t.Parallel()`",

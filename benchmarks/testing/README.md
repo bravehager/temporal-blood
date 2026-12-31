@@ -35,18 +35,23 @@ The main comparison is Python, Rust and temporal-blood. All three run the workfl
 
 **What isn't, and whom it favors.**
 
-- *Ours has no network.* Temporal's server is another program, and each task goes to it and back. Ours is called in the same process. That favors us. It is also the point: this is what a user of each gets. We haven't measured how much of the difference is the way between the programs, and how much the servers themselves.
+- *Ours is in the test's own process.* Temporal's test server is in memory too, but it is a program of its own, and the tests call it over gRPC. That favors us. It is also the point: this is what a user of each gets.
+- *It isn't only the server.* We sampled the processor time of a case. Python took 42 ms in the test and 25 ms in the server with one of each, and Rust 9 ms and 15 ms with eight. A reviewer measured 29 and 13 ms for Python, 8 and 11 ms for Rust, and 0.7 ms in all for ours, on another machine. So even with a server that costs nothing, Rust would take about ten times as long as ours. This compares whole test stacks.
+- *`check` only tests workflows written in Blood.* It doesn't make Python's or Rust's tests faster.
 - *Ours isn't Temporal's server.* It is our own, written to behave the same, and [compared with it](../../docs/TESTING.md#conformance) in tests. The time-skipping server isn't the real one either, but it is Temporal's.
 - *Ours shuffles.* `simulate` picks the order in which tasks arrive, and replays the history to check the workflow. The others do neither. That favors them.
 - *Python runs without its sandbox* for workflow code and without logs of failed attempts. That favors Python: most projects have both.
 - *Rust gets time skipping that its SDK doesn't offer.* The SDK's `testing` module only starts the dev server, which waits in real time. The test starts the time-skipping server through the SDK's core, and moves its clock as the Python SDK does. That favors Rust.
-- *Optimized builds.* Rust and temporal-blood run with `--release`. Neither is the default. The table also has our default build.
+- *Optimized builds.* Rust and temporal-blood run with `--release`. Neither is the default. Without it, ours tries about a quarter as many cases. The table has both.
+- *Rates are once running.* Cases per minute leave out starting and compiling. Starting takes longest for Python, whose processes and servers all start first. The times for 100 cases show it.
+- *Temporal's server slows down* with the number of cases it has run. The rates of Python and Rust come from up to 1,000 cases, which favors them. 10,000 cases are measured once each.
 - *Python draws evenly for speed.* Hypothesis prefers simple values, with which 65% of the orders ship after 7.7 attempts of activities. For the main row each case comes from one random seed, so that it does the same work. Hypothesis's own draw is a row of its own, and it is what finds the bugs, as it can't make a case smaller otherwise.
 
-**How each was tuned.** On a machine with 4 cores:
+**How each was tuned.** On December 31, 2026, on a virtual machine with 4 cores (Intel Xeon, 2.1 GHz), single runs of the whole command, before the final version of the tests:
 
 - Python: 1, 2, 3, 4, 6 and 8 processes gave 21, 37, 46, 57, 63 and 66 cases a second. Without the cache for workflows it was half as fast. The sandbox cost a tenth.
 - Rust: 1, 2, 4, 6, 8, 12 and 16 servers gave 41, 84, 120, 147, 163, 161 and 147. 1, 2 or 4 threads for each made no clear difference.
+- Python with `start_time_skipping_v2`, which is experimental: 4 servers with 200 orders at once on each tried about 2,200 a minute, starting included, which is less than half of the set-up here. With 400 at once, some orders didn't end within a minute. None of these were canceled, to keep it simple.
 - temporal-blood: nothing to set.
 - Go: 4, 8 and 16 tests at once were equally fast. `GOGC=400` saved a fifth.
 
@@ -136,7 +141,7 @@ print(await env.get_current_time())
 | Python, time skipping v2 | pytest and `start_time_skipping_v2()`: Temporal's dev server, which skips waits for each workflow by itself. The SDK calls it experimental, and the test server above legacy |
 | Python, dev server | pytest and `WorkflowEnvironment.start_local()`: Temporal's dev server, in real time |
 | Go, in memory | `go test` and `testsuite.WorkflowTestSuite`: no server, and it skips waits |
-| temporal-blood, in memory | `blood test` and `temporal.testing.execute_locally`, which runs the workflow once without faults, on our server inside the test |
+| temporal-blood, in-process | `blood test` and `temporal.testing.execute_locally`, which runs the workflow once without faults, on our server inside the test |
 
 #### The app
 
@@ -177,7 +182,7 @@ The versions are those that this repository names elsewhere, or else the latest.
 - **Python, in one process.** Tests can share a time-skipping server, but not at the same time: the [SDK's reference](https://python.temporal.io/temporalio.testing.WorkflowEnvironment.html#start_time_skipping) says "not concurrently", because time is global to it. pytest runs one test after another, so one server for the session is safe. Temporal's Python samples do that. Its documentation starts one in each test. Both are measured.
 - **Python, in parallel.** With pytest-xdist, each process has a server of its own. The Python SDK tests itself that way, with `-n auto --dist=worksteal`, so we do too.
 - **Go.** Each test has its own environment, so `t.Parallel()` is safe. Both ways are measured.
-- **temporal-blood.** Each test has its own server in memory.
+- **temporal-blood.** Each test has a server of its own, in its process.
 
 ### How it is measured
 
