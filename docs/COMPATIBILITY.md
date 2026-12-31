@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 96 | 0 | 37 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 101 | 1 | 24 | 3 |
-| Rust tests, one by one | 285 | 239 | 1 | 42 | 3 |
+| Rust tests, in groups | 129 | 102 | 1 | 23 | 3 |
+| Rust tests, one by one | 285 | 240 | 1 | 41 | 3 |
 
 ## Blockers
 
@@ -42,7 +42,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
 | sticky execution | SDK | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
@@ -349,7 +348,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |
 | timers.rs: A history whose timer does not match the code | works | "a timer that isn't the code's, or fires without having started, is told" | `mismatched_timer_ids_errors` |
 | timers.rs: Cancel a timer | works | "canceling a scope stops what is in it, and what is in scopes inside it", "canceling what has ended does nothing", "what is canceled in the workflow task that started it is never sent" | `timer_cancel_workflow`, `timer_immediate_cancel_workflow`, `cancel_unpolled_timer_after_both_timers_fire_same_activation`, `incremental_cancellation`, `cancel_before_sent_to_server` |
-| timers.rs: Several branches each waiting on a condition | blocked | state in branches | `wait_condition_waker_in_futures_unordered` |
+| timers.rs: Several branches each waiting on a condition | works | "wait_condition_waker_in_futures_unordered: a branch waits for what another changes"; "in every order of calls and tasks" | `wait_condition_waker_in_futures_unordered` |
 | upsert_search_attrs.rs: Upsert search attributes | works | "a workflow reads and changes them, and sends only what differs"; "search attributes on a real server, from their definition to a list" | `sends_upsert`, `upsert_search_attrs_from_workflow` |
 
 ## Gaps no row shows
