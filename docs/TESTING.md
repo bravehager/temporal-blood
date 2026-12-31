@@ -89,7 +89,7 @@ The first four are `.Never`, `.Sometimes` or `.Often`. How often exactly differs
 
 Both start at a different moment for each seed, and in some runs the workflow finishes before they would. Use a few hundred seeds. Neither is part of "anything can go wrong", since how long they last decides what a workflow should do about it.
 
-`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). If your code traps, such as with an index out of bounds, the story ends with the line where it did. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### Workers that keep histories
 
