@@ -5,16 +5,17 @@ This benchmark runs the same tests in several setups and measures the whole test
 - [Property tests](#property-tests): how many random cases of a workflow each setup tries in a given time, and how soon it finds a bug.
 - [Plain tests](#plain-tests): a small app with 35 tests, one long workflow, and the smallest tests there can be.
 
-GitHub runs both every Saturday and on demand ([benchmark.yml](../../.github/workflows/benchmark.yml)), each in a job of its own. The results are in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml), with the raw numbers as artifacts. Machines there differ by half, so compare numbers only within one job.
+GitHub runs both every Saturday and on demand ([benchmark.yml](../../.github/workflows/benchmark.yml)), in three jobs: the property tests that compare the languages, all other property tests, and the plain tests. The results are in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml), with the raw numbers as artifacts. Machines there differ by half, so compare numbers only within one job.
 
 ## Run it
 
 ```sh
+benchmarks/testing/property.py --main
 benchmarks/testing/property.py
 benchmarks/testing/run.py
 ```
 
-Each takes up to an hour, as on GitHub. You need Python, Go and Rust in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
+The first takes about 20 minutes and the others up to an hour, as on GitHub. You need Python, Go and Rust in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/main.md`, `property.md` and `report.md`, and the numbers to `main.csv`, `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
 
 ## Property tests
 
@@ -30,6 +31,8 @@ The main comparison is Python, Rust and temporal-blood. All three run the workfl
 | Side by side | 8 processes on 4 cores, each with a server and a worker | 8 threads on 4 cores, each with a server and a worker | `temporal.testing.check`, a thread for each core |
 | Command | `pytest -q -n 8 test_orders.py` | `cargo test --release --test orders` | `blood test --release -k "check that no order is left half done" --exact` |
 | Tests | [python/property](python/property) | [rust/property](rust/property) | [blood/property](blood/property) |
+
+The commands take `CASES` and `PARTS`, the number of processes or threads, from the environment, and `TEMPORAL_TEST_SERVER`, the path of the server. [property.py](property.py) sets them, along with `DRAW=evenly` for Python's main row.
 
 **What is equal.** The machine and the job. The workflow, written out in each language. The activities: real code on a store in memory, not mocks. The ranges of the input, when the customer cancels, and what is checked. About 8.5 attempts of activities for each case, and 48% to 49% of the orders ship. We counted that once, over 2,000 cases or more for each. None has injected faults in the main table.
 
