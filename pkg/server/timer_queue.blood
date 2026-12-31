@@ -161,7 +161,7 @@ priv fn Queries.tick_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) nee
     qs.keep_shard(s, now)?
     let failed: Option<temporal.Error> = .None
     let again: Vec<temporal.server.persistence.executions.TimerTask> = []
-    let upto = if Bugs.planted(.TimersFireEarly) { temporal.later(now, std.time.seconds(1)) } else { now }
+    let upto = if Bugs.planted(.TimersFireEarly) { temporal.internal.later(now, std.time.seconds(1)) } else { now }
     loop {
         // As for a transfer task.
         if !qs.shards[s].open { if failed is .Some(e) { fail e }; return }
@@ -175,13 +175,13 @@ priv fn Queries.tick_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) nee
             if !Bugs.planted(.FailedTaskForgotten) { again.push(task); continue }
         }
         qs.shards[s].done += 1
-        if qs.shards[s].timers.delete_at.is_none() { qs.shards[s].timers.delete_at = .Some(temporal.later(now, DELETE_INTERVAL)) }
+        if qs.shards[s].timers.delete_at.is_none() { qs.shards[s].timers.delete_at = .Some(temporal.internal.later(now, DELETE_INTERVAL)) }
     }
     qs.shards[s].timers.unfinished = again
     let early = Bugs.planted(.UnfinishedTaskDeleted) && failed.is_some()
     if qs.shards[s].timers.delete_at is .Some(at) && (at <= now || early) { qs.delete_timer_tasks(s, now) }
     for run_id in [m.run_id.clone() for m in qs.shards[s].runs if m.speculative_due() is .Some(at) && at <= now] {
-        if (try qs.at_place(s) { mut q => try q.time_out_speculative(run_id, now) }) is .Err(e) { failed = .Some(failed ?? e) }
+        if (try qs.time_out_at(s, run_id, now)) is .Err(e) { failed = .Some(failed ?? e) }
     }
     if failed is .Some(e) { fail e }
 }
@@ -226,9 +226,9 @@ priv fn Queries.do_timer_task(mut qs: Queries, s: u64, task: temporal.server.per
     if task.work is .ActivityRetry { scheduled_id, attempt } {
         let retried = temporal.server.api.TaskRef { run_id: task.run_id.clone(), workflow_id: task.workflow_id.clone(), scheduled_id, attempt }
         let queues = [a.task_queue.clone() for a in t.state.activities if a.scheduled_id == scheduled_id && is_waiting(retried, .Activity, t.state)]
-        let version = task_version(t.state)
+        let (version, priority) = (task_version(t.state), activity_priority(t.state, scheduled_id))
         qs.keep(move t)
-        for queue in queues { qs.matching.add(.Activity, queue, retried, version, now)? }
+        for queue in queues { qs.matching.add(.Activity, queue, retried, version, priority, now)? }
         return
     }
     // Temporal takes the later of the two, as its clocks can differ.
@@ -354,6 +354,8 @@ fn RunMemory.speculative_due(m: RunMemory) -> Option<std.time.Timestamp> {
     if s.task is .Started { timeout_at, .. } { .Some(timeout_at) } else { s.start_by }
 }
 
+priv fn Queries.time_out_at(mut qs: Queries, s: u64, run_id: str, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } { qs.at_place(s, { mut q => try q.time_out_speculative(run_id, now) })? }
+
 priv fn Queries.time_out_speculative(mut qs: Queries, run_id: str, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     // This drops what is in memory if the run has moved on since.
     let t = qs.load(run_id, now)?
@@ -366,20 +368,21 @@ priv fn Queries.time_out_speculative(mut qs: Queries, run_id: str, now: std.time
 
 /// The next time `tick` has something to do. A task that no longer matters
 /// doesn't count, though `tick` still gets to it, and nor do visibility tasks:
-/// every `tick` does what waits of those.
-pub fn Queries.next_wakeup(mut qs: Queries) -> Option<std.time.Timestamp> needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+/// every `tick` does what waits of those. Without `counts`, nor does the next
+/// look at whether a version of a worker has drained.
+pub fn Queries.next_wakeup(mut qs: Queries, counts: bool = true) -> Option<std.time.Timestamp> needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let count = qs.places()?
     for s in 0..count { if qs.serves(s) { qs.open_shard(s)? } }
-    if qs.shards.any({ s => s.transfers.behind }) || qs.matching.is_behind() { return .Some(temporal.epoch()) }
+    if qs.shards.any({ s => s.transfers.behind }) || qs.matching.is_behind() { return .Some(temporal.internal.epoch()) }
     let best: Option<std.time.Timestamp> = .None
     for s in qs.shards {
         if s.transfers.retry_at is .Some(at) { best = earliest(best, at) }
         for t in s.timers.unfinished { best = earliest(best, t.due) }
         for m in s.runs { if m.speculative_due() is .Some(at) { best = earliest(best, at) } }
     }
-    for run_id in [w.run_id.clone() for w in qs.updates if !w.over] {
+    for run_id in qs.may_have_lost() {
         let state = temporal.server.persistence.executions.Executions.load(run_id) catch { e => fail error_from_executions(e) }
-        if state.status == .Running && qs.lost_some(state) { return .Some(temporal.epoch()) }
+        if state.status == .Running && qs.lost_some(state) { return .Some(temporal.internal.epoch()) }
     }
     for s in 0..count { if qs.notices_loss(s)? is .Some(at) { best = earliest(best, at) } }
     for s in 0..count {
@@ -390,6 +393,7 @@ pub fn Queries.next_wakeup(mut qs: Queries) -> Option<std.time.Timestamp> needs 
             for t in tasks {
                 if !is_after(t.due, best) && !qs.shards[s].timers.outdated.contains(t.id) {
                     let state = temporal.server.persistence.executions.Executions.load(t.run_id) catch { e => fail error_from_executions(e) }
+                    if !counts && t.work is .Machine && is_deployment(state) { continue }
                     if matters_at(t, state) is .Some(at) { best = earliest(best, at) } else { qs.shards[s].timers.outdated.insert(t.id) }
                 }
             }

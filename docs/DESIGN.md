@@ -27,7 +27,9 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
-A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and `temporal.testing.Frontend.Faulty` in `pkg/testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
+
+The `temporal` and `temporal.testing` namespaces hold only what a user of the packages needs. That includes what stands in the bounds and types of public functions, so that a user can wrap any of them in a function of their own. Blood has no visibility for a workspace, so what another package of this repository needs, or code that a derive writes in the user's package, is in `temporal.internal` and `temporal.testing.internal`. So are types that several files of a package share, as a private method is only for its own file. They are declared with their whole name, so they stay in the file that they belong to. Everything else is `priv`. `tools/public-names.py --check` fails when a name is public and isn't in [`public-names.txt`](../tools/public-names.txt).
 
 Neither side reads a clock or opens a socket itself. The SDK's task handlers turn a task into a reply, and the server's handlers are functions of a request, a time and the stores. Whoever calls them decides when time passes.
 
@@ -58,22 +60,22 @@ A worker reports only the first failure of a workflow task. The server sends a f
 
 The hard part is timing. When the workflow first ran, a wait may have blocked for several tasks before its answer came. The rerun has every answer already, but must behave as if it didn't. So the engine tracks which workflow task the original run had reached:
 
-- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it.
+- Each timer, activity and signal in history is tagged with the first workflow task that could have seen it (`pkg/temporal/read_history.blood`).
 - Waiting for something tagged later than the current task moves the current task forward to it.
 - `wait_any` moves to the earliest task at which any of its handles was ready, then picks the first ready one in argument order.
 - `Workflow.now()` is the start time of the current task.
 
 Every command the workflow issues before the end of history must match the recorded one: same kind, ID and activity type. A mismatch fails the workflow task with `NonDeterministicError` and leaves the run open, as in other SDKs.
 
-This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return there is no cache to get wrong, and every task is also a replay test.
+This has a cost. Each task takes time proportional to the history so far, so a long run is quadratic overall. In return every task is also a replay test. A worker keeps the history between tasks ([Kept histories](#kept-histories)), but not the code.
 
 ### Handlers
 
 A workflow with handlers ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) has more than one function in progress. The main function runs once per task, as above. Each time it waits, and before it starts, the engine runs the handlers of the signals that have come by the current workflow task, in the order they came, until none can go on. Then the main function continues.
 
-A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and a copy of the state before each use of it. The next run gets those back, and its updates change only the copy. A `wait_until` it got past isn't checked again.
+A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and which version of the state each use of it saw. The next run gets those back, and its changes to the state don't count again. A `wait_until` it got past isn't checked again.
 
-So a handler with many waits runs once for each, and the state is copied once for each use a handler makes of it. The main function uses the state directly, because it never runs again within a task.
+So a handler with many waits runs once for each, and the engine keeps a copy of the state for each change. The main function has such a list too. It is only used if there are [branches](#branches): outside of them, the main function goes on in history where it waits.
 
 Updates come after the signals of the same workflow task. A new one reaches the worker as a message beside the history. The engine asks its validator, which can only read the state, then accepts or rejects it and makes a handler for it, which runs like a signal's. An accepted update is an event, so a replay finds it in history, in the task that accepted it, and skips the validator. Accepting and completing each have a command that names a message, and are checked against history like other commands. A rejection has only the message, and changes nothing the workflow can see.
 
@@ -81,7 +83,7 @@ Queries run last, on the state as the main function and handlers left it.
 
 ### Logs
 
-`Workflow.On` is a layer of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+The layer of `temporal.Workflow` that the engine provides is one of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For code that may run again, the engine counts the lines since the last thing on the list of what it has done, and skips as many the next time. With no logger, nothing is kept.
 
 It is a layer of `temporal.Metrics` in the same way, and the count covers metrics along with lines. What a workflow measures is kept even if nothing takes metrics, and then dropped by the worker.
 
@@ -97,19 +99,40 @@ A handler's list also has each `temporal.Canceled` it was given, so it gets the 
 
 ### Branches
 
-`temporal.all` runs its branches one after the other, in one pass. Each runs as far as it can, starting from the workflow task the group began in. A branch that stops or fails doesn't stop the next: a Blood function can't catch the failures of a closure it was given, but a `defer` runs whatever happens, so each branch runs the next one in a `defer`. That also makes the first failure in item order the one that is raised. The group ends in the latest task any branch reached, or stops if one did.
+The branches of `temporal.all` take turns in the order of time, and nothing runs ahead ([`routines.blood`](../pkg/temporal/routines.blood)). In each step of history the handlers run first, in the order they began. Then the branches run that can go on, in item order. If one of them changed something that others may wait for, all of that happens once more. When nothing moves any more, the engine goes to the next step in which a branch may be able to go on. So a branch sees what was changed before in time, takes the signals that are left by then, and starts its activities in the order in which history has them.
 
-The first run went differently: there, branches took turns as results came in. Commands were numbered in that order, so in a replay each command takes the number history gave it instead of the next one. History is checked for commands that nobody issued only once the whole group is done.
+The Rust SDK has the same order: in each activation it polls the handlers, then the main function, where `join_all` polls each branch in item order, and starts over if any of them changed the state. `FuturesUnordered` there polls only the branches that were woken, in the order in which that happened. That is another order if several wake at once, and nothing here does the same.
 
-In a handler, each branch has its own list of what it has done, by its place in the handler.
+A branch that has to wait stops, and runs again from its start with a list of its own, like a handler. How it goes on takes a detour. A Blood function can't catch the failures of a closure it was given, but a `defer` runs whatever happens. So `temporal.all` runs each branch in the `defer` of the one before it, whether that is the next item, or the first one again in the next step. All of these stay on the stack, and in the end the first `Suspend` goes up through them. The code around the group then leaves as well, and runs again from its start. This time each branch has all it needs on its list, so none stops, and the group gives their results, or raises the first failure in item order. After 1,000 runs of branches the main function starts over also without that, to get the stack back.
+
+In a handler, or in another branch, a group doesn't go through history. It runs each branch that can go on, once, and stops the code around it if one is left. What runs again then is the code around it.
+
+This has a cost. A branch with many waits runs once for each. The main function runs once more for each group that had to wait, with all groups before it. So a workflow with hundreds of groups one after the other should [continue as new](DEFINITIONS.md#continuing-as-new) now and then. The time to run the code on a whole history, which is what the last workflow task takes:
+
+| Workflow | Events | Time |
+|---|---|---|
+| 300 activities one after the other, without branches | 1,805 | 2.6 ms |
+| 10 branches, each with an activity, a sleep and an activity | 166 | 0.4 ms |
+| 100 such branches | 1,426 | 7 ms |
+| 20 groups of 10 such branches, one after the other | 3,225 | 24 ms |
+| 10 branches with 29 activities each | 1,786 | 15 ms |
+| 100 branches, each with a local activity, a sleep and a local activity | 426 | 12 ms |
 
 ### Patches
 
 `patched(id)` ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)) is true if history has the marker by the current workflow task, or if the task is the one in flight. Then the first call issues a `RecordMarker` command, and an upsert of the search attribute follows it. Otherwise it is false. The engine keeps each answer until the end of the pass, and finds it again in the next one.
 
-Branches don't ask in the order of time. One that runs first may ask in the task in flight and get true, and the next may ask in an earlier task, where the answer has to be false. The engine then starts the whole pass again with that answer fixed at false. If the answer stays true, only the command moves to the earlier task.
-
 A marker is compared with history like any other command, by its ID. A deprecated one that nobody issues is skipped, with its search attribute. The attribute's value isn't compared.
+
+### Search attributes
+
+An upsert is a command only if it changes something, so `Workflow.upsert_search_attributes` also reads. What a run has at a point of the code is what it started with, and the changes made before that point in time.
+
+For the steps that history has, the engine takes the changes from history, which also has those of patches that the code no longer asks for.
+
+A handler runs again from its start when it waits. What it read and changed is kept with its other steps, so it gets the same answers.
+
+In a replay, an upsert is compared with history only by its kind, as in Temporal's Core. The values aren't compared.
 
 ### Local activities
 
@@ -119,13 +142,13 @@ A result comes in the middle of a workflow task, and what the code does next dep
 
 The code runs again from its start for each step, also while the worker holds the task. It gives a list of the local activities it waits for, and the caller runs them and calls the engine again with the results. The engine itself runs nothing.
 
-Local and other activities share one sequence of numbers, and a marker names its activity by number alone. A branch that runs ahead can't know its number yet, because the next branch may have started an activity in an earlier step. Then the engine finishes the pass, sees what all branches started, and runs it again with the numbers.
+Local and other activities share one sequence of numbers, in the order in which the code starts them, and a marker names its activity by number alone. If a marker of an older version turns out to belong to an activity that starts only in its own step, it begins a step after all, and the engine starts the pass again with that.
 
 If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
 
 ### Random numbers
 
-Each draw ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)) is a hash of four things: the run's seed, the place that draws, the name of the stream, and how many times that place has drawn from it. The place is a handler or the main function, and a branch in it. A single sequence for the whole workflow, as in the Rust SDK, wouldn't do: here branches and handlers can take turns in another order when the code runs again. For the same reason the numbers aren't those that Rust would draw.
+Each draw ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)) is a hash of four things: the run's seed, the place that draws, the name of the stream, and how many times that place has drawn from it. The place is a handler or the main function, and a branch in it. With a single sequence for the whole workflow, as in the Rust SDK, one more draw in a handler or a branch would change the numbers of all the others. So the numbers aren't those that Rust would draw.
 
 The seed is the ID of the run that history began with. A reset puts its new run ID in the `WorkflowTaskFailed` event, which is the seed from the next workflow task on. The IDs that children get don't count as draws.
 
@@ -133,7 +156,7 @@ The seed is the ID of the run that history began with. A reset puts its new run 
 
 A child is one command with two answers: that it started or couldn't, and how it closed. So the engine keeps two entries for it, one after the other. History names both answers by the ID of the event that the command became, so a child has no number of its own, unlike a timer or an activity. That event is compared by the child's workflow ID and type.
 
-If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. Here branches can start children in another order when the code runs again, but history's order holds. So the ID is filled in only when the command is compared with history or sent. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
+If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. The ID is filled in when the command is compared with history or sent, as a child that is canceled before that never gets one. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
 
 A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too. Signals and cancels to other workflows are the same kind of entry. One that is canceled in the workflow task that made it is never sent, and later nothing can take it back, so a wait for it isn't canceled with the workflow.
 
@@ -148,7 +171,7 @@ A worker that serves several workflows can declare their inputs as one enum and 
 enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
 ```
 
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field.
+Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
 
 ## The worker
 
@@ -167,16 +190,34 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
+| `max_cached_workflows` | 1,000 | Rust's core |
+| `max_cached_bytes` | 64 MiB | ours |
 
 The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
 ### Workflow tasks at once
 
-Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. `WorkflowSet.run` has no `needs`, so nothing the worker's activities use can reach a workflow. Only a `WorkflowSet` written by hand can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
+Each workflow task runs on a thread of its own, so the code of different runs runs in parallel. That is safe because a workflow can only use `temporal.Workflow`, and the engine behind it belongs to one task. The code that a worker runs for a workflow has no `needs`, so nothing the worker's activities use can reach a workflow. Only a set of workflows written by hand, without a derive, can hold something its runs share, and Blood refuses it unless that is safe to share between threads. It would still make workflows depend on each other, so don't.
 
 What activities use is shared by all that run, on every thread. Blood refuses a layer there that isn't safe to share.
 
 A worker never does two tasks of one run at once. A second one can come if the first has timed out, or if one is a query. It keeps its slot and waits for the first, as in the Rust SDK: queries go before a workflow task, and a newer workflow task replaces one that waits, along with the queries that came after that one.
+
+### Kept histories
+
+A worker keeps the histories of up to `max_cached_workflows` runs between their tasks, decoded (`pkg/temporal/kept_histories.blood`). It asks for each run's next task on a [sticky queue](#matching) of its own, and gets only the new events. The code still runs from its start, on the same history as without the cache, so the cache can't change what a workflow does as long as the events are the right ones.
+
+- A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
+- If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
+- A task that brings an update is only in the server's memory, so a restart loses it. A history read after that doesn't end where the task starts, and later events can have the IDs that it names. Nor does it if the task's time was up before the worker read the history. The worker then drops the task, and the server gives out another. The Rust SDK gives such a task up too, if the history is too short.
+- A query uses what is there, and changes nothing.
+- The worker also keeps what the engine has read of the history, `internal.Past` ([`read_history.blood`](../pkg/temporal/read_history.blood)), and reads only the new events into it. The code changes nothing there: what it does is in the rest of `internal.Context`, which begins anew each time that it runs. If the task that was in flight never got its answer, or a reset is among the new events, all is read again.
+- `simulate` compares both with the server's history for each task: the events, and what the engine has read with reading all of them.
+- The history that has waited longest leaves first. That happens at 1,000 runs, or once they take more than `max_cached_bytes`. An event takes about 3 KB once decoded, whatever it says, and up to 1.5 KB more for what the engine reads of it. So 64 MiB are some 14,000 events. The worker reckons with that and the size that the server gives. It is the same on every machine: set it lower for a worker with very little memory. A run that doesn't fit by itself has only its history kept, or nothing. Then it stays on the normal queue.
+- One in five polls asks the normal queue, at least one, as in the Rust SDK. The others wait at the worker's own.
+- As it stops, the worker says so with `ShutdownWorker`, and the server gives the tasks to others at once.
+
+`max_cached_workflows: 0` turns it off.
 
 ### Tasks without a poll
 
@@ -193,7 +234,8 @@ The thread that has a workflow task holds it while the code waits for local acti
 - When 80% of the workflow task's timeout has passed, the worker answers with what it has and asks for a new task in the reply. It goes on with the same attempts in that one. If the reply has none, the task was lost, or a reset came between. Then the worker tells the attempts to stop, and the next worker to get the workflow starts them over.
 - An attempt that has timed out keeps its slot until it returns, as Blood can't stop a thread. A retry can start meanwhile if there is another slot.
 - The slots are shared by all workflows of a worker. The run that has waited longest gets the next one.
-- A worker that is stopping finishes its local activities, with new tasks for them if need be, as Rust's core does.
+- A worker that is stopping goes on with its local activities, with new tasks for them if need be, as Rust's core does. Once its grace period is over, it tells them to stop and starts no more attempts. One that stops for that has no end, so the workflow still waits for it. When nothing runs any more, the worker answers with what has ended. It has the server make a new task but doesn't ask for it in the reply, so another worker gets it.
+- That is Temporal's [specification](https://github.com/temporalio/features/tree/57e79c636e13a487ffec8adf9207e4e51f5594b0/features/local_activity/shutdown_sends_cancellation), which Rust's core doesn't follow: at a shutdown it waits for local activities and doesn't tell them. Go's worker tells them after its stop timeout, but drops what they give and lets the task time out.
 
 ### Threads
 
@@ -201,7 +243,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poller takes one. The worker takes a few more, among them one to answer for workflows that never end and two for tasks that come without a poll.
+- Each poller takes one. The worker takes a few more, among them one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
@@ -213,11 +255,37 @@ A connection that is lost, as when the server restarts, is closed with those tha
 
 `Worker.run` is `Worker.run_until` with a token that it cancels at the first Ctrl-C or SIGTERM. It gives the signals back at once, so the second ends the program. Linux delivers a signal to any thread that doesn't block it, and only threads started later inherit the block, so `run` reads `/proc/self/task` and fails if a thread doesn't block both.
 
-When its token is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Like Rust's default, it sets no limit on that wait, so an activity that never ends keeps the worker from stopping. The other SDKs can tell activities to stop after a grace period, and ours doesn't yet.
+When its token is canceled, the worker stops polling. It then waits for the tasks it has taken, sends their answers and returns. Nothing can stop an activity from outside, so one that never ends keeps the worker from stopping.
 
-A poll that is waiting when the worker stops is cut short with `run`, and with `run_until` if its token belongs to a scope the worker runs in, as `std.tasks.scope_token()` does. With a token from a `CancelSource`, it runs to its end, up to a minute.
+### Overseeing activities
 
-`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A `WorkflowSet` written by hand can be registered too, if it says its `names`. The tests do that.
+The worker oversees its activities while the pollers run beside it ([`attempts.blood`](../pkg/temporal/attempts.blood)). It sleeps until a deadline or until there is news, and:
+
+- **It tells an activity that its time is up.** The server's timeouts are counted from when the task came, plus five seconds, as in Rust. The heartbeat timeout starts again whenever the server has taken a heartbeat. Rust leaves out schedule-to-close, since the clocks of worker and server may differ. Ours compares no clocks: how much of that timeout was gone when the attempt started is the difference between two times in the task, both the server's.
+- **It tells the server that the worker stops,** with `ShutdownWorker`. Every poll has the worker's key (`worker_instance_key`), so the server ends those that wait. The order matters: first the token is canceled, after which no poller starts another poll, and then the call is made. A poll that was just about to start comes back empty at once. The same call names the worker's sticky queue, if it has one. Answers that it sends after that no longer ask for that queue.
+- **It tells activities to stop** once the worker's grace period is over, and logs which ones it still waits for. This is all that it does for local activities, as the thread that holds their workflow task watches their timeouts.
+
+An activity that was told that its time is up, or that the server no longer knows, sends no answer. The server would refuse it.
+
+### Restarting a worker
+
+`temporal.with_restarts` ([`restarts.blood`](../pkg/temporal/restarts.blood)) starts its own program again, with an environment variable that says it is the worker and where its notes go. The parent runs none of the caller's block, has no threads, and opens a client only to report.
+
+**The notes** ([`crash_notes.blood`](../pkg/temporal/crash_notes.blood)) are a file with a line for each task, written before any code runs for it, and one once the worker is done with it. It has to be there first, as a trap leaves no time. A file needs nobody to read it while all is well. Once it is long, the worker writes it anew with only what is still open. The first line says that a worker has taken the file. A program that an activity starts gets the same environment, finds the line, and leaves the file alone.
+
+The worker writes its server's address, namespace and identity into the notes, for the parent's client. Whatever `ClientOptions` may have beside those, such as a key, has to stay out of the file: the parent would have to get it from the environment, as the worker does. The file has the mode 600 from the start, as the worker's runs and activities are named in it. The parent removes it when it ends.
+
+A layer around `temporal.Frontend` notes the tasks as they come. That a worker is done with one it can't see in the answers, as some tasks get none: a workflow task that fails again is left to time out. So the worker's loops say it, with `Frontend.task_ended`. A workflow that never ends still counts as in progress. A layer around `temporal.Activities` drops the note of an activity as soon as it raises `WillCompleteAsync`. Its token stays good, so the server would accept a report and fail an activity that is going well.
+
+**A report** is an ordinary failed task. The server refuses it if the task is over, so one report too many does no harm. Only a workflow task's first attempt is reported, as a worker does: the server gives a failed one out again at once, and the next would crash without a pause. The parent also sends `ShutdownWorker` for the worker that is gone, so that no task waits on its sticky queue.
+
+**A run is suspect** if its workflow task was in progress in an earlier crash. Crashes count together as long as no worker has run for a minute in between, and the last one always counts. So workflows that take turns in crashing the worker are found too.
+
+**The worker notices that its parent is gone** because its stdin, a pipe, has hung up. `std.sys.Poll` says so without reading. `Worker.run` knows of the parent from `temporal.Activity`, a service that it has in any case, so it needs no access to the environment.
+
+`tests/restarts_tests.blood` crashes workers at random moments on our server in memory, and plants mistakes that its rules have to find. `tools/check-restarts.sh` does it with real processes.
+
+`Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 
 ## The server
 
@@ -240,7 +308,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **What is lost in a restart.** An update no worker has accepted yet, and a speculative task, are only in the server's memory (`RunMemory` in `pkg/server/run_memory.blood`). A restart loses them, and so does a request that fails while it changes the run, or an hour without the run being read again. The waiting client gets `Unavailable`, and the SDK sends the update again with the same ID. An accepted update is stored.
 - **Time.** `next_wakeup()` says when the next timer or timeout is due, and `tick(now)` fires what is. Both read the timer queue.
 - **The server's own workflows.** A schedule is a run with a state machine instead of workflow tasks (`pkg/server/machines.blood`). `Machine.step` is a function from the machine's state and what has happened to its next state, what it wants done, and when it goes on. History does the rest with its queues. What a schedule decides is in `pkg/server/scheduler`, and `pkg/server/schedules.blood` joins the two. While a schedule still has something to do it decides on nothing new, as Temporal's workflow waits for each call it makes. Its state is Temporal's `StartScheduleArgs`, in the table for its newer state machines (`chasm_node_maps`), and is as bounded as Temporal's: 1000 starts and 1000 backfills waiting, and the last 10 actions. It also knows its last 100 requests by their IDs.
-- **Worker deployments.** A deployment is a state machine too (`pkg/server/deployments.blood`), with all its versions in one record, where Temporal has a workflow for each. It decides which version is the current and which the ramping one, and tells each task queue that this concerns. Until all have heard, `DescribeWorkerDeployment` says that the routing is `InProgress`. A new version can't take over from the current one if it would leave behind a queue that has tasks or got one in the last 30 seconds, unless the client insists.
+- **Worker deployments.** A deployment is a state machine too (`pkg/server/deployments.blood`), with all its versions in one record, where Temporal has a workflow for each. It decides which version is the current and which the ramping one, and tells each task queue that this concerns. Until all have heard, `DescribeWorkerDeployment` says that the routing is `InProgress`. A new version can't take over from the current one if it would leave behind a queue that has tasks or got one in the last 30 seconds, unless the client insists. Every three minutes it has visibility count the open workflows that are pinned to a version which gets no new ones. At zero the version has drained.
 - **Transfer queue.** The write that schedules a workflow task or an activity also stores a task to give it to matching. Every poll and `tick` first gives matching what waits there. A task that fails is done again the next time, and finished ones are deleted as in the timer queue. So a crash can give matching a task twice, and history starts it once. A speculative workflow task goes to matching without being stored. See `pkg/server/transfer_queue.blood`.
 - **Visibility queue.** The write that starts a run, changes its memo or search attributes, or closes it also stores a task to record that in visibility. Each `tick` does what waits. A task reads the run as it is then, and its number says which of two records is newer, so late and repeated tasks do no harm. Nobody waits for one: if it fails, `tick` says nothing and tries again the next time, and `next_wakeup()` doesn't count it. See `pkg/server/visibility_queue.blood`.
 - **Lists and counts.** The store gives records in the order of a list, and the server picks those that the query matches (`pkg/server/visibility.blood`, `pkg/server/visibility_query.blood`). A page token has the place of the page's last run, so a run that changes meanwhile may be seen twice or not at all, as in Temporal.
@@ -253,9 +321,21 @@ Each shard has one queue of each kind ([SERVICES.md](SERVICES.md#shards)). There
 
 A write names the version of the run it expects, and fails if the stored one differs. That check is the same in memory and in SQLite, so both refuse the same writes.
 
-There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do.
+There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do. The file has a write-ahead log, and only one server can have it open.
 
-The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed.
+**When a write is safe.** `serve_grpc` works in passes. Each takes what has come in on every connection, does it, commits all of it at once, and only then answers. `pass` in `pkg/server/commits.blood` is the one place that lets answers out. With 20 clients at a time, a workflow with one activity so takes 0.6 waits for the disk, where a commit for each write took 11.
+
+Temporal commits each write by itself: every request has a goroutine and a transaction of its own ([execution.go](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/sql/execution.go#L351)). Ours is as safe, for these reasons:
+
+- Nobody is told of anything that isn't on the disk, as with Temporal. A crash undoes the last pass, which nobody was told of.
+- A store refuses a write for itself alone. It is undone, and the rest of the pass stays.
+- After a commit that fails, such as on a full disk, what is in memory is ahead of the file. So `serve_grpc` drops all of it, closes its connections without an answer and ends with `Unsaved`. The server program then starts again from the file, as after a crash. Clients see a lost connection and ask again.
+
+`Frontend.InProcess` has no passes. There each write is safe once it returns.
+
+`Executions` also has what the namespace defines, which is its search attributes. As on Temporal's SQL stores, each is a name for one of a fixed number of columns, such as `Int01` (`pkg/server/custom_attributes.blood`). Everything stored has the column's name, and requests and answers are translated where they enter and leave. So a removed attribute disappears from every answer at once, and a new one that gets its column shows the values that are still there.
+
+The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
 
 History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
@@ -264,9 +344,9 @@ History is stored in batches, each a node of a branch. A reset forks a branch: t
 Matching stores the tasks that no worker has taken, and decides which one a poll gets. Temporal makes that choice in ways a client can't predict, so ours follows its rules and leaves the choices to a service, `Dispatch`. The rules are in `pkg/server/matching.blood`, taken from Temporal v1.33.0's source (`service/matching/matcher_data.go`, `service/matching/pri_matcher.go` and `client/matching/loadbalancer.go`).
 
 - A task queue has four partitions by default. Partition 0 is the root. Each task is written to a random one, and each poll reads a random one.
-- Tasks in a partition wait in the order they arrived. History gives matching the tasks it has at that moment in any order.
-- Each other partition forwards its oldest task to the root, one at a time. If no poll takes it within 60 seconds, it goes back.
-- A poll on a partition with nothing to offer goes to the root. At the root, forwarded tasks come before the root's own, in no fixed order.
+- Tasks in a partition wait in the order of their priority, and with the same one in the order they arrived. History gives matching the tasks it has at that moment in any order.
+- Each other partition forwards its first task to the root, one at a time. If no poll takes it within 60 seconds, it goes back.
+- A poll on a partition with nothing to offer goes to the root. At the root, forwarded tasks come before the root's own of the same priority, in no fixed order.
 - A partition stops forwarding while its oldest task is over 5 seconds old, unless it hasn't seen a poll for 200 ms. The root refuses forwarded tasks while its own oldest is that old.
 
 So a poll can find nothing while a task waits in another partition.
@@ -275,7 +355,9 @@ A task only names a run, an event and an attempt, and which version of a worker 
 
 `Dispatch.Fifo`, the default, has one partition and is first in, first out. The simulator uses four partitions with random choices, and sometimes has history put its tasks off. The conformance tests follow the order in a recording.
 
-Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Priorities, fairness, rate limits and sticky queues aren't modeled either.
+Our polls never wait inside the server. This leaves out one path Temporal has, where a waiting poll takes a task the moment it arrives. Fairness and rate limits aren't modeled either.
+
+**Sticky queues.** A worker that keeps a run in memory can ask, with each answer, for the run's next workflow task on a queue of its own (`pkg/server/sticky.blood`). The task then has only the events since the last one, and a query has none. A query goes to the sticky queue first too. The run goes back to its normal queue, with the whole history, when an answer doesn't ask again, when a task fails or times out, when it moves to another version, and after `ResetStickyTaskQueue`. A task that nobody takes in time is timed out and scheduled again on the normal queue. If nobody has polled the sticky queue for 10 seconds, or its worker said that it stops, matching gives the task to the normal queue at once. It does so too for a run that isn't pinned, if its queue now sends it to another version than the one it was on.
 
 **Versions.** A worker with versioning only gets tasks for its version. `pkg/server/user_data.blood` holds what each partition knows of the deployments whose workers poll the queue. One partition owns that data and the others copy it, so they can be behind. A copy catches up when a worker polls its partition, and when a deployment tells the queue something, which it repeats until every copy has it. `pkg/server/routing.blood` decides from that data which version a task goes to, each time that a worker polls. So a task that waits when the current version changes goes to the new one.
 
@@ -287,7 +369,7 @@ History decides whether a task starts (`pkg/server/worker_versioning.blood`). A 
 
 ### gRPC
 
-`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
+`serve_grpc` puts the server on a socket. One task owns every connection, because request handlers in Blood's gRPC library can't share state between connections. It takes up to 64 frames from each in a pass, so that a busy connection doesn't hold up the others' answers. A poll that finds nothing is parked and answered when there is a task, or after 60 seconds.
 
 It serves plaintext connections on one core. All namespaces share one set of runs.
 

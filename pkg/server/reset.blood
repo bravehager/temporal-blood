@@ -116,8 +116,8 @@ priv fn rebuilt(base: temporal.server.persistence.executions.MutableState, run_i
     let whole = capped(start.workflow_execution_timeout)
     let run = capped(start.workflow_run_timeout)
     let none = std.time.seconds(0)
-    if whole > none { state.workflow_execution_expiration_time = .Some(temporal.later(now, whole)) }
-    if run > none { state.workflow_run_expiration_time = .Some(temporal.later(now, if whole > none { std.num.min(run, whole) } else { run })) }
+    if whole > none { state.workflow_execution_expiration_time = .Some(temporal.internal.later(now, whole)) }
+    if run > none { state.workflow_run_expiration_time = .Some(temporal.internal.later(now, if whole > none { std.num.min(run, whole) } else { run })) }
     let attempt: u64 = 1
     for batch in batches {
         if state.next_event_id >= end { break }
@@ -135,7 +135,7 @@ priv fn rebuilt(base: temporal.server.persistence.executions.MutableState, run_i
 /// its batch, and `attempt` the workflow task's.
 priv fn replay_event(mut state: temporal.server.persistence.executions.MutableState, e: temporal.api.history.v1.HistoryEvent, batch_id: u64, mut attempt: u64, now: std.time.Timestamp) needs { Bugs } {
     let id = e.event_id.to_u64()
-    let at = temporal.from_wire_timestamp(e.event_time) ?? now
+    let at = temporal.internal.from_wire_timestamp(e.event_time) ?? now
     match e.attributes {
         .Some(.WorkflowTaskScheduledEventAttributes(a)) => {
             attempt = std.num.max(a.attempt, 1).to_u64()
@@ -151,6 +151,8 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
             let _ = complete_version(mut state, a.versioning_behavior, a.deployment_version)
             add_reset_point(mut state, build_id_of(a.deployment_version, a.worker_version), a.binary_checksum, id, now)
             state.search_attributes = with_versions(state, a.worker_version, a.worker_deployment_name, a.deployment_version)
+            state.most_recent_worker_version_stamp = a.worker_version.clone()
+            state.worker_deployment_name = a.worker_deployment_name.clone()
         },
         .Some(.UpsertWorkflowSearchAttributesEventAttributes(a)) =>
             state.search_attributes = merge_search_attributes(state.search_attributes.view_of(), a.search_attributes ?? temporal.api.common.v1.SearchAttributes {}),
@@ -169,7 +171,7 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
         .Some(.ActivityTaskCanceledEventAttributes(a)) => drop_activity(mut state, a.scheduled_event_id),
         .Some(.TimerStartedEventAttributes(a)) => {
             let from = if Bugs.planted(.ResetRestartsTimers) { now } else { at }
-            state.timers.push(temporal.server.persistence.executions.PendingTimer { timer_id: a.timer_id.clone(), started_id: id, fire_at: temporal.later(from, temporal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0)) })
+            state.timers.push(temporal.server.persistence.executions.PendingTimer { timer_id: a.timer_id.clone(), started_id: id, fire_at: temporal.internal.later(from, temporal.internal.from_wire_duration(a.start_to_fire_timeout) ?? std.time.seconds(0)) })
         },
         .Some(.TimerFiredEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
         .Some(.TimerCanceledEventAttributes(a)) => state.timers.retain { x => x.timer_id != a.timer_id },
@@ -179,6 +181,7 @@ priv fn replay_event(mut state: temporal.server.persistence.executions.MutableSt
             state.children[i].started_id = id
         },
         .Some(.WorkflowExecutionCancelRequestedEventAttributes(_)) => state.cancel_requested = true,
+        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => state.attach(a.attached_request_id, id),
         .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) => set_update(mut state, requested_id(a.request), .Admitted { admitted_id: id, batch_id }),
         .Some(.WorkflowExecutionUpdateAcceptedEventAttributes(a)) => set_update(mut state, a.protocol_instance_id, .Accepted { accepted_id: id }),
         .Some(.WorkflowExecutionUpdateCompletedEventAttributes(a)) => set_update(mut state, if a.meta is .Some(m) { m.update_id.clone() } else { "" }, .Completed { completed_id: id, batch_id }),
@@ -201,13 +204,14 @@ priv fn pending_again(state: temporal.server.persistence.executions.MutableState
         task_queue: if a.task_queue is .Some(q) { q.name.clone() } else { state.task_queue.clone() },
         scheduled_id: id,
         scheduled_batch_id: batch_id,
-        schedule_to_start: temporal.from_wire_duration(a.schedule_to_start_timeout) ?? none,
-        schedule_to_close: temporal.from_wire_duration(a.schedule_to_close_timeout) ?? none,
-        start_to_close: temporal.from_wire_duration(a.start_to_close_timeout) ?? none,
+        schedule_to_start: temporal.internal.from_wire_duration(a.schedule_to_start_timeout) ?? none,
+        schedule_to_close: temporal.internal.from_wire_duration(a.schedule_to_close_timeout) ?? none,
+        start_to_close: temporal.internal.from_wire_duration(a.start_to_close_timeout) ?? none,
         retry: temporal.RetryPolicy.from_wire(a.retry_policy),
+        priority: a.priority.clone(),
         scheduled_at: now,
         phase: .Scheduled { ready_at: now },
-        heartbeat_timeout: temporal.from_wire_duration(a.heartbeat_timeout) ?? none,
+        heartbeat_timeout: temporal.internal.from_wire_duration(a.heartbeat_timeout) ?? none,
         first_scheduled_at: now,
     }
 }
@@ -252,12 +256,17 @@ priv fn Transaction.reapply_all(mut t: Transaction, what: Reapplied, base_run_id
     if run_id == current_run_id { for e in closing { t.reapply(what, e)? } }
 }
 
-priv fn Transaction.reapply(mut t: Transaction, what: Reapplied, e: temporal.api.history.v1.HistoryEvent) fails { temporal.Error } {
+priv fn Transaction.reapply(mut t: Transaction, what: Reapplied, e: temporal.api.history.v1.HistoryEvent) needs { Bugs } fails { temporal.Error } {
     match e.attributes {
         .Some(.WorkflowExecutionSignaledEventAttributes(a)) if what.signals => {
             // As on Temporal's server, not who sent it, if that was a workflow.
             let _ = t.add(.WorkflowExecutionSignaled, .WorkflowExecutionSignaledEventAttributes(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes { external_workflow_execution: .None, ..a.clone() }))
             t.events[t.events.len() - 1].links = e.links.clone()
+        },
+        // Whatever the request leaves out.
+        .Some(.WorkflowExecutionOptionsUpdatedEventAttributes(a)) => {
+            let now = t.now
+            t.arrive([options_updated(now, a, e.links)])
         },
         .Some(.WorkflowExecutionUpdateAdmittedEventAttributes(a)) if what.updates => t.add_admitted(a.request, a.origin)?,
         // One without its request was admitted by an event before it.

@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 85 | 0 | 49 | 7 |
-| Python hello samples | 22 | 19 | 0 | 2 | 1 |
-| Rust tests, in groups | 128 | 73 | 10 | 43 | 2 |
-| Rust tests, one by one | 285 | 187 | 28 | 68 | 2 |
+| Features | 141 | 97 | 0 | 36 | 8 |
+| Python hello samples | 22 | 20 | 0 | 1 | 1 |
+| Rust tests, in groups | 129 | 103 | 1 | 22 | 3 |
+| Rust tests, one by one | 285 | 241 | 1 | 40 | 3 |
 
 ## Blockers
 
@@ -34,24 +34,14 @@ What is missing, by how many features and samples need it. "Only" counts those t
 
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
-| Nexus | both | Operations, endpoints, handlers | 27 | 26 | 13 | 11 |
-| describing workflows | both | DescribeWorkflowExecution | 6 | 2 | 2 | 2 |
-| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version | 6 | 6 | 1 | 1 |
-| payload conversion | SDK | Values whose conversion fails while they are sent, storing large payloads elsewhere, and the activity in the serialization context | 5 | 4 | 5 | 5 |
-| worker execution and options | SDK | Surviving a panic, failing the workflow on nondeterminism, canceling activities at shutdown or when their time is up, calling `ShutdownWorker`, and a hook for when a worker stops | 4 | 4 | 14 | 13 |
-| search attributes | both | In the SDK, setting them at a start, upserting from workflow code and reading. On the server, attributes that a namespace defines | 3 | 0 | 4 | 3 |
-| failure details | SDK | Cause chains, stack traces, failure converters, and a failure that sets its own retry delay | 2 | 1 | 1 | 1 |
-| activity options | both | Task queue, activity ID and priority. The server honors the task queue, but the SDK can't set it | 1 | 0 | 2 | 1 |
-| start options | both | Priority, and attaching to the open run on an ID conflict | 1 | 0 | 1 | 0 |
-| deletion | both | Deleting a run | 1 | 0 | 0 | 0 |
+| Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
+| worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
+| worker execution and options | SDK | Catching a panic without losing the worker, canceling activities without a heartbeat, and a hook for when a worker stops | 1 | 1 | 6 | 5 |
+| deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
-| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 17 |
+| event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
-| unfinished handlers | SDK | Asking a workflow whether all of its handlers have finished | 0 | 0 | 3 | 3 |
-| built-in queries | SDK | `__temporal_workflow_metadata`, the only way to see a workflow's current details | 0 | 0 | 2 | 2 |
-| state in branches | SDK | A branch of `temporal.all` that uses the workflow's state, waits for it or receives a signal | 0 | 0 | 1 | 1 |
-| sticky execution | both | Sticky task queues and cached runs | 0 | 0 | 1 | 1 |
 
 ## Features
 
@@ -64,7 +54,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activity/heartbeating (specification only) | works | "heartbeats are throttled, and the last one reaches the retry" |
 | activity/retry_on_error | works | demo `exhausted`: retries run out and the workflow sees the failure |
 | activity/running_concurrently (specification only) | works | demo `parallel` |
-| activity/shutdown | blocked | worker execution and options |
+| activity/shutdown | works | "activities have the grace period to finish, and are then told to stop"; "activities are told to stop on a real server" |
 | activity/standalone | blocked | standalone activities |
 | bugs/go/activity_start_race | not planned | Reproduces a Go SDK replay bug |
 | bugs/go/child_workflow_cancel_panic | not planned | Reproduces a Go SDK panic |
@@ -91,25 +81,25 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | client/http_proxy_auth | not planned | HTTP proxy support in the client's transport |
 | client/http_proxy_nativeconn | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
 | client/http_proxy_nativeconn_auth | not planned | HTTP proxy support in the client's transport (only the TypeScript SDK implements it) |
-| continue_as_new/continue_as_same | blocked | describing workflows. The input and the memo stay: "what a new run gets from the one before it" |
+| continue_as_new/continue_as_same | works | "what a new run gets from the one before it" |
 | continue_as_new/signals_block_continue_as_new (specification only) | works | "signals_block_continue_as_new: a signal in time is handled before the run ends" |
 | continue_as_new/updates_do_not_block_continue_as_new | works | "an update sent while the workflow continues as new is handled in the next run" |
 | data_converter/binary | works | "binary: bytes are the same binary/plain payload in the argument and the result" |
 | data_converter/binary_protobuf | works | "binary_protobuf: a message is the same binary/protobuf payload in the argument and the result" |
 | data_converter/codec | works | "with a codec nothing can be read on our server, and everything arrives" |
 | data_converter/empty | works | "empty: an activity's null argument is a binary/null payload" |
-| data_converter/failure | blocked | failure details |
+| data_converter/failure | works | "failures have causes and retry delays, and a codec changes them, on our server"; "failures have causes and retry delays, and a codec changes them, on a real server". The stack traces are empty, as Blood can't tell where a failure is raised |
 | data_converter/json | works | "json: the argument and result are the same json/plain payload in history" |
 | data_converter/json_protobuf | works | "json_protobuf: a message is the same json/protobuf payload in the argument and the result" |
-| data_converter/transfer_types | blocked | describing workflows |
+| data_converter/transfer_types | works | "a type of one's own goes out as its converter says, everywhere"; "a client reads a type of one's own in the failure and the heartbeat of an activity"; "a client's call fails if what it sends can't be converted". Standalone activities and Nexus have rows of their own |
 | deployment_versioning/aa_clean_old_deployments | not planned | Test-suite housekeeping that deletes old deployments |
 | deployment_versioning/routing_auto_upgrade | works | "workflows stay with their version or move on our server too"; "a workflow that upgrades moves to the current version on a real server" |
 | deployment_versioning/routing_pinned | works | "workflows stay with their version or move on our server too"; "a pinned workflow stays with its version on a real server" |
 | deployment_versioning/routing_with_override | works | "an override says which version gets a workflow on our server"; "an override says which version gets a workflow on a real server" |
-| deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way: ramp" |
+| deployment_versioning/routing_with_ramp | works | "tasks go to the versions that a real server sends them to"; "a real server sends tasks to versions in the same way" |
 | eager_activity/non_remote_activities_worker | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
 | eager_workflow/successful_start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" |
-| external_storage (specification only) | blocked | payload conversion |
+| external_storage (specification only) | not planned | Storing large payloads elsewhere is experimental in every SDK that has it |
 | local_activity/backoff_with_persistent_timer (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/cancel_abandon (specification only) | works | "canceling a local activity" |
 | local_activity/cancel_failing (specification only) | works | "canceling a local activity", "canceling a local activity that the worker waits to try again" |
@@ -124,7 +114,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activity/one_success_one_fail (specification only) | works | "a failure that will be tried again leaves no marker" |
 | local_activity/retry_on_error (specification only) | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long" |
 | local_activity/serial (specification only) | works | "local activities one after another share a workflow task, and workflow time goes on in it" |
-| local_activity/shutdown_sends_cancellation (specification only) | blocked | worker execution and options |
+| local_activity/shutdown_sends_cancellation (specification only) | works | "local activities have the grace period to finish, and are then told to stop and start over on the next worker"; "a local activity is told to stop, and starts over on the next worker, on a real server". They are told once the grace period is over, like other activities, also with `Abandon` |
 | nexus/async_cancellation | blocked | Nexus |
 | nexus/async_cancellation_abandon | blocked | Nexus |
 | nexus/async_cancellation_try_cancel | blocked | Nexus |
@@ -156,23 +146,23 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_arguments | works | "unexpected_arguments: a wrong or missing argument fails the query, and an extra one is dropped" (Go instead gives a missing argument its default) |
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
-| reset/reset_and_delete | blocked | deletion, describing workflows |
+| reset/reset_and_delete | blocked | deletion |
 | schedule/backfill | works | "the requests about schedules are the same on our server" |
 | schedule/basic | works | "a schedule's whole life on our server" |
 | schedule/cron | works | "the requests about schedules are the same on our server" |
 | schedule/duplicate_error | works | "a schedule's whole life on our server" |
 | schedule/pause | works | "a schedule's whole life on our server" |
 | schedule/trigger | works | "a schedule's whole life on our server" |
-| search_attributes/set (specification only) | blocked | search attributes, describing workflows |
-| search_attributes/upsert (specification only) | blocked | search attributes, describing workflows |
-| serialization_context/activity_payloads | blocked | payload conversion |
-| serialization_context/async_activity_completion | blocked | payload conversion |
+| search_attributes/set (specification only) | works | "a client sets them at each kind of start, and reads them". An `Int` with two values can't be sent, as in the Rust SDK |
+| search_attributes/upsert (specification only) | works | "a workflow reads and changes them, and sends only what differs" |
+| serialization_context/activity_payloads | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
+| serialization_context/async_activity_completion | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/child_workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/child_workflow_payloads_default_id | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/continue_as_new | works | "with a codec nothing can be read on our server, and everything arrives" |
 | serialization_context/external_signal | works | "keys change and codecs fail on our server" |
-| serialization_context/failure | blocked | payload conversion, failure details, activity options |
-| serialization_context/local_activity_payloads | blocked | payload conversion |
+| serialization_context/failure | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
+| serialization_context/local_activity_payloads | works | "a codec knows whose activity each value is of on our server"; "a codec knows whose activity each value is of on a real server" |
 | serialization_context/workflow_payloads | works | "with a codec nothing can be read on our server, and everything arrives" |
 | signal/activities | works | "signal_activities: a signal handler runs five activities at once" |
 | signal/basic | works | demo `signals`; "a workflow receives typed signals in order, and skips what it can't read" |
@@ -181,7 +171,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signal/prevent_close | works | "seeded runs under faults keep every invariant" covers a signal arriving during the completing task (`UnhandledCommand`) |
 | signal/signal_with_start | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs" |
 | signal/workflow_to_workflow (specification only) | works | "children start, end and are canceled on our server" |
-| system_nexus/signal_with_start | blocked | Nexus, start options |
+| system_nexus/signal_with_start | blocked | Nexus |
 | telemetry/metrics | works | "a workflow's metrics are counted once, whatever runs again"; "a client counts and measures its calls to the server" |
 | timer (specification only) | works | demo `timer`; "canceling a scope stops what is in it, and what is in scopes inside it" |
 | tracing/encoded_headers | works | "with a codec nothing can be read on our server, and everything arrives". Its interceptors carry the trace, as those of `samples/trace_id` do |
@@ -196,7 +186,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | update/task_failure | blocked | worker execution and options |
 | update/validation_replay | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
 | update/worker_restart | works | "update/worker_restart: another worker finishes the update" |
-| worker_shutdown/poll_complete_on_shutdown | blocked | worker execution and options. The SDK never calls `ShutdownWorker` |
+| worker_shutdown/poll_complete_on_shutdown | works | "activities are told to stop on a real server" |
 | workflow_cancellation/reason | works | "a canceled workflow cleans up, wherever the cancel comes" |
 
 ## Python hello samples
@@ -222,7 +212,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_parallel_activity | works | demo `parallel` |
 | hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
-| hello_search_attributes | blocked | search attributes, describing workflows |
+| hello_search_attributes | works | "search attributes on a real server, from their definition to a list" |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |
 | hello_update | works | "hello_update: an update ends the workflow's wait" |
 
@@ -237,57 +227,57 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | workflow_tests.rs: Signals, including one that arrives as the workflow completes | works | "signals are buffered and delivered in order"; "seeded runs under faults keep every invariant" | `signal_workflow`, `signal_workflow_signal_not_handled_on_workflow_completion` |
 | workflow_tests.rs: A task timeout with signals arriving | works | "wft_timeout_doesnt_create_unsolvable_autocomplete: signals survive a workflow task that times out" | `wft_timeout_doesnt_create_unsolvable_autocomplete` |
 | workflow_tests.rs: Deployment version in workflow info | works | "a workflow knows which version of its worker began it on our server"; "a workflow knows which version of its worker began it on a real server" | `deployment_version_correct_in_wf_info` |
-| workflow_tests.rs: Fail the workflow on nondeterminism, as configured | blocked | worker execution and options | `nondeterminism_errors_fail_workflow_when_configured_to` |
+| workflow_tests.rs: Fail the workflow on nondeterminism, as configured | works | "code that doesn't fit its history fails the workflow if the worker is told so, and otherwise the task" | `nondeterminism_errors_fail_workflow_when_configured_to` |
 | workflow_tests.rs: Out-of-order history after a restart | blocked | worker execution and options | `history_out_of_order_on_restart` |
 | workflow_tests.rs: Timer summary | works | "a summary goes out with the command" | `pass_timer_summary_to_metadata` |
 | activities.rs: Run activities, with several arguments or untyped | works | demo `hello`; "a workflow and an activity take two arguments each" | `multi_arg_activity`, `one_activity_only`, `untyped_activity_only`, `activity_workflow` |
 | activities.rs: Retries and non-retryable failures | works | demo `retry`, `declined`; "a failure type the retry policy lists isn't retried" | `activity_non_retryable_failure`, `activity_non_retryable_failure_with_error`, `workflow_observes_non_retryable_activity`, `activity_retry` |
-| activities.rs: A panicking activity fails the attempt and is retried | blocked | worker execution and options. Tried: an activity that trapped ended the test run | `activity_panics_are_retryable` |
+| activities.rs: A panicking activity fails the attempt and is retried | works | `tools/check-restarts.sh`: with `with_restarts`, in a new worker process. The other activities of the worker lose an attempt too | `activity_panics_are_retryable` |
 | activities.rs: An activity type the worker does not serve | works | "a worker runs only the activities registered on it" | `unregistered_activity_type_fails_activity_task_not_worker` |
-| activities.rs: An argument that fails to serialize | blocked | payload conversion. Arguments are encoded with `std.Json` or a `PayloadConverter`, which can't fail | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
+| activities.rs: An argument that fails to serialize | works | "a workflow task fails if the workflow sends what can't be converted"; "a workflow can go on after a value that can't be converted" | `propagated_activity_input_conversion_failure_fails_workflow_task`, `activity_input_conversion_failure_can_be_caught` |
 | activities.rs: Start-to-close timeout reaches the workflow | works | "a timeout keeps saying which timeout it was" | `started_activity_timeout` |
 | activities.rs: A long activity past its timeout | works | "long_activity_timeout_repro: a running worker outlasts start-to-close and carries on" | `long_activity_timeout_repro` |
 | activities.rs: A retry sees the latest heartbeat details | works | "heartbeats are throttled, and the last one reaches the retry" | `activity_failure_includes_latest_heartbeat_on_retry` |
 | activities.rs: Activity cancellation: every cancellation type, late completions, a cancel before the start is sent | works | "how an activity is canceled is an option of it", "what is canceled in the workflow task that started it is never sent", "canceling what has ended does nothing" | `activity_cancellation_try_cancel`, `activity_cancellation_plus_complete_doesnt_double_resolve`, `activity_cancellation_wait_cancellation_completed`, `activity_cancellation_abandon`, `one_activity_abandon_cancelled_before_started`, `one_activity_abandon_cancelled_after_complete`, `abandoned_activities_ignore_start_and_complete`, `immediate_activity_cancelation` |
 | activities.rs: An abandoned activity fails later | works | "one_activity_abandon_cancelled_then_fails: an abandoned activity's failure doesn't matter" | `one_activity_abandon_cancelled_then_fails` |
-| activities.rs: An activity that missed a heartbeat is told to stop | untested | An activity whose heartbeat comes too late asks `is_canceled` | `activity_cancelled_after_heartbeat_times_out` |
-| activities.rs: The worker itself tells an activity that its time is up | blocked | worker execution and options | `activity_can_be_cancelled_by_local_timeout` |
+| activities.rs: An activity that missed a heartbeat is told to stop | works | "an activity whose heartbeat comes too late is told to stop" | `activity_cancelled_after_heartbeat_times_out` |
+| activities.rs: The worker itself tells an activity that its time is up | works | "an activity that sends no heartbeats still hears that its time is up, and its answer is dropped" | `activity_can_be_cancelled_by_local_timeout` |
 | activities.rs: Cancellation delivered without a heartbeat | blocked | worker execution and options | `activity_cancel_delivered_without_heartbeat` |
-| activities.rs: Graceful shutdown cancels running activities | blocked | worker execution and options | `graceful_shutdown` |
+| activities.rs: Graceful shutdown cancels running activities | works | "activities have the grace period to finish, and are then told to stop"; "activities are told to stop on a real server" | `graceful_shutdown` |
 | activities.rs: Activity interceptors | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_activity_execution`, `activity_inbound_interceptor_can_mutate_activity_input`, `activity_interceptor_observes_activity_error` |
 | activities.rs: Activity interceptors around local activities | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_local_activity_execution` |
 | activities.rs: Activity interceptors around panics | blocked | worker execution and options | `activity_interceptor_observes_activity_panic` |
 | activities.rs: Completing an activity later | works | "an activity is finished from outside on our server" | `async_activity_completion_workflow` |
 | activities.rs: Activity summary | works | "a summary goes out with the command" | `pass_activity_summary_to_metadata` |
 | cancel_external.rs: Cancel another workflow from a workflow | works | "children start, end and are canceled on our server", "a workflow signals its child and another workflow, and cancels both", "a signal or a cancel that can't be passed on fails" | `sends_cancel_to_other_wf`, `cancel_missing_external_wf_returns_not_found`, `sends_cancel_canned` |
-| cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | untested | Cancel a workflow that waits for one of each at once | `workflow_cancellation_propagates_to_operations` |
+| cancel_wf.rs: Cancel propagates to timers, activities, local activities and children | works | "canceling a workflow reaches a timer, an activity, a local activity and a child at once, on our server"; "canceling a workflow reaches a timer, an activity, a local activity and a child at once, on a real server" | `workflow_cancellation_propagates_to_operations` |
 | cancel_wf.rs: Workflow cancellation: details, shielded cleanup, how the run closes | works | "a canceled workflow cleans up, wherever the cancel comes", "a cancel lasts, so the next wait raises it too", "workflow code cancels, is canceled and cleans up, on a real server" | `workflow_cancellation_records_details`, `cancel_during_timer`, `detached_token_shields_work_after_workflow_cancellation`, `workflow_failed_cancellation_propagates_details`, `wf_completing_with_cancelled` |
 | child_workflows.rs: Start a child and get its result | works | "children start, end and are canceled on our server" | `child_workflow_happy_path`, `untyped_child_workflow_happy_path`, `single_child_workflow_until_completion`, `child_workflow_unit_result_none_payload` |
 | child_workflows.rs: A child that fails to start | works | "a child that doesn't start says why" | `single_child_workflow_start_fail` |
-| child_workflows.rs: Child arguments or signals that fail to serialize | blocked | payload conversion | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
+| child_workflows.rs: Child arguments or signals that fail to serialize | works | "a workflow can go on after a value that can't be converted" | `child_workflow_start_serialization_failure_returns_error`, `child_workflow_signal_serialization_failure_returns_error` |
 | child_workflows.rs: Signal a child | works | "a workflow signals its child and another workflow, and cancels both" | `signal_child_workflow` |
 | child_workflows.rs: Cancel after continue-as-new | works | "children start, end and are canceled on our server" | `cancel_child_workflow_after_continue_as_new` |
 | child_workflows.rs: Cancel a child after canceling an external workflow | works | "a workflow signals its child and another workflow, and cancels both" | `cancel_child_after_cancel_external_uses_correct_seq` |
-| child_workflows.rs: Child summary | untested | Look for `static_summary` in the child's first event | `pass_child_workflow_summary_to_metadata` |
+| child_workflows.rs: Child summary | works | "a child's summary and details are in its first event" | `pass_child_workflow_summary_to_metadata` |
 | child_workflows.rs: Child cancellation, abandonment and reasons | works | "children start, end and are canceled on our server", "a child canceled in the task that starts it never starts" | `abandoned_child_bug_repro`, `abandoned_child_resolves_post_cancel`, `cancelled_child_gets_reason`, `cancel_child_workflow`, `cancel_child_workflow_runtime_shape`, `child_workflow_cancellation_propigates`, `cancel_child_workflow_lang_thinks_not_started_but_is`, `cancel_already_complete_child_ignored`, `single_child_workflow_cancel_before_sent`, `cancel_child_before_started_event`, `cancel_child_before_started_event_exposes_cancelled_error`, `cancel_child_wf_before_started_event_real_server`, `cancel_child_result_future_does_not_fail_wft` |
-| chunking.rs: Task chunking with local activity heartbeats | untested | Replay a history whose heartbeats left workflow tasks without commands | `workflow_task_chunking_replays_compatible_histories` |
+| chunking.rs: Task chunking with local activity heartbeats | works | "a history with two tasks that had no commands before a marker replays" | `workflow_task_chunking_replays_compatible_histories` |
 | client_interactions.rs: Typed signals and queries, and a query that fails | works | "a workflow receives typed signals in order, and skips what it can't read"; "a query that can't be answered says why, and leaves the workflow alone" | `test_typed_signal`, `test_typed_query`, `test_fallible_query` |
 | client_interactions.rs: Typed and untyped updates and validators | works | "updates are validated, run and answered", "test_untyped_update: an update by name takes and gives plain JSON" | `test_typed_update`, `test_typed_signal_query_update`, `test_untyped_signal_query_update`, `test_update_validation` |
 | client_interactions.rs: A signal handler that waits on workflow state | works | "test_async_signal: a signal handler waits on the workflow's state" | `test_async_signal` |
-| client_interactions.rs: Static summary and details | blocked | describing workflows. They are in the started event | `static_summary_and_details_visible_after_start` |
+| client_interactions.rs: Static summary and details | works | "our server describes a workflow the same way", "a client describes a workflow by its handle" | `static_summary_and_details_visible_after_start` |
 | client_interactions.rs: Client interceptors | works | "layers around a client run in order, the last one first" | `client_interceptors_respect_registration_order` |
 | continue_as_new.rs: Random streams after continue-as-new | works | "a workflow draws the same numbers when it runs again, in branches and handlers too" | `continue_as_new_reseeds_named_random_streams` |
 | continue_as_new.rs: The continue-as-new hint | blocked | worker versioning. The hint itself works: "a workflow learns that the server suggests to continue as new" | `continue_as_new_suggested_flag_exposed` |
-| continue_as_new.rs: Clearing search attributes | blocked | search attributes | `clear_search_attributes_on_continue_as_new` |
+| continue_as_new.rs: Clearing search attributes | works | "the next run gets them all, unless the workflow says which" | `clear_search_attributes_on_continue_as_new` |
 | continue_as_new.rs: Continue as new and close | works | "continue_as_new: twenty workflows of five runs each on one worker" | `continue_as_new_happy_path`, `continue_as_new_multiple_concurrent`, `wf_completing_with_continue_as_new` |
 | determinism.rs: Changed code fails the task, and recovers when fixed | works | "replaying with changed code reports nondeterminism"; "every kind of code change is caught on replay" | `test_determinism_error_then_recovers`, `test_wf_task_rejected_properly_due_to_nondeterminism` |
 | determinism.rs: Changed code around a patch marker | works | "a patch whose call is gone is named" | `repro_channel_missing_because_nondeterminism` |
-| determinism.rs: Fail the workflow, not the task, on nondeterminism | blocked | worker execution and options | `changed_code_before_a_replayed_timer_fails_the_workflow_with_langs_error`, `changed_code_that_core_finds_fails_the_workflow_with_cores_error` |
-| determinism.rs: The same, at a local activity | blocked | worker execution and options | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
-| determinism.rs: A changed activity ID or type | blocked | activity options. A changed type is caught; an activity ID can't be set | `activity_id_or_type_change_is_nondeterministic` |
+| determinism.rs: Fail the workflow, not the task, on nondeterminism | works | "code that doesn't fit its history fails the workflow if the worker is told so, and otherwise the task" | `changed_code_before_a_replayed_timer_fails_the_workflow_with_langs_error`, `changed_code_that_core_finds_fails_the_workflow_with_cores_error` |
+| determinism.rs: The same, at a local activity | untested | Change the code at the result of a local activity in a history, on a worker with `workflow_failure_errors` | `changed_code_at_a_replayed_local_activity_result_starts_no_second_timer` |
+| determinism.rs: A changed activity ID or type | works | "a changed activity ID isn't deterministic"; "every kind of code change is caught on replay"; "code that no longer matches its history is told" | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | works | "code that starts another child than history has isn't deterministic" | `child_wf_id_or_type_change_is_nondeterministic` |
 | determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
-| determinism.rs: A panicking workflow fails the task | blocked | worker execution and options | `test_panic_wf_task_rejected_properly` |
+| determinism.rs: A panicking workflow fails the task | works | `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-determinism.sh` | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" | `eager_wf_start`, `eager_wf_start_different_clients` |
@@ -295,12 +285,12 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | event_groups.rs: Event group markers on local activities | blocked | event group markers | `event_group_markers_persist_to_history_events`, `pass_event_group_markers_on_schedule_local_activity`, `event_groups_local_activity_cancel_and_backoff` |
 | event_groups.rs: Event group markers across activities, timers, local activities and children | blocked | event group markers | `event_groups_attach_to_timer_activity_la_and_child` |
 | event_groups.rs: Event group markers from signal and update handlers | blocked | event group markers | `event_groups_implicit_signal_and_update_handlers` |
-| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers, search attributes | `event_groups_cancel_external_upsert_and_patch_commands` |
+| event_groups.rs: Event group markers on external, search attribute and patch commands | blocked | event group markers | `event_groups_cancel_external_upsert_and_patch_commands` |
 | event_groups.rs: Event group markers on Nexus cancellation | blocked | event group markers, Nexus | `event_groups_nexus_operation_cancel` |
 | event_groups.rs: Event group markers across continue-as-new | blocked | event group markers | `event_groups_continue_as_new` |
 | event_groups.rs: Event group labels through a converter or a codec | blocked | event group markers | `event_groups_label_payload_uses_default_converter`, `event_groups_label_payload_is_codec_encoded_but_ids_are_not` |
 | event_groups.rs: Event group markers on activities and timers | blocked | event group markers | `pass_event_group_markers_on_schedule_activity`, `pass_event_group_markers_on_start_timer`, `event_groups_labels_scopes_and_aggregation`, `event_groups_aggregation`, `event_groups_timer_commands` |
-| interceptors.rs: Interceptors that go on after a signal or update handler | blocked | unfinished handlers | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `rejected_update_does_not_leave_a_handler_in_progress` |
+| interceptors.rs: Interceptors that go on after a signal or update handler | works | "a workflow waits for its handlers in every order"; "a handler that changes nothing as it ends still lets the workflow go on, also with a layer's work after it". What such a layer waits for is always the workflow's, as the compiler refuses the rest | `all_handlers_finished_waits_for_handler_chain`, `all_handlers_finished_tracks_nondeterministic_futures`, `rejected_update_does_not_leave_a_handler_in_progress` |
 | interceptors.rs: Interceptors of a branch or a handler | works | "a layer in a branch is around that branch alone"; "layers around a workflow with handlers are around each of its calls" | `workflow_context_is_branch_and_handler_local_during_replay` |
 | interceptors.rs: Interceptors that aren't deterministic | works | The compiler refuses an interceptor that reads the real clock: `tools/check-determinism.sh` | `nondeterministic_future_detection_is_respected_for_interceptors`, `nondeterministic_future_detection_is_respected_for_async_signal_interceptors`, `nondeterministic_future_detection_is_respected_for_async_update_interceptors` |
 | interceptors.rs: Interceptors around child workflows | works | "layers around a workflow change what it sends and what it gets, each in its turn" | `workflow_outbound_interceptors_wrap_child_start_and_completion` |
@@ -311,19 +301,19 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Local activity summary | works | "a marker has the summary, and the arguments if asked for" | `local_activity_with_summary` |
 | local_activities.rs: Local activity cancellation | works | "canceling a local activity", "a canceled local activity is told to stop", "a canceled local activity that fails isn't tried again", "what is canceled when a local activity starts ends before it" | `cancel_immediate`, `ordinary_failure_after_local_activity_cancel_does_not_retry`, `cancel_after_act_starts`, `la_resolve_same_time_as_other_cancel`, `immediate_cancel`, `cancel_after_act_starts_canned` |
 | local_activities.rs: Queries while local activities run | works | "a signal, a query and an update that come while a local activity runs" | `query_during_wft_heartbeat_doesnt_accidentally_fail_to_continue_heartbeat`, `queries_can_be_received_while_heartbeating` |
-| local_activities.rs: Queries at odd moments while local activities run | untested | Give `HeldTask` a query on its own before, while and after a local activity ends, and tasks with queries attached | `la_resolved_while_answering_attached_query_replays_like_live`, `attached_query_completion_without_response_fails_task`, `attached_query_on_heartbeat_task_forces_replacement`, `local_activity_results_across_attached_query`, `legacy_query_before_forced_task_leaves_la_result_held`, `la_resolve_during_legacy_query_does_not_combine`, `legacy_query_must_not_execute_local_activity`, `legacy_query_while_waiting_on_la_is_buffered` |
-| local_activities.rs: Queries and cancellation together | untested | A task with a query attached in which the workflow cancels a local activity | `la_cancelled_with_query_responses_forces_new_task` |
+| local_activities.rs: Queries at odd moments while local activities run | works | "a query is answered at any moment, and a short local activity runs once", and the same with two and with a long one; "a query sees what the workflow has seen by then"; "a query on its own doesn't run a local activity that the workflow would start next". Our SDK answers each query of a task, with a failure if need be: "a query that can't be answered says why, and leaves the workflow alone" | `la_resolved_while_answering_attached_query_replays_like_live`, `attached_query_completion_without_response_fails_task`, `attached_query_on_heartbeat_task_forces_replacement`, `local_activity_results_across_attached_query`, `legacy_query_before_forced_task_leaves_la_result_held`, `la_resolve_during_legacy_query_does_not_combine`, `legacy_query_must_not_execute_local_activity`, `legacy_query_while_waiting_on_la_is_buffered` |
+| local_activities.rs: Queries and cancellation together | works | "a query that comes with the task that cancels a local activity is answered" | `la_cancelled_with_query_responses_forces_new_task` |
 | local_activities.rs: Workflow task heartbeating | works | "a workflow task is answered before it times out, and the next one goes on", "a local activity longer than a workflow task is run once", "the local activities of a lost workflow task run again", "a workflow task that fails keeps no results" | `local_act_two_wfts_before_marker`, `local_act_heartbeat`, `two_las_with_heartbeat`, `resolved_las_not_recorded_if_wft_fails_many_times` |
-| local_activities.rs: Heartbeats around failures and wakeups | untested | A task that fails after a heartbeat, while a local activity runs; and a condition that a heartbeat must not wake | `one_la_heartbeating_wft_failure_still_executes`, `local_activity_with_heartbeat_only_causes_one_wakeup`, `heartbeat_timeout_does_not_overlap_local_activity_resolution_activation`, `wft_failure_cancels_running_las` |
+| local_activities.rs: Heartbeats around failures and wakeups | works | "a local activity runs again after a task that failed, though an earlier one kept it"; "tasks that only keep the workflow don't wake a condition"; "a local activity that ends while the worker sends an answer is on time"; "a local activity is told to stop if its workflow task fails" | `one_la_heartbeating_wft_failure_still_executes`, `local_activity_with_heartbeat_only_causes_one_wakeup`, `heartbeat_timeout_does_not_overlap_local_activity_resolution_activation`, `wft_failure_cancels_running_las` |
 | local_activities.rs: Retries, backoff timers and timeouts | works | "a failed attempt is tried again by the worker, or after a timer if the wait is long", "an attempt that takes too long is tried again, and one with no more tries fails", "one waits for its next try in a timer, and another in the worker", "after a timer, a local activity has what is left of its time, and all of its time to begin", "the timeouts that end a local activity" | `local_act_retry_timer_backoff`, `local_act_retry_long_backoff_uses_timer`, `local_act_fail_and_retry`, `timer_backoff_concurrent_with_non_timer_backoff`, `x_to_close_timeout`, `schedule_to_close_timeout_across_timer_backoff`, `test_schedule_to_start_timeout`, `test_schedule_to_start_timeout_not_based_on_original_time`, `start_to_close_timeout_allows_retries` |
-| local_activities.rs: A failure that sets its own retry delay | blocked | failure details | `local_act_retry_explicit_delay` |
+| local_activities.rs: A failure that sets its own retry delay | works | "a failure's own retry delay counts before the retry policy's, also for whether there is a timer" | `local_act_retry_explicit_delay` |
 | local_activities.rs: Counting the attempts for metering | not planned | `metering_metadata` is for Temporal Cloud | `local_act_records_nonfirst_attempts_ok` |
 | local_activities.rs: Replay of local activity markers | works | "markers of older versions of the Rust SDK are read as it reads them", "histories of a worker that kept losing the workflow replay" | `weird_la_nondeterminism_repro`, `second_weird_la_nondeterminism_repro`, `third_weird_la_nondeterminism_repro`, `old_batched_local_activity_history_replays` |
-| local_activities.rs: Replay of local activity markers around heartbeats and evictions | untested | Replay these histories: two local activities whose markers are out of order, beside a timer; and a worker that takes over after a heartbeat. We keep no cache, so evictions don't apply | `replay_after_heartbeat_keeps_local_activity_origin`, `repro_nondeterminism_with_timer_bug`, `eviction_while_la_result_held_executes_la_again`, `zero_cache_doesnt_evict_before_wft_is_answered`, `eviction_with_buffered_la_marker_replays_only_completed_la`, `replay_out_of_order_local_activity_markers_is_deterministic` |
+| local_activities.rs: Replay of local activity markers around heartbeats and evictions | works | "a worker that takes over gives a local activity the same origin"; "a local activity that beats a timer cancels it, and replays"; "markers that come in another order than their local activities began replay"; "local activities that start others in the same task leave all their markers in its answer". We keep no cache. What comes of an eviction there comes of a lost task here: "after a crash, the local activities of the lost task run again" | `replay_after_heartbeat_keeps_local_activity_origin`, `repro_nondeterminism_with_timer_bug`, `eviction_while_la_result_held_executes_la_again`, `zero_cache_doesnt_evict_before_wft_is_answered`, `eviction_with_buffered_la_marker_replays_only_completed_la`, `replay_out_of_order_local_activity_markers_is_deterministic` |
 | local_activities.rs: Delivery during shutdown, and after the workflow closes | works | "a worker that is told to stop finishes its local activities", "a local activity that still runs when its run ends leaves nothing" | `local_activities_can_be_delivered_during_shutdown`, `local_activity_after_wf_complete_is_discarded` |
 | local_activities.rs: Run local activities, in series, in parallel and between timers | works | `tests/local_activity_tests.blood`, in tests whose comments name these | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
 | modify_wf_properties.rs: Change the memo from a workflow | works | "a workflow reads and changes its memo" | `workflow_modify_props` |
-| modify_wf_properties.rs: Read the changed memo as a client | blocked | describing workflows | `sends_modify_wf_props` |
+| modify_wf_properties.rs: Read the changed memo as a client | works | "a workflow reads and changes its memo" | `sends_modify_wf_props` |
 | nexus.rs: Nexus operation cancellation | blocked | Nexus | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
 | nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
@@ -333,14 +323,15 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | patches.rs: Patch markers together with search attributes | works | `tests/patches_tests.blood`, in tests of the same names | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |
 | patches.rs: Patching: markers, replay and deprecation | works | `tests/patches_tests.blood`, in tests of the same names | `writes_change_markers`, `can_add_change_markers`, `replaying_with_patch_marker`, `patched_on_second_workflow_task_is_deterministic`, `can_remove_deprecated_patch_near_other_patch`, `deprecated_patch_removal`, `v1_and_v4_changes`, `v2_and_v3_changes`, `same_change_multiple_spots` |
 | patches.rs: Holding a new patch back during a rollout | blocked | patch activation | `patch_activation_callback_is_memoized_across_replay`, `declined_patch_can_roll_out_to_old_worker`, `activated_patch_replays_without_consulting_declining_callback` |
-| priority.rs: Priority on workflows, children and activities | blocked | start options, activity options. The server copies a start's priority to history; the SDK can't set it | `priority_values_sent_to_server` |
+| priority.rs: Priority on workflows, children and activities | works | "children and activities have their workflow's priority on our server"; "children and activities have their workflow's priority on a real server"; "a task with a lower priority key goes first, and the older one of two with the same" | `priority_values_sent_to_server` |
 | queries.rs: A query does not advance the workflow, and sees its latest state | works | "a query is answered from where the workflow has got to"; "a query that can't be answered says why, and leaves the workflow alone" | `query_only_activation_should_not_advance_workflow`, `nonexistent_query_should_not_advance_workflow`, `non_legacy_query_should_see_state_after_workflow_advances` |
 | queries.rs: Workflow info inside a query | works | "a query can ask what the workflow is" | `query_returns_workflow_context_view_info` |
-| queries.rs: The workflow metadata query | blocked | built-in queries | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
+| queries.rs: The workflow metadata query | works | "the metadata query shows what the workflow and its handlers have set"; "a real server passes on the metadata query" | `workflow_metadata_query_returns_current_details`, `workflow_metadata_query_empty_details` |
 | rejected_update_persistence.rs: A rejected update leaves no trace | works | "an update that is rejected while a local activity runs leaves nothing behind" | `rejected_update_on_forced_task_replays_real_history` |
 | replay.rs: The replaying flag | works | "what changes while a run goes on is the same on a replay, apart from the flags" | `replay_flag_is_correct`, `replay_flag_is_correct_partial_history` |
 | replay.rs: Replay a history, and report changed code | works | "our SDK replays the Rust SDK's histories"; "replaying with changed code reports nondeterminism" | `timer_workflow_replay`, `workflow_nondeterministic_replay`, `replay_using_wf_function` |
-| replay.rs: Histories that end part way, terminated, timed out or with an empty task | untested | Terminated, timed out and empty task work: "replay_endings: histories that end terminated, timed out or with an empty task". A history cut after a completed task, before the commands it wrote, is reported as nondeterminism | `replay_ending_wft_complete_with_commands_but_no_scheduled_started`, `replay_ok_ending_with_terminated`, `replay_ok_ending_with_timed_out`, `replay_ends_with_empty_wft` |
+| replay.rs: Histories that end part way, terminated, timed out or with an empty task | works | "replay_endings: histories that end terminated, timed out or with an empty task" | `replay_ok_ending_with_terminated`, `replay_ok_ending_with_timed_out`, `replay_ends_with_empty_wft` |
+| replay.rs: A history that ends between a completed task and the events of its commands | not planned | A server writes both at once, so none has such a history. Here it is reported as nondeterminism, which a changed workflow that still runs looks the same as | `replay_ending_wft_complete_with_commands_but_no_scheduled_started` |
 | replay.rs: Replay many histories | works | "multiple_histories_replay: one set of workflows replays several histories, repeats too" | `multiple_histories_replay`, `multiple_histories_can_handle_dupe_run_ids` |
 | replay.rs: A replay worker's shutdown hook | blocked | worker execution and options | `replay_shutdown_worker` |
 | replay.rs: An older patch marker format | works | "a marker as Core once wrote it" | `replay_old_patch_format` |
@@ -350,14 +341,14 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | signals.rs: Signal-with-start from a workflow test | works | "sends_signal_with_create_wf: a signal starts a workflow, or reaches the one that runs"; "headers reach the code they are for on our server" | `sends_signal_with_create_wf` |
 | signals.rs: Signal a child | works | "children start, end and are canceled on our server" | `sends_signal_to_child` |
 | signals.rs: Cancel a signal before it is sent | works | "a signal canceled in the task that sends it is never sent" | `cancels_before_sending` |
-| signals.rs: A signal that fails to serialize | blocked | payload conversion | `signal_serialization_failure` |
+| signals.rs: A signal that fails to serialize | works | "a workflow can go on after a value that can't be converted" | `signal_serialization_failure` |
 | stickyness.rs: A workflow that never sticks, and one replayed after a cache miss | works | "every demo scenario completes with its expected result" (every task replays the whole history here, so each is a cache miss) | `timer_workflow_not_sticky`, `cache_miss_ok` |
-| stickyness.rs: Task timeout on a sticky queue | blocked | sticky execution | `timer_workflow_timeout_on_sticky` |
+| stickyness.rs: A task that fails or times out, after which the run leaves its sticky queue | works | "sticky queues work as on a real server", "a real server has sticky queues that work in the same way": the stories "failed" and "not answered" | `timer_workflow_timeout_on_sticky` |
 | timers.rs: Timers, one or several at once | works | demo `timer`; "wait_any picks the first ready handle in argument order" | `timer_workflow_workflow_driver`, `timer_workflow_manual`, `parallel_timers`, `test_fire_happy_path_inc` |
-| timers.rs: A history whose timer does not match the code | untested | A different ID on `TimerStarted` is reported as nondeterminism. A `TimerFired` alone with an unknown ID is ignored while its task is in flight, so the workflow waits forever | `mismatched_timer_ids_errors` |
+| timers.rs: A history whose timer does not match the code | works | "a timer that isn't the code's, or fires without having started, is told" | `mismatched_timer_ids_errors` |
 | timers.rs: Cancel a timer | works | "canceling a scope stops what is in it, and what is in scopes inside it", "canceling what has ended does nothing", "what is canceled in the workflow task that started it is never sent" | `timer_cancel_workflow`, `timer_immediate_cancel_workflow`, `cancel_unpolled_timer_after_both_timers_fire_same_activation`, `incremental_cancellation`, `cancel_before_sent_to_server` |
-| timers.rs: Several branches each waiting on a condition | blocked | state in branches | `wait_condition_waker_in_futures_unordered` |
-| upsert_search_attrs.rs: Upsert search attributes | blocked | search attributes | `sends_upsert`, `upsert_search_attrs_from_workflow` |
+| timers.rs: Several branches each waiting on a condition | works | "wait_condition_waker_in_futures_unordered: a branch waits for what another changes"; "in every order of calls and tasks" | `wait_condition_waker_in_futures_unordered` |
+| upsert_search_attrs.rs: Upsert search attributes | works | "a workflow reads and changes them, and sends only what differs"; "search attributes on a real server, from their definition to a list" | `sends_upsert`, `upsert_search_attrs_from_workflow` |
 
 ## Gaps no row shows
 

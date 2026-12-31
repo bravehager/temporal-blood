@@ -1,27 +1,108 @@
-/// `blood run temporal.server.cmd.main [port]` (or `blood build
-/// temporal.server.cmd.main`): our server on 127.0.0.1 over gRPC (default port 7243), in memory, until interrupted. Any Temporal
-/// client can point at it, the `temporal` CLI included.
+/// `blood run temporal.server.cmd.main [port] [--db-filename FILE | --bucket BUCKET[/PREFIX]]` (or `blood
+/// build temporal.server.cmd.main`): our server on 127.0.0.1 over gRPC (default
+/// port 7243), until interrupted. Any Temporal client can point at it, the
+/// `temporal` CLI included. It keeps everything in memory, or in an SQLite file
+/// or a bucket of an object store, where a server that starts later finds it
+/// again.
 namespace temporal.server.cmd
 
-/// The port in `args` (which exclude the program name), 7243 if none is
-/// given, or `.None` if it isn't one.
-priv fn port_arg(args: [str]) -> Option<u16> {
-    if args.len() > 1 { return .None }
-    if args.is_empty() { return .Some(7243) }
-    let n = std.text.parse_u64(args[0]) catch {
-        std.Malformed { .. } => return .None,
-        std.Overflow {} => return .None,
+priv const USAGE: str = "usage: temporal-blood-server [port] [--db-filename FILE | --bucket BUCKET[/PREFIX] [--endpoint URL]]
+A bucket is on S3, or on the server that speaks S3 at the URL. The environment has its region and keys:
+AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN."
+
+@derive(Eq, Show) priv struct Args {
+    port: u16 = 7243
+    /// The SQLite file. `.None`: in memory.
+    db_filename: Option<str> = .None
+    bucket: Option<str> = .None
+    endpoint: Option<str> = .None
+}
+
+/// What `args` say, which exclude the program name. `.None` if that isn't valid.
+priv fn parse_args(args: [str]) -> Option<Args> {
+    let out = Args {}
+    let has_port = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].starts_with("--") {
+            i += 1
+            if i == args.len() || args[i].is_empty() { return .None }
+            let value: Option<str> = .Some(args[i].clone())
+            match args[i - 1] {
+                "--db-filename" if out.db_filename.is_none() => out.db_filename = value,
+                "--bucket" if out.bucket.is_none() && !args[i].starts_with("/") => out.bucket = value,
+                "--endpoint" if out.endpoint.is_none() => out.endpoint = value,
+                _ => return .None,
+            }
+        } else {
+            let port: Option<u64> = try std.text.parse_u64(args[i])
+            if has_port || port.is_none() || port == .Some(0) || (port ?? 0) > 65_535 { return .None }
+            out.port = (port ?? 0).to_u16()
+            has_port = true
+        }
+        i += 1
     }
-    if n == 0 || n > 65535 { .None } else { .Some(n.to_u16()) }
+    if (out.db_filename.is_some() && out.bucket.is_some()) || (out.endpoint.is_some() && out.bucket.is_none()) { return .None }
+    .Some(out)
+}
+
+test "the arguments name a port, and a file or a bucket" {
+    assert parse_args([]) == .Some(Args {})
+    assert parse_args(["7300", "--db-filename", "t.db"]) == .Some(Args { port: 7300, db_filename: .Some("t.db") })
+    assert parse_args(["--db-filename", "t.db"]) == .Some(Args { db_filename: .Some("t.db") })
+    assert parse_args(["--bucket", "b/p", "--endpoint", "http://h"]) == .Some(Args { bucket: .Some("b/p"), endpoint: .Some("http://h") })
+    assert parse_args(["--bucket", "b", "--db-filename", "t.db"]) == .None
+    assert parse_args(["--endpoint", "http://h"]) == .None
+    for wrong in ["--other", "0", "65536", "x", "--db-filename"] { assert parse_args([wrong.clone()]) == .None }
+    assert parse_args(["1", "2"]) == .None
+}
+
+/// Serves from the SQLite file at `path`, which it creates if there is none.
+/// `.Some` is why it can't. If a write fails, such as on a full disk, it starts
+/// again from the file.
+priv fn serve_file(path: str, listener: std.os.Fd, stop: std.tasks.CancelToken) -> Option<str>
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.scheduler.TimeZones } {
+    try {
+        loop {
+            let unsaved: Option<str> = provide { temporal.server.persistence.sqlite.Connection.File(path), temporal.server.Persistence.Sqlite } {
+                try { temporal.server.serve_grpc(listener, stop)?; .None } catch { temporal.server.Unsaved { message, .. } => .Some(message), _ => ? }
+            }
+            let .Some(message) = unsaved else { break }
+            std.sys.Stdio.eprintln("temporal-blood: can't write to $path ($message). Starting again from what it has.")
+            let _ = (try std.tasks.sleep(std.time.seconds(1))).is_ok()
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("$kind"),
+        temporal.server.persistence.executions.Executions.Error.Unavailable { message } | temporal.server.persistence.tasks.Tasks.Error.Unavailable { message } | temporal.server.persistence.visibility.Visibility.Error.Unavailable { message } => .Some("can't use $path: $message"),
+        temporal.server.persistence.executions.Executions.Error.NotFound { .. } | temporal.server.persistence.executions.Executions.Error.ConditionFailed { .. } | temporal.server.persistence.executions.Executions.Error.ShardOwnershipLost { .. } | temporal.server.persistence.executions.Executions.Error.AlreadyExists { .. } => .Some("can't use $path"),
+        e => .Some("can't open $path: $e"),
+    }
+}
+
+/// Where the bucket is that `args` and the environment name.
+priv fn bucket_of(args: Args) -> Option<temporal.server.persistence.objects.S3Config> needs { std.sys.Env } {
+    let c = temporal.server.persistence.objects.S3Config.from_env(args.bucket?)
+    if args.endpoint is .Some(url) { c.endpoint = url.clone() }
+    .Some(c)
+}
+
+/// Serves from the bucket at `c`. `.Some` is why it can't.
+priv fn serve_bucket(c: temporal.server.persistence.objects.S3Config, listener: std.os.Fd, stop: std.tasks.CancelToken) -> Option<str>
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, http.Client, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.scheduler.TimeZones } {
+    provide { temporal.server.persistence.objects.Objects.S3(c) } {
+        temporal.server.serve_from_bucket(temporal.server.persistence.bucket.Options {}, listener, stop, { why => std.sys.Stdio.eprintln("temporal-blood: lost sight of the bucket ${c.bucket} ($why). Starting again from what it has.") })
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
-        let .Some(port) = port_arg(args) else {
-            std.sys.Stdio.eprintln("usage: temporal-blood-server [port]")
+        let .Some(parsed) = parse_args(args) else {
+            std.sys.Stdio.eprintln(USAGE)
             return 2
         }
+        let port = parsed.port
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 16 }) catch {
             e => {
                 std.sys.Stdio.eprintln("temporal-blood: can't listen on 127.0.0.1:$port: $e")
@@ -29,13 +110,19 @@ pub fn main() -> u8 {
             },
         }
         defer { std.sys.Net.close(move listener) ?? () }
-        std.sys.Stdio.eprintln("temporal-blood server on 127.0.0.1:$port")
+        std.sys.Stdio.eprintln("temporal-blood server on 127.0.0.1:$port, ${if parsed.db_filename is .Some(path) { "with its data in $path" } else if parsed.bucket is .Some(b) { "with its data in the bucket $b" } else { "in memory" }}")
         scope {
             let stop = std.tasks.scope_token()
-            let served = provide { std.sys.Random.Live, temporal.server.Persistence.Memory, temporal.server.Bugs.None, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System, temporal.server.Dispatch.Fifo } { try temporal.server.serve_grpc(listener, stop) }
-            if served is .Err(e) {
-                std.sys.Stdio.eprintln("temporal-blood: $e")
-                return 1
+            provide { std.sys.Random.Live, temporal.server.Bugs.None, std.sys.SystemFs, temporal.server.scheduler.TimeZones.System, temporal.server.Dispatch.Fifo } {
+                let failed: Option<str> = if parsed.db_filename is .Some(path) { serve_file(path, listener, stop) } else if bucket_of(parsed) is .Some(c) {
+                    provide { std.sys.Dns.Live, std.sys.TlsRoots.Live, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { serve_bucket(c, listener, stop) }
+                } else {
+                    provide { temporal.server.Persistence.Memory } { try { temporal.server.serve_grpc(listener, stop)?; .None } catch { std.sys.IoError { kind, .. } => .Some("$kind"), temporal.server.Unsaved { message, .. } => .Some(message) } }
+                }
+                if failed is .Some(why) {
+                    std.sys.Stdio.eprintln("temporal-blood: $why")
+                    return 1
+                }
             }
         }
         0

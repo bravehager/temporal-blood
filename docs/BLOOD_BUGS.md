@@ -7,6 +7,11 @@ Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/bl
 | [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
+| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes four to ten times as long |
+| [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
+| [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
+| [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
+| [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | Each `HistoryEvent` takes 3.4 KB, so a history of 3000 events takes 10 MB, and moving events is slow |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -248,3 +253,341 @@ Putting the call in a function of its own, as `joined` does here, works around i
 
 **Kind**
 - Rejected code that should be accepted
+
+## 4. A `match` clears room for every arm
+
+Title: [compiler] A function clears a temporary for every `match` arm that moves a payload out of a field, whichever arm runs
+
+Labels: `bug`, `compiler`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`python3 gen.py 60 > repro.blood` writes a function with 60 arms. Each takes the old payload out of the same field, changes it and puts it back. That is what bproto writes for a `oneof`.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio] }
+```
+
+`gen.py`:
+
+```python
+import sys
+arms = int(sys.argv[1])
+print("namespace repro\n")
+print("struct Part { " + ", ".join(f's{i}: str = ""' for i in range(60)) + " }")
+print("enum Any { " + ", ".join(f"P{i}(Part)" for i in range(arms)) + " }")
+print("""struct Event { any: Option<Any> = .None }
+enum Bad { Bad }
+fn merge(move was: Part, n: u64) -> Part fails { Bad } {
+    let out = was
+    if n > 1_000_000 { fail .Bad }
+    out.s0 = "x"
+    out
+}
+@inline(never)
+fn read(move was: Event, n: u64) -> Event fails { Bad } {
+    let out = was
+    match n % ARMS {""".replace("ARMS", str(arms)))
+for i in range(arms):
+    print(f"""        {i} => match out.any {{
+            .Some(.P{i}(base)) => {{ let got = merge(move base, n)?; out.any = .Some(.P{i}(got)) }},
+            _ => {{ let got = merge(Part {{}}, n)?; out.any = .Some(.P{i}(got)) }},
+        }},""")
+print("""        _ => {},
+    }
+    out
+}
+pub fn main() needs { std.sys.Stdio } fails { Bad } {
+    let from = std.perf.now_ns()
+    let some = 0u64
+    for i in 0..200_000u64 { if read(Event {}, i)?.any.is_some().black_box() { some += 1 } }
+    std.sys.Stdio.eprintln("$some calls, ${(std.perf.now_ns() - from) / 200_000} ns each")
+}""")
+```
+
+**Expected vs actual**
+- Expected: one arm runs per call, so a call takes about as long with 60 arms as with one.
+- Actual, with `blood build repro.main`, two runs each:
+
+| Arms | Time per call | Calls of `memset` in `read` |
+|---|---|---|
+| 1 | 203 and 213 ns | 2 |
+| 4 | 251 and 260 ns | 12 |
+| 15 | 465 and 485 ns | 45 |
+| 60 | 2515 and 3200 ns | 181 |
+
+With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
+
+In our case it is `HistoryEvent.merge_reader`, which bproto wrote for a `oneof` of 60 messages. gdb counts 62 calls of `memset` with 2,936 bytes for each event read, which is 182 KB for an event of about 45 bytes. A history of 2405 events takes 12 ms to read. With each arm in its own function it takes 2.1 ms. Two fixes are possible: clear a temporary only in the arm that uses it, or have bproto write a function per arm.
+
+**Cause**
+Seen in the machine code: the function begins with a row of `memset` calls, one per temporary, each as large as the field. Not traced in the compiler.
+
+**Kind**
+- Slow code
+
+## 5. Nothing says whether forks run at the same time
+
+Title: [std] A program can't tell threads on one CPU from forks that take turns
+
+Labels: `enhancement`, `std`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio, .Scheduler] }
+```
+
+`repro.blood`:
+
+```blood
+namespace repro
+
+priv fn show(name: str) needs { std.tasks.Tasks, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$name: width ${std.tasks.Tasks.width()}, carrier_limit ${std.tasks.Tasks.carrier_limit()}")
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } { show("PoolTasks") }
+    provide { std.tasks.Tasks.Deterministic } { show("Deterministic") }
+}
+```
+
+`blood build repro.main -o repro`, then `taskset -c 0 ./repro`.
+
+**Expected vs actual**
+- Expected: some operation of `std.tasks.Tasks` tells the two apart. A fork that waits for another one that was forked later is fine on `PoolTasks`, and never ends on `Tasks.Deterministic`.
+- Actual: `width` is 1 for both. It says how many tasks run at once, which is a different question. Only `carrier_limit` differs, 254 and 64, and its documentation gives the 64 as a fact about two schedulers, not as a sign of anything.
+
+```
+PoolTasks: width 1, carrier_limit 254
+Deterministic: width 1, carrier_limit 64
+```
+
+In our case a worker asked for `width() > 1`, and so turned off what needs threads in every container with one CPU.
+
+**Cause**
+None. An operation such as `Tasks.can_block() -> bool` would do: whether a fork can wait for one that comes after it.
+
+**Kind**
+- Missing in `std`
+
+## 6. bsqlite plans the same SQL again on each call
+
+Title: [bsqlite] `exec_params` and `query_params` parse and plan the same SQL on every call
+
+Labels: `bug`, `performance`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package {
+    name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Clock, .Fs, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}
+```
+
+`repro.blood`:
+
+```blood
+namespace repro
+
+const N: u64 = 20_000
+const SQL: str = "UPDATE t SET next = ?, data = ?, state = ?, version = ? WHERE shard = ? AND namespace = ? AND workflow = ? AND run = ? AND version = ?"
+
+priv fn params() -> Vec<bsqlite.OwnedVal> {
+    [bsqlite.OwnedVal.Int(5), bsqlite.OwnedVal.text("data"), bsqlite.OwnedVal.text("state"), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.text("default"), bsqlite.OwnedVal.text("w"), bsqlite.OwnedVal.text("r"), bsqlite.OwnedVal.Int(1)]
+}
+
+priv fn end(move st: bsqlite.Statement, mut d: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut d) {
+        .WrongOwner(other) => end(move other, mut d),
+        .Closed | .Failed(_) => {},
+    }
+}
+
+priv fn times(mut d: bsqlite.Database) -> (u64, u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = d.exec("CREATE TABLE t (shard INTEGER NOT NULL, namespace TEXT NOT NULL, workflow TEXT NOT NULL, run TEXT NOT NULL, next INTEGER, data TEXT, state TEXT, version INTEGER, PRIMARY KEY (shard, namespace, workflow, run))")?
+    let _ = d.exec("INSERT INTO t VALUES (1, 'default', 'w', 'r', 1, '', '', 1)")?
+    let _ = d.exec("BEGIN")?
+    let values = params()
+    let from = std.perf.now_ns()
+    for _ in 0..N { let _ = d.exec_params(SQL, values.view_of())? }
+    let each = std.perf.now_ns() - from
+    let st = d.prepare(SQL)?
+    from = std.perf.now_ns()
+    let done = try {
+        for _ in 0..N {
+            for i in 0..values.len() { st.bind((i + 1).to_u32(), values[i])? }
+            let _ = st.step(mut d)?
+            st.reset(mut d)?
+        }
+    }
+    let once = std.perf.now_ns() - from
+    end(move st, mut d)
+    done?
+    let _ = d.exec("COMMIT")?
+    (each / N, once / N)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { bsqlite.Error } {
+    provide { std.sys.MemFs } {
+        let d = bsqlite.Database.open_rw("/t.db")?
+        let got = try times(mut d)
+        bsqlite.Database.close(move d)
+        let (each, once) = got?
+        std.sys.Stdio.eprintln("exec_params: $each ns a call. Prepared once: $once ns a call.")
+    }
+}
+```
+
+`blood pkg lock`, `blood build repro.main -o repro` and `./repro`.
+
+**Expected vs actual**
+- Expected: the second call with the same SQL takes about as long as a statement that is prepared once, because the connection keeps the last few plans. Many SQLite drivers do that.
+- Actual, three runs: 10.8 to 10.9 us a call with `exec_params`, and 4.8 us with one `Statement`.
+
+In our case the stores make a few dozen different calls, over and over. By profile, 16% of the server's CPU goes to parsing and planning them. A `Statement` for each would avoid that. But it is linear, needs the connection for `step`, `reset` and `finish`, and has to be ended on every path.
+
+**Cause**
+`exec_params` calls `prepare` and ends the statement again. `query_params` parses the text in `statement_with_key`. Neither looks for a plan it has made before.
+
+**Kind**
+- Slow code
+
+## 7. bsqlite refuses everything after a full disk
+
+Title: [bsqlite] After one `Error.Full`, a connection answers `Error.Io` for good
+
+Labels: `bug`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package {
+    name: "repro", version: "0.1.0", caps: [.Clock, .Fs, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}
+```
+
+`repro.blood`:
+
+```blood
+namespace repro
+
+priv fn said(r: Result<i64, bsqlite.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+test "a full disk that has room again" {
+    provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+        let d = bsqlite.Database.open_rw("/t.db")?
+        let all: Vec<str> = []
+        for sql in ["CREATE TABLE t (a BLOB)", "INSERT INTO t VALUES (zeroblob(1000000))"] {
+            all.push(said(try d.exec_params(sql, [])))
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 40_000 })
+        }
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        all.push(said(try d.exec_params("INSERT INTO t VALUES (zeroblob(10))", [])))
+        bsqlite.Database.close(move d)
+        let e = bsqlite.Database.open_rw("/t.db")?
+        all.push(said(try e.exec_params("INSERT INTO t VALUES (zeroblob(10))", [])))
+        bsqlite.Database.close(move e)
+        std.test.fail_msg("$all")
+    }
+}
+```
+
+`blood pkg lock` and `blood test repro`.
+
+**Expected vs actual**
+- Expected: `[ok, Error.Full, ok, ok]`. SQLite undoes the transaction that didn't fit, and the connection goes on.
+- Actual: `[ok, Error.Full, Error.Io, ok]`. The connection refuses the insert that would fit, and every other call. One that is opened again takes it. It is the same with a write-ahead log.
+
+A server that once had a full disk then answers with an error until it is restarted, even when there is room again.
+
+**Cause**
+Not traced. It may be on purpose, as with a failed `fsync`, after which nobody knows what is on the disk. But a write that found no room is not in doubt.
+
+**Kind**
+- Wrong result
+
+## 8. bproto makes a message as large as the largest part of its `oneof`
+
+Title: [bproto] A message with a `oneof` is as large as the largest message in it, and nothing can box that one
+
+Labels: `enhancement`, `performance`
+
+**Version**
+`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+A `oneof` of a small message and a rare large one:
+
+```proto
+message Common { int64 n = 1; }
+message Rare { string s0 = 1; string s1 = 2; /* and so on */ string s59 = 60; }
+message Event { oneof any { Common common = 1; Rare rare = 2; } }
+```
+
+`repro.blood` has the types for it, written by hand in the shape that bproto gives `HistoryEvent.attributes`, and the same with the rare one in a box. `package.blood` is `Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Stdio] }`.
+
+```blood
+namespace repro
+
+struct Rare { s0: str = "", s1: str = "", /* and so on */ s59: str = "" }
+struct Common { n: i64 = 0 }
+
+/// As bproto writes `message Event { oneof any { Common common = 1; Rare rare = 2; } }`.
+enum Any { Common(Common), Rare(Rare) }
+struct Event { any: Option<Any> = .None }
+
+/// With the rare one in a box.
+enum BoxedAny { Common(Common), Rare(Box<Rare>) }
+struct BoxedEvent { any: Option<BoxedAny> = .None }
+
+pub fn main() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Event: ${std.mem.size_of<Event>()} bytes. BoxedEvent: ${std.mem.size_of<BoxedEvent>()} bytes.")
+}
+```
+
+**Expected vs actual**
+- Expected: an option of bproto, or a rule of its own, puts large messages of a `oneof` in a `Box`. It already does that for messages that contain themselves. `BoxedEvent` takes 24 bytes.
+- Actual: `Event` takes 1456 bytes, whatever is in it.
+
+In our case it is `temporal.api.history.v1.HistoryEvent`, with a `oneof` of 60 messages. One of them, for the start of a workflow, takes 2,920 bytes, and a history has it once. The common ones take 184 to 744. Every event takes 3,416. By profile, a fifth to a quarter of our worker's CPU goes to `memmove`, though not all of that is events.
+
+**Cause**
+A Blood enum has room for its largest case, and bproto puts each message into its case directly.
+
+**Kind**
+- Slow code

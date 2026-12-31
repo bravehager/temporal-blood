@@ -64,6 +64,7 @@ Temporal's own SDKs can mock an activity, skip time and replay a history. None o
 |---|---|---|
 | Skip timers | Yes, except Rust | Yes |
 | Replay a recorded history | Yes | Yes |
+| New code takes over an open run | Replay its history so far | Simulated, to its end |
 | Worker crashes after an activity's side effect | Script it by hand | Simulated |
 | Activity fails after its side effect | Script it by hand | Simulated |
 | Worker answers after its task timed out | Script it by hand, where possible | Simulated |
@@ -78,7 +79,8 @@ The [survey](docs/survey/testing.md) has the details and sources. [`docs/TESTING
 
 ```sh
 blood build temporal.server.cmd.main -o build/temporal-blood-server
-build/temporal-blood-server 7243
+build/temporal-blood-server 7243                             # in memory
+build/temporal-blood-server 7243 --db-filename temporal.db   # in an SQLite file
 ```
 
 It speaks Temporal's gRPC API, so the `temporal` CLI can use it:

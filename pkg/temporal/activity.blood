@@ -34,6 +34,8 @@ namespace temporal
     pub start_to_close_timeout: Option<std.time.Duration>
     /// `.None`: the server doesn't expect heartbeats.
     pub heartbeat_timeout: Option<std.time.Duration>
+    /// Its own, and for the rest its workflow's. A local activity has none.
+    pub priority: Priority = Priority {}
 }
 
 /// Call these from the task the activity was started on. Work it forks can
@@ -51,19 +53,47 @@ pub shareable service Activity default Activity.Live {
     /// The last details an earlier attempt sent, empty if there are none.
     /// See `heartbeat_details` for a typed value.
     fn heartbeat_details() -> Vec<Payload>;
-    /// Whether to stop: the workflow asked for that, or no longer waits for
-    /// this attempt. The worker learns of it from the reply to a heartbeat,
-    /// so this stays false in an activity that sends none. To stop, clean up
-    /// and raise `Canceled`. Going on is fine too.
+    /// Whether to stop: `cancel_reason` says why. To stop, clean up and raise
+    /// `Canceled`. Going on is fine too.
     fn is_canceled() -> bool { false }
-    /// Gives job `job` a slot, for the task it is about to run.
-    priv fn open(job: u64, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {}
+    /// Why to stop, or `.None` if there is no reason to. The worker finds out
+    /// by its own clock that the time is up or that it is shutting down. All
+    /// else it learns from the reply to a heartbeat, so an activity that sends
+    /// none never hears of it.
+    fn cancel_reason() -> Option<ActivityCancelReason> { .None }
+    /// Whether the worker is shutting down. That is true from the start of
+    /// `WorkerOptions.graceful_shutdown_period`, before `is_canceled` is, for
+    /// an activity that can stop early in good order. It may raise `Canceled`
+    /// then too, and is tried again on another worker.
+    fn is_worker_shutdown() -> bool { false }
+    /// Gives job `job` a slot, for the task it is about to run for `worker`.
+    priv fn open(job: u64, worker: str, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {}
     /// Heartbeat details job `job` has recorded and nothing has sent.
     priv fn take_heartbeat(job: u64) -> Option<Vec<Payload>> { .None }
-    /// Tells job `job` to stop.
-    priv fn cancel(job: u64) {}
+    /// Tells job `job` to stop, unless it has been told already.
+    priv fn cancel(job: u64, reason: ActivityCancelReason) {}
+    /// The server has taken a heartbeat of job `job`, at `now` on the worker's
+    /// clock.
+    priv fn beat(job: u64, now: u64) {}
+    /// When it last took one, or 0.
+    priv fn heard(job: u64) -> u64 { 0 }
+    /// The worker of job `job` shuts down when the activity asks for the
+    /// `look`th time whether to stop. For a simulation, where no time passes
+    /// while an activity runs.
+    priv fn shut_down_at(job: u64, look: u64) {}
+    /// What `cancel_reason` and `is_worker_shutdown` would say to job `job`,
+    /// which doesn't count as asking.
+    priv fn state(job: u64) -> (Option<ActivityCancelReason>, bool) { (.None, false) }
+    /// How often it has asked, and whether the worker did shut down.
+    priv fn looked(job: u64) -> (u64, bool) { (0, false) }
+    /// Worker `worker` is shutting down, or else has ended.
+    priv fn worker_stops(worker: str, stops: bool) {}
     /// Gives up job `job`'s slot.
     priv fn close(job: u64) {}
+    /// Another process watches over this one (restarts.blood). `Worker.run`
+    /// asks for it here, as this is a service that it has in any case.
+    priv fn watched(by: internal.Watch) {}
+    priv fn watch() -> Option<internal.Watch> { .None }
 }
 
 /// Records `details` as this attempt's progress.
@@ -78,15 +108,21 @@ pub fn heartbeat_details<T: std.Json>() -> Option<T> needs { Activity } fails { 
 
 priv struct Slot {
     job: u64
+    worker: str
     info: ActivityInfo
     headers: Headers
     /// What an earlier attempt sent.
     details: Vec<Payload>
     /// What this attempt recorded and nothing has sent.
     recorded: Option<Vec<Payload>>
-    canceled: bool = false
+    told: Option<ActivityCancelReason> = .None
+    looks: u64 = 0
+    shuts_down_at: Option<u64> = .None
+    heard: u64 = 0
 }
 
+priv fn no_watch() -> std.sync.Mutex<Option<internal.Watch>> { std.sync.Mutex.new(.None) }
+priv fn no_workers() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
 priv fn no_slots() -> std.sync.Mutex<Vec<Slot>> { std.sync.Mutex.new([]) }
 
 priv fn slot_of(slots: [Slot], job: u64) -> u64 {
@@ -96,8 +132,17 @@ priv fn slot_of(slots: [Slot], job: u64) -> u64 {
     found ?? 0
 }
 
+/// The activity asks whether to stop.
+priv fn look(mut s: Slot) {
+    s.looks += 1
+    if s.shuts_down_at is .Some(n) && s.looks >= n && s.told.is_none() { s.told = .Some(.WorkerShutdown) }
+}
+
 pub layer Activity.Live: Activity {
     let slots: std.sync.Mutex<Vec<Slot>> = no_slots()
+    /// The workers that are shutting down.
+    let stopping: std.sync.Mutex<Vec<str>> = no_workers()
+    let watching: std.sync.Mutex<Option<internal.Watch>> = no_watch()
     fn info() -> ActivityInfo { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].info.clone() } }
     fn current() -> Option<ActivityInfo> {
         slots.with { all =>
@@ -107,11 +152,25 @@ pub layer Activity.Live: Activity {
     }
     fn heartbeat(details: Vec<Payload>) { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].recorded = .Some(details.clone()) } }
     fn heartbeat_details() -> Vec<Payload> { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].details.clone() } }
-    fn is_canceled() -> bool { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].canceled } }
-    fn cancel(job: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].canceled = true } } }
+    fn is_canceled() -> bool { slots.with { mut all => { let i = slot_of(all, std.tasks.job_id()); look(mut all[i]); all[i].told.is_some() } } }
+    fn cancel_reason() -> Option<ActivityCancelReason> { slots.with { mut all => { let i = slot_of(all, std.tasks.job_id()); look(mut all[i]); all[i].told } } }
+    fn is_worker_shutdown() -> bool {
+        let (worker, told) = slots.with { mut all => { let i = slot_of(all, std.tasks.job_id()); look(mut all[i]); (all[i].worker.clone(), all[i].told) } }
+        told == .Some(.WorkerShutdown) || stopping.with { all => all.any { w => w == worker } }
+    }
+    fn state(job: u64) -> (Option<ActivityCancelReason>, bool) {
+        let (worker, told) = slots.with { all => if all.find_index({ s => s.job == job }) is .Some(i) { (all[i].worker.clone(), all[i].told) } else { ("", Option<ActivityCancelReason>.None) } }
+        (told, told == .Some(.WorkerShutdown) || stopping.with { all => all.any { w => w == worker } })
+    }
+    fn shut_down_at(job: u64, look: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].shuts_down_at = .Some(look) } } }
+    fn looked(job: u64) -> (u64, bool) { slots.with { all => if all.find_index({ s => s.job == job }) is .Some(i) { (all[i].looks, all[i].shuts_down_at is .Some(n) && all[i].looks >= n) } else { (0, false) } } }
+    fn cancel(job: u64, reason: ActivityCancelReason) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) && all[i].told.is_none() { all[i].told = .Some(reason) } } }
+    fn beat(job: u64, now: u64) { slots.with { mut all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].heard = now } } }
+    fn heard(job: u64) -> u64 { slots.with { all => if all.find_index({ s => s.job == job }) is .Some(i) { all[i].heard } else { 0 } } }
+    fn worker_stops(worker: str, stops: bool) { if !worker.is_empty() { stopping.with { mut all => { all.retain { w => w != worker }; if stops { all.push(worker.clone()) } } } } }
     fn headers() -> Headers { slots.with { mut all => all[slot_of(all, std.tasks.job_id())].headers.clone() } }
-    fn open(job: u64, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {
-        slots.with { mut all => all.push(Slot { job, info: info.clone(), headers: headers.clone(), details: details.clone(), recorded: .None }) }
+    fn open(job: u64, worker: str, info: ActivityInfo, headers: Headers, details: Vec<Payload>) {
+        slots.with { mut all => all.push(Slot { job, worker: worker.clone(), info: info.clone(), headers: headers.clone(), details: details.clone(), recorded: .None }) }
     }
     fn take_heartbeat(job: u64) -> Option<Vec<Payload>> {
         slots.with { mut all =>
@@ -122,9 +181,11 @@ pub layer Activity.Live: Activity {
         }
     }
     fn close(job: u64) { slots.with { mut all => all.retain { s => s.job != job } } }
+    fn watched(by: internal.Watch) { watching.with { mut w => w = .Some(by.clone()) } }
+    fn watch() -> Option<internal.Watch> { watching.with { w => w.clone() } }
 }
 
-pub enum ActivityReply {
+pub enum temporal.internal.ActivityReply {
     Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
     Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest)
     Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest)
@@ -134,8 +195,8 @@ pub enum ActivityReply {
 
 priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) -> ActivityInfo {
     let ex = task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}
-    let started_at = from_wire_timestamp(task.started_time) ?? epoch()
-    let scheduled_at = from_wire_timestamp(task.scheduled_time) ?? started_at
+    let started_at = internal.from_wire_timestamp(task.started_time) ?? internal.epoch()
+    let scheduled_at = internal.from_wire_timestamp(task.scheduled_time) ?? started_at
     ActivityInfo {
         workflow_id: ex.workflow_id.clone(),
         run_id: ex.run_id.clone(),
@@ -146,49 +207,83 @@ priv fn info_of(task: temporal.api.workflowservice.v1.PollActivityTaskQueueRespo
         task_token: task.task_token.clone(),
         attempt: task.attempt.to_u64(),
         scheduled_at,
-        attempt_scheduled_at: from_wire_timestamp(task.current_attempt_scheduled_time) ?? scheduled_at,
+        attempt_scheduled_at: internal.from_wire_timestamp(task.current_attempt_scheduled_time) ?? scheduled_at,
         started_at,
         schedule_to_close_timeout: set_duration(task.schedule_to_close_timeout),
         start_to_close_timeout: set_duration(task.start_to_close_timeout),
         heartbeat_timeout: set_duration(task.heartbeat_timeout),
+        priority: priority_from_wire(task.priority),
     }
 }
 
 /// A timeout from the wire, where zero means unset.
-fn set_duration(d: Option<google.protobuf.Duration>) -> Option<std.time.Duration> {
-    from_wire_duration(d).filter { v => v > std.time.seconds(0) }
+priv fn set_duration(d: Option<google.protobuf.Duration>) -> Option<std.time.Duration> {
+    internal.from_wire_duration(d).filter { v => v > std.time.seconds(0) }
 }
 
 /// The failure of an activity that raised `c` though nobody asked it to stop.
 /// The server refuses to record that as canceled.
-fn unrequested(c: Canceled) -> Failure {
+priv fn unrequested(c: Canceled) -> Failure {
     Failure.with_details("UnrequestedCancellation", "the activity raised temporal.Canceled, but nobody asked it to stop", c.details)
 }
 
 /// How an attempt went.
-pub enum AttemptEnd {
+pub enum temporal.internal.AttemptEnd {
     Completed(Payload)
     Failed(Failure)
     /// It stopped because it was asked to.
     Canceled(Vec<Payload>)
+    /// A local activity stopped because its worker is shutting down. That is
+    /// no end: another worker starts it over.
+    Unfinished
     /// It returned, and something else finishes the activity.
     WillCompleteAsync
 }
 
-/// Runs one attempt, on this Blood task. Also gives the heartbeat details that
-/// nothing has sent. Calls `begun` once it can be told to stop.
-fn run_attempt(info: ActivityInfo, args: Vec<Payload>, headers: Headers, details: Vec<Payload>, begun: () -> () from {}) -> (AttemptEnd, Option<Vec<Payload>>) needs { Activities, Activity } {
+/// The failure of an activity that stopped because of `reason`, which isn't
+/// that the workflow asked. The server refuses to record that as canceled, and
+/// it isn't the workflow's wish: the activity is to be tried again. So a
+/// shutdown is a failure in the Rust SDK too.
+priv fn stopped_early(reason: ActivityCancelReason, c: Canceled) -> Failure {
+    match reason {
+        .Paused => Failure.with_details("ActivityPaused", "the activity was paused", c.details),
+        .Reset => Failure.with_details("ActivityReset", "the activity was reset", c.details),
+        _ => Failure.with_details("WorkerShutdown", "the worker is shutting down, and the activity stopped before it was done", c.details),
+    }
+}
+
+/// What the server gets to hear of an attempt.
+priv struct Attempted {
+    end: internal.AttemptEnd
+    /// The heartbeat details that nothing has sent.
+    unsent: Option<Vec<Payload>>
+    /// Why it was told to stop, if it was.
+    told: Option<ActivityCancelReason>
+    /// As `Activity.looked` has it.
+    looked: (u64, bool)
+}
+
+/// Opens an attempt of `worker` on this Blood task. From here on it can be
+/// told to stop. `run_attempt` must follow, which closes it.
+priv fn open_attempt(worker: str, info: ActivityInfo, headers: Headers, details: Vec<Payload>) needs { Activity } { Activity.open(std.tasks.job_id(), worker, info, headers, details) }
+
+/// `open_attempt` for a task from `queue`.
+priv fn open_task(worker: str, task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str) needs { Activity } { open_attempt(worker, info_of(task, queue), Headers.from_wire(task.header), internal.from_wire_args(task.heartbeat_details)) }
+
+/// Runs the attempt that is open on this Blood task, and closes it.
+priv fn run_attempt(info: ActivityInfo, args: Vec<Payload>) -> Attempted needs { Activities, Activity } {
     let job = std.tasks.job_id()
-    Activity.open(job, info, headers, details)
-    begun()
     let stopped: Option<Canceled> = .None
     let is_open = false
+    let is_unfinished = false
     let r: Result<Payload, Failure> = try {
         Activities.execute(info.activity_type, args, info.attempt) catch {
             Canceled { reason, details } => {
                 let c = Canceled { reason: reason.clone(), details: details.clone() }
                 stopped = .Some(c.clone())
-                fail unrequested(c)
+                let (why, shuts_down) = Activity.state(job)
+                is_unfinished = info.is_local && shuts_down && (why ?? .WorkerShutdown) == .WorkerShutdown
+                fail match (why, shuts_down) { (.Some(why), _) => stopped_early(why, c), (.None, true) => stopped_early(.WorkerShutdown, c), (.None, false) => unrequested(c) }
             },
             WillCompleteAsync {} => {
                 is_open = !info.is_local
@@ -197,44 +292,83 @@ fn run_attempt(info: ActivityInfo, args: Vec<Payload>, headers: Headers, details
             _ => ?,
         }
     }
-    let asked = Activity.is_canceled()
+    let looked = Activity.looked(job)
+    let (told, _) = Activity.state(job)
     let unsent = Activity.take_heartbeat(job)
     Activity.close(job)
-    if is_open { return (.WillCompleteAsync, unsent) }
-    if asked && stopped is .Some(c) { return (.Canceled(c.details.clone()), unsent) }
-    (match r { .Ok(p) => .Completed(p), .Err(f) => .Failed(f) }, unsent)
+    if is_open { return Attempted { end: .WillCompleteAsync, unsent, told, looked } }
+    if is_unfinished { return Attempted { end: .Unfinished, unsent, told, looked } }
+    // An attempt that the server has given up on has no other end either.
+    let canceled = if told is .Some(why) { why == .Requested || internal.is_too_late(why) } else { false }
+    let end: internal.AttemptEnd = if canceled && stopped is .Some(c) { .Canceled(c.details.clone()) } else { match r { .Ok(p) => .Completed(p), .Err(f) => .Failed(f) } }
+    Attempted { end: internal.AttemptEnd.sendable(move end), unsent, told, looked }
 }
 
 /// Makes `a`, an attempt of a local activity, on this Blood task.
-pub fn run_local_attempt(a: LocalAttempt) -> AttemptEnd needs { Activities, Activity } { run_attempt(a.info, a.args, a.headers, []) {}.0 }
+pub fn temporal.internal.run_local_attempt(a: internal.LocalAttempt) -> internal.AttemptEnd needs { Activities, Activity } { internal.run_local_during_shutdown(a, .None).0 }
+
+/// `run_local_attempt` on a worker that shuts down, as `handle_during_shutdown`
+/// has it.
+pub fn temporal.internal.run_local_during_shutdown(a: internal.LocalAttempt, at: Option<u64>) -> (internal.AttemptEnd, u64, bool) needs { Activities, Activity } {
+    open_attempt("", a.info, a.headers, [])
+    if at is .Some(n) { shut_down_at(n) }
+    let Attempted { end, looked: (looks, shut_down), .. } = run_attempt(a.info, a.args)
+    (end, looks, shut_down)
+}
 
 /// Runs a polled task from `queue` and returns the answer to send. A failed
 /// attempt's answer carries any heartbeat details not sent yet, so the next
 /// attempt gets them; any other's are dropped.
-pub fn handle_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> ActivityReply needs { Activities, Activity } {
-    let (end, unsent) = run_attempt(info_of(task, queue), from_wire_args(task.input), Headers.from_wire(task.header), from_wire_args(task.heartbeat_details)) {}
-    match end {
-        .WillCompleteAsync => .WillCompleteAsync,
+pub fn temporal.internal.handle_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> internal.ActivityReply needs { Activities, Activity } {
+    open_task("", task, queue)
+    attempt_activity_task(task, queue, identity).0
+}
+
+/// `handle_activity_task` on a worker that shuts down when the activity asks
+/// for the `at`th time whether to stop, if it does. Also says how often it
+/// asked, and whether the worker did shut down.
+pub fn temporal.internal.handle_during_shutdown(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str, at: Option<u64>) -> (internal.ActivityReply, u64, bool) needs { Activities, Activity } {
+    open_task("", task, queue)
+    if at is .Some(n) { shut_down_at(n) }
+    let (reply, _, (looks, shut_down)) = attempt_activity_task(task, queue, identity)
+    (reply, looks, shut_down)
+}
+
+/// Has the attempt on this Blood task be told of a shutdown when it looks for
+/// the `n`th time.
+priv fn shut_down_at(n: u64) needs { Activity } { Activity.shut_down_at(std.tasks.job_id(), n) }
+
+/// `handle_activity_task` for an open attempt. Also says why it was told to
+/// stop, if it was, and what `Activity.looked` has.
+priv fn attempt_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> (internal.ActivityReply, Option<ActivityCancelReason>, (u64, bool)) needs { Activities, Activity } {
+    let Attempted { end, unsent, told, looked } = run_attempt(info_of(task, queue), internal.from_wire_args(task.input))
+    let reply: internal.ActivityReply = match end {
+        // Only a local activity is left unfinished, and has no reply.
+        .WillCompleteAsync | .Unfinished => .WillCompleteAsync,
         .Canceled(details) => .Canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest {
-            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: to_wire_args(details), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: internal.to_wire_args(details), identity: identity.clone(),
         }),
         .Completed(p) => .Completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest {
-            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), result: p.to_wire_result(), identity: identity.clone(),
+            task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), result: internal.Payload.to_wire_result(p), identity: identity.clone(),
         }),
         .Failed(f) => .Failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
             task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(f.to_wire()), identity: identity.clone(),
-            last_heartbeat_details: if unsent is .Some(d) { to_wire_args(d) } else { .None },
+            last_heartbeat_details: if unsent is .Some(d) && unsendable(d.view_of()).is_none() { internal.to_wire_args(d) } else { .None },
         }),
     }
+    (reply, told, looked)
 }
 
 /// Fails `task` because its values, or those of its answer, can't be decoded or
 /// encoded. It is tried again, as after any failure.
-fn unreadable_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, message: str, identity: str) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+priv fn unreadable_activity(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, message: str, identity: str) -> temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
     temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
         task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), failure: .Some(Failure.from_kind("PayloadConversionError", message).to_wire()), identity: identity.clone(),
     }
 }
+
+/// Tells job `job` to stop.
+priv fn tell_to_stop(job: u64, reason: ActivityCancelReason) needs { Activity } { Activity.cancel(job, reason) }
 
 /// The longest wait between two heartbeats, whatever the timeout.
 priv const MAX_THROTTLE_MS: u64 = 60_000
@@ -247,7 +381,7 @@ priv const LOOK_MS: u64 = 50
 
 /// How long to wait after a heartbeat before the next: 0.8 of the timeout,
 /// as Temporal's SDKs do.
-pub fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Duration {
+priv fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Duration {
     let ms = if timeout is .Some(t) { (t.ns / 1_000_000 * 8 / 10).to_u64() } else { DEFAULT_THROTTLE_MS }
     std.time.millis(std.num.clamp(ms, 1, MAX_THROTTLE_MS).to_i64())
 }
@@ -259,7 +393,7 @@ pub fn heartbeat_throttle(timeout: Option<std.time.Duration>) -> std.time.Durati
 /// job may take a while to clean up. A heartbeat the server was too busy for
 /// is sent again, unless there is a newer one. One that can't be encoded is
 /// dropped, and the first of them is logged.
-priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, queue: str, identity: str, done: std.sync.Latch) needs { Frontend, Activity, std.Log } {
+priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, job: u64, queue: str, identity: str, done: std.sync.Latch) needs { Frontend, Activity, std.sys.Clock, std.Log } {
     let throttle = heartbeat_throttle(set_duration(task.heartbeat_timeout))
     let look = std.num.min(throttle, std.time.millis(LOOK_MS.to_i64()))
     let held: Option<Vec<Payload>> = .None
@@ -267,18 +401,26 @@ priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQu
     while !done.try_wait() {
         if Activity.take_heartbeat(job) is .Some(newer) { held = .Some(newer.clone()) }
         let wait = look
+        if held is .Some(details) && unsendable(details.view_of()) is .Some(why) {
+            // It still shows that the attempt is alive.
+            if !warned { log_lost_heartbeat(unsent_error(why).message, task, queue) }
+            warned = true
+            held = .Some([])
+        }
         if held is .Some(details) {
             match try Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest {
-                task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: to_wire_args(details), identity: identity.clone(),
+                task_token: task.task_token.clone(), resource_id: resource_of(task.workflow_execution), details: internal.to_wire_args(details), identity: identity.clone(),
             }) {
                 .Ok(r) => {
-                    if r.cancel_requested { Activity.cancel(job) }
+                    Activity.beat(job, std.sys.Clock.now())
+                    // As in the Rust SDK, a pause counts least.
+                    if r.cancel_requested { Activity.cancel(job, .Requested) } else if r.activity_reset { Activity.cancel(job, .Reset) } else if r.activity_paused { Activity.cancel(job, .Paused) }
                     held = .None
                     wait = throttle
                 },
                 .Err(e) => {
                     if e.kind == .NotFound {
-                        Activity.cancel(job)
+                        Activity.cancel(job, .NotFound)
                         return
                     }
                     if e.kind == .PayloadConversion && !warned {
@@ -295,16 +437,23 @@ priv fn send_heartbeats(task: temporal.api.workflowservice.v1.PollActivityTaskQu
 
 /// `handle_activity_task`, with the activity's heartbeats sent while it runs.
 /// It logs that the attempt starts, and why it failed if it did.
-pub fn run_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> ActivityReply needs { Frontend, Activities, Activity, std.tasks.Tasks, std.Log } {
+pub fn temporal.internal.run_activity_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> internal.ActivityReply needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    open_task("", task, queue)
+    run_open_task(task, queue, identity).0
+}
+
+/// `run_activity_task` for an open attempt. Also says why it was told to stop,
+/// if it was.
+priv fn run_open_task(task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, identity: str) -> (internal.ActivityReply, Option<ActivityCancelReason>) needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
     log_activity(task, queue)
     let job = std.tasks.job_id()
     let done = std.sync.Latch.new(1)
     scope {
         let sender = fork { send_heartbeats(task, job, queue, identity, done) }
-        let reply = handle_activity_task(task, queue, identity)
+        let (reply, told, _) = attempt_activity_task(task, queue, identity)
         done.count_down()
         sender.join_ok()
         log_failed_activity(reply, task, queue)
-        reply
+        (reply, told)
     }
 }
