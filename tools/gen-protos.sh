@@ -1,8 +1,8 @@
 #!/bin/sh
 # Regenerates the Blood code for the vendored protos in proto/ (see
 # proto/VERSION). Each package may only declare its own namespace, so it goes
-# to three: google.protobuf to pkg/protobuf, temporal.api to pkg/api, and
-# temporal.server.api to pkg/server/api, each in gen/.
+# to three: google.protobuf to pkg/google/protobuf, temporal.api to pkg/temporal/api, and
+# temporal.server.api to pkg/temporal/server/api, each in gen/.
 #
 # bproto doesn't support proto2 or `extend`, which Temporal uses only for
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
@@ -48,24 +48,24 @@ generate() {
   # shellcheck disable=SC2046
   "$bproto" generate --grpc --proto-path "$stage" --out "$out/$1/gen" $(cd "$stage" && find "$2" -name '*.proto' | sort)
 }
-generate protobuf google/protobuf
-generate api temporal/api
-generate server/api temporal/server
+generate google/protobuf google/protobuf
+generate temporal/api temporal/api
+generate temporal/server/api temporal/server
 # check_code: fails if the code we have is stale, and shows how.
 check_code() {
   stale=0
-  for package in protobuf api server/api; do
+  for package in google/protobuf temporal/api temporal/server/api; do
     diff -r --exclude temporal.desc "$out/$package/gen" "$root/pkg/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; stale=1; }
   done
   return "$stale"
 }
 # If bproto's code can't be changed so any more, the difference says why.
-{ python3 -I "$root/tools/split_oneof_readers.py" "$out/protobuf/gen" "$out/api/gen" "$out/server/api/gen" && python3 -I "$root/tools/box_large_events.py" "$out/api/gen"; } || { [ "$mode" != check ] || check_code || true; exit 1; }
+{ python3 -I "$root/tools/split_oneof_readers.py" "$out/google/protobuf/gen" "$out/temporal/api/gen" "$out/temporal/server/api/gen" && python3 -I "$root/tools/box_large_events.py" "$out/temporal/api/gen"; } || { [ "$mode" != check ] || check_code || true; exit 1; }
 [ "$mode" != check ] || check_code
 
 # The descriptor set: every message's field names and types, so tests can
 # print any message with its field names (tests/schema.blood).
-desc="$root/pkg/api/gen/temporal.desc"
+desc="$root/pkg/temporal/api/gen/temporal.desc"
 files=$(cd "$stage" && find google/protobuf temporal/api temporal/server -name '*.proto' | sort)
 # shellcheck disable=SC2086
 "$bproto" export --out "$stage/export" --proto-path "$stage" --descriptor-out "$stage/temporal.desc" $files
