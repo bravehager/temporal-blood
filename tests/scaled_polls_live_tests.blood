@@ -1,0 +1,111 @@
+/// Workers whose number of polls changes, over gRPC and on the real clock, on
+/// Temporal's server and on ours.
+namespace temporal.scaled_polls_live_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Echoes { fn echo(text: str) -> str; }
+pub layer Echoes.Live: Echoes { fn echo(text: str) -> str { text.clone() } }
+
+/// The Rust SDK's `only_one_workflow_slot_and_two_pollers`.
+@derive(temporal.WorkflowFunction)
+pub fn three_echoes(text: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    for _ in 0..3u64 { let _ = Echoes.execute_echo(text, close_timeouts: .StartToClose(std.time.seconds(5)))? }
+    text.clone()
+}
+
+/// How many polls for workflow tasks and for activities wait, and the most there
+/// were of each.
+@derive(Copy, Eq, Show) priv struct Tally { pub flows: u64 = 0, pub most_flows: u64 = 0, pub acts: u64 = 0, pub most_acts: u64 = 0 }
+priv shareable service Tallies { fn with(change: |mut Tally| -> ()); fn seen() -> Tally; }
+priv fn no_polls() -> std.sync.Mutex<Tally> { std.sync.Mutex.new(Tally {}) }
+priv layer Tallies.Memory: Tallies {
+    let polls: std.sync.Mutex<Tally> = no_polls()
+    fn with(change: |mut Tally| -> ()) { polls.with { mut t => change(mut t) } }
+    fn seen() -> Tally { polls.with { t => t } }
+}
+priv layer temporal.Frontend.Tallied: temporal.Frontend needs { temporal.Frontend, Tallies } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
+        Tallies.with { mut t => t.flows += 1; t.most_flows = std.num.max(t.most_flows, t.flows) }
+        defer Tallies.with { mut t => t.flows -= 1 }
+        temporal.Frontend.poll_workflow_task_queue(req)?
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        Tallies.with { mut t => t.acts += 1; t.most_acts = std.num.max(t.most_acts, t.acts) }
+        defer Tallies.with { mut t => t.acts -= 1 }
+        temporal.Frontend.poll_activity_task_queue(req)?
+    }
+    ..
+}
+
+/// Runs `count` of these workflows on one worker, and checks that none of their
+/// workflow tasks timed out. Gives the most polls there were, and how long the
+/// worker took to stop.
+priv fn run_echoes(at: temporal.ClientOptions, queue: str, count: u64, options: temporal.WorkerOptions) -> (Tally, u64)
+    needs { std.test.Asserts, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { Tallies.Memory, temporal.Client.Live(at), temporal.Frontend.Tallied, Echoes.Live, Echoes.Worker } {
+        for i in 0..count { let _ = temporal.Client.start_workflow(three_echoes_workflow, "a", id: "$queue-$i", task_queue: queue.clone())? }
+        let took: u64 = 0
+        let went = scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.Worker.new(queue).register_workflow(three_echoes_workflow).register_activities(Echoes.activities()).run_until(stop, options)? }
+            let went = try { for i in 0..count { assert temporal.internal.wait_closed("$queue-$i")? == .Completed(temporal.text("a")) } }
+            let from = std.sys.Clock.now()
+            stop.cancel()
+            let report = worker.join()
+            took = std.sys.Clock.now() - from
+            if went.is_ok() { let _ = report? }
+            went
+        }
+        went?
+        let late = 0u64
+        for i in 0..count { for e in temporal.tests.final_history("$queue-$i")? { if e.event_type == .WorkflowTaskTimedOut { late += 1 } } }
+        std.test.assert_eq("workflow tasks that timed out", late, 0u64)
+        let seen = Tallies.seen()
+        std.test.assert_eq("polls left", (seen.flows, seen.acts), (0u64, 0u64))
+        (seen, took / 1_000_000)
+    }
+}
+
+priv fn check(at: temporal.ClientOptions, suffix: str) needs { std.test.Asserts, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    // `small_workflow_slots_and_pollers`.
+    for polls in [temporal.PollerBehavior.SimpleMaximum(2), temporal.PollerBehavior.Autoscaling { minimum: 1, maximum: 5, initial: 1 }] {
+        let (seen, _) = run_echoes(at, "small-${if polls == .SimpleMaximum(2) { "fixed" } else { "scaled" }}-$suffix", 2, temporal.WorkerOptions { max_outstanding_workflow_tasks: 2, max_concurrent_activities: 1, workflow_task_poller_behavior: polls })?
+        assert seen.most_flows <= 2 && seen.most_acts == 1
+    }
+    let polls: temporal.PollerBehavior = .Autoscaling { minimum: 1, maximum: 8, initial: 1 }
+    let (seen, took_ms) = run_echoes(at, "many-$suffix", 60, temporal.WorkerOptions { workflow_task_poller_behavior: polls, activity_task_poller_behavior: polls, max_eager_activity_reservations_per_workflow_task: 0 })?
+    // It begins with one at each of its two queues.
+    assert seen.most_flows > 2 && seen.most_flows <= 16
+    assert seen.most_acts > 1 && seen.most_acts <= 8
+    // The server ends the polls that wait.
+    assert took_ms < 5_000
+}
+
+priv layer Real = { std.Log.Null, temporal.Metrics.None, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+@tag("live")
+@timeout(ms: 90_000)
+test "a worker's polls grow with its load on a real server, and none is lost when it stops" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check(at, std.time.format_rfc3339(std.sys.Clock.wall()))?
+    }
+}
+
+@timeout(ms: 60_000)
+test "a worker's polls grow with its load on our server over gRPC" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let went = try check(at, "ours")
+            stop.cancel()
+            server.join()?
+            if went is .Err(e) { std.test.fail_msg(e.message) }
+        }
+    }
+}

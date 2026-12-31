@@ -203,8 +203,14 @@ priv fn temporal.internal.close_local_slots(move all: std.sync.Mutex<internal.Lo
     let internal.LocalSlots { waiting, .. } = std.sync.Mutex.into_inner(move all)
     for internal.SlotWaiter { news, .. } in move waiting { std.sync.Sink.release(move news) }
 }
-/// How many pollers a worker has. One that keeps histories polls two queues.
-priv fn polls_with(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>) -> u64 { std.num.max(polls_of(options.workflow_task_poller_behavior), if own.is_some() { 2 } else { 1 }) }
+/// How many pollers a worker has. One that keeps histories polls two queues. If
+/// the number of polls changes, one poller starts all of them.
+priv fn polls_with(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>) -> u64 {
+    match options.workflow_task_poller_behavior {
+        .SimpleMaximum(n) => std.num.max(n, if own.is_some() { 2 } else { 1 }),
+        .Autoscaling { .. } => 1,
+    }
+}
 priv fn new_board(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.TaskQueue>) -> std.sync.Mutex<Board> { std.sync.Mutex.new(Board { pollers: polls_with(options, own) + 1 }) }
 priv fn new_ends() -> std.sync.Channel<internal.TaskEnd> { std.sync.Channel.new(0) }
 priv fn not_stopping() -> std.sync.Shared<std.sync.Atomic<u64>> { std.sync.Shared.new_atomic(0) }
@@ -609,13 +615,18 @@ priv fn workflow_poller<W: WorkflowSet>(number: Option<u64>, on: Option<temporal
 
 /// Poller `i` of a worker. The first also answers for workflows that never
 /// end.
-priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    if i > 0 || !has_threads() { workflow_poller(number, on, w, queue, identity, stop, quit); return }
+priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, rest_done: std.sync.WaitFlag, options: WorkerOptions) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if i > 0 || !has_threads() { polled_workflow_tasks(number, on, w, queue, own, identity, stop, quit, options); return }
     scope {
         let watcher = fork { watch_endless(w, queue, identity, rest_done) }
-        workflow_poller(number, on, w, queue, identity, stop, quit)
+        polled_workflow_tasks(number, on, w, queue, own, identity, stop, quit, options)
         watcher.join_ok()
     }
+}
+
+/// `workflow_poller`, or what takes its place if the number of polls changes.
+priv fn polled_workflow_tasks<W: WorkflowSet>(number: Option<u64>, on: Option<temporal.api.taskqueue.v1.TaskQueue>, w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, options: WorkerOptions) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if number is .Some(n) && is_autoscaling(options.workflow_task_poller_behavior) { scaled_workflow_polls(n, w, queue, own, identity, stop, quit, options) } else { workflow_poller(number, on, w, queue, identity, stop, quit) }
 }
 
 /// Polls `queue` for workflow tasks and runs them with `w`, until `stop` is
@@ -630,18 +641,19 @@ priv fn serve_workflow_tasks<W: WorkflowSet>(i: u64, number: Option<u64>, on: Op
 /// its own tasks and no others. But it can't be stopped, so if it is still at
 /// it a second after everything else is done, the program stops with a trap.
 pub fn temporal.internal.poll_workflow_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
-    requires options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && polls_of(options.workflow_task_poller_behavior) > 0 {
+    requires options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && mistake_in_polls(options.workflow_task_poller_behavior).is_none() {
     let nothing_else = std.sync.WaitFlag.new()
     nothing_else.notify_all()
     let own = queue_of_its_own(queue, identity, options)
     let report = provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key) } {
         internal.ActivityWork.shut()
+        let commands = first_ask(false, options)
         scope {
             let pollers = fork {
                 defer internal.ActivityWork.tell(.Over)
                 workflow_pollers(w, queue, own, identity, stop, options, nothing_else)
             }
-            oversee(key, queue, own, [.Workflow], identity, .Some(false), stop, options)
+            oversee(key, queue, own, [.Workflow], identity, commands, stop, options)
             pollers.join_ok()
         }
     }
@@ -670,7 +682,7 @@ priv fn workflow_pollers<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.
             scope {
                 // The one for eager starts is the last, so that it ends where forks
                 // run one after another.
-                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, own, polls), w, queue, identity, stop, quit, rest_done) } for i in 0..=polls]
+                let pollers = [fork { serve_workflow_tasks(i, if i < polls { .Some(number) } else { .None }, queue_of_poll(i, queue, own, polls), w, queue, own, identity, stop, quit, rest_done, options) } for i in 0..=polls]
                 for p in move pollers { p.join_ok() }
             }
         }

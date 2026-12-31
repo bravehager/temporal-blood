@@ -1,0 +1,259 @@
+/// The polls of a worker whose number changes (poll_scaling.blood), and those for
+/// activities if there are several.
+///
+/// One Blood task starts them: it waits until there may be one more, takes a
+/// slot and starts it. A poll that brings a task goes on to run that, so each
+/// takes one of the process's threads all the while. Nothing here ends a poll
+/// before the server answers it. Only the end of the worker does, in the same
+/// way as with a fixed number (attempts.blood).
+namespace temporal
+
+/// How long a poll waits while tasks come fast. The Rust SDK's.
+priv const SHORT_POLL: std.time.Duration = std.time.seconds(11)
+
+/// What the polls of one kind of task share, with the Blood task that starts
+/// them.
+service temporal.internal.PollDesk {
+    /// Whether there may be one more poll.
+    fn has_room() -> bool;
+    /// Counts one more, for a slot that the worker has now. False if there may
+    /// be none after all.
+    fn begin() -> bool;
+    /// Where the next of those that were counted goes.
+    fn take_turn() -> internal.PollQueue;
+    /// Waits until a poll is over. False if it is canceled meanwhile.
+    fn wait_for_end() -> bool;
+    /// A poll of `on` is over, and what it brought is noted. True if it was the
+    /// last one, and no more will start.
+    fn end(on: internal.PollQueue) -> bool;
+    /// No more polls will start. True if none is out. Otherwise `end` is true
+    /// for the last.
+    fn close() -> bool;
+    /// `internal.PollPlan`'s.
+    fn target(on: internal.PollQueue) -> u64;
+    fn is_busy(on: internal.PollQueue) -> bool;
+    fn heard(on: internal.PollQueue, end: internal.PollEnd) -> u64;
+    fn saw_backlog(on: internal.PollQueue, waiting: i64);
+    /// Polls keep failing, or one succeeded. Whether that is news.
+    fn is_news(failing: bool) -> bool;
+    /// An activity came. The board counts workflow tasks.
+    fn count_task();
+    /// What a poll saw, and what all of them did.
+    fn note(report: PollerReport);
+    fn report() -> PollerReport;
+}
+
+priv struct PollsOut {
+    plan: internal.PollPlan
+    /// Where those go that haven't been sent yet.
+    turns: Vec<internal.PollQueue> = []
+    reports: Vec<PollerReport> = []
+    tasks: u64 = 0
+    failing: bool = false
+    closed: bool = false
+}
+
+/// The last poll is over. True once.
+priv fn PollsOut.is_last(mut p: PollsOut) -> bool { p.plan.active() == 0 && std.mem.replace(mut p.closed, false) }
+
+priv fn no_polls(behavior: PollerBehavior, slots: u64, has_own_queue: bool) -> std.sync.Mutex<PollsOut> needs { std.sys.Clock } {
+    std.sync.Mutex.new(PollsOut { plan: internal.PollPlan.new(behavior, slots, has_own_queue, std.sys.Clock.now()) })
+}
+priv fn no_ends() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn close_poll_ends(move ch: std.sync.Channel<bool>) { std.sync.Channel.release(move ch) }
+
+layer temporal.internal.PollDesk.Of(behavior: PollerBehavior, slots: u64, has_own_queue: bool): internal.PollDesk needs { internal.ActivityWork, std.sys.Clock } {
+    let polls: std.sync.Mutex<PollsOut> = no_polls(behavior, slots, has_own_queue)
+    // Has an item once a poll is over. One is enough, however many are.
+    let ends: std.sync.Channel<bool> = no_ends()
+    defer close_poll_ends(move ends)
+
+    fn has_room() -> bool { polls.with { p => p.plan.next().is_some() } }
+    fn begin() -> bool {
+        polls.with { mut p =>
+            let on = p.plan.begin()
+            if on is .Some(q) { p.turns.push(q) }
+            on.is_some()
+        }
+    }
+    fn take_turn() -> internal.PollQueue { polls.with { mut p => p.turns.try_remove(0) ?? .Normal } }
+    fn wait_for_end() -> bool { (try ends.recv()).is_ok() }
+    fn end(on: internal.PollQueue) -> bool {
+        let last = polls.with { mut p => p.plan.end(on); p.is_last() }
+        let _ = ends.try_send(true)
+        last
+    }
+    fn close() -> bool { polls.with { mut p => p.closed = true; p.is_last() } }
+    fn target(on: internal.PollQueue) -> u64 { polls.with { p => p.plan.target(on) } }
+    fn is_busy(on: internal.PollQueue) -> bool {
+        let now = std.sys.Clock.now()
+        polls.with { mut p => p.plan.is_busy(on, now) }
+    }
+    fn heard(on: internal.PollQueue, end: internal.PollEnd) -> u64 {
+        let (now, gives_advice) = (std.sys.Clock.now(), internal.ActivityWork.gives_poll_advice())
+        polls.with { mut p => p.plan.heard(on, end, gives_advice, now) }
+    }
+    fn saw_backlog(on: internal.PollQueue, waiting: i64) { polls.with { mut p => p.plan.saw_backlog(on, std.num.max(waiting, 0).to_u64()) } }
+    fn is_news(failing: bool) -> bool { polls.with { mut p => std.mem.replace(mut p.failing, failing) != failing } }
+    fn count_task() { polls.with { mut p => p.tasks += 1 } }
+    fn note(r: PollerReport) { polls.with { mut p => p.reports.push(PollerReport { errors: r.errors.clone(), stopped: r.stopped }) } }
+    fn report() -> PollerReport { polls.with { p => PollerReport { tasks: p.tasks, ..joined(p.reports, []) } } }
+}
+
+/// Waits until another poll may start. False once `stop` or `quit` is canceled.
+/// While there is no room a poll is out, and tells when it is over.
+priv fn wait_for_room(stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks } {
+    loop {
+        if stop.is_cancelled() || quit.is_cancelled() { break false }
+        if internal.PollDesk.has_room() { break true }
+        if !internal.PollDesk.wait_for_end() { break false }
+    }
+}
+
+/// Whether the poll can still start once the worker has a slot for it, which may
+/// have taken long.
+priv fn may_start(stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks } { !stop.is_cancelled() && !quit.is_cancelled() && internal.PollDesk.begin() }
+
+/// A poll of `on` came back, with a task or nothing.
+priv fn poll_came(on: internal.PollQueue, has_task: bool, advice: Option<temporal.api.taskqueue.v1.PollerScalingDecision>) needs { internal.PollDesk } {
+    let _ = internal.PollDesk.is_news(false)
+    let _ = internal.PollDesk.heard(on, if !has_task { .Nothing } else if advice is .Some(a) { .Task(a.poll_request_delta_suggestion.to_i64()) } else { .TaskOnly })
+}
+
+/// A poll of `on` failed with `e`. Waits, and says whether to send it again: not
+/// if the server has too much to do, as there may be fewer polls now. One that
+/// can never succeed stops the others too, by `quit`.
+priv fn scaled_poll_failed(on: internal.PollQueue, mut b: Backoff, move e: Error, queue: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks, std.Log } {
+    let warn = has_failed(b) && internal.PollDesk.is_news(true)
+    if stop.is_cancelled() || quit.is_cancelled() { return false }
+    let wait: u64 = if e.kind == .ResourceExhausted && e.is_transient() { internal.PollDesk.heard(on, .Refused) } else { 0 }
+    if wait > 0 {
+        std.Log.log(.Debug, WORKER_LOG_TARGET, "The server has too much to do, waiting to poll again", [.Str("task_queue", queue), .Str("error", e.message)])
+        let _ = stop.wait_timeout(wait)
+        return false
+    }
+    let r = PollerReport {}
+    let again = poll_failed(mut r, mut b, move e, queue, warn)
+    if r.stopped { quit.cancel() }
+    if !r.errors.is_empty() { internal.PollDesk.note(r) }
+    again
+}
+
+/// How many polls there should be at `on`, for the server to know.
+priv fn pool_of(on: internal.PollQueue) -> Option<temporal.api.taskqueue.v1.PollerPoolInfo> needs { internal.PollDesk } { .Some(temporal.api.taskqueue.v1.PollerPoolInfo { target_pollers: internal.PollDesk.target(on).to_i32() }) }
+
+/// Lets go of the tasks that have ended.
+priv fn without_ended(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let still: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+    for t in move all { if t.is_finished() { t.join_ok() } else { still.push(t) } }
+    still
+}
+
+/// `workflow_poller`, for all polls of a worker whose number changes. Its client
+/// knows the worker by `number`.
+priv fn scaled_workflow_polls<W: WorkflowSet>(number: u64, w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, options: WorkerOptions) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    provide { internal.PollDesk.Of(options.workflow_task_poller_behavior, options.max_outstanding_workflow_tasks, own.is_some()) } {
+        scope {
+            let polls: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            while wait_for_room(stop, quit) {
+                internal.WorkflowWork.take_slot()
+                if !may_start(stop, quit) { internal.WorkflowWork.free_slot(); continue }
+                polls = without_ended(move polls)
+                polls.push(fork { scaled_workflow_poll(w, queue, own, identity, stop, quit) })
+            }
+            Frontend.remove_eager_worker(number)
+            if internal.PollDesk.close() { internal.WorkflowWork.poller_stopped(internal.PollDesk.report()) }
+            for t in move polls { t.join_ok() }
+        }
+    }
+}
+
+/// One of those polls, and the task it brings.
+priv fn scaled_workflow_poll<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) needs { internal.PollDesk, internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    let on = internal.PollDesk.take_turn()
+    let mine: Option<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)> = .None
+    let got = poll_for_workflow_task(on, if on is .Own { own.clone() } else { internal.task_queue(queue) }, queue, identity, stop, quit)
+    match move got {
+        .None => internal.WorkflowWork.free_slot(),
+        .Some(task) => {
+            internal.PollDesk.saw_backlog(on, task.backlog_count_hint)
+            match internal.WorkflowWork.take(mut task) {
+                .Now(number) => mine = .Some((task, number)),
+                .Later(dropped) => for _ in 0..dropped { internal.WorkflowWork.free_slot() },
+            }
+        },
+    }
+    if internal.PollDesk.end(on) { internal.WorkflowWork.poller_stopped(internal.PollDesk.report()) }
+    if move mine is .Some((task, number)) { do_run(w, task, number, queue, identity) }
+}
+
+/// Polls `on`, which is called `at`, once. A poll that fails is sent again.
+priv fn poll_for_workflow_task(on: internal.PollQueue, at: Option<temporal.api.taskqueue.v1.TaskQueue>, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { internal.PollDesk, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+    note_poll("workflow_task", 1)
+    defer note_poll("workflow_task", -1)
+    let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: at.clone(), identity: identity.clone(), poller_pool_info: pool_of(on) }
+    let b = Backoff {}
+    if internal.PollDesk.is_busy(on) { Frontend.limit_next_poll(SHORT_POLL) }
+    loop {
+        if stop.is_cancelled() || quit.is_cancelled() { break .None }
+        match try Frontend.poll_workflow_task_queue(req) {
+            .Ok(found) => {
+                count_one(if found.is_some() { "temporal_workflow_task_queue_poll_succeed" } else { "temporal_workflow_task_queue_poll_empty" })
+                poll_came(on, found.is_some(), if found is .Some(task) { task.poller_scaling_decision.clone() } else { .None })
+                break found
+            },
+            .Err(e) => if !scaled_poll_failed(on, mut b, move e, queue, stop, quit) { break .None },
+        }
+    }
+}
+
+/// `activity_poller`, for a worker that has more than one poll for activities.
+priv fn scaled_activity_polls(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    let unsent = no_errors()
+    let report = provide { internal.PollDesk.Of(options.activity_task_poller_behavior, options.max_concurrent_activities, false) } {
+        scope {
+            let quit = std.tasks.scope_token()
+            scope {
+                let polls: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                while wait_for_room(stop, quit) {
+                    internal.ActivityWork.take_slot()
+                    if !may_start(stop, quit) { internal.ActivityWork.free_slot(); continue }
+                    polls = without_ended(move polls)
+                    polls.push(fork {
+                        let on = internal.PollDesk.take_turn()
+                        let got = poll_for_activity(on, queue, identity, stop, quit)
+                        let came = std.sys.Clock.now()
+                        let _ = internal.PollDesk.end(on)
+                        if got is .Some(task) { finish_activity_task(task, came, queue, identity, unsent) }
+                        internal.ActivityWork.free_slot()
+                    })
+                }
+                // No workflow task asks for more from here on.
+                internal.ActivityWork.shut()
+                for t in move polls { t.join_ok() }
+            }
+        }
+        internal.PollDesk.report()
+    }
+    with_unsent(move report, move unsent)
+}
+
+/// Polls `queue` once, as `poll_for_workflow_task` does.
+priv fn poll_for_activity(on: internal.PollQueue, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { internal.PollDesk, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+    note_poll("activity_task", 1)
+    defer note_poll("activity_task", -1)
+    let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: internal.task_queue(queue), identity: identity.clone(), poller_pool_info: pool_of(on) }
+    let b = Backoff {}
+    if internal.PollDesk.is_busy(on) { Frontend.limit_next_poll(SHORT_POLL) }
+    loop {
+        if stop.is_cancelled() || quit.is_cancelled() { break .None }
+        match try Frontend.poll_activity_task_queue(req) {
+            .Ok(found) => {
+                if found is .Some(task) { count_received(task, false); internal.PollDesk.count_task() } else { count_one("temporal_activity_poll_no_task") }
+                poll_came(on, found.is_some(), if found is .Some(task) { task.poller_scaling_decision.clone() } else { .None })
+                break found
+            },
+            .Err(e) => if !scaled_poll_failed(on, mut b, move e, queue, stop, quit) { break .None },
+        }
+    }
+}
