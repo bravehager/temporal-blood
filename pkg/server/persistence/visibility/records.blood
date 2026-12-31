@@ -1,0 +1,169 @@
+/// `Visibility` on a store of records in a bucket (persistence/records). All of
+/// it is one table in the order of `Place`: open runs, then closed ones by when
+/// they closed. So the first page of a list is at the front of each sorted run,
+/// and nothing of a workflow has to stay in memory.
+///
+/// A record is always written from what the run is at that moment, and a write
+/// is never late here. So the last one is the newest, and nobody has to look at
+/// what is there.
+///
+/// `list` waits for the bucket. The server leaves that to a task beside it
+/// (searches.blood).
+namespace temporal.server.persistence.visibility
+
+/// Tables 1 to 13 are those of history and matching.
+priv const ROWS: u8 = 14
+
+priv const OPEN_ROW: u8 = 0
+priv const CLOSED_ROW: u8 = 1
+
+/// Later times come first.
+priv fn put_time(mut out: Vec<u8>, t: std.time.Timestamp) {
+    let from_start = if t.ns < 0 { (t.ns - i64.MIN).to_u64() } else { t.ns.to_u64() + (1 << 63) }
+    for b in temporal.server.persistence.records.in_order(u64.MAX - from_start) { out.push(b) }
+}
+
+priv fn time_in(b: [u8], at: u64) -> std.time.Timestamp {
+    let from_start = u64.MAX - std.bytes.load_u64_be(b, at)
+    std.time.Timestamp { ns: if from_start < 1 << 63 { from_start.to_i64() + i64.MIN } else { (from_start - (1 << 63)).to_i64() } }
+}
+
+priv fn row_key(p: Place) -> Vec<u8> {
+    let rest: Vec<u8> = [if p.close_time.is_some() { CLOSED_ROW } else { OPEN_ROW }]
+    if p.close_time is .Some(t) { put_time(mut rest, t) }
+    put_time(mut rest, p.start_time)
+    for b in std.bytes.of_str(p.run_id) { rest.push(b) }
+    temporal.server.persistence.records.key_of(ROWS, b"", rest.view_of())
+}
+
+/// How many bytes of a key come before `rest`.
+priv const HEAD: u64 = 2
+
+priv fn put_number(mut out: std.bytes.Bytes, n: u64) {
+    loop (n: u64 = n) {
+        if n < 128 { out.push_byte(n.to_u8()); break }
+        out.push_byte((n % 128).to_u8() | 128)
+        continue(n / 128)
+    }
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, b: [u8]) { put_number(mut out, b.len); out.push_bytes(b) }
+priv fn put_text(mut out: std.bytes.Bytes, s: str) { put_number(mut out, s.len()); out.push_str(s) }
+
+priv struct Reading { priv at: u64, priv is_bad: bool = false }
+
+priv fn Reading.number(mut r: Reading, b: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..10u64 {
+        if r.at >= b.len { r.is_bad = true; return 0 }
+        let x = b[r.at].to_u64()
+        r.at += 1
+        if i == 9 && x > 1 { r.is_bad = true; return 0 }
+        n |= (x & 127) << (7 * i)
+        if x < 128 { break }
+    }
+    n
+}
+
+priv fn Reading.bytes(mut r: Reading, b: [u8]) -> [u8] {
+    let len = r.number(b)
+    if len > b.len - r.at { r.is_bad = true; return b[0..0] }
+    r.at += len
+    b[r.at - len..r.at]
+}
+
+priv fn Reading.text(mut r: Reading, b: [u8]) -> str {
+    if (try std.text.from_utf8_slice(r.bytes(b))) is .Ok(s) { return s.clone() }
+    r.is_bad = true
+    ""
+}
+
+priv const HAS_PARENT: u8 = 1
+priv const HAS_ROOT: u8 = 2
+
+/// What the key doesn't say.
+priv fn Record.encode(r: Record) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let has_root = r.root.run_id != r.run_id || r.root.workflow_id != r.workflow_id
+    out.push_byte((if r.parent.is_some() { HAS_PARENT } else { 0 }) | (if has_root { HAS_ROOT } else { 0 }))
+    put_number(mut out, r.version)
+    put_number(mut out, r.status.to_i32().to_u64())
+    out.push_u64_le(r.execution_time.ns.cast_unsigned())
+    put_text(mut out, r.workflow_id)
+    put_text(mut out, r.workflow_type)
+    put_text(mut out, r.task_queue)
+    if r.closed is .Some(c) {
+        out.push_u64_le(c.duration.ns.cast_unsigned())
+        put_number(mut out, c.history_length)
+        put_number(mut out, c.history_size)
+        put_number(mut out, c.state_transitions)
+    }
+    put_bytes(mut out, r.memo.encode().view_of())
+    put_number(mut out, r.search_attributes.len())
+    for a in r.search_attributes { put_text(mut out, a.name); put_text(mut out, a.value) }
+    if r.parent is .Some(p) { put_text(mut out, p.workflow_id); put_text(mut out, p.run_id) }
+    if has_root { put_text(mut out, r.root.workflow_id); put_text(mut out, r.root.run_id) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn damaged() -> Visibility.Error { Visibility.Error.Unavailable { message: "corrupt record: a run in visibility" } }
+
+priv fn Record.decode(key: [u8], b: [u8]) -> Record fails { Visibility.Error } {
+    if key.len < HEAD + 9 || b.len < 11 { fail damaged() }
+    let k = key[HEAD..]
+    let is_closed = k[0] == CLOSED_ROW
+    if is_closed && k.len < 17 { fail damaged() }
+    let close_time: Option<std.time.Timestamp> = if is_closed { .Some(time_in(k, 1)) } else { .None }
+    let start_at: u64 = if is_closed { 9 } else { 1 }
+    let run_id = std.text.from_utf8_slice(k[start_at + 8..]) ?? fail damaged()
+    let flags = b[0]
+    let r = Reading { at: 1 }
+    let version = r.number(b)
+    let status = temporal.api.enums.v1.WorkflowExecutionStatus.from_i32(r.number(b).to_i32())
+    if r.at + 8 > b.len { fail damaged() }
+    let execution_time = std.time.Timestamp { ns: std.bytes.load_u64_le(b, r.at).cast_signed() }
+    r.at += 8
+    let workflow_id = r.text(b)
+    let workflow_type = r.text(b)
+    let task_queue = r.text(b)
+    let closed: Option<Closed> = .None
+    if close_time is .Some(time) {
+        if r.at + 8 > b.len { fail damaged() }
+        let duration = std.time.Duration { ns: std.bytes.load_u64_le(b, r.at).cast_signed() }
+        r.at += 8
+        let history_length = r.number(b)
+        let history_size = r.number(b)
+        closed = .Some(Closed { time, duration, history_length, history_size, state_transitions: r.number(b) })
+    }
+    let memo = temporal.api.common.v1.Memo.decode(r.bytes(b), proto.Options {}) catch { proto.Error { .. } => fail damaged() }
+    let search_attributes: Vec<Attribute> = []
+    for _ in 0..r.number(b) {
+        if r.is_bad { break }
+        let name = r.text(b)
+        search_attributes.push(Attribute { name, value: r.text(b) })
+    }
+    let parent: Option<RunRef> = .None
+    if flags & HAS_PARENT != 0 { let id = r.text(b); parent = .Some(RunRef { workflow_id: id, run_id: r.text(b) }) }
+    let root = RunRef { workflow_id: workflow_id.clone(), run_id: run_id.clone() }
+    if flags & HAS_ROOT != 0 { let id = r.text(b); root = RunRef { workflow_id: id, run_id: r.text(b) } }
+    if r.is_bad || r.at != b.len { fail damaged() }
+    Record { version, workflow_id, run_id, workflow_type, task_queue, status, start_time: time_in(k, start_at), execution_time, closed, memo, search_attributes, parent, root }
+}
+
+pub layer Visibility.Records: Visibility needs { temporal.server.persistence.records.Records } {
+    fn insert(move record: Record) { temporal.server.persistence.records.Records.put(row_key(record.place()), record.encode()) }
+    fn replace(move record: Record) {
+        if record.closed.is_some() { temporal.server.persistence.records.Records.delete(row_key(Place { close_time: .None, ..record.place() })) }
+        temporal.server.persistence.records.Records.put(row_key(record.place()), record.encode())
+    }
+    fn delete(at: Place) {
+        // It may have been terminated to be deleted, and then it is there as an open one.
+        temporal.server.persistence.records.Records.delete(row_key(Place { close_time: .None, ..at.clone() }))
+        if at.close_time.is_some() { temporal.server.persistence.records.Records.delete(row_key(at)) }
+    }
+    fn list(after: Option<Place>, limit: u64) -> Vec<Record> fails { Visibility.Error } {
+        let from = if after is .Some(p) { let k = row_key(p); k.push(0); k } else { temporal.server.persistence.records.key_of(ROWS, b"", b"") }
+        let found = temporal.server.persistence.records.Records.page(from, temporal.server.persistence.records.key_of(ROWS, b"", [CLOSED_ROW + 1]), limit) catch { e => fail .Unavailable { message: e.message.clone() } }
+        [Record.decode(r.key.view_of(), (r.value ?? []).view_of())? for r in found]
+    }
+}
