@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 97 | 0 | 36 | 8 |
+| Features | 141 | 98 | 0 | 35 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
 | Rust tests, in groups | 129 | 104 | 1 | 21 | 3 |
 | Rust tests, one by one | 285 | 242 | 1 | 39 | 3 |
@@ -37,7 +37,6 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. | 6 | 6 | 1 | 1 |
 | worker execution and options | SDK | Catching a panic without losing the worker, and a hook for when a worker stops | 1 | 1 | 5 | 4 |
-| deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
@@ -146,7 +145,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | query/unexpected_arguments | works | "unexpected_arguments: a wrong or missing argument fails the query, and an extra one is dropped" (Go instead gives a missing argument its default) |
 | query/unexpected_query_type_name | works | "a query that can't be answered says why, and leaves the workflow alone" |
 | query/unexpected_return_type | works | "unexpected_return_type: a text answer read as a number fails the query" |
-| reset/reset_and_delete | blocked | deletion |
+| reset/reset_and_delete | works | "reset_and_delete: the run that a reset made is deleted, and the first one stays" |
 | schedule/backfill | works | "the requests about schedules are the same on our server" |
 | schedule/basic | works | "a schedule's whole life on our server" |
 | schedule/cron | works | "the requests about schedules are the same on our server" |

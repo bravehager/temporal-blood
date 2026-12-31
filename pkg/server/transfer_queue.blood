@@ -4,7 +4,7 @@
 /// Temporal's service/history (transfer_queue_active_task_executor.go).
 ///
 /// A task is written together with the run's state that makes it, so none is
-/// ever lost. Every poll and `tick` first does those that wait (`hand_over`).
+/// ever lost. Only one to delete a closed run comes alone (deletion.blood). Every poll and `tick` first does those that wait (`hand_over`).
 /// A crash, or an error from matching or another run, can make history do one
 /// again. The run's state then decides what is left of it, so that does no
 /// harm.
@@ -28,6 +28,9 @@ priv const BUSY_WAIT: std.time.Duration = std.time.seconds(1)
     unread: bool = true
     /// Those that were read and aren't done.
     unfinished: Vec<temporal.server.persistence.executions.TransferTask> = []
+    /// Those that were tried while the rest are done, and have to be done again.
+    /// Empty at any other time.
+    put_off: Vec<temporal.server.persistence.executions.TransferTask> = []
     /// The last try to do them all left some.
     behind: bool = false
     /// When to try those again that another run had no time for.
@@ -57,6 +60,7 @@ fn is_needed(x: temporal.server.persistence.executions.TransferTask, state: temp
         .Activity => is_waiting(x.task, .Activity, state),
         .StartChild | .Cancel | .Signal => state.status == .Running,
         .Machine => has_action(state, x.task.scheduled_id),
+        .CloseAndDelete | .Delete => true,
         .Close => (state.parent.is_some() || state.owner.is_some()) && (state.new_execution_run_id.is_empty() || Bugs.planted(.ContinuedChildEnds)) || has_dependents(state),
     }
 }
@@ -74,6 +78,10 @@ fn Queries.hand_over(mut qs: Queries, now: std.time.Timestamp) needs { temporal.
     if failed is .Some(e) { fail e }
 }
 
+/// Whether the tasks that have been read and aren't done include one that `f`
+/// is true of. Tasks are read in the order they were written.
+fn TransferQueue.waits_for(q: TransferQueue, f: (temporal.server.persistence.executions.TransferTask) -> bool) -> bool { q.unfinished.any(f) || q.put_off.any(f) }
+
 /// There are tasks to read, and none before them that had to be left.
 priv fn TransferQueue.has_new(q: TransferQueue) -> bool { q.unread && !q.behind }
 
@@ -81,8 +89,7 @@ priv fn Queries.hand_over_shard(mut qs: Queries, s: u64, now: std.time.Timestamp
     if !qs.serves(s) { return }
     qs.open_shard(s)?
     let failed: Option<temporal.Error> = .None
-    let again: Vec<temporal.server.persistence.executions.TransferTask> = []
-    let busy: Vec<temporal.server.persistence.executions.TransferTask> = []
+    let busy = false
     loop {
         // A task can lose the shard and still go well, at the new owner.
         if !qs.shards[s].open { if failed is .Some(e) { fail e }; return }
@@ -96,18 +103,21 @@ priv fn Queries.hand_over_shard(mut qs: Queries, s: u64, now: std.time.Timestamp
         if (try qs.at_place(s) { mut q => try q.do_transfer(t, now) }) is .Err(e) {
             // Whoever has the shard now does it.
             if !qs.shards[s].open { fail failed ?? e }
+            // Whatever it is about is gone, such as a run that was deleted.
+            let is_over = e.kind is .NotFound && !Bugs.planted(.TasksOutliveRun)
             // Nothing is wrong, so nobody has to hear of it.
-            if e.kind is .ResourceExhausted { busy.push(move t); continue }
-            failed = .Some(failed ?? e)
-            if !Bugs.planted(.FailedTransferForgotten) { again.push(move t); continue }
+            if e.kind is .ResourceExhausted { busy = true; qs.shards[s].transfers.put_off.push(move t); continue }
+            if !is_over {
+                failed = .Some(failed ?? e)
+                if !Bugs.planted(.FailedTransferForgotten) { qs.shards[s].transfers.put_off.push(move t); continue }
+            }
         }
         qs.shards[s].done += 1
         if qs.shards[s].transfers.delete_at.is_none() { qs.shards[s].transfers.delete_at = .Some(temporal.internal.later(now, DELETE_INTERVAL)) }
     }
-    for t in move again { qs.shards[s].transfers.unfinished.push(move t) }
     qs.shards[s].transfers.behind = failed.is_some() || !qs.shards[s].transfers.unfinished.is_empty()
-    qs.shards[s].transfers.retry_at = if busy.is_empty() { .None } else { .Some(temporal.internal.later(now, BUSY_WAIT)) }
-    for t in move busy { qs.shards[s].transfers.unfinished.push(move t) }
+    qs.shards[s].transfers.retry_at = if busy { .Some(temporal.internal.later(now, BUSY_WAIT)) } else { .None }
+    for t in move std.mem.take(mut qs.shards[s].transfers.put_off) { qs.shards[s].transfers.unfinished.push(move t) }
     if failed is .Some(e) { fail e }
 }
 
@@ -127,8 +137,21 @@ priv fn Queries.do_transfer(mut qs: Queries, t: temporal.server.persistence.exec
         .StartChild => qs.start_child_run(state, t.task.scheduled_id, now)?,
         .Cancel | .Signal => qs.pass_on_request(state, t.task.scheduled_id, now)?,
         .Machine => qs.do_action(state, t.task.scheduled_id, now)?,
-        .Close => { qs.report_close(state, now)?; qs.report_to_owner(state, now)?; qs.apply_close_policies(state, now)? },
+        .Close => qs.tell_of_close(state, now)?,
+        .CloseAndDelete => { if !Bugs.planted(.DeletedBeforeClose) { qs.tell_of_close(state, now)? }; qs.delete_run(state, now)? },
+        .Delete => {
+            let s = qs.shard_with(state.workflow_id)?
+            if qs.is_close_pending(s, state.run_id) { fail error(.ResourceExhausted, "run ${state.run_id} has still to tell others that it closed") }
+            qs.delete_run(state, now)?
+        },
     }
+}
+
+/// Tells everyone whom the end of a closed run concerns.
+priv fn Queries.tell_of_close(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    qs.report_close(state, now)?
+    qs.report_to_owner(state, now)?
+    qs.apply_close_policies(state, now)?
 }
 
 /// Deletes the tasks before the first that isn't done, if it is time. If that

@@ -2387,6 +2387,21 @@ pub const ship: temporal.WorkflowDef<(str, u64), str, temporal.WorkflowHandle<st
 `temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 
+### Deleting a workflow
+
+A workflow that has closed stays until it is deleted. No handle has a method for
+it, as in the Rust SDK, whose client only has the request itself:
+
+```blood
+temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest {
+    workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "approval-1" }),
+})?
+```
+
+Without a `run_id` it deletes the current run. Earlier ones stay. A workflow
+that is still open is terminated first. The server does this a moment after
+the call returns, and a workflow that isn't there is `NotFound`.
+
 ### Finding workflows
 
 `list_workflows` gives the workflows that a query finds, and `count_workflows`

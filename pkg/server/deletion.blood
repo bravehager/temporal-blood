@@ -1,0 +1,107 @@
+/// Deleting a run, as in Temporal's history service
+/// (service/history/api/deleteworkflow, service/history/deletemanager and
+/// `DeleteWorkflowExecution` in service/history/shard/context_impl.go).
+///
+/// A client only asks for it. A transfer task does it a little later:
+///
+/// - An open run is terminated first. The task that then tells others that it has
+///   closed also deletes it.
+/// - A closed run gets a task for this alone. That waits until the one that
+///   tells of its end is done, which needs the run.
+///
+/// The task takes three writes, in this order: visibility gets a task to delete
+/// the record, the workflow ID loses its current run if this is the one, and the
+/// run goes with its history. After a crash or a failure between them the run is
+/// still there, and the task does all of it again. Once the run is gone, any
+/// other task for it finds nothing and is dropped.
+///
+/// The timer queue may still have tasks of the run. Each goes when it is due, as
+/// on Temporal's server.
+namespace temporal.server
+
+/// How long a client that waits for a run to close may take to ask again.
+priv const CLOSE_WAIT: std.time.Duration = std.time.Duration { ns: 70_000_000_000 }
+
+/// A client waits for the run to close. Temporal tells it at the moment that
+/// happens. Ours has to ask, and by then the run may be deleted.
+struct CloseWait {
+    run_id: str
+    until: std.time.Timestamp
+    /// The event that closed the run, once the run is deleted.
+    close: Option<temporal.api.history.v1.HistoryEvent> = .None
+}
+
+/// Temporal's `DeleteWorkflowExecution`.
+pub fn Queries.delete_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.load_named(req.workflow_execution, now)?
+    if t.state.status == .Running {
+        t.terminate_to_delete()
+        return qs.commit(move t)?
+    }
+    let s = t.shard
+    let task = temporal.server.persistence.executions.TransferTask { kind: .Delete, queue: "", task: run_task(t.state) }
+    qs.keep(move t)
+    qs.add_tasks(s, [task], [])?
+}
+
+priv fn run_task(state: temporal.server.persistence.executions.MutableState) -> temporal.server.api.TaskRef {
+    temporal.server.api.TaskRef { run_id: state.run_id.clone(), workflow_id: state.workflow_id.clone(), scheduled_id: 0, stamp: 0 }
+}
+
+/// Visibility isn't told that the run closed, as it is about to lose it.
+priv fn Transaction.terminate_to_delete(mut t: Transaction) needs { Bugs } {
+    t.terminate("Delete workflow execution", .None, HISTORY_SERVICE)
+    t.record = .None
+    t.transfers.retain { x => x.kind != .Close }
+    t.transfer(.CloseAndDelete, "", 0, 0)
+}
+
+/// The run, unless it is deleted.
+fn run_if_there(run_id: str) -> Option<temporal.server.persistence.executions.MutableState> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let state = temporal.server.persistence.executions.Executions.load(run_id) catch { temporal.server.persistence.executions.Executions.Error.NotFound { .. } => return .None, e => fail error_from_executions(e) }
+    .Some(state)
+}
+
+/// Whether shard `s` has still to tell others that run `run_id` has closed.
+fn Queries.is_close_pending(qs: Queries, s: u64, run_id: str) -> bool needs { Bugs } {
+    qs.shards[s].transfers.waits_for({ t => t.kind is .Close | .CloseAndDelete && t.task.run_id == run_id }) && !Bugs.planted(.DeletedBeforeClose)
+}
+
+/// Deletes a closed run. If this fails, all of it can be done again.
+fn Queries.delete_run(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+    let s = qs.shard_with(state.workflow_id)?
+    qs.answer_waits(state, now)?
+    if !Bugs.planted(.DeletedRunStaysListed) {
+        qs.add_tasks(s, [], [temporal.server.persistence.executions.VisibilityTask { kind: .Delete, workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone() }])?
+    }
+    if !Bugs.planted(.DeletedRunStaysCurrent) {
+        let at = qs.to_write(s)?
+        qs.wrote(s, try temporal.server.persistence.executions.Executions.delete_current(at, state.workflow_id, state.run_id))?
+    }
+    let at = qs.to_write(s)?
+    qs.wrote(s, try temporal.server.persistence.executions.Executions.delete(at, state.run_id))?
+    qs.shards[s].runs.retain { m => m.run_id != state.run_id }
+}
+
+/// Settles what clients wait for that only the run can tell them.
+priv fn Queries.answer_waits(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch } fails { temporal.Error } {
+    qs.closes.retain { w => w.until > now }
+    if qs.closes.any({ w => w.run_id == state.run_id }) {
+        let close = close_event(state)?
+        for i in 0..qs.closes.len() { if qs.closes[i].run_id == state.run_id { qs.closes[i].close = .Some(close.clone()) } }
+    }
+    qs.settle_updates(state.run_id, now)
+    qs.fail_queries(state.run_id, error_from_executions(.NotFound { run_id: state.run_id.clone() }))
+}
+
+/// A client waits for run `run_id` to close.
+fn Queries.wait_for_close(mut qs: Queries, run_id: str, now: std.time.Timestamp) {
+    qs.closes.retain { w => w.until > now && w.run_id != run_id }
+    qs.closes.push(CloseWait { run_id: run_id.clone(), until: temporal.internal.later(now, CLOSE_WAIT) })
+}
+
+/// How run `run_id` closed, if it was deleted while a client waited for that.
+fn Queries.last_event(qs: Queries, run_id: str) -> Option<temporal.api.history.v1.HistoryEvent> {
+    let .Some(i) = qs.closes.find_index { w => w.run_id == run_id } else { return .None }
+    qs.closes[i].close.clone()
+}
