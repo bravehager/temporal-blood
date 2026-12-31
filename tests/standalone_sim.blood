@@ -1,0 +1,586 @@
+/// A simulation of activities that clients start without a workflow
+/// (docs/TESTING.md#simulator): a few IDs that are used again and again, workers
+/// that fail, hang and die, and clients that cancel, terminate and finish them,
+/// with the same faults as family_sim.blood.
+namespace temporal.tests.standalone
+
+@derive(Copy, Eq, Show) pub enum Invariant {
+    /// Calls fail only as they should.
+    NoUnexpectedErrors
+    /// Every activity is over once the faults are.
+    Liveness
+    /// A start has one run, however often it is sent.
+    StartedOnce
+    /// An ID has one open run at most.
+    OneAtATime
+    /// Its ID is used again only as a start allows it.
+    ReuseHolds
+    /// A worker gets each attempt once, and after it no earlier one.
+    AttemptsStartOnce
+    /// Nor more of them than the retry policy has.
+    AttemptsLimited
+    /// An attempt waits for the start's delay, or for the backoff of its retry.
+    BackoffHolds
+    /// An attempt isn't given up while it has time left and nothing ended it.
+    AttemptsLast
+    /// Nor does it, or the whole activity, get much more time than it has.
+    TimeoutsHold
+    /// Only the attempt that runs can end it.
+    AttemptsEndOnce
+    /// The next attempt gets the last heartbeat's details.
+    HeartbeatsKept
+    /// A canceled activity is over at once if no worker has it, and else its
+    /// worker hears of it.
+    CancelsHeard
+    /// It ends as whoever ended it was told, and that never changes.
+    OutcomeStands
+    /// One that the server took a request to delete goes, and no other does. Its
+    /// ID doesn't name it any more.
+    DeletedGoes
+    /// Once everything is recorded, visibility has it as it is.
+    ListedAsIs
+}
+
+/// What happened, to see that the invariants had something to check.
+@derive(Copy, Eq, Hash, Show) pub enum Coverage {
+    Completed, Failed, Canceled, Terminated, TimedOut
+    /// A start found the ID in use, or that it may not be used again.
+    Refused
+    UsedExisting, UsedAgain, Deduplicated
+    Retried, RetriedAfterTimeout, HeartbeatPassedOn, AttemptsRanOut, Delayed
+    CanceledWhileWaiting, CanceledWhileRunning, CancelIgnored
+    FinishedById, LateAnswerRefused
+    /// No worker asked for it, or none had time.
+    NeverStarted
+    DeletedOpen, DeletedClosed
+    HistoryRestarted
+}
+
+pub fn all_coverage() -> [Coverage; 23] {
+    [
+        .Completed, .Failed, .Canceled, .Terminated, .TimedOut, .Refused, .UsedExisting, .UsedAgain, .Deduplicated, .Retried, .RetriedAfterTimeout, .HeartbeatPassedOn, .AttemptsRanOut, .Delayed,
+        .CanceledWhileWaiting, .CanceledWhileRunning, .CancelIgnored, .FinishedById, .LateAnswerRefused, .NeverStarted, .DeletedOpen, .DeletedClosed, .HistoryRestarted,
+    ]
+}
+
+pub struct Violation { pub invariant: Invariant, pub detail: str }
+
+pub struct Report {
+    pub faults: str
+    pub steps: u64
+    pub violations: Vec<Violation>
+    pub covered: Set<Coverage>
+    pub log: Vec<str>
+}
+
+pub fn Report.violated(r: Report, inv: Invariant) -> bool { r.violations.any { v => v.invariant == inv } }
+
+pub fn Report.show(r: Report) -> str {
+    let s = "faults [${r.faults}] steps ${r.steps}\n"
+    for v in r.violations { s.push("  FAIL ${v.invariant}: ${v.detail}\n") }
+    if !r.violations.is_empty() {
+        s.push("  last events:\n")
+        let from = if r.log.len() > 100 { r.log.len() - 100 } else { 0 }
+        for i in from..r.log.len() { s.push("    ${r.log[i]}\n") }
+    }
+    s
+}
+
+/// What a worker does with an attempt.
+@derive(Copy, Eq) enum Move { Beat, Complete, Fail, Report }
+
+/// An attempt that a worker has.
+struct Work { token: Vec<u8>, run_id: str, attempt: i32, moves: Vec<Move> }
+
+enum Deed {
+    Go(Work)
+    Start(temporal.api.workflowservice.v1.StartActivityExecutionRequest)
+    Cancel(str), Terminate(str), Finish(str), Delete(str)
+}
+
+struct Pending { due: std.time.Timestamp, what: Deed }
+
+/// What the clients and workers know of a run.
+struct Life {
+    run_id: str
+    start: temporal.api.workflowservice.v1.StartActivityExecutionRequest
+    /// The attempt that a worker had last, since when, and when it last sent a
+    /// heartbeat.
+    attempt: i32 = 0
+    since: std.time.Timestamp
+    /// When the first attempt was due.
+    first: std.time.Timestamp
+    beat: std.time.Timestamp
+    /// The last heartbeat's details.
+    details: str = ""
+    /// A call about it failed on the way, so it may have had an effect all the
+    /// same.
+    in_doubt: bool = false
+    /// The attempt that a worker or a client has ended.
+    ended: i32 = 0
+    /// The results that were sent, and the one that the server took.
+    sent: Vec<str> = []
+    taken: Option<str> = .None
+    failed: bool = false
+    cancel_asked: bool = false
+    /// The server has said that it knows.
+    cancel_told: bool = false
+    terminated: bool = false
+    delete_asked: bool = false
+    /// The server has said that it will.
+    delete_told: bool = false
+    /// How it was over when it was first seen so.
+    outcome: Vec<u8> = []
+}
+
+struct Sim {
+    step: u64 = 0
+    calls: u64 = 0
+    lives: Vec<Life> = []
+    pending: Vec<Pending> = []
+    violations: Vec<Violation> = []
+    covered: Set<Coverage> = Set.new()
+    log: Vec<str> = []
+    /// How much later than its time something may be.
+    slack: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+}
+
+/// How much later than its time something may be, once the server has been late,
+/// or down, or its shards may be on the move.
+priv const LATE: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+priv fn Sim.note(mut s: Sim, msg: str) needs { std.sys.Clock } { s.log.push("[${s.step} @${temporal.testing.internal.seconds_text(std.time.between(temporal.internal.epoch(), now()))}] $msg") }
+
+fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } {
+    s.note("FAIL $inv: $detail")
+    s.violations.push(Violation { invariant: inv, detail: detail.clone() })
+}
+
+fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
+
+priv fn soon(lo_ms: u64, span_ms: u64) -> std.time.Timestamp needs { temporal.testing.internal.Chaos, std.sys.Clock } { temporal.internal.later(now(), std.time.millis((lo_ms + temporal.testing.internal.Chaos.pick(span_ms)).to_i64())) }
+
+priv fn wire(seconds: i64) -> Option<google.protobuf.Duration> { if seconds == 0 { .None } else { .Some(google.protobuf.Duration { seconds }) } }
+priv fn length(d: Option<google.protobuf.Duration>) -> std.time.Duration { temporal.internal.from_wire_duration(d) ?? std.time.seconds(0) }
+
+priv fn text(s: str) -> Option<temporal.api.common.v1.Payloads> { temporal.internal.to_wire_args([temporal.text(s)]) }
+priv fn text_of(p: Option<temporal.api.common.v1.Payloads>) -> str { std.text.join([x.json.clone() for x in temporal.internal.from_wire_args(p)], "").replace("\"", "") }
+
+/// How often a client tries a call.
+priv const MAX_TRIES: u64 = 200
+
+/// True if the call is worth another try. Anything but an outage or an answer
+/// that comes too late is a bug.
+priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.internal.Chaos } {
+    s.note("$what: ${e.kind}: ${e.message}")
+    match e.kind {
+        .Unavailable => { temporal.tests.moves.time_passes(); true },
+        .NotFound => false,
+        .FailedPrecondition if e.message.starts_with("cancellation already requested") || e.message.starts_with("invalid transition from") => false,
+        _ => { s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}"); false },
+    }
+}
+
+priv fn Sim.life(s: Sim, run_id: str) -> Option<u64> { s.lives.find_index { l => l.run_id == run_id } }
+
+// ---------------------------------------------------------------------------
+// Clients
+
+priv const IDS: [str; 3] = ["a", "b", "c"]
+
+priv fn a_start(n: u64) -> temporal.api.workflowservice.v1.StartActivityExecutionRequest needs { temporal.testing.internal.Chaos } {
+    let (attempt, whole): (i64, i64) = match temporal.testing.internal.Chaos.pick(7) { 0 => (1_000, 20), 1 => (0, 15), 2 => (5, 20), 3 => (1_000, 0), _ => (5, 0) }
+    // Some are on a queue that no worker asks.
+    let lost = temporal.testing.internal.Chaos.pick(8) == 0
+    let waits: i64 = if lost && whole == 0 || temporal.testing.internal.Chaos.pick(5) == 0 { 10 } else { 0 }
+    let beats: i64 = if temporal.testing.internal.Chaos.pick(2) == 0 { 3 } else { 0 }
+    let most: [i32; 4] = [0, 0, 1, 3]
+    temporal.api.workflowservice.v1.StartActivityExecutionRequest {
+        activity_id: IDS[temporal.testing.internal.Chaos.pick(IDS.len())].clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: "charge" }), task_queue: temporal.internal.task_queue(if lost { "nobody" } else { "q" }),
+        request_id: "start-$n", input: text("$n"), start_to_close_timeout: wire(attempt), schedule_to_close_timeout: wire(whole), schedule_to_start_timeout: wire(waits), heartbeat_timeout: wire(beats),
+        retry_policy: .Some(temporal.api.common.v1.RetryPolicy { initial_interval: wire(1), maximum_attempts: most[temporal.testing.internal.Chaos.pick(4)] }), start_delay: if temporal.testing.internal.Chaos.pick(5) == 0 { wire(3) } else { .None },
+        id_reuse_policy: match temporal.testing.internal.Chaos.pick(5) { 0 => .RejectDuplicate, 1 => .AllowDuplicateFailedOnly, _ => .AllowDuplicate }, id_conflict_policy: if temporal.testing.internal.Chaos.pick(2) == 0 { .UseExisting } else { .Fail },
+    }
+}
+
+priv fn Sim.start(mut s: Sim, req: temporal.api.workflowservice.v1.StartActivityExecutionRequest) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    // Sent once more now and then, as by a client that lost the answer.
+    let more = if temporal.testing.internal.Chaos.pick(3) == 0 { 1u64 } else { 0 }
+    let run_id = ""
+    for _ in 0..MAX_TRIES {
+        match try temporal.Frontend.start_activity_execution(req) {
+            .Ok(r) => {
+                s.note("${req.request_id} of ${req.activity_id}: ${r.run_id}, started ${r.started}")
+                if !run_id.is_empty() && run_id != r.run_id && s.life(run_id) is .Some(i) && s.lives[i].start.request_id == req.request_id { s.violate(.StartedOnce, "${req.request_id} started $run_id and ${r.run_id}") }
+                let known = s.life(r.run_id)
+                if r.started || known.is_none() {
+                    if known.is_some() { s.violate(.StartedOnce, "${r.run_id} was started twice") } else {
+                        // Without the answer to the first try, it is new here.
+                        s.lives.push(Life { run_id: r.run_id.clone(), start: req.clone(), since: now(), first: now(), beat: now() })
+                    }
+                } else if known is .Some(i) { s.cover(if s.lives[i].start.request_id == req.request_id { .Deduplicated } else { .UsedExisting }) }
+                run_id = r.run_id.clone()
+                if more == 0 { return }
+                more -= 1
+            },
+            .Err(e) => {
+                if e.activity_already_started is .Some(there) && there.start_request_id == req.request_id { s.violate(.StartedOnce, "${req.request_id} is refused for ${there.run_id}, which it started") }
+                if e.kind == .AlreadyExists { s.note("${req.request_id} of ${req.activity_id} is refused"); s.cover(.Refused); return }
+                if !s.again(req.request_id, e) { return }
+            },
+        }
+    }
+}
+
+/// The last run of `id` that the clients know of.
+priv fn Sim.last_of(s: Sim, id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.lives.len() { if s.lives[i].start.activity_id == id { found = .Some(i) } }
+    found
+}
+
+/// A client ends the last run of `id`, asks its worker to, or deletes it.
+priv fn Sim.disturb(mut s: Sim, what: Deed) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    let (name, id) = match what { .Cancel(id) => ("cancel", id.clone()), .Terminate(id) => ("terminate", id.clone()), .Finish(id) => ("finish", id.clone()), .Delete(id) => ("delete", id.clone()), _ => return }
+    let .Some(i) = s.last_of(id) else { return }
+    let run_id = s.lives[i].run_id.clone()
+    s.calls += 1
+    let request_id = "call-${s.calls}"
+    let was_open = (try temporal.server.persistence.executions.Executions.load(run_id)) is .Ok(r) && r.status == .Running
+    match what { .Cancel(_) => s.lives[i].cancel_asked = true, .Terminate(_) => s.lives[i].terminated = true, .Delete(_) => s.lives[i].delete_asked = true, _ => s.lives[i].sent.push(request_id.clone()) }
+    for _ in 0..MAX_TRIES {
+        let went: Result<(), temporal.Error> = try {
+            match what {
+                .Cancel(_) => temporal.Frontend.request_cancel_activity_execution(temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest { activity_id: id.clone(), run_id: run_id.clone(), request_id: request_id.clone(), reason: "client" })?,
+                .Terminate(_) => temporal.Frontend.terminate_activity_execution(temporal.api.workflowservice.v1.TerminateActivityExecutionRequest { activity_id: id.clone(), run_id: run_id.clone(), request_id: request_id.clone(), reason: "client" })?,
+                .Delete(_) => temporal.Frontend.delete_activity_execution(temporal.api.workflowservice.v1.DeleteActivityExecutionRequest { activity_id: id.clone(), run_id: run_id.clone() })?,
+                _ => temporal.Frontend.respond_activity_task_completed_by_id(temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest { activity_id: id.clone(), run_id: run_id.clone(), result: text(request_id) })?,
+            }
+        }
+        match went {
+            .Ok(_) => {
+                s.note("$name $id $run_id")
+                match what {
+                    .Cancel(_) => s.check_canceled(i),
+                    .Delete(_) => { s.lives[i].delete_told = true; s.cover(if was_open { .DeletedOpen } else { .DeletedClosed }) },
+                    .Finish(_) => { s.cover(.FinishedById); s.took(i, request_id) },
+                    _ => {},
+                }
+                return
+            },
+            .Err(e) => {
+                if e.kind == .Unavailable { s.lives[i].in_doubt = true }
+                if !s.again("$name $id $run_id", e) { return }
+            },
+        }
+    }
+}
+
+/// The server took `result`.
+priv fn Sim.took(mut s: Sim, i: u64, result: str) needs { std.sys.Clock } {
+    if s.lives[i].taken is .Some(before) && before != result { s.violate(.AttemptsEndOnce, "${s.lives[i].run_id} took $before and then $result") }
+    s.lives[i].taken = .Some(result.clone())
+}
+
+/// Right after the server has answered a request to cancel.
+priv fn Sim.check_canceled(mut s: Sim, i: u64) needs { temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    s.lives[i].cancel_told = true
+    let .Ok(state) = try temporal.server.persistence.executions.Executions.load(s.lives[i].run_id) else { return }
+    if state.status != .Running { if state.status == .Canceled && s.lives[i].attempt == 0 { s.cover(.CanceledWhileWaiting) }; return }
+    if state.activities[0].phase is .Started { .. } { s.cover(.CanceledWhileRunning) } else { s.violate(.CancelsHeard, "${s.lives[i].run_id} was canceled, and still waits for a worker") }
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+
+/// When the attempt that a worker has runs out of time.
+priv fn Life.deadline(l: Life) -> std.time.Timestamp {
+    let first = temporal.internal.later(l.since, std.time.seconds(1_000_000))
+    for (from, d) in [(l.since, length(l.start.start_to_close_timeout)), (l.beat, length(l.start.heartbeat_timeout)), (l.first, length(l.start.schedule_to_close_timeout))] { if d.ns > 0 { first = std.num.min(first, temporal.internal.later(from, d)) } }
+    first
+}
+
+/// The wait before the attempt after `attempt`.
+priv fn Life.backoff(l: Life, attempt: i32) -> std.time.Duration { temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy.from_wire(l.start.retry_policy), attempt.to_u64()) }
+
+priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let task = match try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), identity: "worker" }) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => { let _ = s.again("poll", e); return false },
+    }
+    let (run_id, attempt) = (task.activity_run_id.clone(), task.attempt)
+    let .Some(i) = s.life(run_id) else {
+        // Its client hasn't had the answer yet, and nothing can be said of it.
+        s.note("attempt $attempt of $run_id, which nobody knows")
+        return true
+    }
+    let details = text_of(task.heartbeat_details)
+    s.note("attempt $attempt of ${task.activity_id} $run_id${if details.is_empty() { "" } else { ", with $details" }}")
+    let due = temporal.internal.from_wire_timestamp(task.current_attempt_scheduled_time) ?? now()
+    let l = s.lives[i].clone()
+    if attempt <= l.attempt { s.violate(.AttemptsStartOnce, "attempt $attempt of $run_id comes after ${l.attempt}") }
+    let most = if l.start.retry_policy is .Some(p) { p.maximum_attempts } else { 0i32 }
+    if most > 0 && attempt > most { s.violate(.AttemptsLimited, "attempt $attempt of $run_id, which may have $most") }
+    let first = temporal.internal.later(temporal.internal.from_wire_timestamp(task.scheduled_time) ?? now(), length(l.start.start_delay))
+    if due > now() || due < first { s.violate(.BackoffHolds, "attempt $attempt of $run_id was due at ${due.ns}, after a delay at ${first.ns}, and it is ${now().ns}") }
+    if attempt == 1 && length(l.start.start_delay).ns > 0 { s.cover(.Delayed) }
+    if attempt == l.attempt + 1 && l.attempt > 0 {
+        s.cover(.Retried)
+        let wait = l.backoff(l.attempt)
+        if due < temporal.internal.later(l.since, wait) { s.violate(.BackoffHolds, "attempt $attempt of $run_id was due ${std.time.between(l.since, due).ns} ns after the last began, and has to wait ${wait.ns}") }
+        if l.ended < l.attempt && !l.in_doubt {
+            s.cover(.RetriedAfterTimeout)
+            // Its time ran out, and nothing else.
+            let over = temporal.internal.later(due, std.time.Duration { ns: -wait.ns })
+            if over < l.deadline() { s.violate(.AttemptsLast, "attempt ${l.attempt} of $run_id was given up at ${over.ns}, and had until ${l.deadline().ns}") }
+            if over > temporal.internal.later(l.deadline(), s.slack) { s.violate(.TimeoutsHold, "attempt ${l.attempt} of $run_id was given up at ${over.ns}, and had until ${l.deadline().ns}") }
+        }
+        if !l.in_doubt && details != l.details { s.violate(.HeartbeatsKept, "attempt $attempt of $run_id gets '$details', and the last heartbeat was '${l.details}'") }
+        if !details.is_empty() { s.cover(.HeartbeatPassedOn) }
+    }
+    s.lives[i].attempt = attempt
+    s.lives[i].first = first
+    s.lives[i].since = temporal.internal.from_wire_timestamp(task.started_time) ?? now()
+    s.lives[i].beat = s.lives[i].since
+    s.lives[i].details = details
+    if temporal.testing.internal.Chaos.strikes(.WorkerCrashActivity) { s.note("a worker died with attempt $attempt of $run_id"); return true }
+    let moves: Vec<Move> = [.Beat for _ in 0..temporal.testing.internal.Chaos.pick(3)]
+    moves.push(match temporal.testing.internal.Chaos.pick(6) { 0 | 1 => .Fail, 2 => .Report, _ => .Complete })
+    s.pending.push(Pending { due: s.next_move(), what: .Go(Work { token: task.task_token.clone(), run_id, attempt, moves }) })
+    true
+}
+
+priv fn Sim.next_move(s: Sim) -> std.time.Timestamp needs { temporal.testing.internal.Chaos, std.sys.Clock } { if temporal.testing.internal.Chaos.strikes(.WorkerSlowActivity) { soon(0, 9_000) } else { soon(0, 2_000) } }
+
+/// A worker goes on with an attempt. One that is to report a cancellation fails
+/// instead if there was none.
+priv fn Sim.go(mut s: Sim, w: Work) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    let .Some(i) = s.life(w.run_id) else { return }
+    let what = w.moves[0]
+    let l = s.lives[i].clone()
+    if what is .Report && !l.cancel_told { what = .Fail }
+    let name = match what { .Beat => "heartbeat", .Complete => "complete", .Fail => "fail", .Report => "report" }
+    s.calls += 1
+    let said = "said-${s.calls}"
+    if what is .Complete { s.lives[i].sent.push(said.clone()) }
+    if what is .Fail { s.lives[i].failed = true }
+    let heard = false
+    let went: Result<(), temporal.Error> = try {
+        match what {
+            .Beat => heard = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: w.token.clone(), details: text(said) })?.cancel_requested,
+            .Complete => temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: w.token.clone(), result: text(said) })?,
+            .Fail => temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: w.token.clone(), failure: .Some(temporal.api.failure.v1.Failure {
+                message: said.clone(), failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "Broken" })),
+            }) })?,
+            .Report => temporal.Frontend.respond_activity_task_canceled(temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest { task_token: w.token.clone() })?,
+        }
+    }
+    match went {
+        .Ok(_) => {
+            s.note("$name attempt ${w.attempt} of ${w.run_id}")
+            if w.attempt < s.lives[i].attempt { s.violate(.AttemptsEndOnce, "the server took a $name of attempt ${w.attempt} of ${w.run_id} after ${s.lives[i].attempt} had begun") }
+            if what is .Beat {
+                s.lives[i].beat = now()
+                s.lives[i].details = said
+                if l.cancel_told && !heard { s.violate(.CancelsHeard, "the worker with ${w.run_id} isn't told that it was canceled") }
+            } else {
+                s.lives[i].ended = w.attempt
+                if l.cancel_told && what is .Complete { s.cover(.CancelIgnored) }
+                if what is .Complete { s.took(i, said) }
+            }
+        },
+        .Err(e) => {
+            if s.again("$name attempt ${w.attempt} of ${w.run_id}", e) {
+                s.lives[i].in_doubt = true
+                s.pending.push(Pending { due: soon(100, 1_000), what: .Go(w.clone()) })
+            } else { s.cover(.LateAnswerRefused) }
+            return
+        },
+    }
+    if what is .Beat { s.pending.push(Pending { due: s.next_move(), what: .Go(Work { moves: w.moves[1..].to_vec(), ..w.clone() }) }) }
+}
+
+// ---------------------------------------------------------------------------
+// The run
+
+priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    let t = now()
+    let .Some(i) = s.pending.find_index { p => p.due <= t } else { return false }
+    let .Some(p) = s.pending.try_remove(i) else { return false }
+    match p.what { .Go(w) => s.go(w), .Start(r) => s.start(r), .Cancel(_) | .Terminate(_) | .Finish(_) | .Delete(_) => s.disturb(p.what) }
+    s.check_outcomes()
+    true
+}
+
+/// Moves the clock to the next thing that can happen, but not past `limit`, and
+/// has the server do what is due. False at the limit, if nothing is.
+priv fn Sim.advance(mut s: Sim, limit: std.time.Timestamp) -> bool needs { temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
+    let target = std.num.min(temporal.internal.later(now(), std.time.seconds(10)), limit)
+    let asked = try temporal.server.next_wakeup()
+    if asked.is_err() { s.slack = LATE }
+    let next: Option<std.time.Timestamp> = asked.ok() ?? .None
+    if target <= now() && !(next is .Some(at) && at <= now()) { return false }
+    if next is .Some(at) { target = std.num.min(target, at) }
+    for p in s.pending { target = std.num.min(target, p.due) }
+    let late = if temporal.testing.internal.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.internal.Chaos.pick(8_000).to_i64()) } else { std.time.seconds(0) }
+    if late.ns > 0 { s.slack = LATE }
+    std.sys.Clock.Test.advance(std.time.between(now(), temporal.internal.later(std.num.max(now(), target), late)))
+    if (try temporal.server.tick(now())) is .Err(e) {
+        s.slack = LATE
+        if e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
+    }
+    true
+}
+
+priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    let done = temporal.server.finished_tasks()
+    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.queued) || !temporal.testing.internal.Chaos.strikes(.ServerRestart) { return }
+    temporal.server.restart()
+    s.slack = LATE
+    s.cover(.HistoryRestarted)
+    s.note("the server restarted")
+}
+
+pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
+    let s = Sim {}
+    let faults = temporal.testing.internal.Chaos.describe()
+    let moves = temporal.tests.moves.begin()
+    if moves.hosts > 1 { s.slack = LATE }
+    for n in 0..2 + temporal.testing.internal.Chaos.pick(6) { let req = a_start(n); s.pending.push(Pending { due: soon(0, 40_000), what: .Start(req) }) }
+    for _ in 0..temporal.testing.internal.Chaos.pick(6) {
+        let id = IDS[temporal.testing.internal.Chaos.pick(IDS.len())].clone()
+        let what: Deed = match temporal.testing.internal.Chaos.pick(7) { 0 => .Terminate(id), 1 => .Finish(id), 2 | 3 => .Delete(id), _ => .Cancel(id) }
+        s.pending.push(Pending { due: soon(0, 50_000), what })
+    }
+    let end = temporal.internal.later(temporal.internal.epoch(), std.time.seconds(100_000))
+    loop {
+        if s.step >= max_steps { s.violate(.Liveness, "work remains after $max_steps steps"); break }
+        let healed = s.step >= chaos_steps
+        if s.step == chaos_steps { temporal.testing.internal.Chaos.heal(); s.note("faults healed") }
+        s.step += 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        s.may_restart()
+        if moves.step(healed) is .Some(what) { s.note(what) }
+        let polls = temporal.testing.internal.Chaos.pick(2) == 0
+        if (if polls { s.poll() || s.deliver_due() } else { s.deliver_due() || s.poll() }) { continue }
+        if s.pending.is_empty() && runs() is .Some(all) && all.all({ r => r.status != .Running && !s.goes(r.run_id) }) { break }
+        if !s.advance(end) { break }
+    }
+    temporal.testing.internal.Chaos.heal()
+    s.check()
+    s.check_list()
+    Report { faults, steps: s.step, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Invariants
+
+/// Whether the server has said that it will delete the run.
+priv fn Sim.goes(s: Sim, run_id: str) -> bool { s.life(run_id) is .Some(i) && s.lives[i].delete_told }
+
+/// Every run, or nothing if a fault hides one.
+priv fn runs() -> Option<Vec<temporal.server.persistence.executions.MutableState>> needs { temporal.server.persistence.executions.Executions } {
+    try { [temporal.server.persistence.executions.Executions.load(id)? for id in temporal.server.persistence.executions.Executions.runs()?] }
+}
+
+priv fn alone(r: temporal.server.persistence.executions.MutableState) -> temporal.server.persistence.executions.StandaloneActivity { if r.standalone is .Some(a) { a.get().clone() } else { temporal.server.persistence.executions.StandaloneActivity { start: temporal.api.workflowservice.v1.StartActivityExecutionRequest {} } } }
+
+/// Whether those that are over still are, in the same way.
+priv fn Sim.check_outcomes(mut s: Sim) needs { temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    for r in runs() ?? [] {
+        let .Some(i) = s.life(r.run_id) else { continue }
+        let outcome = alone(r).outcome
+        if s.lives[i].outcome.is_empty() { s.lives[i].outcome = outcome.clone() } else if s.lives[i].outcome != outcome { s.violate(.OutcomeStands, "${r.run_id} was over, and has another outcome now"); s.lives[i].outcome = outcome.clone() }
+    }
+}
+
+/// At the end.
+priv fn Sim.check(mut s: Sim) needs { temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    s.check_outcomes()
+    let all = runs() ?? []
+    for i in 0..all.len() {
+        let r = all[i].clone()
+        let start = alone(r).start.clone()
+        if r.status == .Running { s.violate(.Liveness, "${r.workflow_id} ${r.run_id} is still open") }
+        for j in 0..i {
+            let q = all[j].clone()
+            if q.start_request_id == r.start_request_id { s.violate(.StartedOnce, "${r.start_request_id} started ${q.run_id} and ${r.run_id}") }
+            if q.workflow_id != r.workflow_id { continue }
+            let (early, late) = if q.start_time <= r.start_time { (q, r.clone()) } else { (r.clone(), q) }
+            s.cover(.UsedAgain)
+            if early.close_time.is_none() || early.close_time is .Some(over) && over > late.start_time { s.violate(.OneAtATime, "${late.run_id} of ${late.workflow_id} began before ${early.run_id} was over") }
+            // One in between may be deleted, and then the ID was free.
+            if s.lives.any({ l => l.start.activity_id == r.workflow_id && l.delete_asked }) { continue }
+            match alone(late).start.id_reuse_policy {
+                .RejectDuplicate => s.violate(.ReuseHolds, "${late.run_id} should have been refused for ${early.run_id}"),
+                .AllowDuplicateFailedOnly => {
+                    let between = all.any({ x => x.workflow_id == late.workflow_id && x.start_time > early.start_time && x.start_time < late.start_time })
+                    if early.status == .Completed && !between { s.violate(.ReuseHolds, "${late.run_id} should have been refused for ${early.run_id}, which completed") }
+                },
+                _ => {},
+            }
+        }
+        s.check_end(r, start)
+    }
+    for l in s.lives {
+        let there = all.any({ r => r.run_id == l.run_id })
+        if there && l.delete_told { s.violate(.DeletedGoes, "${l.run_id} was deleted, and is there") }
+        if !there && !l.delete_asked { s.violate(.DeletedGoes, "${l.run_id} is gone, and nobody deleted it") }
+    }
+    for id in IDS {
+        if (temporal.server.persistence.executions.Executions.current_activity(id) ?? .None) is .Some(run_id) && !all.any({ r => r.run_id == run_id }) { s.violate(.DeletedGoes, "$id names $run_id, which is gone") }
+    }
+}
+
+/// How `r` ended, and when.
+priv fn Sim.check_end(mut s: Sim, r: temporal.server.persistence.executions.MutableState, start: temporal.api.workflowservice.v1.StartActivityExecutionRequest) needs { std.sys.Clock } {
+    let .Some(over) = r.close_time else { return }
+    let whole = length(start.schedule_to_close_timeout)
+    let limit = temporal.internal.later(r.execution_time, std.time.Duration { ns: whole.ns + s.slack.ns })
+    if whole.ns > 0 && over > limit { s.violate(.TimeoutsHold, "${r.run_id} was over at ${over.ns}, and had to be by ${limit.ns}") }
+    s.cover(match r.status { .Completed => .Completed, .Failed => .Failed, .Canceled => .Canceled, .Terminated => .Terminated, _ => .TimedOut })
+    let .Some(i) = s.life(r.run_id) else { return }
+    let l = s.lives[i].clone()
+    if alone(r).last_started_at.is_none() && r.status == .TimedOut { s.cover(.NeverStarted) }
+    if r.status == .TimedOut && r.activities[0].attempt.to_i32() == l.attempt && l.ended < l.attempt && !l.in_doubt {
+        if over < l.deadline() { s.violate(.AttemptsLast, "${r.run_id} timed out at ${over.ns} in attempt ${l.attempt}, which had until ${l.deadline().ns}") }
+        if over > temporal.internal.later(l.deadline(), s.slack) { s.violate(.TimeoutsHold, "${r.run_id} timed out at ${over.ns} in attempt ${l.attempt}, which had until ${l.deadline().ns}") }
+    }
+    if r.activities[0].attempt.to_i32() == (if start.retry_policy is .Some(p) { p.maximum_attempts } else { 0 }) && !(r.status is .Completed | .Canceled | .Terminated) { s.cover(.AttemptsRanOut) }
+    let result = if alone(r).how_it_ended() is .Some(o) && o.value is .Some(.Result(p)) { text_of(.Some(p)) } else { "" }
+    let wrong: Option<str> = match r.status {
+        .Completed if l.taken.is_some() && l.taken != .Some(result.clone()) => .Some("has the result $result, and the server took ${l.taken}"),
+        .Completed if !l.sent.contains(result) => .Some("has the result $result, which nobody sent"),
+        .Failed if !l.failed => .Some("failed, and no attempt did"),
+        .Canceled if !l.cancel_asked => .Some("was canceled by nobody"),
+        .Terminated if !l.terminated && !l.delete_asked => .Some("was terminated by nobody"),
+        .Failed | .Canceled | .Terminated | .TimedOut if l.taken.is_some() => .Some("is ${r.status}, and the server took a result"),
+        _ => .None,
+    }
+    if wrong is .Some(why) { s.violate(.OutcomeStands, "${r.run_id} $why") }
+}
+
+/// Whether visibility has them as they are, once it has done what waits.
+priv fn Sim.check_list(mut s: Sim) needs { temporal.server.Memory, temporal.server.Bugs, std.sys.Clock, temporal.server.persistence.executions.Executions, temporal.server.Dispatch, temporal.server.scheduler.TimeZones, std.sys.Random, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility } {
+    let recorded = false
+    for i in 0..200 {
+        // As in visibility_sim.blood.
+        if i == 100 { temporal.server.restart_history() }
+        for host in temporal.server.hosts_behind() { temporal.server.tell_host(host) }
+        let _ = (try temporal.server.tick(now())).is_ok()
+        if (try temporal.server.has_unrecorded()) is .Ok(false) { recorded = true; break }
+    }
+    if !recorded { s.violate(.ListedAsIs, "visibility never knows every run"); return }
+    let records = temporal.server.persistence.visibility.Visibility.list(.None, 10_000) ?? []
+    let all = runs() ?? []
+    if records.len() != all.len() { s.violate(.ListedAsIs, "${records.len()} activities are listed, and there are ${all.len()}") }
+    for r in all {
+        let .Some(x) = records.find { x => x.run_id == r.run_id } else { s.violate(.ListedAsIs, "${r.run_id} isn't listed"); continue }
+        let status = "\"${"${r.status}".replace("RunStatus.", "")}\""
+        if !x.search_attributes.any({ a => a.name == "TemporalLowCardinalityKeyword01" && a.value == status }) { s.violate(.ListedAsIs, "${r.run_id} is $status, and the list has ${x.search_attributes}") }
+        if x.closed.is_some() != r.close_time.is_some() { s.violate(.ListedAsIs, "${r.run_id} is $status, and listed as ${if x.closed.is_some() { "closed" } else { "open" }}") }
+    }
+}

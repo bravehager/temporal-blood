@@ -1,0 +1,227 @@
+/// Running an activity that a client starts without a workflow, for tests: once
+/// as it is, under injected faults, with each fault in each place, and stopped at
+/// each moment. What goes wrong is what goes wrong for a workflow's activities.
+namespace temporal.testing
+
+/// How a test starts an activity.
+@derive(Eq, Show) pub struct ActivityTestOptions {
+    pub close_timeouts: temporal.ActivityCloseTimeouts
+    pub schedule_to_start_timeout: Option<std.time.Duration> = .None
+    pub heartbeat_timeout: Option<std.time.Duration> = .None
+    /// `.None`: the server's own, which tries it again forever.
+    pub retry_policy: Option<temporal.RetryPolicy> = .None
+}
+
+/// The same, with what goes wrong while it runs.
+@derive(Eq, Show) pub struct SimulateActivityOptions {
+    pub close_timeouts: temporal.ActivityCloseTimeouts
+    pub schedule_to_start_timeout: Option<std.time.Duration> = .None
+    pub heartbeat_timeout: Option<std.time.Duration> = .None
+    pub retry_policy: Option<temporal.RetryPolicy> = .None
+    /// What goes wrong. Anything can, if left out.
+    pub during: Conditions = Conditions { anything: true }
+    /// The client starts it a second time with the same ID, as one does that
+    /// gets a message twice. That changes nothing while the activity is open, and
+    /// runs it again once it is over. So the activity has to know by its ID, and
+    /// not by its run, what it has done.
+    pub starts_again: bool = false
+    /// Whether your worker runs in `temporal.with_restarts`.
+    pub with_restarts: bool = false
+}
+
+/// What a simulated activity is called.
+priv const ALONE_ID: str = "simulated"
+
+/// Runs activity `a` with `input` to its end on an in-memory server, as if a
+/// client had started it without a workflow. It is tried again as its retry
+/// policy says, without waiting. Provide what runs it, and `temporal.Worker.Live`
+/// beside that. Fails with `Failure` if the activity does, or never ends.
+pub fn execute_activity_locally<I, O: std.Json, N: temporal.Arguments<I>>(a: temporal.ActivityDef<I, O, N>, input: I, options: ActivityTestOptions) -> O needs { temporal.Activities, temporal.Activity } fails { temporal.Error, temporal.Failure } {
+    let start = started_as(a.name, temporal.Arguments.to_payloads<N>(input), options)
+    if !temporal.Activities.has(a.name) { fail no_worker_for(a.name) }
+    provide { internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc } {
+        let server = temporal.server.Queries.new()
+        let _ = server.start_activity_execution(start, temporal.internal.epoch())?
+        loop (now: std.time.Timestamp = temporal.internal.epoch(), steps: u64 = 0) {
+            if temporal.server.poll_activity_execution(asked_for())? is .Some(r) { break alone_result<O>(r.outcome)? }
+            if steps > 100_000 { fail temporal.Failure.from_kind("ActivityStuck", "activity ${a.name} took more than 100000 steps") }
+            if server.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(ALONE_ID), identity: "local" }, now)? is .Some(task) {
+                match temporal.internal.handle_activity_task(task, ALONE_ID, "local") {
+                    .Completed(r) => server.respond_activity_task_completed(r, now)?,
+                    .Failed(r) => server.respond_activity_task_failed(r, now)?,
+                    .Canceled(r) => server.respond_activity_task_canceled(r, now)?,
+                    .WillCompleteAsync => {},
+                }
+                continue(now, steps + 1)
+            }
+            let .Some(at) = server.next_wakeup()? else { fail temporal.Failure.from_kind("ActivityStuck", "activity ${a.name} waits for something that never comes") }
+            let next = std.num.max(at, now)
+            server.tick(next)?
+            continue(next, steps + 1)
+        }
+    }
+}
+
+priv fn asked_for() -> temporal.api.workflowservice.v1.PollActivityExecutionRequest { temporal.api.workflowservice.v1.PollActivityExecutionRequest { activity_id: ALONE_ID } }
+
+/// The start of the activity, as a client sends it.
+priv fn started_as(name: str, args: Vec<temporal.Payload>, options: ActivityTestOptions) -> temporal.api.workflowservice.v1.StartActivityExecutionRequest {
+    temporal.internal.activity_start(name, args, temporal.ActivityStartOptions<temporal.EncodedSearchAttributes> {
+        id: ALONE_ID, task_queue: ALONE_ID, close_timeouts: options.close_timeouts, schedule_to_start_timeout: options.schedule_to_start_timeout, heartbeat_timeout: options.heartbeat_timeout, retry_policy: options.retry_policy.clone(),
+    })
+}
+
+/// What `outcome` is of an activity that wasn't canceled.
+priv fn alone_result<O: std.Json>(outcome: Option<temporal.api.activity.v1.ActivityExecutionOutcome>) -> O fails { temporal.Failure } {
+    match temporal.internal.activity_outcome(outcome) {
+        .Some(.Ok(p)) => p.decode<O>()?,
+        .Some(.Err(f)) => fail f,
+        .None => fail temporal.Failure.from_kind("ActivityStuck", "the activity isn't over"),
+    }
+}
+
+/// Runs activity `a` with `input` to its end while things go wrong around it,
+/// and returns its result, as `simulate` does it for a workflow:
+///
+///     test "a card is charged once" (seed: u64, mut tape: std.Tape) {
+///         provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+///             let _ = temporal.testing.simulate_activity(mut tape, Payments.activity_charge(), "order-1", close_timeouts: .StartToClose(std.time.seconds(10)))?
+///             assert Ledger.charges("order-1") == 1
+///         }
+///     }
+///
+/// Workers crash before and after its work, or hang and do it after the next
+/// attempt, or after the activity is over: that is what a client doesn't see that
+/// has given up on it, so your asserts come after that. Fails with `Failure` if the
+/// activity does. With a schedule-to-close timeout or a limited number of attempts,
+/// faults alone can bring that about, and your test has to expect it.
+pub fn simulate_activity<I, O: std.Json, N: temporal.Arguments<I>>(mut tape: std.Tape, a: temporal.ActivityDef<I, O, N>, input: I, options: SimulateActivityOptions) -> O needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    let start = started_as(a.name, temporal.Arguments.to_payloads<N>(input), ActivityTestOptions { close_timeouts: options.close_timeouts, schedule_to_start_timeout: options.schedule_to_start_timeout, heartbeat_timeout: options.heartbeat_timeout, retry_policy: options.retry_policy.clone() })
+    let job = internal.Job { starts_again: options.starts_again, ..alone_job(a.name, start) }
+    alone_result<O>(simulate_on_tape(mut tape, temporal.NoWorkflows {}, job, SimulateOptions { during: options.during, with_restarts: options.with_restarts }, internal.Keeping.new(0))?.outcome)?
+}
+
+priv fn alone_job(name: str, start: temporal.api.workflowservice.v1.StartActivityExecutionRequest) -> internal.Job { internal.Job { name: name.clone(), input: [], activity: .Some(start.clone()) } }
+
+/// `temporal.testing.simulate_activity`, with the current run's fault and no
+/// other: see `each_fault`.
+pub fn EachFault.simulate_activity<I, O: std.Json, N: temporal.Arguments<I>>(mut all: EachFault, a: temporal.ActivityDef<I, O, N>, input: I, options: ActivityTestOptions) -> O needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    alone_result<O>(all.run_job(alone_job(a.name, started_as(a.name, temporal.Arguments.to_payloads<N>(input), options)))?.outcome)?
+}
+
+/// Runs activity `a` with `input` until it is terminated: see
+/// `each_termination`. A worker that has it then goes on with it, as a real one
+/// does until its next heartbeat, and its answer comes to nothing.
+pub fn EachTermination.simulate_activity<I, O: std.Json, N: temporal.Arguments<I>>(mut all: EachTermination, a: temporal.ActivityDef<I, O, N>, input: I, options: ActivityTestOptions) needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    let _ = all.run_job(alone_job(a.name, started_as(a.name, temporal.Arguments.to_payloads<N>(input), options)))?
+}
+
+/// Runs activity `a` with `input` and asks it to cancel at one moment: see
+/// `each_cancellation`. Returns its result if it completes all the same, and fails
+/// with `Canceled` if it stops. The moments are those between two attempts, when it
+/// is over at once, and while an attempt runs, each of the first four times that it
+/// asks whether to stop. As with a real worker, it hears of it only if it sends
+/// heartbeats.
+pub fn EachCancellation.simulate_activity<I, O: std.Json, N: temporal.Arguments<I>>(mut all: EachCancellation, a: temporal.ActivityDef<I, O, N>, input: I, options: ActivityTestOptions) -> O needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Canceled } {
+    let outcome = all.run_job(alone_job(a.name, started_as(a.name, temporal.Arguments.to_payloads<N>(input), options)))?.outcome
+    if temporal.internal.activity_cancellation(outcome) is .Some(details) { fail temporal.Canceled { reason: "each_cancellation", details } }
+    alone_result<O>(outcome)?
+}
+
+/// Stops the activity, if this is the moment. True if that ended it, so that
+/// nothing more is to be done in this step.
+priv fn may_stop_activity(during: str, mut log: internal.Story) -> bool needs { temporal.Frontend, internal.Stops, std.sys.Clock } fails { temporal.Error } {
+    match internal.Stops.moment() {
+        .Some(.Termination) => {
+            temporal.Frontend.terminate_activity_execution(temporal.api.workflowservice.v1.TerminateActivityExecutionRequest { activity_id: ALONE_ID, request_id: "each_termination", reason: "each_termination" })?
+            log.fault("terminated $during")
+            true
+        },
+        .Some(.Cancellation) => { cancel_activity(during, mut log)?; false },
+        _ => false,
+    }
+}
+
+priv fn cancel_activity(during: str, mut log: internal.Story) needs { temporal.Frontend, std.sys.Clock } fails { temporal.Error } {
+    temporal.Frontend.request_cancel_activity_execution(temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest { activity_id: ALONE_ID, request_id: "each_cancellation", reason: "each_cancellation" })?
+    log.is_canceled = true
+    log.fault("canceled $during")
+}
+
+/// When the attempt `name` that starts now hears that the activity was canceled:
+/// how often it has asked by then. `.None`: never.
+priv fn canceled_during(name: str, mut log: internal.Story) -> Option<u64> needs { temporal.Frontend, internal.Stops, std.sys.Clock } fails { temporal.Error } {
+    if !log.alone { return .None }
+    if log.is_canceled { return .Some(1) }
+    for look in 1..=internal.Stops.looks() {
+        if internal.Stops.moment() is .Some(_) {
+            cancel_activity("while the worker ran $name, before it asked for time $look whether to stop", mut log)?
+            return .Some(look)
+        }
+    }
+    .None
+}
+
+/// Runs an activity without a workflow to its end, and then the attempts that
+/// still hang.
+fn simulate_alone(start: temporal.api.workflowservice.v1.StartActivityExecutionRequest, starts_again: bool, mut log: internal.Story) -> internal.Finished
+    needs { internal.Telling, temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error, temporal.Failure } {
+    log.alone = true
+    log.family = internal.Family.on(ALONE_ID)
+    send_start(start, mut log)?
+    let name = activity_name(start)
+    // The step in which the client starts it again, or the first after it is
+    // over.
+    let again: Option<u64> = if starts_again { .Some(internal.Chaos.pick(40)) } else { .None }
+    let late: Vec<Late> = []
+    // It does no workflow tasks, so nobody ever holds one.
+    let holder = internal.Holder.new()
+    let news = true
+    loop (step: u64 = 0) {
+        if step == FAULTY_STEPS { internal.Chaos.heal() }
+        if step > MAX_STEPS { fail temporal.Failure.from_kind("ActivityStuck", "activity $name had not finished $MAX_STEPS steps in, long after the faults stopped: if it fails every time, give it a retry_policy that ends") }
+        log.hear_commands()
+        // A fault can hide it, so it counts as open then.
+        let over = (try temporal.server.poll_activity_execution(asked_for())) is .Ok(.Some(_))
+        if again is .Some(at) && (over || step >= at) {
+            again = .None
+            if over { log.say("the activity was over, and its client starts it again") } else { log.say("the client starts the activity again") }
+            send_start(temporal.api.workflowservice.v1.StartActivityExecutionRequest { request_id: "again", id_conflict_policy: .UseExisting, ..start.clone() }, mut log)?
+            continue(step + 1)
+        }
+        if over {
+            internal.Chaos.heal()
+            if go_on_after_close(mut holder, mut late, mut log)? { continue(step + 1) }
+            break
+        }
+        if may_stop("before the next step", mut log)? { continue(step + 1) }
+        may_restart(mut log)
+        let down = workers_are_down(news, mut holder, mut late, mut log)
+        if !down && go_on_if_due(mut holder, mut late, mut log)? { news = true; continue(step + 1) }
+        let before = std.sys.Clock.wall()
+        let acted = !down && simulate_activity_task(mut late, mut log)?
+        if !acted {
+            // As in `simulate_run`: a poll can miss a task that is there.
+            if !down && log.fleet.unclaimed < MAX_UNCLAIMED && internal.Chaos.down_until(.Server) is .None && temporal.server.has_queued_task(.Activity) { log.fleet.unclaimed += 1; news = false; continue(step + 1) }
+            simulate_time(mut late, .None, .None, mut log)?
+        }
+        log.fleet.unclaimed = 0
+        news = acted || std.sys.Clock.wall() > before
+        continue(step + 1)
+    }
+    let last = temporal.server.poll_activity_execution(asked_for())?
+    internal.Finished { outcome: if last is .Some(r) { r.outcome.clone() } else { .None } }
+}
+
+priv fn activity_name(start: temporal.api.workflowservice.v1.StartActivityExecutionRequest) -> str { if start.activity_type is .Some(t) { t.name.clone() } else { "" } }
+
+/// The client starts the activity, however often it takes.
+priv fn send_start(start: temporal.api.workflowservice.v1.StartActivityExecutionRequest, mut log: internal.Story)
+    needs { temporal.Frontend, internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    loop {
+        let .Err(e) = try temporal.Frontend.start_activity_execution(start) else { return }
+        if e.kind != .Unavailable { fail e }
+        log.unavailable("starting the activity", e)
+        if internal.Chaos.down_until(.Server) is .Some(back) { wait_out(back, mut log)? }
+    }
+}

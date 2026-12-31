@@ -1,8 +1,8 @@
 # Bugs found in Temporal
 
-Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
+Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow on 2026-12-31.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the last two we looked in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -17,7 +17,10 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A reset without an update mask crashes](#a-reset-without-an-update-mask-crashes) | none found |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
-| [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for yet |
+| [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | none found |
+| [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
+| [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
+| [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
 ## An update that a reset carried over never ends
 
@@ -186,6 +189,28 @@ A schedule starts workflows with a search attribute that the namespace defines. 
 
 **How we found it.** By comparing our server with a real one after an attribute was removed (`tests/custom_attributes_tests.blood`).
 
+## A client may not hear how a deleted activity ended
+
+Seen on v1.33.0, with activities that a client starts without a workflow. Ours doesn't copy it.
+
+Deleting an open activity terminates it first. A client that waits for its outcome should then get that, as one that waits for a workflow does. Often it is told `NotFound` instead, and so is one that waits for the next change with `DescribeActivityExecution`. Of 40 clients that waited while their activity was deleted, 14 got the outcome:
+
+```
+Delete activity execution:            14
+activity not found for ID: w-..:      26
+```
+
+We counted with `temporal server start-dev`, with server and client on one machine of four cores, by doing this 40 times, one after the other:
+
+1. Call `StartActivityExecution` with a new activity ID, on a queue without a worker, with a start-to-close timeout of 5 seconds.
+2. On the same connection, call `PollActivityExecution` with that ID and no run ID, and leave it waiting.
+3. After 200 ms, call `DeleteActivityExecution` with that ID and no run ID.
+4. Note the answer to the second call: the message of the outcome's failure, or the error.
+
+How often each comes up is a matter of timing, and differs from one machine to the next.
+
+**Cause.** The write that terminates the activity also adds the task that deletes it. It wakes whoever waits, and `pollComponent` (`service/history/chasm_engine.go`) then loads the activity again to see how it ended. If the task was faster, the activity is gone.
+
 ## A list of workers hides a mistake in its query
 
 Seen on v1.33.0.
@@ -204,3 +229,35 @@ Nor does a query find a text with a quote or a backslash in it. For a worker on 
 **Cause.** A query is only parsed before the workers are looked at. The rest is checked for each worker, and `buildQueryPredicate` (`service/matching/workers/registry_impl.go`) takes an error there for a no. The comment above `newWorkerQueryEngine` says that a query that isn't supported is an error. A text is compared as the parser writes it, which is with its escapes (`ExtractStringValue` in `common/sqlquery`).
 
 **How we found it.** By asking a real server the same queries as ours (`tests/workers_tests.blood`).
+
+## The Rust SDK hides the last worker of an activity
+
+Seen with temporalio-client 1.4.0, on v1.33.0 and on our server.
+
+`ActivityExecutionDescription::last_worker_identity` returns `None` if the server names a worker, and `Some("")` if it doesn't.
+
+**Cause.** The condition is the wrong way around (`src/activity/activity_execution_info.rs`):
+
+```rust
+self.raw_info.last_worker_identity.is_empty().then_some(self.raw_info.last_worker_identity.as_str())
+```
+
+`canceled_reason`, further down in the same file, has it right: `(!reason.is_empty()).then_some(reason)`. To see it, start an activity without a workflow, let a worker fail it once, and describe it. Until it is fixed, `raw_info().last_worker_identity` has the name. Ours returns the name.
+
+**How we found it.** By reading the file for the names of our own functions.
+
+## The Rust SDK gives an activity an empty workflow
+
+Seen with temporalio-sdk 1.4.0, on v1.33.0 and on our server.
+
+In an activity that a client started without a workflow, `ctx.info()` has `workflow_id: Some("")`, `workflow_run_id: Some("")` and `activity_run_id: None`. Its documentation says that the first two are `None` then, and that the last is set. So an activity can't tell that it has no workflow, or which run it is, and an idempotency key made of the workflow's ID is the same for all of them.
+
+**Cause.** The server sends such a task with a `workflow_execution` that is there and empty. The SDK asks only whether it is there (`src/activities.rs`):
+
+```rust
+let activity_run_id = (workflow_id.is_none() && !run_id.is_empty()).then_some(run_id);
+```
+
+To see it, print `ctx.info()` in such an activity. Our SDK takes an empty ID for none.
+
+**How we found it.** By running the Rust SDK's client and worker against our server and Temporal's.
