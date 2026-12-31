@@ -305,8 +305,8 @@ def prepare_python(work, cells, checks):
     cells.append(Cell("app/python-skip/all-parallel", pytest(skip, *parallel), app, env, APP_TESTS))
     cells.append(Cell("app/python-skip/all-own", pytest(skip, "--environment-per=function"), app, env, APP_TESTS, slow=True))
     cells.append(Cell("app/python-skip/one", succeeds, app, env, 1))
-    cells.append(Cell("app/python-skip/another-same", declined, app, env, 1))
-    cells.append(Cell("app/python-skip/another-other", pytest(skip, f"test_app.py::{YEAR[0]}"), app, env, 1))
+    cells.append(Cell("app/python-skip/another-same", declined, app, env, 1, slow=True))
+    cells.append(Cell("app/python-skip/another-other", pytest(skip, f"test_app.py::{YEAR[0]}"), app, env, 1, slow=True))
     cells.append(Cell("app/python-skip/workflow-changed", succeeds, changed, env, 1, prepare=Changed(changed / "workflows.py", Changed.WORKFLOW)))
     cells.append(Cell("app/python-skip/activity-changed", declined, changed, env, 1, slow=True, prepare=Changed(changed / "activities.py", Changed.ACTIVITY)))
     cells.append(Cell("app/python-skip/handlers-changed", nobody, changed, env, 1, slow=True, prepare=Changed(changed / "workflows.py", Changed.HANDLERS)))
@@ -381,8 +381,8 @@ def prepare_go(work, cells, checks):
     cells.append(Cell("app/go/all", test(), app, env, APP_TESTS))
     cells.append(Cell("app/go/all-parallel", test(), app_parallel, env, APP_TESTS))
     cells.append(Cell("app/go/one", only(SUCCEEDS), app, env, 1))
-    cells.append(Cell("app/go/another-same", only(DECLINED), app, env, 1))
-    cells.append(Cell("app/go/another-other", only(YEAR), app, env, 1))
+    cells.append(Cell("app/go/another-same", only(DECLINED), app, env, 1, slow=True))
+    cells.append(Cell("app/go/another-other", only(YEAR), app, env, 1, slow=True))
     cells.append(Cell("app/go/workflow-changed", only(SUCCEEDS), changed, env, 1, prepare=Changed(changed / "workflows.go", Changed.WORKFLOW)))
     cells.append(Cell("app/go/activity-changed", only(DECLINED), changed, env, 1, slow=True, prepare=Changed(changed / "activities.go", Changed.ACTIVITY)))
     cells.append(Cell("app/go/handlers-changed", only(NOBODY), changed, env, 1, slow=True, prepare=Changed(changed / "workflows.go", Changed.HANDLERS)))
@@ -491,7 +491,7 @@ def prepare_blood(work, cells, checks):
     for what, name in (("same", DECLINED[2]), ("other", YEAR[2])):
         path, own, cache = project(f"app-another-{what}", "app", "", SUCCEEDS[2], empty=True)
         prepare = restored(cache.with_name(f"app-another-{what}-kept"), cache, path)
-        cells.append(Cell(f"app/blood/another-{what}", test(name), path, own, 1, prepare=prepare))
+        cells.append(Cell(f"app/blood/another-{what}", test(name), path, own, 1, slow=True, prepare=prepare))
     path, own, empty = project("app-first", "app", empty=True)
 
     def forget():
