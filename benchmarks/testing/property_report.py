@@ -13,16 +13,21 @@ from report import chart, number, quartiles, spread, table
 # Name, and how it runs.
 ORDERS = {
     "python-skip": ("Python, time-skipping server", "{parts} processes, each with a server and a worker of its own"),
-    "python-skip-one": ("Python, time-skipping server", "one process"),
-    "blood-release": ("temporal-blood, `--release`", "`blood test --seeds`, on all cores"),
-    "blood": ("temporal-blood", "the same without `--release`, which is the default"),
+    "check-release": ("temporal-blood, `--release`", "`temporal.testing.check`"),
+    "check": ("temporal-blood", "the same without `--release`, which is the default"),
+    "blood-release": ("temporal-blood, `--release`", "a process for each case: `blood test --seeds`"),
+    "blood": ("temporal-blood", "the same without `--release`"),
 }
-IN_MEMORY = {
-    "go": ("Go, no server", "{cores} parallel tests"),
-    "go-one": ("Go, no server", "one test"),
+ONE_CORE = {
+    "python-skip-core": ("Python, time-skipping server", "one process and its server"),
+    "check-core-release": ("temporal-blood, `--release`", "`temporal.testing.check`"),
+    "go-core": ("Go, no server", "one test"),
 }
+IN_MEMORY = {"go": ("Go, no server", "{cores} parallel tests")}
 FAULTS = {
-    "blood-faults-release": ("temporal-blood, `--release`", "crashes, hangs, failed calls and late timers"),
+    "check-faults-release": ("temporal-blood, `--release`", "`temporal.testing.check`"),
+    "check-faults": ("temporal-blood", "the same without `--release`"),
+    "blood-faults-release": ("temporal-blood, `--release`", "a process for each case: `blood test --seeds`"),
     "blood-faults": ("temporal-blood", "the same without `--release`"),
 }
 DELIVERIES = {
@@ -34,8 +39,14 @@ DELIVERIES = {
 BUGS = {
     "python-skip": "Python, time-skipping server",
     "go": "Go, no server",
-    "blood-release": "temporal-blood, `--release`",
-    "blood": "temporal-blood",
+    "check-release": "temporal-blood, `check --release`",
+    "check": "temporal-blood, `check`",
+    "blood-release": "temporal-blood, `--seeds --release`",
+    "blood": "temporal-blood, `--seeds`",
+}
+LATE = {
+    "check-faults-release": "temporal-blood, `check --release`",
+    "blood-faults-release": "temporal-blood, `--seeds --release`",
 }
 
 
@@ -100,10 +111,10 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
 
 
 def smaller(searches, limit):
-    """What looking for a smaller case took, in one process."""
+    """What looking for a smaller case took."""
     searches = [s for s in searches if s["found"]]
     over = sorted(s["smaller_seconds"] for s in searches if s["over"])
-    says = f"{', '.join(number(x) for x in over)} s" if over else ""
+    says = "" if not over else spread(over) if len(over) > 3 else f"{', '.join(number(x) for x in over)} s"
     rest = len(searches) - len(over)
     return says + (", " if over and rest else "") + (f"{rest} of {len(searches)} not over after {limit} s" if rest else "")
 
@@ -117,23 +128,23 @@ def found(raw, rows):
         missed = sum(not s["found"] for s in starts)
         if missed:
             line[-1] += f". {missed} of {len(starts)} found nothing in {raw['patience']} s, and count with the cases they ran"
-        searches = raw["found"].get(f"{key}-one")
+        searches = raw["found"].get(f"{key}-one") or [s for s in starts if "over" in s]
         line.append(smaller(searches, raw["smaller_limit"]) if searches else "doesn't")
         lines.append(line)
-    return table(["Setup", "Until a case fails", "Cases until then", "Then looking for a smaller case, in one process"], lines)
+    return table(["Setup", "Until a case fails", "Cases until then", "Then looking for a smaller case"], lines)
 
 
 def short(raw):
-    ours, python, go = (per_minute(raw["rates"][k]) for k in ("blood-release", "python-skip", "go"))
+    ours, python, go = (per_minute(raw["rates"][k]) for k in ("check-release", "python-skip", "go"))
     skip, calculated = seconds_for(raw["rates"]["python-skip"], 10_000)
     bug = {k: (median([s["seconds"] for s in raw["found"][k]]), median([s["cases"] for s in raw["found"][k]])) for k in raw["found"]}
     dev, family = (per_minute(raw["rates"][k]) for k in ("python-local", "blood-family-release"))
     return f"""## In short
 
 - **Python with Temporal's time-skipping server** tries about {rounded(python)} random orders a minute on this machine, in {raw["python_parts"]} processes. 1,000 take {time_of(seconds_for(raw["rates"]["python-skip"], 1000)[0])}, and 10,000 would take about {time_of(skip)}{" (calculated)" if calculated else ""}. So it is slow, but it can be done.
-- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {number(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["blood-release"], 10_000)[0])}.
+- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {number(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["check-release"], 10_000)[0])}.
 - **Go's test environment** tries about {rounded(go)} a minute. It has no server and no history, so it checks less, and it is the quickest.
-- **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["blood-release"][0])} s and {bug["blood-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
+- **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["check-release"][0])} s and {bug["check-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
 - **Where a full server is needed**, Python with the dev server tries about {rounded(dev)} deliveries a minute, {200 * raw["machine"]["cores"]} at once, and temporal-blood {rounded(family)}."""
 
 
@@ -159,8 +170,7 @@ def render(raw):
     memory = f"{machine['memory_bytes'] / 2**30:.0f} GB" if machine["memory_bytes"] else "unknown"
     versions = ", ".join(f"{name} {version}" for name, version in raw["versions"].items())
     rounds, starts = len(raw["rates"]["go"]["100"]), len(raw["found"]["go"])
-    late = raw["found"]["blood-faults-release"]
-    bars = [("Python, time-skipping", "python-skip"), ("temporal-blood", "blood"), ("temporal-blood --release", "blood-release"), ("Go, no server", "go")]
+    bars = [("Python, time-skipping", "python-skip"), ("temporal-blood", "check"), ("temporal-blood --release", "check-release"), ("Go, no server", "go")]
     return f"""# How many random cases of a workflow can you test?
 
 A property test runs a workflow with random input and random trouble, and checks what must hold each time. This compares how many cases each setup tries, and how soon it finds a bug. The [README](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md#property-tests) says how, and what the workflows do.
@@ -181,17 +191,23 @@ The same in Go's test environment. It calls the workflow's code and moves a cloc
 
 {rates(raw, IN_MEMORY)}
 
+On one core, with the server where there is one:
+
+{rates(raw, ONE_CORE)}
+
 With faults, which only temporal-blood injects. Each case does more, so don't compare this with the tables above:
 
 {rates(raw, FAULTS)}
 
 ## Finding a planted bug
 
-The workflow forgets to call back a parcel that has left, if it only knows that shipping failed. It shows when the reply of an attempt to ship is lost and the customer cancels before the next attempt. {starts} starts for each setup, with other random cases each time:
+The workflow forgets to call back a parcel that has left, if it only knows that shipping failed. It shows when the reply of an attempt to ship is lost and the customer cancels before the next attempt. {starts} starts for each setup, with other random cases each time. For `check`, which reports only once it has a small case, the first time is what the cases before the failing one take. Python and Go look for a smaller case in one process, in the first starts only:
 
 {found(raw, BUGS)}
 
-A second bug is in an activity: a refund doesn't stop a charge that comes after it. It needs an attempt that hangs and does its work later. 1,000 cases without such faults pass, with temporal-blood and with Go. The Python and Go tests can't reach it, as nothing in Temporal's SDKs lets an attempt hang and go on. One would have to write such an activity for the test. With temporal-blood's faults and `--release` it shows after {spread([s["seconds"] for s in late])} and **{median([s["cases"] for s in late]):.0f}** cases, at most {max(s["cases"] for s in late)}.
+A second bug is in an activity: a refund doesn't stop a charge that comes after it. It needs an attempt that hangs and does its work later. 1,000 cases without such faults pass, with temporal-blood and with Go. The Python and Go tests can't reach it, as nothing in Temporal's SDKs lets an attempt hang and go on. One would have to write such an activity for the test. With temporal-blood's faults:
+
+{found(raw, LATE)}
 
 ## A delivery that needs a full server
 

@@ -35,11 +35,12 @@ The libraries draw in their own ways. Hypothesis prefers small and extreme value
 ### The setups
 
 - **Python with the time-skipping server** is the main comparison, as this is what Temporal offers to test a workflow with long waits outside Go and Java. We looked for its quickest form. pytest-xdist runs twice as many processes as there are cores, each with its own server, worker and share of the cases. More processes gave little more. The worker is shared by all cases of a process and keeps workflows in its cache. The sandbox for workflow code is off, which saves a tenth, and so is the log of failed attempts. Hypothesis has no database.
-- **temporal-blood** as [our documentation](../../docs/TESTING.md#simulate-faults-at-random) writes such a test, with `--seeds`, in the default build and with `--release`.
+- **temporal-blood** in the two ways that [our documentation](../../docs/TESTING.md) describes: `temporal.testing.check`, which tries many cases in one process on all cores, and `blood test --seeds`, which starts a process for each. Both run the same function, in the default build and with `--release`.
 - **Go's test environment** has no server, no history and no replay: it calls the workflow's code and moves a clock. It is there because Go users would use it.
-- **Runs with faults** are a row of their own. Only temporal-blood injects them, and each case does more.
+- **On one core**, each setup runs once more with one process, and Python's server is on that core too.
+- **Runs with faults** are in a table of their own. Only temporal-blood injects them, and each case does more.
 
-Where the time goes with the time-skipping server: an order takes 6 workflow tasks and 9 attempts of activities on average, and each is a round trip between the server and the worker, of about 3 ms. In a profile, the test's process waits for the server for half of the time. The rest is spread over the SDK: running workflow tasks and activities, turning failures into messages, and starting the sandbox. No single thing stands out.
+Where the time goes with the time-skipping server: an order takes 6 workflow tasks and 9 attempts of activities on average, and each is a round trip between the server and the worker, of about 3 ms. In a profile, the test's process waits for the server for half of the time. The rest is spread over the SDK: running workflow tasks and activities, turning failures into messages, and starting the sandbox, which was still on then. No single thing stands out.
 
 ### Why not several cases at once on one server
 
@@ -49,10 +50,10 @@ The time-skipping server has one clock for all its workflows, and the [SDK's ref
 
 Two bugs were chosen before anything was measured:
 
-1. **A parcel is forgotten.** The workflow plans to call the parcel back only once it knows that it has left. If the reply of the attempt to ship is lost and the customer cancels before the next attempt, a canceled order is delivered. Every setup can find it. There are 20 starts, each with new random cases. We take the time and the number of cases until one fails, counted over all processes. A start that finds nothing in three minutes counts with the cases it ran, and the report says so. The time to look for a smaller case after that is apart, as Hypothesis and rapid do that and `--seeds` doesn't.
+1. **A parcel is forgotten.** The workflow plans to call the parcel back only once it knows that it has left. If the reply of the attempt to ship is lost and the customer cancels before the next attempt, a canceled order is delivered. Every setup can find it. There are 20 starts, each with new random cases. We take the time and the number of cases until one fails, counted over all processes. A start that finds nothing in three minutes counts with the cases it ran, and the report says so. The time to look for a smaller case after that is apart, as `--seeds` doesn't. `check` says nothing until it has a smaller case. So its cases before the one that failed run once more, and that is its time until then.
 2. **A late charge.** The payment provider takes a charge that comes after the refund. That needs an attempt that hangs, and does its work once another has long taken its place. Nothing in Temporal's SDKs does that in a test, so the Python and Go tests can't find it unless one writes such an activity for it. Only temporal-blood with faults is measured.
 
-A failed test prints a small case with Hypothesis and rapid, and a way to run it again: `@reproduce_failure`, or the seed. temporal-blood prints what happened in the case, step by step, and a command that repeats it. It doesn't look for a smaller one with `--seeds`.
+A failed test prints a small case with Hypothesis, rapid and `check`, and a way to run it again: `@reproduce_failure`, a seed, or a token. temporal-blood also prints what happened in the case, step by step. With `--seeds` it is the case as it was, and a command that repeats it.
 
 ### What the time-skipping server can't do
 

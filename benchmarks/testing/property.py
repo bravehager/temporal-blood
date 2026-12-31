@@ -34,21 +34,30 @@ SHRINKING = 3  # starts, in one process, whose search for a smaller case is wait
 SMALLER = 120  # seconds for that
 OURS = "an order is never left half done"
 OUR_FAULTS = "whatever fails, no order is left half done"
+OUR_CHECK = "check that no order is left half done"
+OUR_CHECKED_FAULTS = "check that no order is left half done, whatever fails"
 OUR_FAMILY = "a delivery never leaves a locker taken"
 
 
 class Setup:
     """How a setup tries `cases` random cases. `command` gives the arguments and
-    what to add to the environment. Blood says how many cases ran. The others
-    keep a tally."""
+    what to add to the environment. Python and Go keep a tally of the cases that
+    ran. `blood` says how temporal-blood runs them: by "seeds", of which it gives
+    the number, or by "check", which tries all or fails."""
 
-    def __init__(self, cwd, env, command, blood=False):
-        self.cwd, self.env, self.command, self.blood = cwd, env, command, blood
+    def __init__(self, cwd, env, command, blood=None, one_core=False):
+        self.cwd, self.env, self.command, self.blood, self.one_core = cwd, env, command, blood, one_core
+
+    def on_one_core(self):
+        """The same, with all its processes and servers on one core."""
+        return Setup(self.cwd, self.env, self.command, self.blood, one_core=True)
 
     def start(self, cases, tally, out):
         command, extra = self.command(cases)
         tally.write_bytes(b"")
         env = {**self.env, **extra, "TALLY": str(tally)}
+        if self.one_core:
+            command = ["taskset", "-c", "0", *command]
         return subprocess.Popen(command, cwd=self.cwd, env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
 
 
@@ -72,7 +81,9 @@ def all_pass(setup, cases, work):
         seconds = time.perf_counter() - start
         out.seek(0)
         output = out.read()
-    if setup.blood:
+    if setup.blood == "check":
+        ran = cases if "passed=1 failed=0" in output else 0
+    elif setup.blood:
         ran = sum(int(n) for n in re.findall(r"pass cases=(\d+)", output))
     else:
         ran = tally.stat().st_size
@@ -81,11 +92,33 @@ def all_pass(setup, cases, work):
     return {"seconds": seconds, "cases": ran}
 
 
+def check_failure(setup, work):
+    """As `first_failure`, for `check`, which finds a case and then a smaller one
+    before it says anything. What the search took is measured on its own: the
+    cases before the one that failed, once more."""
+    seed = setup.command(1)[1]["TEMPORAL_PROPERTY_SEED"]
+    again = Setup(setup.cwd, setup.env, lambda cases: (setup.command(cases)[0], {"CASES": str(cases), "TEMPORAL_PROPERTY_SEED": seed}), blood="check")
+    with tempfile.TemporaryFile("w+") as out:
+        start = time.perf_counter()
+        again.start(FIRST_BUG, work / "tally", out).wait()
+        whole = time.perf_counter() - start
+        out.seek(0)
+        output = out.read()
+    failed = re.search(r"Case (\d+) of \d+ fails, with seed .* in (\d+) tries", output)
+    if not failed:
+        raise SystemExit(f"the planted bug wasn't found\n{output[-6000:]}")
+    cases = int(failed[1])
+    search = all_pass(again, cases - 1, work)["seconds"]
+    return {"found": True, "seconds": search, "cases": cases, "smaller_seconds": max(whole - search, 0), "smaller_cases": int(failed[2]), "over": True}
+
+
 def first_failure(setup, work, smaller=False):
     """Seconds and cases until a case fails, counted over all processes. Blood
     ends there by itself. The others go on to look for a `smaller` case, and are
     stopped, unless that is wanted. With bad luck no case fails in PATIENCE
     seconds. Then `found` is false, and the numbers say how far it came."""
+    if setup.blood == "check":
+        return check_failure(setup, work)
     tally = work / "tally"
     with tempfile.TemporaryFile("w+") as out:
         start = time.perf_counter()
@@ -137,7 +170,7 @@ def prepare(work, seeds):
 
     orders = python_project("orders", "property")
     setups["python-skip"] = Setup(orders, env, pytest(PYTHON_PARTS))
-    setups["python-skip-one"] = Setup(orders, env, pytest(1))
+    setups["python-skip-core"] = Setup(orders, env, pytest(1)).on_one_core()
     broken = python_project("orders-broken", "property")
     change_first(broken / "orders.py", r" *undo\.append\(Activities\.recall_parcel\)\n", "")
     planted["python-skip"] = Setup(broken, env, pytest(PYTHON_PARTS))
@@ -161,7 +194,7 @@ def prepare(work, seeds):
     orders = go_project("orders")
     bench.go_module(orders, env, bench.PINS["go_modules"])
     versions.update(bench.go_versions())
-    setups["go"], setups["go-one"] = Setup(orders, env, go(CORES)), Setup(orders, env, go(1))
+    setups["go"], setups["go-core"] = Setup(orders, env, go(CORES)), Setup(orders, env, go(1)).on_one_core()
     broken = go_project("orders-broken")
     change_first(broken / "orders.go", r".*undo = append\(undo, shop\.RecallParcel\)\n", "")
     planted["go"], planted["go-one"] = Setup(broken, env, go(CORES)), Setup(broken, env, go(1))
@@ -178,7 +211,7 @@ def prepare(work, seeds):
         for command in ("check", "lint"):
             sh("blood", command, cwd=path, env=own)
 
-    def blood(name, kind, selection, *arguments, without=None):
+    def blood(name, kind, selection, *arguments, without=None, form="seeds"):
         """Has a project of its own for each command, as Blood would compile
         again each time that the selection changes."""
         path = copy_of(work / "blood" / kind, to=work / "blood" / name)
@@ -187,12 +220,15 @@ def prepare(work, seeds):
             change_first(path / without[0], without[1], "")
 
         def command(cases):
-            return ["blood", "test", "-k", selection, *arguments, "--seeds", f"{seeds.randrange(1 << 40)}:{cases}"], {}
+            first = seeds.randrange(1 << 40)
+            if form == "check":
+                return ["blood", "test", "-k", selection, "--exact", *arguments], {"CASES": str(cases), "TEMPORAL_PROPERTY_SEED": str(first)}
+            return ["blood", "test", "-k", selection, *arguments, "--seeds", f"{first}:{cases}"], {}
 
         own = {**env, "XDG_CACHE_HOME": str(cache)}
         # Compiles it. A planted bug may show already.
         compiling.append(pool.submit(bench.run, command(1)[0], path, own))
-        return Setup(path, own, command, blood=True)
+        return Setup(path, own, command, blood=form)
 
     pool, compiling = ThreadPoolExecutor(3), []
     no_recall = ("orders.blood", r".*Work\.execute_recall_parcel.*\n")
@@ -203,7 +239,12 @@ def prepare(work, seeds):
         for name, kind, selection in (("blood", "property", OURS), ("blood-faults", "property", OUR_FAULTS), ("blood-family", "family", OUR_FAMILY)):
             if name + how in CASES:
                 setups[name + how] = blood(name + how, kind, selection, *arguments)
+        for name, selection in (("check", OUR_CHECK), ("check-faults", OUR_CHECKED_FAULTS)):
+            setups[name + how] = blood(name + how, "property", selection, *arguments, form="check")
+        planted[f"check{how}"] = blood(f"check-no-recall{how}", "property", OUR_CHECK, *arguments, without=no_recall, form="check")
         planted[f"blood{how}"] = blood(f"no-recall{how}", "property", OURS, *arguments, without=no_recall)
+    setups["check-core-release"] = setups["check-release"].on_one_core()
+    planted["check-faults-release"] = blood("check-late-charge", "property", OUR_CHECKED_FAULTS, "--release", without=late_charge, form="check")
     planted["blood-faults-release"] = blood("late-charge", "property", OUR_FAULTS, "--release", without=late_charge)
     setups["blood-late-charge"] = blood("late-charge-plain", "property", OURS, "--release", without=late_charge)
     for compiled in compiling:
@@ -214,9 +255,14 @@ def prepare(work, seeds):
 # How many cases each setup tries. The first number shows what starting costs.
 CASES = {
     "python-skip": (100, 1000),
-    "python-skip-one": (300,),
+    "python-skip-core": (100, 300),
     "go": (100, 1000, 10_000),
-    "go-one": (1000,),
+    "go-core": (1000, 10_000),
+    "check": (100, 1000, 10_000),
+    "check-release": (100, 1000, 10_000),
+    "check-core-release": (1000, 10_000),
+    "check-faults": (100, 1000),
+    "check-faults-release": (100, 1000, 10_000),
     "blood": (100, 1000),
     "blood-release": (100, 1000, 10_000),
     "blood-faults": (1000,),
