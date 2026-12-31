@@ -1,0 +1,145 @@
+/// A program that loads the machine, for tools/check-tuner.sh:
+///
+/// - `watch` keeps every processor busy and then uses memory, and checks that a
+///   tuner sees both. Run it in a container with limits.
+/// - `load KIND COUNT HOW` has a worker do COUNT activities that a stand-in for
+///   the server hands out, and prints how that went. KIND is `cpu`, `memory` or
+///   `wait` or `quick`, and HOW a fixed number of activities at once or `tuner`,
+///   with `tuner:MS` for another `ramp_throttle`.
+namespace temporal.tests.tuner_load
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Computes for as long as `steps` take.
+priv fn compute(steps: u64) -> u64 {
+    let x: u64 = 88_172_645_463_325_252
+    for _ in 0..steps { x = x ^ (x << 13); x = x ^ (x >> 7); x = x ^ (x << 17) }
+    x
+}
+
+/// `mb` megabytes that have been written to.
+priv fn fill(mb: u64) -> Vec<u8> { [7u8 for _ in 0..mb * 1_048_576] }
+
+// ---------------------------------------------------------------------------
+// Watching
+
+priv fn percent(x: f64) -> i64 { (x * 100.0).to_i64() }
+
+/// The lowest and the highest of what a tuner sees in `ms`, of memory and of the
+/// processors.
+priv fn seen_in(mut slots: temporal.internal.TunedSlots, ms: u64) -> ((i64, i64), (i64, i64)) needs { temporal.internal.Machine, std.tasks.Tasks } {
+    let out: [(i64, i64); 2] = [(1_000, 0), (1_000, 0)]
+    for _ in 0..ms / 100 {
+        pause(100)
+        slots.hear(temporal.internal.Machine.reading())
+        let (memory, cpu) = slots.usage() ?? (0.0, 0.0)
+        let now = [percent(memory), percent(cpu)]
+        for i in 0..2 { out[i] = (std.num.min(out[i].0, now[i]), std.num.max(out[i].1, now[i])) }
+    }
+    (out[0], out[1])
+}
+
+priv fn watch() -> u8 needs { temporal.internal.Machine, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let tuner = temporal.ResourceBasedTuner { target_memory_usage: 0.8, target_cpu_usage: 0.9 }
+    let slots = temporal.internal.TunedSlots.new(tuner, temporal.internal.WorkerShape { threads: 100 })
+    let wrong: u64 = 0
+    let (_, idle) = seen_in(mut slots, 3_000)
+    let until = std.sys.Clock.now() + 9_000_000_000
+    let busy = scope {
+        let all = [fork { while std.sys.Clock.now() < until { let _ = std.u64.black_box(compute(100_000)) } } for _ in 0..8]
+        // The last second counts.
+        let _ = seen_in(mut slots, 2_000)
+        let (_, busy) = seen_in(mut slots, 5_000)
+        for t in move all { t.join_ok() }
+        busy
+    }
+    let (before, _) = seen_in(mut slots, 500)
+    let held = fill(100)
+    let (after, _) = seen_in(mut slots, 500)
+    say("processors idle: at most ${idle.1}%, busy: from ${busy.0}% to ${busy.1}%")
+    say("memory: ${before.1}%, and ${after.0}% with ${held.len() / 1_048_576} MB more")
+    if idle.1 > 50 { say("wrong: the processors were busy from the start"); wrong += 1 }
+    if busy.0 < 90 { say("wrong: a tuner would have seen room for more"); wrong += 1 }
+    if after.0 < before.1 + 20 { say("wrong: the memory isn't measured against the container's limit"); wrong += 1 }
+    if wrong > 0 { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// A worker under load
+
+@derive(Copy) priv struct Tally { given: u64 = 0, running: i64 = 0, most: i64 = 0, done: u64 = 0, ms: u64 = 0, longest: u64 = 0 }
+priv service Book { fn with(change: |mut Tally| -> ()); fn seen() -> Tally; }
+priv fn new_tally() -> std.sync.Mutex<Tally> { std.sync.Mutex.new(Tally {}) }
+priv layer Book.Memory: Book {
+    let all: std.sync.Mutex<Tally> = new_tally()
+    fn with(change: |mut Tally| -> ()) { all.with { mut t => change(mut t) } }
+    fn seen() -> Tally { all.with { t => t } }
+}
+
+priv layer temporal.Frontend.Standin(count: u64, kind: str): temporal.Frontend needs { temporal.Frontend, Book, std.tasks.Tasks } {
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        let some = false
+        Book.with { mut t => some = t.given < count; if some { t.given += 1 } }
+        if !some { pause(100); return .None }
+        .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: std.bytes.of_str("t"), activity_id: "a", attempt: 1, activity_type: .Some(temporal.api.common.v1.ActivityType { name: kind.clone() }) })
+    }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } { Book.with { mut t => t.done += 1 } }
+    ..
+}
+
+/// `cpu` computes for about half a second, `memory` holds 200 MB for ten seconds,
+/// `wait` waits that long, and `quick` does nothing.
+priv layer temporal.Activities.Heavy: temporal.Activities needs { Book, std.tasks.Tasks, std.sys.Clock } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        let from = std.sys.Clock.now()
+        Book.with { mut t => t.running += 1; t.most = std.num.max(t.most, t.running) }
+        match activity_type {
+            "cpu" => { let _ = std.u64.black_box(compute(400_000_000)) },
+            "memory" => { let held = fill(200); pause(10_000); let _ = std.u64.black_box(held.len()) },
+            "wait" => pause(10_000),
+            _ => {},
+        }
+        let took = (std.sys.Clock.now() - from) / 1_000_000
+        Book.with { mut t => t.running -= 1; t.ms += took; t.longest = std.num.max(t.longest, took) }
+        temporal.text("done")
+    }
+}
+
+priv fn load(kind: str, count: u64, how: str) -> u8
+    needs { temporal.Frontend, temporal.Activity, temporal.Activities, temporal.Metrics, temporal.internal.Machine, Book, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let polls: temporal.PollerBehavior = .SimpleMaximum(10)
+    let options = temporal.WorkerOptions { activity_task_poller_behavior: polls }
+    if how.starts_with("tuner") {
+        let ms: Option<std.time.Duration> = if how.contains(":") { .Some(std.time.millis((std.text.parse_u64(how.split(":")[1]) ?? 50).to_i64())) } else { .None }
+        options.tuner = .Some(temporal.ResourceBasedTuner { target_memory_usage: 0.8, target_cpu_usage: 0.9, activity_task_slots: .ResourceBased { ramp_throttle: ms } })
+    } else { options.max_concurrent_activities = std.text.parse_u64(how) ?? 100 }
+    let from = std.sys.Clock.now()
+    let memory: i64 = 0
+    provide { temporal.Frontend.Standin(count, kind) } {
+        let stop = std.tasks.CancelSource.new()
+        scope {
+            let worker = fork { temporal.internal.poll_activity_tasks("q", "w", stop.token(), options) }
+            while Book.seen().done < count {
+                pause(5)
+                if temporal.internal.Machine.reading() is .Some(r) { memory = std.num.max(memory, percent(r.memory_usage())) }
+            }
+            stop.cancel()
+            let _ = worker.join_ok()
+        }
+        stop.close()
+    }
+    let t = Book.seen()
+    say("$kind, $how: $count activities in ${(std.sys.Clock.now() - from) / 1_000_000} ms, at most ${t.most} at once, each ${t.ms / count} ms and at most ${t.longest} ms, memory up to $memory%")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { temporal.Host } {
+        let what = std.sys.Env.arg(0) ?? ""
+        if what == "watch" { return watch() }
+        if what != "load" { say("usage: watch | load KIND COUNT tuner|LIMIT"); return 2 }
+        let (kind, count, how) = (std.sys.Env.arg(1) ?? "cpu", std.text.parse_u64(std.sys.Env.arg(2) ?? "") ?? 100, std.sys.Env.arg(3) ?? "tuner")
+        provide { Book.Memory, temporal.Activities.Heavy, std.Log.Null, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } { load(kind, count, how) }
+    }
+}

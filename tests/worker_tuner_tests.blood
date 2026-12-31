@@ -1,0 +1,138 @@
+/// Workers with a tuner: what they refuse, and how many tasks and threads they
+/// take on real threads. `internal.TunedSlots` has its own tests, and
+/// `worker_sim.blood` puts workers with a tuner under faults.
+namespace temporal.worker_tuner_tests
+
+const USUAL: temporal.ResourceBasedTuner = temporal.ResourceBasedTuner { target_memory_usage: 0.8, target_cpu_usage: 0.9 }
+
+priv layer Nowhere: temporal.Connection { fn options() -> temporal.ClientOptions { temporal.ClientOptions {} } }
+
+/// A machine with a tenth of all in use.
+priv layer temporal.internal.Machine.Idle: temporal.internal.Machine needs { std.sys.Clock } {
+    fn reading() -> Option<temporal.internal.MachineReading> {
+        let ns = std.sys.Clock.now()
+        .Some(temporal.internal.MachineReading { at: ns, used_memory: 10, total_memory: 100, busy: ns / 10, elapsed: ns })
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn idle(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { n }
+
+/// Why a worker of `idle` with `options` doesn't start, or `.None` if it does.
+/// It is told to stop from the start.
+priv fn refusal(options: temporal.WorkerOptions) -> Option<temporal.Error> needs { temporal.Frontend, temporal.Connection, temporal.Activity, temporal.Activities, temporal.Metrics, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let stop = std.tasks.CancelSource.new()
+    stop.cancel()
+    let r = try temporal.Worker.new("q").register_workflow(idle_workflow).run_until(stop.token(), options)
+    stop.close()
+    r.err()
+}
+
+priv layer Around = { std.Log.Null, temporal.testing.internal.SeededRandom, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Nowhere }
+
+test "a tuner is refused where the machine can't be read" {
+    provide { Around, temporal.Worker.Live } {
+        let e = refusal(temporal.WorkerOptions { tuner: .Some(USUAL) })
+        assert e is .Some(why) && why.kind == .FailedPrecondition && why.message.contains("provide temporal.Host")
+        let fixed: temporal.SlotSupplier = .FixedSize(5)
+        assert refusal(temporal.WorkerOptions { tuner: .Some(temporal.ResourceBasedTuner { workflow_task_slots: fixed, activity_task_slots: fixed, local_activity_task_slots: fixed, ..USUAL }) }).is_none()
+    }
+}
+
+test "a tuner is refused with limits beside it, or more than the threads allow" {
+    provide { Around, temporal.Worker.Live, temporal.internal.Machine.Idle, temporal.internal.OnMachine } {
+        assert refusal(temporal.WorkerOptions { tuner: .Some(USUAL) }).is_none()
+        let e = refusal(temporal.WorkerOptions { tuner: .Some(USUAL), max_outstanding_workflow_tasks: 20 })
+        assert e is .Some(why) && why.kind == .InvalidArgument && why.message.contains("workflow_task_slots: .FixedSize(20)")
+        // The scheduler here has 64.
+        let e = refusal(temporal.WorkerOptions { tuner: .Some(temporal.ResourceBasedTuner { workflow_task_slots: .FixedSize(60), ..USUAL }) })
+        assert e is .Some(why) && why.kind == .InvalidArgument && why.message.contains("lower them")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On real threads
+
+/// How many threads this process has.
+priv fn threads() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for l in text.lines() { if l.starts_with("Threads:") { return std.text.parse_u64(l[8..l.len()].trim()) ?? 0 } }
+    0
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+
+priv service Crowd { fn change(by: i64); fn most() -> i64; fn now() -> i64; }
+priv fn nobody() -> std.sync.Mutex<(i64, i64)> { std.sync.Mutex.new((0, 0)) }
+priv layer Crowd.Memory: Crowd {
+    let all: std.sync.Mutex<(i64, i64)> = nobody()
+    fn change(by: i64) { all.with { mut a => a = (a.0 + by, std.num.max(a.1, a.0 + by)) } }
+    fn most() -> i64 { all.with { a => a.1 } }
+    fn now() -> i64 { all.with { a => a.0 } }
+}
+
+/// Every poll for an activity gets one, if there are `any`. The others wait.
+priv layer temporal.Frontend.Generous(any: bool): temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        if !any { pause(200); return .None }
+        .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: std.bytes.of_str("t"), activity_id: "a", attempt: 1, activity_type: .Some(temporal.api.common.v1.ActivityType { name: "wait" }) })
+    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { pause(200); .None }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } {}
+    ..
+}
+
+/// Waits 600 ms, as for another server.
+priv layer temporal.Activities.Waiting: temporal.Activities needs { Crowd, std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure } {
+        Crowd.change(1)
+        pause(600)
+        Crowd.change(-1)
+        temporal.text("done")
+    }
+}
+
+/// How many threads a worker with `options` takes at most in a second, and how
+/// many activities it runs.
+priv fn crowd_of(options: temporal.WorkerOptions, any: bool) -> (u64, i64) needs { temporal.Frontend, temporal.Activity, temporal.Activities, temporal.Metrics, Crowd, std.Log, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    provide { temporal.Frontend.Generous(any) } {
+        let stop = std.tasks.CancelSource.new()
+        let before = threads()
+        let most: u64 = 0
+        scope {
+            let worker = fork { temporal.internal.poll_tasks(temporal.tests.demo.Workflows {}, "q", "w", stop.token(), options, "key") }
+            for _ in 0..40 { pause(50); most = std.num.max(most, threads()) }
+            stop.cancel()
+            let _ = worker.join_ok()
+        }
+        stop.close()
+        // Without the task that this is in, and with the one for the worker.
+        (most - before, Crowd.most())
+    }
+}
+
+priv layer Real = { std.Log.Null, temporal.testing.internal.SeededRandom, std.sys.Clock.Live, std.tasks.PoolTasks, std.sys.SystemFs, Crowd.Memory, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.Metrics.None, temporal.Activity.Live, temporal.Activities.Waiting, temporal.internal.Machine.Idle, temporal.internal.OnMachine }
+
+@tag("slow")
+test "a worker takes no more threads of its own than its tuner reckons with" {
+    provide { Real } {
+        let options = temporal.WorkerOptions { tuner: .Some(USUAL) }
+        let (took, _) = crowd_of(options, false)
+        // One poll for an activity has a slot, and so the threads of one. Some
+        // begin only with a client, or when the worker stops.
+        let counted = temporal.internal.threads_beside_tasks(options, true)
+        assert took <= counted
+        assert took + 16 >= counted
+    }
+}
+
+@tag("slow")
+test "activities that only wait are taken up to the number of threads" {
+    provide { Real } {
+        let slots: temporal.SlotSupplier = .ResourceBased { ramp_throttle: .Some(std.time.millis(1)) }
+        let options = temporal.WorkerOptions { tuner: .Some(temporal.ResourceBasedTuner { activity_task_slots: slots, ..USUAL }), activity_task_poller_behavior: .SimpleMaximum(20) }
+        let (took, ran) = crowd_of(options, true)
+        assert took <= std.tasks.Tasks.carrier_limit()
+        assert ran > 90 && 2 * ran.to_u64() + temporal.internal.threads_beside_tasks(options, true) <= std.tasks.Tasks.carrier_limit()
+    }
+}
