@@ -30,4 +30,7 @@ if [ ! -x "$bin" ]; then
   tar -xzf "$dl/$tarball" -C "$dir" temporal
 fi
 
-exec "$bin" server start-dev --headless --ip 127.0.0.1 --port 7233 --log-level warn "$@"
+# The tests list and count more often, all together, than the 100 times a second
+# that the dev server allows.
+exec "$bin" server start-dev --headless --ip 127.0.0.1 --port 7233 --log-level warn \
+  --dynamic-config-value frontend.namespaceRPS.visibility=10000 "$@"
