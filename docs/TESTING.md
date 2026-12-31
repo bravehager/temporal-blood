@@ -121,6 +121,33 @@ Then every task that a crash ends is reported as failed, those of the simulation
 
 A workflow that crashes the worker twice itself, or by a local activity, is set aside. A new version runs it again, so `broken_workflow.upgraded_to(checkout_workflow)` tests how it gets over a bad deploy. If no newer version comes, the simulation fails with `WorkflowSetAside`. The simulation's own crashes don't count. On a real worker they do, so a workflow can be set aside by chance there, which isn't simulated. Nor is the wait before the next worker, or that other activities on the same worker lose an attempt.
 
+### Activities without a workflow
+
+An activity that a client [starts by itself](DEFINITIONS.md#without-a-workflow) is tested in the same ways, with the same faults:
+
+```blood
+test "a card is charged once" (seed: u64, mut tape: std.Tape) {
+    provide { Shop } {
+        let _ = temporal.testing.simulate_activity(mut tape, Payments.activity_charge(), ("order-1", 500),
+            close_timeouts: .StartToClose(std.time.seconds(10)), starts_again: true)?
+        assert Ledger.charges("order-1") == 1
+    }
+}
+```
+
+| Function | What happens |
+|---|---|
+| `execute_activity_locally` | It runs to its end, with its retries. Nothing else goes wrong |
+| `simulate_activity` | Anything goes wrong, or what `during` says |
+| `each_fault().simulate_activity` | One fault at a time, in every place |
+| `each_cancellation().simulate_activity` | It is canceled between two attempts, or as it asks for the first to the fourth time whether to stop. Like on a real worker, it hears of it only if it sends heartbeats |
+| `each_termination().simulate_activity` | It is terminated between two attempts, or while a worker has it |
+
+- With `starts_again`, the client starts it a second time with the same ID, as when it gets a message twice. While the activity is open, that does nothing. Once it is over, it runs again. This finds an activity that goes by its run and not by its ID.
+- A client that gives up on an activity doesn't know whether it did its work. With a schedule-to-close timeout or a limited number of attempts, some runs fail although the card was charged, or is charged after that: an attempt that hung [goes on](#attempts-that-hang) at the end. Catch the failure and assert what must hold then.
+
+[standalone_activities_tests.blood](../pkg/testing/standalone_activities_tests.blood) has an activity for each of these mistakes.
+
 ### When the workers are gone
 
 Choose a time that is longer than the timeouts and deadlines you want to test. Then the workflow may rightly end in another way, or fail. Assert what must hold in each case:
@@ -664,6 +691,24 @@ blood test tests -k 'deleting workflows under faults' --seeds 0:250   # 2000 run
 ```
 
 It has the same two tests of the checks, with the planted bugs in `deletion_bugs`.
+
+### Activities that clients start
+
+`tests/standalone_sim.blood` has clients that start activities without a workflow under three IDs, again and again, with every ID policy, and then cancel, terminate, finish and delete them. Their workers fail, hang and die. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+
+- A start has one run, however often it is sent, and an ID one open run at most. It is used again only as the policy allows.
+- A worker gets each attempt once, not before its delay or backoff is over, and no more of them than the retry policy has. The next one gets the last heartbeat's details.
+- An attempt lasts as long as its timeouts allow, and not much longer. Only the one that runs can end it.
+- A canceled activity ends at once if no worker has it, and else its worker hears of it.
+- An activity ends as whoever ended it was told, and that never changes.
+- One that the server took a request to delete goes, and no other does.
+- When no visibility task waits, visibility has every activity as it is.
+
+```sh
+blood test tests -k 'activities without a workflow under faults' --seeds 0:250   # 2000 runs
+```
+
+It has the same two tests of the checks, with the planted bugs in `standalone_bugs`.
 
 ### Schedules
 

@@ -31,6 +31,8 @@ fn error_from_tasks(e: temporal.server.persistence.tasks.Tasks.Error) -> tempora
     /// same scheduled event if the first left nothing in history. 0: unknown.
     pub started_id: u64 = 0
     pub started_ns: i64 = 0
+    /// Of an activity without a workflow, to name it once its run is deleted.
+    pub activity_id: str = ""
 }
 
 pub fn TaskToken.encode(t: TaskToken) -> Vec<u8> { std.bytes.of_str(std.json.encode(t)) }
@@ -176,7 +178,7 @@ pub fn Transaction.workflow_task_failed(mut t: Transaction, task: StartedTask, c
 /// Schedules a workflow task if the run is open and none is pending. A run
 /// that is backing off gets its first when that ends.
 fn Transaction.ensure_workflow_task(mut t: Transaction) {
-    if t.state.status == .Running && t.state.workflow_task == .Idle && !t.state.backing_off() { t.schedule_workflow_task(1) }
+    if t.state.status == .Running && t.state.workflow_task == .Idle && !t.state.backing_off() && !t.is_standalone() { t.schedule_workflow_task(1) }
 }
 
 /// An event from outside the workflow task: buffered while a task is in
@@ -348,7 +350,7 @@ priv fn load_named(named: Option<temporal.api.common.v1.WorkflowExecution>) -> t
     let ex = check_named(named)?
     if ex.run_id.is_empty() { return describe_run(ex.workflow_id)? }
     let state = temporal.server.persistence.executions.Executions.load(ex.run_id) catch { e => fail error_from_executions(e) }
-    if state.workflow_id != ex.workflow_id { fail error_from_executions(.NotFound { run_id: ex.run_id.clone() }) }
+    if state.workflow_id != ex.workflow_id || state.standalone.is_some() { fail error_from_executions(.NotFound { run_id: ex.run_id.clone() }) }
     state
 }
 
@@ -985,6 +987,9 @@ priv fn check_activity(a: temporal.api.command.v1.ScheduleActivityTaskCommandAtt
     if a.activity_id.is_empty() { fail BadAttributes { why: "activityId is not set" } }
     if activity_type_name(a).is_empty() { fail BadAttributes { why: "activityType is not set" } }
     if bad_retry_policy(a.retry_policy) is .Some(why) { fail BadAttributes { why } }
+    for (what, s) in [("activityId", a.activity_id.clone()), ("activityType", activity_type_name(a))] {
+        if s.len() > MAX_ID_LENGTH { fail BadAttributes { why: "$what exceeds length limit. Length=${s.len()} Limit=$MAX_ID_LENGTH" } }
+    }
     if wrong_priority(a.priority) is .Some(why) { fail BadAttributes { why: "invalid priorities: $why" } }
     activity_timeouts(a)?
 }
@@ -1374,7 +1379,7 @@ priv fn Queries.record_activity_task_started(mut qs: Queries, picked: Picked, re
     if !again {
         let waits = is_waiting(task, .Activity, t.state) || (t.state.activities[i].phase is .Scheduled { .. } && (Bugs.planted(.AnyAttemptStarts) || Bugs.planted(.OutdatedTaskStarts)))
         if !waits || is_outdated(picked.task.version, t.state) && !Bugs.planted(.OutdatedTaskStarts) || is_moving(t.state) && !Bugs.planted(.ActivityStartsInMove) { qs.keep(move t); return .None }
-        if qs.has_to_move(t.state, version, picked.revision)? {
+        if !t.is_standalone() && qs.has_to_move(t.state, version, picked.revision)? {
             t.start_moving(version, picked.revision)
             t.ensure_workflow_task()
             qs.commit(move t)?
@@ -1384,9 +1389,10 @@ priv fn Queries.record_activity_task_started(mut qs: Queries, picked: Picked, re
         t.state.activities[i].phase = .Started { started_at: now, timeout_at: temporal.internal.later(now, t.state.activities[i].start_to_close), identity: req.identity.clone(), request_id: request_id.clone(), worker_version: temporal.server.persistence.executions.encode_version(version_stamp(req.worker_version_capabilities, req.deployment_options)), control_queue: req.worker_control_task_queue.clone() }
         t.state.activities[i].last_worker_identity = req.identity.clone()
         t.state.activities[i].last_deployment_version = version.clone()
+        t.change_standalone { mut x => x.last_started_at = .Some(now) }
     }
     let a = t.state.activities[i].clone()
-    let resp = t.activity_task(a, t.scheduled_event(a)?, req.r#namespace, merged_priority(t.state.priority, a.priority))
+    let resp = if t.is_standalone() { t.standalone_task(a, req.r#namespace) } else { t.activity_task(a, t.scheduled_event(a)?, req.r#namespace, merged_priority(t.state.priority, a.priority)) }
     if again { qs.keep(move t) } else { qs.commit(move t)? }
     .Some(resp)
 }
@@ -1394,7 +1400,7 @@ priv fn Queries.record_activity_task_started(mut qs: Queries, picked: Picked, re
 /// What a worker gets with activity `a`, whose attempt has started.
 fn Transaction.activity_task(t: Transaction, a: temporal.server.persistence.executions.PendingActivity, scheduled: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, temporal_namespace: str, priority: Option<temporal.api.common.v1.Priority>) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
     temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
-        task_token: TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt }.encode(),
+        task_token: t.attempt_token(a).encode(),
         workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: t.state.workflow_type.clone() }),
         workflow_execution: execution(t.state),
         activity_type: .Some(temporal.api.common.v1.ActivityType { name: a.activity_type.clone() }),
@@ -1428,14 +1434,24 @@ priv fn activity_index(state: temporal.server.persistence.executions.MutableStat
     state.activities.find_index { a => a.scheduled_id == scheduled_id }
 }
 
+/// What a worker with `a`'s attempt has to show for it.
+fn Transaction.attempt_token(t: Transaction, a: temporal.server.persistence.executions.PendingActivity) -> TaskToken {
+    TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt, activity_id: if t.is_standalone() { a.activity_id.clone() } else { "" } }
+}
+
+/// `begin` for an answer of the worker with that token.
+priv fn Queries.begin_attempt(mut qs: Queries, token: TaskToken, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    qs.begin(token.run_id, now) catch { e => fail if e.kind is .NotFound && !token.activity_id.is_empty() { no_such_activity(token.activity_id) } else { e } }
+}
+
 /// The started activity a token names, or `NotFound` (stale attempt, closed run, ...).
 priv fn Transaction.started_activity(t: Transaction, token: TaskToken) -> u64 needs { Bugs } fails { temporal.Error } {
-    if t.state.status != .Running { fail error(.NotFound, "workflow execution already completed") }
-    let .Some(i) = activity_index(t.state, token.scheduled_id) else { fail error(.NotFound, "invalid activityID or activity already timed out or invoking workflow is completed") }
+    let is_standalone = t.is_standalone()
+    if t.state.status != .Running && !(is_standalone && Bugs.planted(.AnswerAfterEnd)) { fail if is_standalone { no_such_activity(t.state.workflow_id) } else { error(.NotFound, "workflow execution already completed") } }
+    let gone = if is_standalone { no_such_activity(t.state.workflow_id) } else { error(.NotFound, "invalid activityID or activity already timed out or invoking workflow is completed") }
+    let .Some(i) = activity_index(t.state, token.scheduled_id) else { fail gone }
     let stale = t.state.activities[i].attempt != token.attempt && !Bugs.planted(.StaleActivityAttemptAccepted)
-    if !(t.state.activities[i].phase is .Started { .. }) || stale {
-        fail error(.NotFound, "invalid activityID or activity already timed out or invoking workflow is completed")
-    }
+    if !(t.state.activities[i].phase is .Started { .. }) || stale { fail gone }
     i
 }
 
@@ -1444,12 +1460,13 @@ priv fn Transaction.started_activity(t: Transaction, token: TaskToken) -> u64 ne
 priv fn Transaction.record_heartbeat(mut t: Transaction, i: u64, details: Option<temporal.api.common.v1.Payloads>) {
     t.state.activities[i].last_heartbeat_at = .Some(t.now)
     t.state.activities[i].heartbeat_details = temporal.server.persistence.executions.encode_payloads(details)
+    t.change_standalone { mut a => a.heartbeat_count += 1 }
 }
 
 /// The reply says whether the workflow has asked for the activity to be canceled.
 pub fn Queries.record_activity_task_heartbeat(mut qs: Queries, req: temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
-    let t = qs.begin(token.run_id, now)?
+    let t = qs.begin_attempt(token, now)?
     let i = t.started_activity(token)?
     let cancel_requested = t.state.activities[i].cancel_requested_id.is_some()
     t.record_heartbeat(i, req.details)
@@ -1465,6 +1482,7 @@ priv fn Transaction.close_activity(mut t: Transaction, i: u64, identity: str, en
 
 /// `close_activity` without the workflow task, for when more events may follow.
 priv fn Transaction.end_activity(mut t: Transaction, i: u64, identity: str, end: ActivityEnd) needs { Bugs } {
+    if t.is_standalone() { t.end_standalone(identity, end); return }
     let a = t.state.activities[i].clone()
     t.state.activities = t.state.activities.filter { x => x.scheduled_id != a.scheduled_id }
     let now = t.now
@@ -1495,7 +1513,7 @@ priv fn Transaction.end_activity(mut t: Transaction, i: u64, identity: str, end:
 
 pub fn Queries.respond_activity_task_completed(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
-    let t = qs.begin(token.run_id, now)?
+    let t = qs.begin_attempt(token, now)?
     let i = t.started_activity(token)?
     t.close_activity(i, req.identity, .Completed(req.result.clone()))
     qs.commit(move t)?
@@ -1504,7 +1522,7 @@ pub fn Queries.respond_activity_task_completed(mut qs: Queries, req: temporal.ap
 /// The activity stopped because it was asked to. Refused if it wasn't.
 pub fn Queries.respond_activity_task_canceled(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
-    let t = qs.begin(token.run_id, now)?
+    let t = qs.begin_attempt(token, now)?
     let i = t.started_activity(token)?
     if t.state.activities[i].cancel_requested_id.is_none() {
         fail error(.InvalidArgument, "unable to mark activity as canceled without activity being request canceled first")
@@ -1521,25 +1539,40 @@ priv fn timeout_failure(message: str, timeout_type: temporal.api.enums.v1.Timeou
     }
 }
 
+/// Timeout `failure` with the last heartbeat's details, and with what the
+/// attempt before this one of `a` failed with.
+priv fn with_what_was_before(failure: temporal.api.failure.v1.Failure, a: temporal.server.persistence.executions.PendingActivity) -> temporal.api.failure.v1.Failure {
+    let all = failure.clone()
+    if failure.failure_info is .Some(.TimeoutFailureInfo(info)) {
+        all.failure_info = .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { last_heartbeat_details: temporal.server.persistence.executions.decode_payloads(a.heartbeat_details.view_of()), ..info.clone() }))
+    }
+    if temporal.server.persistence.executions.decode_failure(a.last_failure.view_of()) is .Some(cause) { all.cause = .Some(std.Box.new(cause)) }
+    all
+}
+
 /// After activity `i` ran into `timeout_type`: retry it, or end it. Only
 /// what ends an attempt a worker had can be retried. True if it ended.
 fn Transaction.activity_timed_out(mut t: Transaction, i: u64, timeout_type: temporal.api.enums.v1.TimeoutType) -> bool needs { Bugs } {
     let name = match timeout_type { .ScheduleToStart => "ScheduleToStart", .ScheduleToClose => "ScheduleToClose", .Heartbeat => "Heartbeat", _ => "StartToClose" }
     let failure = timeout_failure("activity $name timeout", timeout_type)
+    let is_standalone = t.is_standalone()
+    let ends_attempt = !(timeout_type is .ScheduleToStart | .ScheduleToClose)
+    if is_standalone {
+        failure.source = ""
+        if ends_attempt { t.state.activities[i].last_attempt_complete_time = .Some(t.now) }
+    }
     if Bugs.planted(.TimeoutSendsCommand) { t.cancel_on_worker(i) }
-    let stop = if timeout_type is .ScheduleToStart | .ScheduleToClose { Option.Some(RetryStop.OutOfTime) } else { t.retry_activity(i, failure) }
+    let stop = if ends_attempt { t.retry_activity(i, failure) } else { Option.Some(RetryStop.OutOfTime) }
     let a = t.state.activities[i].clone()
     if stop is .None && a.cancel_requested_id.is_none() { return false }
-    // However it ran out of time to retry, Temporal calls it this.
-    if stop == .Some(.OutOfTime) && timeout_type != .ScheduleToStart && a.cancel_requested_id.is_none() {
-        failure = timeout_failure("Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying", .ScheduleToClose)
+    // Without a workflow, the attempt's own failure can still be asked for.
+    if is_standalone && ends_attempt { t.state.activities[i].last_failure = temporal.server.persistence.executions.encode_failure(with_what_was_before(failure, a)) }
+    // However it ran out of time to retry, Temporal calls it this, but only for
+    // a workflow's activity also if that is the timeout it hit.
+    if stop == .Some(.OutOfTime) && timeout_type != .ScheduleToStart && a.cancel_requested_id.is_none() && (ends_attempt || !is_standalone) {
+        failure = temporal.api.failure.v1.Failure { source: failure.source.clone(), ..timeout_failure("Not enough time to schedule next retry before activity ScheduleToClose timeout, giving up retrying", .ScheduleToClose) }
     }
-    // The workflow gets the last heartbeat's details, and what the attempt
-    // before this one failed with.
-    if failure.failure_info is .Some(.TimeoutFailureInfo(info)) {
-        failure.failure_info = .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { last_heartbeat_details: temporal.server.persistence.executions.decode_payloads(a.heartbeat_details.view_of()), ..info.clone() }))
-    }
-    if temporal.server.persistence.executions.decode_failure(a.last_failure.view_of()) is .Some(cause) { failure.cause = .Some(std.Box.new(cause)) }
+    failure = with_what_was_before(failure, a)
     let identity = if a.phase is .Started { identity, .. } { identity.clone() } else { "" }
     t.end_activity(i, identity, .TimedOut(failure, stop))
     true
@@ -1556,11 +1589,14 @@ priv fn Transaction.retry_activity(mut t: Transaction, i: u64, failure: temporal
     // A failure may bring its own delay, which can be longer than the policy's
     // longest.
     let asked: Option<google.protobuf.Duration> = if failure.failure_info is .Some(.ApplicationFailureInfo(f)) { f.next_retry_delay.clone() } else { .None }
-    if asked.is_some() && capped(asked).ns == 0 { return .Some(.OutOfTime) }
-    let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else if asked.is_some() { capped(asked) } else { temporal.internal.RetryPolicy.backoff(a.retry, a.attempt) }
+    // A delay of zero ends a workflow's activity. Without a workflow, it leaves
+    // the delay to the policy.
+    let gives_delay = asked.is_some() && capped(asked).ns > 0
+    if asked.is_some() && !gives_delay && !t.is_standalone() { return .Some(.OutOfTime) }
+    let backoff = if Bugs.planted(.RetryWithoutBackoff) { std.time.seconds(0) } else if gives_delay { capped(asked) } else { temporal.internal.RetryPolicy.backoff(a.retry, a.attempt) }
     // The retry reaches matching when its backoff ends, as a new task.
     let ready_at = temporal.internal.later(t.now, backoff)
-    if a.close_due() is .Some(due) && ready_at > due { return .Some(.OutOfTime) }
+    if a.close_due() is .Some(due) && (ready_at > due || (ready_at == due && t.is_standalone())) { return .Some(.OutOfTime) }
     t.state.activities[i].attempt = a.attempt + 1
     t.state.activities[i].last_failure = temporal.server.persistence.executions.encode_failure(failure)
     if Bugs.planted(.HeartbeatDetailsLost) { t.state.activities[i].heartbeat_details = [] }
@@ -1573,13 +1609,21 @@ priv fn Transaction.retry_activity(mut t: Transaction, i: u64, failure: temporal
 }
 
 pub fn Queries.respond_activity_task_failed(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    if req.failure is .Some(f) && !(f.failure_info is .Some(.ApplicationFailureInfo(_))) { fail error(.InvalidArgument, "Failure must have ApplicationFailureInfo.") }
+    qs.fail_attempt(req, now)?
+}
+
+/// The same without that check, which Temporal leaves out for an activity that is
+/// named by its ID.
+priv fn Queries.fail_attempt(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let token = TaskToken.decode(req.task_token.view_of())?
-    let t = qs.begin(token.run_id, now)?
+    let t = qs.begin_attempt(token, now)?
     let i = t.started_activity(token)?
     if req.last_heartbeat_details.is_some() { t.record_heartbeat(i, req.last_heartbeat_details) }
-    let f = req.failure ?? temporal.api.failure.v1.Failure { message: "activity failed" }
+    let f = req.failure ?? temporal.api.failure.v1.Failure { message: if t.is_standalone() { "activity task failed without failure details" } else { "activity failed" } }
     t.state.activities[i].last_attempt_complete_time = .Some(now)
     let stop = t.retry_activity(i, f)
+    if t.is_standalone() { t.state.activities[i].last_worker_identity = req.identity.clone() }
     let a = t.state.activities[i]
     if stop.is_some() || a.cancel_requested_id.is_some() { t.close_activity(i, req.identity, .Failed(f.clone(), stop)) }
     qs.commit(move t)?
@@ -1588,9 +1632,12 @@ pub fn Queries.respond_activity_task_failed(mut qs: Queries, req: temporal.api.w
 // ---------------------------------------------------------------------------
 // The same, for an activity named by its ID and its workflow's
 
-/// The run and the activity a client names. Fails if the activity is over.
-priv fn Queries.load_activity(mut qs: Queries, workflow_id: str, run_id: str, activity_id: str, now: std.time.Timestamp) -> (Transaction, u64) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+/// The run and the activity a client names, which is one without a workflow if
+/// it names none. Fails if the activity is over. One without a workflow has to
+/// be running too, unless `or_waiting`.
+priv fn Queries.load_activity(mut qs: Queries, workflow_id: str, run_id: str, activity_id: str, or_waiting: bool, now: std.time.Timestamp) -> (Transaction, u64) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     if activity_id.is_empty() { fail error(.InvalidArgument, "ActivityId is not set on request.") }
+    if workflow_id.is_empty() { return (qs.load_standalone(activity_id, run_id, or_waiting, now)?, 0) }
     let t = qs.load_named(run_ref(workflow_id, run_id), now)?
     if t.state.status != .Running { qs.keep(move t); fail error(.NotFound, "workflow execution already completed") }
     let .Some(i) = t.state.activities.find_index({ a => a.activity_id == activity_id }) else {
@@ -1602,8 +1649,8 @@ priv fn Queries.load_activity(mut qs: Queries, workflow_id: str, run_id: str, ac
 
 /// The token of the attempt that runs, or of the one that waits to.
 priv fn Queries.token_by_id(mut qs: Queries, workflow_id: str, run_id: str, activity_id: str, now: std.time.Timestamp) -> Vec<u8> needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
-    let (t, i) = qs.load_activity(workflow_id, run_id, activity_id, now)?
-    let token = TaskToken { run_id: t.state.run_id.clone(), scheduled_id: t.state.activities[i].scheduled_id, attempt: t.state.activities[i].attempt }
+    let (t, i) = qs.load_activity(workflow_id, run_id, activity_id, false, now)?
+    let token = t.attempt_token(t.state.activities[i])
     qs.keep(move t)
     token.encode()
 }
@@ -1618,9 +1665,10 @@ pub fn Queries.record_activity_task_heartbeat_by_id(mut qs: Queries, req: tempor
 /// waits for its first attempt or for a retry. History then says that whoever
 /// called has started it.
 pub fn Queries.respond_activity_task_completed_by_id(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
-    let (t, i) = qs.load_activity(req.workflow_id, req.run_id, req.activity_id, now)?
+    let (t, i) = qs.load_activity(req.workflow_id, req.run_id, req.activity_id, true, now)?
     if t.state.activities[i].phase is .Scheduled { .. } {
         t.state.activities[i].phase = .Started { started_at: now, timeout_at: now, identity: req.identity.clone(), request_id: "", worker_version: [], control_queue: "" }
+        t.change_standalone { mut a => a.last_started_at = .Some(now) }
     }
     t.close_activity(i, req.identity, .Completed(req.result.clone()))
     qs.commit(move t)?
@@ -1633,7 +1681,7 @@ pub fn Queries.respond_activity_task_canceled_by_id(mut qs: Queries, req: tempor
 
 pub fn Queries.respond_activity_task_failed_by_id(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let task_token = qs.token_by_id(req.workflow_id, req.run_id, req.activity_id, now)?
-    qs.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
+    qs.fail_attempt(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest {
         task_token, failure: req.failure.clone(), last_heartbeat_details: req.last_heartbeat_details.clone(), identity: req.identity.clone(),
     }, now)?
 }
