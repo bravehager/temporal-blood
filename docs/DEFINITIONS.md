@@ -1600,10 +1600,16 @@ An `errdefer` does the same for every failure after it, a cancel included. It
 can't fail itself, so what it runs needs a default:
 
 ```blood
-let _ = Shop.execute_charge(order, quick())?
 errdefer { provide { temporal.Workflow.Detached } { let _ = Shop.execute_refund(order, quick()) ?? "" } }
+let _ = Shop.execute_charge(order, quick())?
 Shop.execute_ship(order, stoppable())?
 ```
+
+Write it before the step that it undoes. A charge can fail for the workflow and
+still have taken the money, if its worker crashed before it could say so. So the
+refund also runs for an order that was never charged, and has to accept that. A
+charge that hung can even finish after the refund. The refund should leave a
+mark for the order, and the charge do nothing if it finds one.
 
 - It is a failure of its own. Code that handles a failed activity by catching
   `temporal.Failure` can't swallow a cancellation by accident. A `??` or a
