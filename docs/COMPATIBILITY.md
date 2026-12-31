@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 97 | 0 | 36 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 103 | 1 | 22 | 3 |
-| Rust tests, one by one | 285 | 241 | 1 | 40 | 3 |
+| Rust tests, in groups | 129 | 104 | 1 | 21 | 3 |
+| Rust tests, one by one | 285 | 242 | 1 | 39 | 3 |
 
 ## Blockers
 
@@ -36,7 +36,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| worker execution and options | SDK | Catching a panic without losing the worker, canceling activities without a heartbeat, and a hook for when a worker stops | 1 | 1 | 6 | 5 |
+| worker execution and options | SDK | Catching a panic without losing the worker, and a hook for when a worker stops | 1 | 1 | 5 | 4 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
@@ -242,7 +242,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | activities.rs: An abandoned activity fails later | works | "one_activity_abandon_cancelled_then_fails: an abandoned activity's failure doesn't matter" | `one_activity_abandon_cancelled_then_fails` |
 | activities.rs: An activity that missed a heartbeat is told to stop | works | "an activity whose heartbeat comes too late is told to stop" | `activity_cancelled_after_heartbeat_times_out` |
 | activities.rs: The worker itself tells an activity that its time is up | works | "an activity that sends no heartbeats still hears that its time is up, and its answer is dropped" | `activity_can_be_cancelled_by_local_timeout` |
-| activities.rs: Cancellation delivered without a heartbeat | blocked | worker execution and options | `activity_cancel_delivered_without_heartbeat` |
+| activities.rs: Cancellation delivered without a heartbeat | works | "activity_cancel_delivered_without_heartbeat: an activity that sends no heartbeats and isn't eager is canceled", and the same with one that is eager; "an activity that sends no heartbeats is canceled on a real server that has commands". Off by default on both servers ([how to turn it on](DEFINITIONS.md#without-heartbeats)) | `activity_cancel_delivered_without_heartbeat` |
 | activities.rs: Graceful shutdown cancels running activities | works | "activities have the grace period to finish, and are then told to stop"; "activities are told to stop on a real server" | `graceful_shutdown` |
 | activities.rs: Activity interceptors | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_activity_execution`, `activity_inbound_interceptor_can_mutate_activity_input`, `activity_interceptor_observes_activity_error` |
 | activities.rs: Activity interceptors around local activities | works | "layers around activities change their input and result, and see how they end" | `activity_interceptor_wraps_local_activity_execution` |

@@ -1,0 +1,94 @@
+/// Worker commands: what the server tells a worker that hasn't asked. There is
+/// one, that an activity is canceled, for a worker whose activity sends no
+/// heartbeats (common/workercommands/dispatcher.go).
+///
+/// A worker says with its polls on which task queue it takes commands, its
+/// control queue. History notes that for each attempt it starts. If the
+/// workflow then cancels the activity, or closes, the token of the attempt goes
+/// to that queue, as a Nexus task. As on Temporal's server, nothing else sends
+/// one: a worker times an attempt out itself.
+///
+/// This is off unless whoever runs the server turns it on, as on Temporal's
+/// (`frontend.WorkerCommandsEnabled`, `system.enableCancelActivityWorkerCommand`).
+/// The namespace then doesn't say that it has commands, and none is sent.
+///
+/// Nothing depends on a command. One that no worker takes in time is dropped,
+/// and so is one whose write seemed to fail. Temporal stores a command until it
+/// has tried to deliver it. Ours are only in matching's memory, so a restart
+/// loses those that no worker has taken yet.
+namespace temporal.server
+
+/// How long a command waits for its worker (`system.workerCommandsDispatchTimeout`).
+priv const COMMAND_TIMEOUT: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// The Nexus operation that a request with commands is for.
+priv const COMMAND_SERVICE: str = "temporal.api.nexusservices.workerservice.v1.WorkerService"
+priv const COMMAND_OPERATION: str = "ExecuteCommands"
+
+/// The worker at `queue` is to cancel the attempt that has `task_token`.
+@derive(Eq, Show) struct ActivityCancel {
+    queue: str
+    task_token: Vec<u8>
+}
+
+/// A request that waits for its worker, or for the worker's answer.
+@derive(Eq, Show) struct HeldCommands {
+    id: u64
+    queue: str
+    /// An encoded `ExecuteCommandsRequest`.
+    request: Vec<u8>
+    until: std.time.Timestamp
+    is_taken: bool = false
+}
+
+/// What a control queue's task token holds.
+@derive(Copy, Eq, Show, std.Json) priv struct CommandToken { command_id: u64 }
+
+/// Has the write come with a command to the worker that runs activity `i`, if a
+/// worker does and takes commands.
+fn Transaction.cancel_on_worker(mut t: Transaction, i: u64) {
+    let a = t.state.activities[i]
+    if a.phase is .Started { control_queue, .. } && !control_queue.is_empty() {
+        t.cancels.push(ActivityCancel { queue: control_queue.clone(), task_token: TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt }.encode() })
+    }
+}
+
+/// Puts `cancels` on their queues, one request for each. The write that they
+/// came with has been made.
+fn Queries.send_commands(mut qs: Queries, cancels: Vec<ActivityCancel>, now: std.time.Timestamp) {
+    if !qs.worker_commands { return }
+    qs.matching.commands.retain { c => c.until > now }
+    let queues: Vec<str> = []
+    for c in cancels { if !queues.contains(c.queue) { queues.push(c.queue.clone()) } }
+    for queue in queues {
+        let commands = [temporal.api.worker.v1.WorkerCommand { r#type: .Some(.CancelActivity(temporal.api.worker.v1.CancelActivityCommand { task_token: c.task_token.clone() })) } for c in cancels if c.queue == queue]
+        let request = temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest { commands }.encode()
+        qs.matching.commands.push(HeldCommands { id: qs.fresh_id(), queue: queue.clone(), request, until: temporal.internal.later(now, COMMAND_TIMEOUT) })
+    }
+}
+
+/// Whether `queue` is a worker's control queue, the only kind that has Nexus
+/// tasks here.
+fn is_control_queue(queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> bool { queue is .Some(q) && q.kind is .WorkerCommands }
+
+/// The next commands on a worker's control queue.
+pub fn Queries.poll_nexus_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> fails { temporal.Error } {
+    if !is_control_queue(req.task_queue) { fail error(.InvalidArgument, "Nexus is not implemented, except for the control queues of workers") }
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    let .Some(i) = qs.matching.commands.find_index { c => c.queue == queue && !c.is_taken && c.until > now } else { return .None }
+    qs.matching.commands[i].is_taken = true
+    let payload = temporal.api.common.v1.Payload {
+        metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("binary/protobuf") }], data: qs.matching.commands[i].request.clone(),
+    }
+    .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {
+        task_token: std.bytes.of_str(std.json.encode(CommandToken { command_id: qs.matching.commands[i].id })),
+        request: .Some(temporal.api.nexus.v1.Request { variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationRequest { r#service: COMMAND_SERVICE, operation: COMMAND_OPERATION, payload: .Some(payload) })) }),
+    })
+}
+
+/// A worker has carried out its commands. What it answers makes no difference.
+pub fn Queries.respond_nexus_task_completed(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest, now: std.time.Timestamp) fails { temporal.Error } {
+    let token = std.json.decode<CommandToken>(std.text.from_utf8_slice(req.task_token.view_of()) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed task token") }
+    let .Some(i) = qs.matching.commands.find_index { c => c.id == token.command_id && c.is_taken && c.until > now } else { fail error(.NotFound, "Nexus task not found or already expired") }
+    let _ = qs.matching.commands.try_remove(i)
+}
