@@ -24,11 +24,11 @@ request -> server's memory -> one record group for everything that it changed
       +-----------------+-------+---------+------------------+
       v                 v                 v                  v
   executions         history            tasks            visibility
-  by run             by run and event   in order, by due  columns by close time,
-                                        time or number    and an index
+  by run             by run and event   in order, by due  open runs, and closed
+                                        time or number    ones by close time
 ```
 
-Built so far: the log, and executions, history and tasks as records. Tasks for workers are saved as records too, but all of them stay in memory. Visibility is only in memory, so a new server doesn't have it.
+Built so far: all four. Tasks for workers are in the bucket, but all that wait stay in memory too. Visibility has filters and counts for each block of records instead of columns and an index.
 
 There is one bucket, one log for each server, one fence, one manifest and one garbage collection. Only the layouts for reading differ.
 
@@ -41,19 +41,20 @@ For a workflow with 10 activities in turn:
 | | Records | SQLite's file in the bucket |
 |---|---|---|
 | Rows that change | 44 KB, measured | the same |
-| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 65 KB, measured, as the model said | 642 KB, measured |
-| The same without merging | 53 KB, measured | |
-| PUTs, the same load | 7.1, measured | 6.9, measured |
-| GETs and bytes read, the same load | 0.7 and 29 KB, measured. All of it is merging | |
-| Sent with a bucket close by, so that hardly any commits share an object | 89 KB in 26 PUTs, measured | 1,359 KB in 32 PUTs, measured |
-| As fast as it goes, 20 at a time, a bucket close by | 111 workflows a second, 63 KB each, measured | 60 a second, 712 KB each, measured |
+| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 66 KB, measured twice, as the model said | 642 KB, measured |
+| The same without merging | 53 KB, measured before visibility was in it | |
+| PUTs, the same load | 7.2 and 7.4, measured | 6.9, measured |
+| GETs and bytes read, the same load | 0.4 and 35 KB, measured. All of it is merging | |
+| How long one takes there, median and 99th percentile | 1.55 and 2.0 s, 1.59 and 2.2 s, measured | |
+| Sent with a bucket close by, so that hardly any commits share an object | 75 KB in 28 PUTs, measured | 1,359 KB in 32 PUTs, measured |
+| As fast as it goes, 20 at a time, a bucket close by | 128 workflows a second, 64 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
 | Of that in the background | 36 KB, modeled | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
 | Start with a database of 115 MB, after a quiet time | manifest, log and indexes: under a second, modeled | 0.2 s, measured |
 | The same right after a load | the same, reasoned | 9 s, measured |
 | Move a part of the work to another server | a group of runs, reasoned | only the whole database |
 
-At the same load records send about a ninth of the bytes. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. Visibility isn't in the measured bytes, since it isn't in records yet. The model has it at a few KB a workflow.
+At the same load records send about a ninth of the bytes. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. Visibility is part of them.
 
 **What a start waits for** (measured on a local MinIO, one run each):
 
@@ -123,7 +124,7 @@ One task serves everything, so a read that waits for the bucket stops everyone. 
 
 The history of closed runs came from the bucket here, and everything else was in memory.
 
-**Requests that write read first.** Doing a request again from the start is only right if it has changed nothing before it misses. So every request has two parts. The first asks for all that it may need and may miss. The second works on what is there: its calls to the store can't fail with a miss, and the compiler refuses code that lets one through. If the first part forgot something, the second part still finds it, by stopping the server until it is read, and says so. In tests that is a failure. Measured in all the loads above: it never happened.
+**Requests that write read first.** Doing a request again from the start is only right if it has changed nothing before it misses. So every request has two parts. The first asks for all that it may need and may miss. The second works on what is there: its calls to the store can't fail with a miss, and the compiler refuses code that lets one through. If the first part forgot something, the call fails with `Unavailable`, which SDKs try again, and the server notes it. In tests that is a failure. It never happened in the loads above, but the tests for a real server found two such calls: a workflow task that goes to another worker than the one that keeps the workflow, and a look at a schedule whose workflows aren't in memory. Both are fixed, and what the tests tell of real servers runs on records in every test run now.
 
 - What a request saw before it was set aside is old when it is done again, so it checks everything again. A planted mistake that keeps the first look is found.
 - A poll looks for a task and reads its run before it takes the task. So queries to closed workflows and workers that don't keep the run miss before anything has changed.
@@ -180,17 +181,27 @@ What isn't solved: a timeout of a workflow that has closed still needs the workf
 
 **Deleting a run.** Each of its records gets a mark that hides the older one until merging drops both. That takes a read of its history first, for the keys. A reset leaves a record of its branch, so that a deletion knows which other runs read the same history, and leaves them their part. *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Runs of more than 64 MB aren't merged further, so what is deleted from those stays in the bucket for now. Retention could delete a run with one mark for its whole history.
 
-**Visibility.** Its records come with history's commit, so it costs no write of its own. Open workflows stay in memory. Closed ones go to columns in groups of 8,192, ordered by close time, with the smallest and largest value of each, as in Husky. Modeled on 1 million rows:
+**Visibility.** Its records come with history's commit, so it costs no write of its own. Open runs are one table and closed ones another, the last closed first. Each block of closed runs says which types, statuses, IDs and attributes are in it, as a filter, and how many runs of each status it has. A search leaves out blocks that can't have what it wants, reads up to 512 others at once, and doesn't read those that it only has to count. Two tasks beside the server's make searches, so one that takes long stops nobody.
 
-| Query | Groups read of 123 | S3 Standard |
+Measured on 1 million closed runs, 179 MB, after a start with nothing in memory. Three tries each, in ms:
+
+| Query | A bucket close by | S3 Standard's latency |
 |---|---|---|
-| The newest 100, or 100 of a rare type or status | 1 to 3 | 55 ms |
-| Started within one hour | 108 | about as one customer without an index |
-| One of 100,000 customers | 123 | 180 ms; 20 s at 100 million |
-| The same with a filter for each group | 19 | 110 ms; 1.9 s at 100 million |
-| The same with an inverted index | | 0.3 s at 100 million |
+| The newest 100 | 237, 19, 27 | 754, 59, 36 |
+| The newest 100 that failed, one in 1,000 | 99, 66, 69 | 179, 112, 107 |
+| 100 that closed in one hour, long ago | 9, 7, 4 | 48, 19, 46 |
+| One of 100,000 customers, 15 runs | 84, 74, 73 | 208, 216, 132 |
+| A count of all, by status | 62, 62, 60 | 92, 151, 94 |
+| A count of those that failed | 62, 62, 63 | 126, 86, 72 |
 
-So column files are enough up to about a million workflows. Beyond that, attributes with many values need an inverted index, as turbopuffer has (reported), about 12 MB for a million rows. A query also has to look at what isn't in runs yet, or it misses the newest. *Not looked at*: `STARTS_WITH`, `GROUP BY`, stable pages, a record that changes while it is in two runs, and building the index again from history.
+The server never took more than 82 MB for this.
+
+- What these take grows with the number of blocks, and all filters are in memory: 7.6 MB for the million before blocks had counts. At 100 million that is too much, so they would have to be read in parts, or there would be an inverted index, as turbopuffer has (reported).
+- A search that no filter helps reads everything: `STARTS_WITH`, `!=`, times other than the close time, and counts of anything but the status. Before blocks had counts, counting the million took 1.6 to 1.8 s, and 3.3 to 4.4 s with S3 Standard's latency. That is what these still take, one million at a time. Columns would make them faster, since only one or two would be read. Not built.
+- *Simulated*: random conditions, joined with `AND`, `OR` and `NOT`, find the same as a look at every record, with little memory, deleted runs and merging. Three planted mistakes are found. The first try at counts was wrong when a block began with a deleted run, and this test found that.
+- A run that closes during a search is found once. At first a count of more than 1,000 open runs could count it twice.
+- As in Temporal, pages aren't a snapshot: a run that closes between two calls can be on both pages.
+- A record that can't be read back from visibility could be built again from history. There is no such repair.
 
 **Backpressure.** Modeled: commits don't slow down when the compactor is behind. Reads and space do: three times the load for 5 minutes left 60 runs when the compactor had hardly more than it needed, and nothing to see when it had three times that. Reads hardly notice: 126 ms at 60 runs without filters in memory, 230 ms at 120. SlateDB stops new writes at [16 runs that aren't merged](https://github.com/slatedb/slatedb/blob/main/rfcs/0002-compaction.md) (read). Ours has no such bound yet. It only refuses requests when memory is full, see above.
 
