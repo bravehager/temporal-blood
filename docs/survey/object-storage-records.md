@@ -74,13 +74,31 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 **Bytes cost little at S3.** Sending data in is free, and 700 KB is some 8 ms of a PUT. What the difference buys is less to replay, less to merge, and far less traffic for a busy server: at 1,000 of these workflows a second, 82 MB/s against some 750 MB/s.
 
-## The largest risk, for both
+## A read that isn't in memory
 
-**A read that isn't in memory stops the server.** One task serves everything. With SQLite's file this is measured above, and SQLite can't set a query aside in the middle. The read would have to fail, and all that the pass did would be undone and done again. The simple way out is memory for all pages in use. With records our own code does the read, so only the one request has to be set aside, before it has changed anything. Nothing has tested either. What records have for them (reasoned): the state of open workflows stays in memory, and a new workflow only needs to know whether its ID was used before, which a filter answers mostly without a read. *Smallest experiment*: `GetWorkflowExecutionHistory` alone, with the request set aside until the block is there.
+One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read. `Records` (`pkg/server/persistence/records`) never waits: a read that needs a block it doesn't have fails, and the block is asked for. `serve_grpc` sets such a request aside, serves the others, and does it again once the block is there.
+
+**It works** for `GetWorkflowExecutionHistory`, the only request that can be set aside so far. Measured with 6,000 closed workflows of 10 activities, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Their times are the median and the 99th percentile in ms, over 25 seconds, two rounds:
+
+| Cold histories asked for | A miss | Start | Update | Workflows done | Histories a second |
+|---|---|---|---|---|---|
+| none (12 runs) | | 59 to 66 / 167 to 266 | 147 to 162 / 307 to 380 | 659 to 720 | |
+| 10 a second | is set aside | 62 / 187 and 63 / 191 | 157 / 322 and 161 / 359 | 683 and 652 | 11 |
+| 10 a second | stops the server | 69 / 206 and 70 / 185 | 197 / 507 and 203 / 415 | 547 and 543 | 11 |
+| 50 a second | is set aside | 61 / 224 and 64 / 196 | 158 / 390 and 152 / 364 | 654 and 665 | 51 |
+| 50 a second | stops the server | 663 / 821 and 688 / 854 | 1,798 / 2,058 and 1,754 / 2,039 | 73 and 72 | 29 |
+| as many as 100 readers can | is set aside | 73 / 180 and 73 / 227 | 181 / 445 and 161 / 395 | 559 and 590 | 737 and 731 |
+
+- Set aside, the others' times stay within the spread between runs, at 50 cold histories a second. At more than 700 a second the server is busy and they take about a fifth longer. A history takes about 100 ms: the read, and the wait for the log that every answer has.
+- If the server waits instead, it does about 29 histories a second and no more, and everyone else waits with them.
+
+The history of closed runs came from the bucket here, and everything else was in memory.
+
+**What is still open.** Doing a request again from the start is only right if it has changed nothing before it misses. Requests that write have to know first that the run's state is in memory. Two places read a history while they give out a task: a query to a closed workflow, and a workflow task for a worker that doesn't keep the run. Those have to miss before the task is taken.
 
 ## Piece by piece
 
-**The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the disk that we removed, whose log doesn't care what is in an object, with ten planted mistakes. *Reasoned*: that records in it change nothing. *Smallest experiment*: run the same simulation with records.
+**The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the disk that we removed, whose log doesn't care what is in an object, with ten planted mistakes. The same simulation now runs with records, with twelve planted mistakes: 40,000 worlds pass. An earlier sweep found a read that never ended: what it had missed first was let go before it was done, so with little memory its blocks pushed each other out. Now a request keeps what it has missed until it is answered.
 
 **Tickets.** The server goes on from what isn't saved, and every answer waits for its commit. *Proven* in `serve_grpc` and in a simulation of whole servers. Measured over 40 seconds, two runs each, one activity, S3 Standard's latency, 4 objects of the log on their way at once:
 
@@ -101,7 +119,7 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **Memory not yet in runs.** The newest rows, by key. Written out at 16 MB, *and* after some hundred objects of the log: after a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
 
-**The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss may not stop the server: see the largest risk.
+**The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss doesn't stop the server: see above.
 
 **Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It can run in the same process. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
@@ -142,13 +160,13 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 - **More code.** SQLite gives transactions, indexes and queries. Records need a memory table, four layouts, merging, a cache with misses set aside, and a query planner for visibility.
 - **More risk.** Every one of these can lose or resurrect a row. Against that stand the stores in memory and SQLite, which every test can be compared with.
-- **The order by risk:** misses that don't stop the server, then executions and history in runs under the simulation, then tasks by due time, then visibility.
+- **The order by risk:** requests that write and miss, then executions and history in runs under the simulation, then tasks by due time, then visibility.
 
 ## Verdict so far
 
 Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough. It needs memory for all pages in use, though: at 1 GB with 256 MB for them it does a fifth of the work.
 
-Still open: a miss that doesn't stop the server. Until that works, records have the same weakness on paper.
+With records such a read stops nobody.
 
 ## Sources
 

@@ -1,0 +1,89 @@
+/// Requests that need something that isn't in the server's memory.
+namespace temporal.tests
+
+/// Stores that miss the first read of any history. What it needs is there only
+/// once some run has been written after that. So a server that waits for it
+/// never goes on.
+priv shareable service Cold {
+    /// Whether a read misses what it needs.
+    fn misses() -> bool;
+    /// Whether one has since the last call.
+    fn missed() -> bool;
+    fn has_written();
+    fn is_here() -> bool;
+}
+
+priv struct ColdState { noted: bool = false, count: u64 = 0, is_here: bool = false }
+
+priv fn cold_state() -> std.sync.Mutex<ColdState> { std.sync.Mutex.new(ColdState {}) }
+
+priv layer Cold.UntilWritten: Cold {
+    let state: std.sync.Mutex<ColdState> = cold_state()
+    fn misses() -> bool { state.with { mut s => if s.is_here { false } else { s.noted = true; s.count += 1; true } } }
+    fn missed() -> bool { state.with { mut s => std.mem.replace(mut s.noted, false) } }
+    fn has_written() { state.with { mut s => { if s.count > 0 { s.is_here = true } } } }
+    fn is_here() -> bool { state.with { s => s.is_here } }
+}
+
+priv layer temporal.server.ColdReads.OfCold: temporal.server.ColdReads needs { Cold } {
+    fn missed() -> Option<u64> { if Cold.missed() { .Some(1) } else { .None } }
+    fn is_here(missed: u64) -> bool { Cold.is_here() }
+    fn forget(missed: u64) {}
+}
+
+priv layer temporal.server.persistence.executions.Executions.Cold: temporal.server.persistence.executions.Executions needs { temporal.server.persistence.executions.Executions, Cold } {
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { temporal.server.persistence.executions.Executions.Error } {
+        if Cold.misses() { fail .Unavailable { message: "not in memory yet" } }
+        temporal.server.persistence.executions.Executions.read_events(branch, from, upto)?
+    }
+    fn update(shard: temporal.server.persistence.executions.ShardRef, move run: temporal.server.persistence.executions.RunWrite) fails { temporal.server.persistence.executions.Executions.Error } {
+        Cold.has_written()
+        temporal.server.persistence.executions.Executions.update(shard, move run)?
+    }
+    ..
+}
+
+priv fn history_length(id: str) -> u64 needs { temporal.Frontend } fails { temporal.Error } {
+    let h = temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+        execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }),
+    })?
+    (h.history ?? temporal.api.history.v1.History {}).events.len()
+}
+
+/// Reads the history of "read" while it signals "signaled" until it has it.
+priv fn read_beside_signals() -> (u64, u64) needs { temporal.Frontend, std.tasks.Tasks } fails { temporal.Error } {
+    for id in ["read", "signaled"] { start_live(id, "hello", "nobody", [temporal.text("x")])? }
+    let signals: u64 = 0
+    let failed: Option<temporal.Error> = .None
+    let length = scope {
+        let reading = fork { try history_length("read") }
+        while !reading.is_finished() {
+            let _ = temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+                workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "signaled" }), signal_name: "s",
+            }) catch { e => { failed = .Some(e.clone()); break } }
+            signals += 1
+        }
+        reading.join_ok()
+    }
+    if failed is .Some(e) { fail e }
+    (length?, signals)
+}
+
+test "a request that has to wait for the store is answered, and others meanwhile" {
+    provide { std.Log.Null, temporal.Metrics.None, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { provide { temporal.server.persistence.executions.Executions.Memory, Cold.UntilWritten, temporal.server.persistence.executions.Executions.Cold, temporal.server.ColdReads.OfCold, temporal.server.persistence.tasks.Tasks.Memory, temporal.server.persistence.visibility.Visibility.Memory, temporal.server.Commits.Memory } { serve_again(listener, stop)? } }
+            let went = try { provide { temporal.Client.Live(at) } { read_beside_signals()? } }
+            stop.cancel()
+            server.join()?
+            match went {
+                .Ok((length, signals)) => { std.test.assert_eq("events", length, 2); assert signals > 0 },
+                .Err(e) => std.test.fail_msg("$e"),
+            }
+        }
+    }
+}

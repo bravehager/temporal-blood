@@ -1,0 +1,218 @@
+/// What the objects of a store of records (store.blood) hold. Each ends with a
+/// checksum of the rest. Numbers are little-endian.
+namespace temporal.server.persistence.records
+
+/// An object that isn't what it should be. Nothing that we rely on a bucket for
+/// lets that happen, so there is no going on.
+@derive(Show) struct Corrupt { what: str }
+
+struct Reader {
+    data: Vec<u8>
+    at: u64 = 0
+    /// Where the checksum begins.
+    end: u64
+    what: str
+}
+
+priv fn checksum(data: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(data)
+    h.finish()
+}
+
+/// Reads an object, or a part of one, that begins with `kind`.
+fn Reader.open(move data: Vec<u8>, kind: str, what: str) -> Reader fails { Corrupt } {
+    if data.len() < kind.len() + 8 { fail Corrupt { what: what.clone() } }
+    let end = data.len() - 8
+    if std.bytes.load_u64_le(data.view_of(), end) != checksum(data.view_of()[0..end]) { fail Corrupt { what: what.clone() } }
+    for i in 0..kind.len() { if data[i] != kind.byte(i) { fail Corrupt { what: what.clone() } } }
+    Reader { data, at: kind.len(), end, what: what.clone() }
+}
+
+fn Reader.number(mut r: Reader) -> u64 fails { Corrupt } {
+    if r.at + 8 > r.end { fail Corrupt { what: r.what.clone() } }
+    let n = std.bytes.load_u64_le(r.data.view_of(), r.at)
+    r.at += 8
+    n
+}
+
+fn Reader.short(mut r: Reader) -> u32 fails { Corrupt } {
+    if r.at + 4 > r.end { fail Corrupt { what: r.what.clone() } }
+    let n = std.bytes.load_u32_le(r.data.view_of(), r.at)
+    r.at += 4
+    n
+}
+
+fn Reader.bytes(mut r: Reader, len: u64) -> Vec<u8> fails { Corrupt } {
+    if len > r.end - r.at { fail Corrupt { what: r.what.clone() } }
+    let b = r.data.slice(r.at, r.at + len)
+    r.at += len
+    b
+}
+
+fn Reader.is_over(r: Reader) -> bool { r.at == r.end }
+
+fn begun(kind: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(kind)
+    out
+}
+
+fn sealed(move out: std.bytes.Bytes) -> Vec<u8> {
+    let sum = checksum(out.view_of())
+    out.push_u64_le(sum)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `n` in text whose order is that of the numbers.
+fn padded(n: u64) -> str { let s = "$n"; "${"0".repeat(12 - s.len())}$s" }
+
+// ---------------------------------------------------------------------------
+// Records
+
+/// Stands for the length of a value that is gone.
+priv const DELETED: u32 = u32.MAX
+
+/// How many bytes `put_record` adds beside the key and the value.
+const RECORD_HEAD: u64 = 8
+
+fn put_record(mut out: std.bytes.Bytes, r: Record) {
+    out.push_u32_le(r.key.len().to_u32())
+    out.push_u32_le(if r.value is .Some(v) { v.len().to_u32() } else { DELETED })
+    out.push_bytes(r.key.view_of())
+    if r.value is .Some(v) { out.push_bytes(v.view_of()) }
+}
+
+fn Reader.record(mut r: Reader) -> Record fails { Corrupt } {
+    let key_len = r.short()?.to_u64()
+    let value_len = r.short()?
+    let key = r.bytes(key_len)?
+    Record { key, value: if value_len == DELETED { .None } else { .Some(r.bytes(value_len.to_u64())?) } }
+}
+
+// ---------------------------------------------------------------------------
+// The log
+
+priv const LOG: str = "TRlog001"
+
+/// An object of the log: what has changed since the one before, in order. Or a
+/// seal: nothing comes after what is before it.
+enum LogObject { Changes(Vec<Record>), Seal }
+
+/// `nonce` is its writer's, so that a writer knows its own objects.
+fn LogObject.encode(o: LogObject, nonce: u64) -> Vec<u8> {
+    let out = begun(LOG)
+    out.push_u64_le(nonce)
+    match o {
+        .Seal => out.push_u64_le(0),
+        .Changes(records) => {
+            out.push_u64_le(1)
+            for r in records { put_record(mut out, r) }
+        },
+    }
+    sealed(move out)
+}
+
+fn LogObject.decode(move data: Vec<u8>, key: str) -> LogObject fails { Corrupt } {
+    let r = Reader.open(move data, LOG, key)?
+    let _ = r.number()?
+    if r.number()? == 0 { return .Seal }
+    let records: Vec<Record> = []
+    while !r.is_over() { records.push(r.record()?) }
+    .Changes(records)
+}
+
+fn log_prefix(epoch: u64) -> str { "log/${padded(epoch)}/" }
+
+fn log_key(epoch: u64, number: u64) -> str { "${log_prefix(epoch)}${padded(number)}" }
+
+fn number_of(key: str) -> u64 fails { Corrupt } { std.num.parse_u64(key[key.len() - 12..key.len()]) catch { _ => fail Corrupt { what: key.clone() } } }
+
+// ---------------------------------------------------------------------------
+// The manifest
+
+priv const MANIFEST: str = "TRman001"
+const MANIFEST_KEY: str = "manifest"
+
+/// The log of one epoch from object `from` on, and before `upto` if it is over.
+@derive(Copy, Eq, Show) struct LogPart {
+    epoch: u64
+    from: u64
+    upto: Option<u64>
+}
+
+/// The `number`th object that the server of `epoch` wrote beside its log. No two
+/// objects ever have the same.
+@derive(Copy, Eq, Show, Hash) struct ObjectId {
+    epoch: u64
+    number: u64
+}
+
+fn ObjectId.put(o: ObjectId, mut out: std.bytes.Bytes) { out.push_u64_le(o.epoch); out.push_u64_le(o.number) }
+
+fn Reader.object_id(mut r: Reader) -> ObjectId fails { Corrupt } { let epoch = r.number()?; ObjectId { epoch, number: r.number()? } }
+
+fn run_key(o: ObjectId) -> str { "runs/${padded(o.epoch)}.${padded(o.number)}" }
+
+/// A sorted run (run.blood) of one table.
+@derive(Copy, Eq, Show) struct RunRef {
+    id: ObjectId
+    table: u8
+    /// Where its index begins, which is the rest of it.
+    index_at: u64
+    bytes: u64
+    records: u64
+}
+
+/// What the store is made of. The one object that is ever replaced.
+struct Manifest {
+    /// Counts the servers that have had the store.
+    epoch: u64
+    /// The present one's.
+    nonce: u64
+    /// The present server's too, and the same each time that it takes the store.
+    owner: u64 = 0
+    /// Servers before this one left nothing that has to be looked for.
+    swept: u64 = 0
+    /// The oldest first.
+    runs: Vec<RunRef> = []
+    /// The changes since, in order. The last part is the present server's.
+    logs: Vec<LogPart>
+}
+
+fn Manifest.encode(m: Manifest) -> Vec<u8> {
+    let out = begun(MANIFEST)
+    out.push_u64_le(m.epoch)
+    out.push_u64_le(m.nonce)
+    out.push_u64_le(m.owner)
+    out.push_u64_le(m.swept)
+    out.push_u64_le(m.runs.len())
+    for r in m.runs { r.id.put(mut out); out.push_u64_le(r.table.to_u64()); out.push_u64_le(r.index_at); out.push_u64_le(r.bytes); out.push_u64_le(r.records) }
+    out.push_u64_le(m.logs.len())
+    for p in m.logs { out.push_u64_le(p.epoch); out.push_u64_le(p.from); out.push_u64_le(p.upto ?? std.u64.MAX) }
+    sealed(move out)
+}
+
+fn Manifest.decode(move data: Vec<u8>) -> Manifest fails { Corrupt } {
+    let r = Reader.open(move data, MANIFEST, MANIFEST_KEY)?
+    let epoch = r.number()?
+    let nonce = r.number()?
+    let owner = r.number()?
+    let swept = r.number()?
+    let runs: Vec<RunRef> = []
+    for _ in 0..r.number()? {
+        let id = r.object_id()?
+        let table = r.number()?.to_u8()
+        let index_at = r.number()?
+        let bytes = r.number()?
+        runs.push(RunRef { id, table, index_at, bytes, records: r.number()? })
+    }
+    let logs: Vec<LogPart> = []
+    for _ in 0..r.number()? {
+        let epoch = r.number()?
+        let from = r.number()?
+        let upto = r.number()?
+        logs.push(LogPart { epoch, from, upto: if upto == std.u64.MAX { .None } else { .Some(upto) } })
+    }
+    Manifest { epoch, nonce, owner, swept, runs, logs }
+}

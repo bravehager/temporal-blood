@@ -6,6 +6,11 @@
 //!         RATE is how many start a second, if OPEN are enough for that
 //!     temporal-perf-rust start ADDRESS QUEUE ID
 //!     temporal-perf-rust calls ADDRESS QUEUE OPEN SECONDS
+//!     temporal-perf-rust cold ADDRESS QUEUE N FILL OPEN READERS RATE SECONDS
+//!         runs FILL workflows of N activities, and then measures `calls` with
+//!         OPEN at once, first alone and then beside READERS that read the
+//!         histories of those workflows, RATE a second together, or as fast as
+//!         they can if it is 0
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
 use std::{
@@ -220,6 +225,78 @@ async fn main() -> anyhow::Result<()> {
                 let mut took: Vec<_> = all.iter().map(|t| t[i]).collect();
                 took.sort();
                 println!("{what}: p50 {:.1} ms, p99 {:.1} ms", at(&took, 0.5), at(&took, 0.99));
+            }
+        }
+        "cold" => {
+            let queue = args[2].clone();
+            let n: Vec<u64> = args[3..9].iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
+            let (size, fill, open, readers, rate, seconds) = (n[0], n[1], n[2], n[3], n[4], n[5]);
+            let c = Arc::new(c);
+            let tasks = (0..100).map(|k| {
+                let (c, queue) = (c.clone(), queue.clone());
+                tokio::spawn(async move {
+                    for i in (k..fill).step_by(100) {
+                        one(&c, &queue, "steps", size, format!("cold-{i}")).await?;
+                    }
+                    anyhow::Ok(())
+                })
+            });
+            for t in futures::future::join_all(tasks).await {
+                t??;
+            }
+            for beside in [0, readers] {
+                let from = Instant::now();
+                let until = from + Duration::from_secs(seconds);
+                let reading = (0..beside).map(|k| {
+                    let c = c.clone();
+                    tokio::spawn(async move {
+                        let mut took = vec![];
+                        // Each reads its own part of them, in no order.
+                        let mut i = k * 7_919;
+                        while Instant::now() < until {
+                            if rate > 0 {
+                                let due = Duration::from_secs_f64((k + beside * took.len() as u64) as f64 / rate as f64);
+                                tokio::time::sleep(due.saturating_sub(from.elapsed())).await;
+                            }
+                            i = (i + 104_729) % fill;
+                            let begun = Instant::now();
+                            let h = c.get_workflow_handle::<Steps>(format!("cold-{i}"));
+                            let events = h.fetch_history(WorkflowFetchHistoryOptions::default()).into_events().await?.len() as u64;
+                            anyhow::ensure!(events == 5 + 6 * size, "{} has {events} events", format!("cold-{i}"));
+                            took.push(begun.elapsed());
+                        }
+                        anyhow::Ok(took)
+                    })
+                });
+                let reading: Vec<_> = reading.collect();
+                let calling: Vec<_> = (0..open).map(|k| {
+                    let (c, queue) = (c.clone(), queue.clone());
+                    tokio::spawn(async move {
+                        let mut took = vec![];
+                        while Instant::now() < until {
+                            took.push(calls(&c, &queue, format!("calls-{}-{beside}-{k}-{}", std::process::id(), took.len())).await?);
+                        }
+                        anyhow::Ok(took)
+                    })
+                }).collect();
+                let (mut all, mut read) = (vec![], vec![]);
+                for t in futures::future::join_all(calling).await {
+                    all.extend(t??);
+                }
+                for t in futures::future::join_all(reading).await {
+                    read.extend(t??);
+                }
+                print!("{beside} readers: {} workflows", all.len());
+                for (i, what) in ["start", "signal", "update"].into_iter().enumerate() {
+                    let mut took: Vec<_> = all.iter().map(|t| t[i]).collect();
+                    took.sort();
+                    print!(" | {what} {:.1} / {:.1} / {:.1}", at(&took, 0.5), at(&took, 0.99), at(&took, 1.0));
+                }
+                if !read.is_empty() {
+                    read.sort();
+                    print!(" | {} histories {:.1} / {:.1} / {:.1}", read.len(), at(&read, 0.5), at(&read, 0.99), at(&read, 1.0));
+                }
+                println!();
             }
         }
         _ => {

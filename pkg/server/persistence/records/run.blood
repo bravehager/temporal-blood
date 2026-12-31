@@ -1,0 +1,175 @@
+/// Sorted runs: objects with records in the order of their keys, never changed
+/// once they are written.
+///
+/// The records are in blocks, each with its own checksum, so that one can be
+/// read without the others. The index comes last: where each block is, with
+/// its first key, and a filter that says which groups of keys can't be there.
+namespace temporal.server.persistence.records
+
+/// How large a block gets before it ends. A record isn't cut in two.
+const BLOCK_BYTES: u64 = 16_384
+
+priv const BLOCK: str = "TRblk001"
+priv const INDEX: str = "TRidx001"
+
+struct BlockAt {
+    at: u64
+    len: u64
+    first: Vec<u8>
+}
+
+/// What is known of a run without reading its blocks.
+struct RunIndex {
+    blocks: Vec<BlockAt>
+    last: Vec<u8>
+    filter: Filter
+}
+
+// ---------------------------------------------------------------------------
+// The filter
+
+/// A Bloom filter. One in a hundred groups that aren't there seems to be.
+struct Filter { bits: Vec<u8> }
+
+priv const BITS_FOR_EACH: u64 = 10
+priv const PROBES: u64 = 7
+
+priv fn hashes(group: [u8]) -> (u64, u64) {
+    let a = std.hash.Xxh64.new(1)
+    a.update(group)
+    let b = std.hash.Xxh64.new(2)
+    b.update(group)
+    (a.finish(), b.finish() | 1)
+}
+
+priv fn Filter.new(groups: u64) -> Filter { Filter { bits: Vec.filled(groups * BITS_FOR_EACH / 8 + 8, 0u8) } }
+
+@overflow(wrap) priv fn probe(h: (u64, u64), i: u64, bits: u64) -> u64 { (h.0 + i * h.1) % bits }
+
+priv fn Filter.add(mut f: Filter, group: [u8]) {
+    let h = hashes(group)
+    for i in 0..PROBES { let n = probe(h, i, f.bits.len() * 8); f.bits[n / 8] = f.bits[n / 8] | (1u8 << (n % 8).to_u8()) }
+}
+
+/// False if no key of that group is in the run.
+fn Filter.may_have(f: Filter, group: [u8]) -> bool {
+    let h = hashes(group)
+    for i in 0..PROBES { let n = probe(h, i, f.bits.len() * 8); if f.bits[n / 8] & (1u8 << (n % 8).to_u8()) == 0 { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+/// A run while it is put together. Records come in the order of their keys.
+struct RunWriter {
+    priv out: std.bytes.Bytes
+    priv block: std.bytes.Bytes
+    priv first: Vec<u8> = []
+    priv last: Vec<u8> = []
+    priv blocks: Vec<BlockAt> = []
+    priv groups: Vec<Vec<u8>> = []
+    priv records: u64 = 0
+}
+
+fn RunWriter.new() -> RunWriter { RunWriter { out: std.bytes.Bytes.new(), block: begun(BLOCK) } }
+
+fn RunWriter.add(mut w: RunWriter, r: Record) {
+    if w.block.len() == BLOCK.len() { w.first = r.key.clone() }
+    put_record(mut w.block, r)
+    let group = group_in(r.key.view_of())
+    if w.groups.is_empty() || w.groups[w.groups.len() - 1].view_of() != group { w.groups.push(group.to_vec()) }
+    w.last = r.key.clone()
+    w.records += 1
+    if w.block.len() >= BLOCK_BYTES { w.end_block() }
+}
+
+priv fn RunWriter.end_block(mut w: RunWriter) {
+    let data = sealed(std.mem.replace(mut w.block, begun(BLOCK)))
+    w.blocks.push(BlockAt { at: w.out.len(), len: data.len(), first: w.first.clone() })
+    w.out.push_bytes(data.view_of())
+}
+
+/// The object, and what the manifest and a reader need to know of it.
+fn RunWriter.finish(move w: RunWriter, id: ObjectId, table: u8) -> (Vec<u8>, RunRef, RunIndex) {
+    if w.block.len() > BLOCK.len() { w.end_block() }
+    let filter = Filter.new(w.groups.len())
+    for g in w.groups { filter.add(g.view_of()) }
+    let index_at = w.out.len()
+    let index = begun(INDEX)
+    index.push_u64_le(w.blocks.len())
+    for b in w.blocks { index.push_u64_le(b.at); index.push_u64_le(b.len); index.push_u64_le(b.first.len()); index.push_bytes(b.first.view_of()) }
+    index.push_u64_le(w.last.len())
+    index.push_bytes(w.last.view_of())
+    index.push_u64_le(filter.bits.len())
+    index.push_bytes(filter.bits.view_of())
+    w.out.push_bytes(sealed(move index).view_of())
+    let RunWriter { out, last, blocks, records, .. } = move w
+    let data = std.bytes.Bytes.into_vec(move out)
+    let run = RunRef { id, table, index_at, bytes: data.len(), records }
+    (data, run, RunIndex { blocks, last, filter })
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+fn RunIndex.decode(move data: Vec<u8>, what: str) -> RunIndex fails { Corrupt } {
+    let r = Reader.open(move data, INDEX, what)?
+    let blocks: Vec<BlockAt> = []
+    for _ in 0..r.number()? {
+        let at = r.number()?
+        let len = r.number()?
+        blocks.push(BlockAt { at, len, first: { let n = r.number()?; r.bytes(n)? } })
+    }
+    let last = { let n = r.number()?; r.bytes(n)? }
+    RunIndex { blocks, last, filter: Filter { bits: { let n = r.number()?; r.bytes(n)? } } }
+}
+
+fn RunIndex.size(x: RunIndex) -> u64 { x.blocks.len() * 80 + x.filter.bits.len() }
+
+/// The block that has `key` if the run has it, or the first with a later one.
+/// As many as there are blocks if all keys are before it.
+fn RunIndex.block_for(x: RunIndex, key: [u8]) -> u64 {
+    if is_before(x.last.view_of(), key) { return x.blocks.len() }
+    // How many blocks begin at `key` or before it.
+    let begun = loop (lo: u64 = 0, hi: u64 = x.blocks.len()) {
+        if lo == hi { break lo }
+        let mid = lo + (hi - lo) / 2
+        if is_before(key, x.blocks[mid].first.view_of()) { continue(lo, mid) } else { continue(mid + 1, hi) }
+    }
+    if begun == 0 { 0 } else { begun - 1 }
+}
+
+fn records_in(move data: Vec<u8>, what: str) -> Vec<Record> fails { Corrupt } {
+    let r = Reader.open(move data, BLOCK, what)?
+    let out: Vec<Record> = []
+    while !r.is_over() { out.push(r.record()?) }
+    out
+}
+
+priv fn numbered(n: u64) -> Vec<u8> { key_of(2, in_order(n / 10), in_order(n)) }
+
+test "a run has what was put in it, and its index finds it" {
+    let w = RunWriter.new()
+    for n in 0..3_000u64 { w.add(Record { key: numbered(n * 2), value: if n % 7 == 0 { .None } else { .Some(Vec.filled(100, (n % 256).to_u8())) } }) }
+    let (data, run, _) = w.finish(ObjectId { epoch: 1, number: 1 }, 2)
+    let index = RunIndex.decode(data.slice(run.index_at, data.len()), "index") catch {
+        c => { std.test.fail_msg("$c"); return },
+    }
+    assert run.records == 3_000 && index.blocks.len() > 10
+    for n in [0u64, 1, 2, 1_999, 2_000, 5_998] {
+        let b = index.blocks[index.block_for(numbered(n).view_of())]
+        let records = records_in(data.slice(b.at, b.at + b.len), "block") catch {
+        c => { std.test.fail_msg("$c"); return },
+    }
+        assert records.any({ r => r.key == numbered(n) }) == (n % 2 == 0)
+    }
+    assert index.block_for(numbered(5_999).view_of()) == index.blocks.len()
+    let wrong: u64 = 0
+    for n in 0..600u64 { assert index.filter.may_have(group_in(numbered(n * 10).view_of())) }
+    for n in 1_000..2_000u64 { if index.filter.may_have(group_in(numbered(n * 10).view_of())) { wrong += 1 } }
+    assert wrong < 40
+    let bad = data.slice(0, index.blocks[0].len)
+    bad[50] = bad[50] ^ 1
+    assert (try records_in(bad, "block")) is .Err(_)
+}
