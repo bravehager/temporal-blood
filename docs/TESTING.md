@@ -45,7 +45,11 @@ Provide what the workflow uses inside the loop, so every run starts afresh. A wo
 
 ## Simulate faults at random
 
-`simulate` finds what takes several faults, or an unusual order of tasks. A property says what must hold in every such run, and `check` tries it on many:
+`simulate` finds what takes several faults, or an unusual order of tasks. Faults stop after a while, so a correct workflow always finishes. There are two ways to run it many times.
+
+### The same test in both ways
+
+With `check`, the test is a function that takes a tape, a property:
 
 ```blood
 layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker }
@@ -53,9 +57,8 @@ layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payment
 @derive(temporal.testing.Property)
 fn charged_once(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
     provide { Shop } {
-        let order = "order-${tape.pick(100)}"
-        let _ = temporal.testing.simulate(mut tape, checkout_workflow, order)?
-        assert Ledger.charges(order) == 1
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+        assert Ledger.charges("order-1") == 1
     }
 }
 
@@ -64,30 +67,14 @@ test "an order is charged once" {
 }
 ```
 
-Faults stop after a while, so a correct workflow always finishes.
-
-### Many cases
-
-The tape gives each case its input and its faults. Draw input from it with `tape.pick(100)`, a number below 100, or `tape.vec(20) { mut t => .. }`, a list of up to 20. What the case uses goes in a `provide` of its own, so each starts afresh. A case fails if an `assert` in it does, if it raises a failure, or if it traps.
-
-`check` runs 1,000 cases on all cores, which takes about a second for a small workflow. `check(charged_once_property, cases: 10_000)` runs more. With `--release` they run four to five times as fast.
-
-When a case fails, `check` looks for a smaller one that fails too: with less input, fewer faults and round times. That takes a few seconds. It prints what happened in that one, what was wrong, and a token. With the token as `replay`, only that case runs. The smallest found can still have a fault that isn't needed. Lists from `tape.vec` get shorter more easily than those from a loop up to `tape.pick(20)`.
-
-The cases are the same each time, so a test doesn't fail one day and pass the next. To try others, set the first seed. In CI, for one, a job that isn't required can try new ones each time:
-
 ```sh
-TEMPORAL_PROPERTY_SEED=$((GITHUB_RUN_NUMBER * 100000)) blood test --release -k "an order is charged once"
+blood test -k "an order is charged once"
 ```
 
-An `assert` that fails ends the whole process. So `check` runs the cases in a second one, which runs the same test from its start. Do nothing before `check` in a test that mustn't happen twice.
-
-### One run for each seed
-
-A test with a seed and a tape needs no function of its own:
+With a seed, the test itself takes the tape:
 
 ```blood
-test "an order is charged once" (seed: u64, mut tape: std.Tape) {
+test "an order is charged once, for each seed" (seed: u64, mut tape: std.Tape) {
     provide { Shop } {
         let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
         assert Ledger.charges("order-1") == 1
@@ -95,15 +82,42 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-`blood test` runs it for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--release --seeds 0:500`. It stops at the first that fails and prints how to repeat it.
+```sh
+blood test --release -k "for each seed" --seeds 0:500
+```
 
-| | Property | Test with a seed |
+| | `check` | With a seed |
 |---|---|---|
-| Runs by default | 1,000 | 8 |
-| 1,000 runs of a workflow with 4 activities, `--release` | 0.2 s | 3.5 s |
-| A failure | The smallest case found | The run as it was |
-| To repeat one | `replay: "bt1_.."` in the test | `--seeds 57:1` |
-| Good for | What must always hold | A few runs, and looking at one seed |
+| Best for | What must always hold | A quick random test, or a look at one seed |
+| Cases | 1,000, or `cases: 10_000` | 8, or `--seeds 0:500` |
+| Cases per second, `--release` | 15,000 | 480 |
+| Cases per second, not optimized | 3,000 | 250 |
+| Cores | All | One |
+| A failure shows | The smallest case it finds, and what was wrong | The case as it was |
+| To repeat it | `replay: "bt1_.."`, which it prints | `--seeds 57:1`, which it prints |
+| To try new cases | `TEMPORAL_PROPERTY_SEED=5000` | `--seeds 5000:500` |
+
+The speed is for this test, on a virtual machine with 4 cores at 2.1 GHz.
+
+Take `check`, unless you want one quick random test or one exact seed.
+
+### More about `check`
+
+One property can have a quick test and a long one:
+
+```blood
+@tag("slow")
+test "an order is charged once, in many cases" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property, cases: 10_000) }
+}
+```
+
+- **Input.** The tape gives a case its input too: `tape.pick(100)` is a number below 100, and `tape.vec(20) { mut t => .. }` a list of up to 20. Such a list gets shorter more easily than one from a loop up to `tape.pick(20)`.
+- **What fails a case.** An `assert`, a failure that it raises, a trap, or taking more than 10 seconds. What a case uses goes in a `provide` of its own, so each starts afresh.
+- **The smallest case.** `check` looks up to 10 seconds for a smaller case that fails too: with less input, fewer faults and round times. What it finds can still have a fault that isn't needed.
+- **The same cases each time**, so a test doesn't fail one day and pass the next. `TEMPORAL_PROPERTY_SEED` sets the first seed. A job in CI can try new ones each time with `TEMPORAL_PROPERTY_SEED=$((GITHUB_RUN_NUMBER * 100000))`.
+- **Time.** `blood test` stops a test after 30 seconds. For more cases than fit in that, add `--timeout 300`.
+- **Other processes.** An `assert` that fails ends its process. So `check` runs the cases in a second one, which runs the same test from its start. Do nothing before `check` that mustn't happen twice.
 
 ### What goes wrong
 
@@ -681,7 +695,7 @@ Four things make a difference on your side:
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
 | What a workflow with handlers does in every order of signals and updates | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
-| What must hold when several do, in any order | `simulate` in a [property](#many-cases) |
+| What must hold when several do, in any order | `simulate` in a [property](#the-same-test-in-both-ways) |
 | What must hold when Temporal is slow or down, or all your workers are | `simulate` with `during` |
 | What must hold when activities fail for good | `simulate` with `activities_fail` |
 | What must hold wherever the workflow is terminated | `each_termination` |

@@ -61,7 +61,7 @@ Case 2 of 1000 fails, with seed 1. Above is the smallest found that fails too, i
 
 Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes.
 
-For a few runs, [a test with a seed](docs/TESTING.md#one-run-for-each-seed) is shorter:
+For a few runs, [a test with a seed](docs/TESTING.md#the-same-test-in-both-ways) is shorter:
 
 ```blood
 test "an order is charged once" (seed: u64, mut tape: std.Tape) {
