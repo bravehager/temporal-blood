@@ -624,6 +624,23 @@ The tasks for visibility are done late and in any order here, and its store fail
 
 It has the same two tests of the checks, with the planted bugs in `child_bugs`, `visibility_bugs` and `cron_bugs`.
 
+### Deleting workflows
+
+`tests/deletion_sim.blood` runs a few workflows that take a while, continue as new or have a child, and a client that starts, signals, resets, terminates and deletes them, open or closed, by the workflow ID or a run. The faults, shards and hosts are those of parents and children, so a deletion stops between any two of its writes. Every run is checked for these:
+
+- A run that the server took a request to delete goes, and no other run does.
+- A run that is there has all its events, though the one it shares them with is deleted.
+- The current run of a workflow ID is there. It is the last one, unless that is deleted.
+- A parent hears of the end of a child that is deleted, and every workflow that is left closes.
+- When no visibility task waits, visibility has the runs that are there and no others.
+- Once every run is deleted and time has passed, no store has anything left.
+
+```sh
+blood test tests -k 'deleting workflows under faults' --seeds 0:250   # 2000 runs
+```
+
+It has the same two tests of the checks, with the planted bugs in `deletion_bugs`.
+
 ### Schedules
 
 `tests/machine_sim.blood` runs one schedule, which is a workflow of the server's own. It starts a workflow every few seconds, sometimes with jitter, an end or a limited number of actions, under each overlap policy. What it starts completes, fails, continues as new or waits to be stopped. A client triggers, backfills, pauses, resumes and changes the schedule, and cancels, terminates and resets what it started. The faults, shards and hosts are those of parents and children. Every run is checked for these:
@@ -701,7 +718,7 @@ The stores in memory and those in SQLite run the same simulation from the same t
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`) and for deleting workflows (`tests/deletion_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 
