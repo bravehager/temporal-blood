@@ -1,0 +1,494 @@
+/// A simulation of batch operations (docs/TESTING.md#batch-operations): jobs
+/// that terminate, cancel, signal, delete or reset workflows, by a query or a list,
+/// while a client and workers do something to the same workflows, and may stop a
+/// job. The faults are those of family_sim.blood.
+namespace temporal.tests.batch
+
+@derive(Copy, Eq, Show) pub enum Invariant {
+    /// Calls fail only as they should.
+    NoUnexpectedErrors
+    /// Every job ends once the faults are over.
+    Liveness
+    /// A job that completes has done its operation to each target that was still
+    /// there to do it to.
+    EveryTargetDone
+    /// And to each of them once.
+    DoneOnce
+    /// It touches nothing else.
+    OthersUntouched
+    /// It counts each target, and none as failed that could be done.
+    CountsMatch
+    /// It does no more than its limit allows, over any time.
+    LimitHolds
+    /// It does nothing once it is stopped.
+    StoppedStops
+    /// Only one is open at a time.
+    OneAtATime
+    /// A list of the jobs shows how they ended.
+    ListedAsIs
+}
+
+/// What happened, to see that the invariants had something to check.
+@derive(Copy, Eq, Hash, Show) pub enum Coverage {
+    Terminated, Canceled, Signaled, Deleted, Reset
+    ByQuery, ByList
+    SeveralPages
+    /// It had to wait for its limit.
+    Waited
+    /// A target closed or went by itself after the job began.
+    ClosedBefore, GoneBefore
+    /// A target was tried again.
+    TriedAgain
+    Stopped, StoppedInWait
+    /// It went on after a restart.
+    RestartedInJob
+    SecondRefused
+}
+
+pub fn all_coverage() -> [Coverage; 16] {
+    [.Terminated, .Canceled, .Signaled, .Deleted, .Reset, .ByQuery, .ByList, .SeveralPages, .Waited, .ClosedBefore, .GoneBefore, .TriedAgain, .Stopped, .StoppedInWait, .RestartedInJob, .SecondRefused]
+}
+
+pub struct Violation { pub invariant: Invariant, pub detail: str }
+
+pub struct Report {
+    pub faults: str
+    pub steps: u64
+    pub violations: Vec<Violation>
+    pub covered: Set<Coverage>
+    pub log: Vec<str>
+}
+
+pub fn Report.violated(r: Report, inv: Invariant) -> bool { r.violations.any { v => v.invariant == inv } }
+
+pub fn Report.show(r: Report) -> str {
+    let s = "faults [${r.faults}] steps ${r.steps}\n"
+    for v in r.violations { s.push("  FAIL ${v.invariant}: ${v.detail}\n") }
+    if r.violations.is_empty() { return s }
+    s.push("  last events:\n")
+    for i in (if r.log.len() > 80 { r.log.len() - 80 } else { 0 })..r.log.len() { s.push("    ${r.log[i]}\n") }
+    s
+}
+
+/// Something that happens at a time.
+enum Delivery {
+    /// A worker answers the workflow task it holds.
+    Answer(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+    /// A client does this to one of the workflows, or starts another.
+    Terminate, Delete, Start
+    /// Something about a job.
+    Job, SecondJob, Stop
+}
+
+priv struct Pending { due: std.time.Timestamp, what: Delivery }
+
+@derive(Copy, Eq, Show) priv enum Deed { Terminate, Cancel, Signal, Delete, Reset }
+
+/// A job that the client started.
+priv struct Job {
+    id: str
+    deed: Deed
+    by_query: bool
+    /// How many a second it may do.
+    rate: f64
+    /// The runs that it has to do it to, as far as the client knows.
+    targets: Vec<str>
+    /// How many it names, with those that don't exist.
+    listed: u64
+    page: u64
+    stop_asked: bool = false
+    /// When it ended, and how.
+    end: Option<(std.time.Timestamp, temporal.server.persistence.executions.RunStatus)> = .None
+    checked: bool = false
+}
+
+/// What a job did to a run.
+priv struct Mark { job: str, run_id: str, at: std.time.Timestamp }
+
+priv struct Run {
+    run_id: str
+    state: temporal.server.persistence.executions.MutableState
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+priv struct Sim {
+    step: u64 = 0
+    calls: u64 = 0
+    started: u64 = 0
+    pending: Vec<Pending> = []
+    violations: Vec<Violation> = []
+    covered: Set<Coverage> = Set.new()
+    log: Vec<str> = []
+    jobs: Vec<Job> = []
+    /// By run ID, those that are gone too.
+    seen: Map<str, Run> = Map.new()
+    /// The runs that the client itself deleted.
+    dropped: Set<str> = Set.new()
+}
+
+priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+priv fn Sim.note(mut s: Sim, msg: str) needs { std.sys.Clock } { s.log.push("[${s.step} @${temporal.testing.internal.seconds_text(std.time.between(temporal.internal.epoch(), now()))}] $msg") }
+
+priv fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } {
+    s.note("FAIL $inv: $detail")
+    s.violations.push(Violation { invariant: inv, detail: detail.clone() })
+}
+
+priv fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
+
+/// Every run, or `.None` if a fault hides one.
+priv fn all_runs() -> Option<Vec<Run>> needs { temporal.server.persistence.executions.Executions } {
+    let read: Result<Vec<Run>, temporal.server.persistence.executions.Executions.Error> = try {
+        let out: Vec<Run> = []
+        for run_id in temporal.server.persistence.executions.Executions.runs()? {
+            out.push(Run { run_id: run_id.clone(), state: temporal.server.persistence.executions.Executions.load(run_id)?, events: temporal.server.persistence.executions.Executions.history(run_id)? })
+        }
+        out
+    }
+    read.ok()
+}
+
+/// Every run, however often the store fails first.
+priv fn sure_runs() -> Vec<Run> needs { temporal.server.persistence.executions.Executions } {
+    for _ in 0..1_000u64 { if all_runs() is .Some(runs) { return runs } }
+    []
+}
+
+priv fn Run.is_open(r: Run) -> bool { r.state.status == .Running }
+priv fn Run.is_job(r: Run) -> bool { r.state.workflow_type.starts_with("temporal-sys-") }
+priv fn Run.is_target(r: Run) -> bool { r.state.workflow_type == "work" }
+
+/// What the job called `job` did to the run. Its reason is its ID. A run that a
+/// reset made begins with what others did to the one before.
+priv fn Run.marks(r: Run, job: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    // An event that waits for the end of a workflow task isn't in history yet.
+    let events = r.events.clone()
+    for b in r.state.buffered { events.push(b.event.clone()) }
+    let is_fork = r.state.original_execution_run_id != r.run_id
+    for e in events {
+        let at = temporal.internal.from_wire_timestamp(e.event_time) ?? temporal.internal.epoch()
+        if is_fork && at <= r.state.start_time && !(e.event_type is .WorkflowTaskFailed) { continue }
+        let (by, on) = match e.attributes {
+            .Some(.WorkflowExecutionTerminatedEventAttributes(a)) if a.identity == "batch" => (a.reason.clone(), r.run_id.clone()),
+            .Some(.WorkflowExecutionCancelRequestedEventAttributes(a)) => (a.cause.clone(), r.run_id.clone()),
+            .Some(.WorkflowExecutionSignaledEventAttributes(a)) => (a.signal_name.clone(), r.run_id.clone()),
+            .Some(.WorkflowTaskFailedEventAttributes(a)) if a.new_run_id == r.run_id => (if a.failure is .Some(f) { f.message.clone() } else { "" }, a.base_run_id.clone()),
+            _ => continue,
+        }
+        if by == job { out.push(Mark { job: by, run_id: on, at }) }
+    }
+    out
+}
+
+priv fn soon(lo_ms: u64, span_ms: u64) -> std.time.Timestamp needs { temporal.testing.internal.Chaos, std.sys.Clock } { temporal.internal.later(now(), std.time.millis((lo_ms + temporal.testing.internal.Chaos.pick(span_ms)).to_i64())) }
+
+priv fn named(workflow_id: str, run_id: str) -> temporal.api.common.v1.WorkflowExecution { temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone(), run_id: run_id.clone() } }
+
+// ---------------------------------------------------------------------------
+// The client and the workers
+
+/// How often a client tries a call.
+priv const MAX_TRIES: u64 = 200
+
+/// True if the call is worth another try.
+priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.internal.Chaos } {
+    s.note("$what: ${e.kind}: ${e.message}")
+    match e.kind {
+        .Unavailable => { temporal.tests.moves.time_passes(); true },
+        .NotFound | .AlreadyExists => false,
+        .ResourceExhausted if e.message.contains("concurrent batch") => false,
+        .InvalidArgument if temporal.internal.Error.is_unhandled_command(e) => false,
+        _ => { s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}"); false },
+    }
+}
+
+/// Makes a call until it goes well or can't. Gives the last error.
+priv fn Sim.call(mut s: Sim, what: str, f: () -> Result<(), temporal.Error>) -> Option<temporal.Error> needs { std.sys.Clock, temporal.server.Memory, temporal.testing.internal.Chaos } {
+    s.calls += 1
+    for _ in 0..MAX_TRIES {
+        match f() {
+            .Ok(_) => { s.note(what); return .None },
+            .Err(e) => if !s.again(what, e) { return .Some(e) },
+        }
+    }
+    .Some(temporal.Error { kind: .Unavailable, message: "too many tries" })
+}
+
+/// Another workflow. One in five is of a type that no job is for.
+priv fn Sim.start(mut s: Sim) needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    s.started += 1
+    let id = "w${s.started}"
+    let name = if s.started % 5 == 0 { "other" } else { "work" }
+    let _ = s.call("start $id as $name") { => try { let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: name.clone() }), task_queue: temporal.internal.task_queue("q"), request_id: "start-$id" })? } }
+}
+
+priv fn operation(deed: Deed, id: str) -> temporal.api.workflowservice.v1.StartBatchOperationRequest_Operation needs { temporal.testing.internal.Chaos } {
+    match deed {
+        .Terminate => .TerminationOperation(temporal.api.batch.v1.BatchOperationTermination { identity: "batch" }),
+        .Cancel => .CancellationOperation(temporal.api.batch.v1.BatchOperationCancellation { identity: "batch" }),
+        .Signal => .SignalOperation(temporal.api.batch.v1.BatchOperationSignal { signal: id.clone(), identity: "batch" }),
+        .Delete => .DeletionOperation(temporal.api.batch.v1.BatchOperationDeletion { identity: "batch" }),
+        .Reset => .ResetOperation(temporal.api.batch.v1.BatchOperationReset { identity: "batch", options: .Some(temporal.api.common.v1.ResetOptions { target: .Some(if temporal.testing.internal.Chaos.pick(2) == 0 { .FirstWorkflowTask(google.protobuf.Empty {}) } else { .LastWorkflowTask(google.protobuf.Empty {}) }) }) }),
+    }
+}
+
+/// Starts a job, if visibility has every run by now.
+priv fn Sim.begin_job(mut s: Sim) needs { temporal.BatchOperations, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
+    let runs = if (try temporal.server.has_unrecorded()) == .Ok(false) { all_runs() } else { Option<Vec<Run>>.None }
+    let .Some(runs) = runs else { s.pending.push(Pending { due: soon(200, 2_000), what: .Job }); return }
+    let id = "job-${s.jobs.len() + 1}"
+    let deed = [Deed.Terminate, .Cancel, .Signal, .Signal, .Delete, .Reset][temporal.testing.internal.Chaos.pick(6)]
+    let by_query = temporal.testing.internal.Chaos.pick(2) == 0
+    let rate = [0.0f64, 0.0, 20.0, 4.0, 1.0][temporal.testing.internal.Chaos.pick(5)]
+    let page = 1 + temporal.testing.internal.Chaos.pick(6)
+    let targets: Vec<Run> = [r.clone() for r in runs if r.is_target() && (r.is_open() || deed is .Delete | .Reset)]
+    if !by_query { targets.retain { r => r.run_id.byte(r.run_id.len() - 1) % 3 != 0 } }
+    let req = temporal.api.workflowservice.v1.StartBatchOperationRequest { job_id: id.clone(), reason: id.clone(), max_operations_per_second: rate.to_f32(), operation: .Some(operation(deed, id)) }
+    if by_query { req.visibility_query = "WorkflowType = 'work'" } else { req.executions = [named(r.state.workflow_id, r.run_id) for r in targets]; req.executions.push(named("nobody", "")) }
+    let listed = req.executions.len()
+    temporal.server.set_batch_page(page.to_i32())
+    let failed = s.call("$id: $deed, ${if by_query { "by query" } else { "$listed listed" }}, $rate a second, pages of $page") { => try temporal.BatchOperations.start_batch_operation(req) }
+    // The answer may have been lost, and the next try finds the job or its ID.
+    let there = sure_runs().any { r => r.is_job() && r.state.workflow_id == id }
+    if failed.is_some() && !there {
+        if failed is .Some(e) && e.kind is .ResourceExhausted { s.violate(.OneAtATime, "$id was refused, and no other is open") }
+        return
+    }
+    s.jobs.push(Job { id, deed, by_query, rate: if rate == 0.0 { 50.0 } else { rate }, targets: [r.run_id.clone() for r in targets], listed, page })
+}
+
+priv fn Sim.open_job(s: Sim) -> Option<u64> { s.jobs.find_index { j => j.end.is_none() } }
+
+/// The client does `what`.
+priv fn Sim.disturb(mut s: Sim, what: Delivery) needs { temporal.Frontend, temporal.BatchOperations, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
+    match what {
+        .Start => s.start(),
+        // One after another, so that each knows what it is for.
+        .Job => if s.open_job().is_some() { s.pending.push(Pending { due: soon(500, 3_000), what: .Job }) } else { s.begin_job() },
+        .SecondJob => {
+            let .Some(i) = s.open_job() else { return }
+            // It is refused once visibility knows of the first.
+            if (try temporal.server.has_unrecorded()) != .Ok(false) { return }
+            let req = temporal.api.workflowservice.v1.StartBatchOperationRequest { job_id: "second", reason: "second", visibility_query: "WorkflowType = 'nothing'", operation: .Some(.TerminationOperation(temporal.api.batch.v1.BatchOperationTermination {})) }
+            let went = try temporal.BatchOperations.start_batch_operation(req)
+            if went is .Err(e) && e.kind is .ResourceExhausted { s.cover(.SecondRefused) }
+            if went is .Ok(_) && s.job_is_open(s.jobs[i].id) { s.violate(.OneAtATime, "a second job started beside ${s.jobs[i].id}") }
+        },
+        .Stop => {
+            let .Some(i) = s.open_job() else { return }
+            let id = s.jobs[i].id.clone()
+            s.jobs[i].stop_asked = true
+            let _ = s.call("stop $id") { => try temporal.BatchOperations.stop_batch_operation(temporal.api.workflowservice.v1.StopBatchOperationRequest { job_id: id.clone(), reason: "enough" }) }
+        },
+        .Terminate | .Delete => {
+            let runs = all_runs() ?? return
+            s.remember(runs.view_of())
+            let there: Vec<Run> = [r.clone() for r in runs if r.is_target()]
+            if there.is_empty() { return }
+            let r = there[temporal.testing.internal.Chaos.pick(there.len())]
+            let ex = Option.Some(named(r.state.workflow_id, r.run_id))
+            if what is .Terminate { let _ = s.call("terminate ${r.run_id}") { => try temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: ex.clone() }) }; return }
+            let _ = s.dropped.insert(r.run_id.clone())
+            let _ = s.call("delete ${r.run_id}") { => try temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: ex.clone() }) }
+        },
+        .Answer(_) => {},
+    }
+}
+
+priv fn Sim.job_is_open(s: Sim, id: str) -> bool needs { temporal.server.persistence.executions.Executions } { sure_runs().any { r => r.is_job() && r.state.workflow_id == id && r.is_open() } }
+
+priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let task = match try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), identity: "worker" }) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => { let _ = s.again("poll", e); return false },
+    }
+    if temporal.testing.internal.Chaos.strikes(.WorkerCrashWorkflowTask) { return true }
+    // Most go on for good.
+    let commands: Vec<temporal.api.command.v1.Command> = if temporal.testing.internal.Chaos.pick(12) == 0 { [temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) }] } else { [] }
+    s.answer(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands })
+    true
+}
+
+priv fn Sim.answer(mut s: Sim, move r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    if (try temporal.Frontend.respond_workflow_task_completed(r)) is .Err(e) && s.again("answer", e) { s.pending.push(Pending { due: soon(100, 2_000), what: .Answer(r) }) }
+}
+
+priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.BatchOperations, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
+    let t = now()
+    let .Some(i) = s.pending.find_index { p => p.due <= t } else { return false }
+    let .Some(p) = s.pending.try_remove(i) else { return false }
+    match move p.what { .Answer(r) => s.answer(r), what => s.disturb(what) }
+    true
+}
+
+/// Moves the clock to the next thing that can happen, maybe late, and has the
+/// server do what is due. False if nothing is.
+priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.scheduler.TimeZones } {
+    let target: Option<std.time.Timestamp> = (try temporal.server.next_wakeup()).ok() ?? .None
+    for p in s.pending { target = .Some(if target is .Some(x) { std.num.min(x, p.due) } else { p.due }) }
+    let .Some(target) = target else { return false }
+    let late = if temporal.testing.internal.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.internal.Chaos.pick(5_000).to_i64()) } else { std.time.seconds(0) }
+    std.sys.Clock.Test.advance(std.time.between(now(), temporal.internal.later(std.num.max(now(), target), late)))
+    s.tick()
+    true
+}
+
+priv fn Sim.tick(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, temporal.server.scheduler.TimeZones } {
+    if (try temporal.server.tick(now())) is .Err(e) && e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
+}
+
+priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.Memory, std.sys.Clock } {
+    let done = temporal.server.finished_tasks()
+    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.visibility || done.queued) || !temporal.testing.internal.Chaos.strikes(.ServerRestart) { return }
+    let what = temporal.testing.internal.Chaos.pick(3)
+    match what { 0 => temporal.server.restart(), 1 => temporal.server.restart_history(), _ => temporal.server.restart_matching() }
+    s.note(["the server restarted", "history restarted", "matching restarted"][what])
+    if what != 2 && s.open_job() is .Some(i) && s.job_is_open(s.jobs[i].id) { s.cover(.RestartedInJob) }
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+
+priv fn Sim.remember(mut s: Sim, runs: [Run]) { for r in runs { s.seen.insert(r.run_id.clone(), r.clone()) } }
+
+/// Looks at the runs that are there, and checks each job that has just ended.
+priv fn Sim.look(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.BatchOperations, std.sys.Clock } {
+    let runs = all_runs() ?? return
+    s.remember(runs.view_of())
+    for i in 0..s.jobs.len() {
+        let .Some(k) = runs.find_index { r => r.is_job() && r.state.workflow_id == s.jobs[i].id } else { continue }
+        s.look_at_job(i, runs[k])
+    }
+}
+
+priv fn Sim.look_at_job(mut s: Sim, i: u64, job: Run) needs { temporal.BatchOperations, std.sys.Clock } {
+    if job.is_open() && job.state.machine is .Some(m) && m.wake.is_some() {
+        // What is stored of it says so.
+        s.cover(if std.text.from_utf8_lossy(m.state.view_of()).contains("\"retry_at\":0") { .Waited } else { .TriedAgain })
+    }
+    if job.is_open() || s.jobs[i].checked { return }
+    s.jobs[i].end = .Some((job.state.close_time ?? now(), job.state.status))
+    // The store may fail here.
+    let .Ok(said) = try temporal.BatchOperations.describe_batch_operation(temporal.api.workflowservice.v1.DescribeBatchOperationRequest { job_id: s.jobs[i].id.clone() }) else { return }
+    s.jobs[i].checked = true
+    let j = s.jobs[i].clone()
+    s.note("${j.id} ended ${said.state}: ${said.complete_operation_count} done and ${said.failure_operation_count} failed of ${said.total_operation_count}")
+    s.cover(if j.by_query { .ByQuery } else { .ByList })
+    match job.state.status {
+        .Completed => s.check_completed(j, said),
+        .Terminated if j.stop_asked => s.cover(.Stopped),
+        _ => s.violate(.Liveness, "${j.id} ended as ${job.state.status}"),
+    }
+}
+
+priv fn Sim.check_completed(mut s: Sim, j: Job, said: temporal.api.workflowservice.v1.DescribeBatchOperationResponse) needs { std.sys.Clock } {
+    s.cover(match j.deed { .Terminate => .Terminated, .Cancel => .Canceled, .Signal => .Signaled, .Delete => .Deleted, .Reset => .Reset })
+    if j.by_query && said.total_operation_count.to_u64() > j.page { s.cover(.SeveralPages) }
+    if said.complete_operation_count + said.failure_operation_count != said.total_operation_count || (!j.by_query && said.total_operation_count.to_u64() != j.listed) { s.violate(.CountsMatch, "${j.id} has ${j.listed} targets listed, and says ${said.total_operation_count}, ${said.complete_operation_count} and ${said.failure_operation_count}") }
+    // One that has had no workflow task yet can't be reset.
+    if said.failure_operation_count > 0 && j.deed != .Reset { s.violate(.EveryTargetDone, "${j.id} gave up ${said.failure_operation_count}") }
+    let marks = s.marks(j.id)
+    for run_id in j.targets {
+        if marks.any({ m => m.run_id == run_id }) { continue }
+        let .Some(r) = s.seen.get_cloned(run_id) else { continue }
+        let gone = s.dropped.contains(run_id)
+        if gone { s.cover(.GoneBefore); continue }
+        let excused = match j.deed {
+            .Terminate | .Signal => !r.is_open(),
+            .Cancel => !r.is_open() || r.state.cancel_requested,
+            .Reset => said.failure_operation_count > 0,
+            // It goes a moment later, and `finish` looks for it.
+            .Delete => true,
+        }
+        if j.deed != .Delete && excused { s.cover(.ClosedBefore) }
+        if !excused { s.violate(.EveryTargetDone, "${j.id} did nothing to ${r.state.workflow_id} $run_id") }
+    }
+}
+
+priv fn Sim.marks(s: Sim, job: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for (_, r) in s.seen.entries() { for m in r.marks(job) { out.push(m.clone()) } }
+    out
+}
+
+/// Whether the run that a reset made may no longer be the workflow's current one:
+/// the job also reset another run of it, or the client deleted that one. The
+/// server then doesn't know the reset when it is asked again, as on Temporal's.
+priv fn Sim.may_reset_again(s: Sim, marks: [Mark], run_id: str) -> bool {
+    let .Some(r) = s.seen.get_view(run_id) else { return false }
+    if s.seen.entries().any({ x => x.1.state.workflow_id == r.state.workflow_id && s.dropped.contains(x.0) }) { return true }
+    marks.any { m => m.run_id != run_id && s.seen.get_view(m.run_id) is .Some(x) && x.state.workflow_id == r.state.workflow_id }
+}
+
+/// What can be said once it is all over.
+priv fn Sim.finish(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.BatchOperations, std.sys.Clock } {
+    let runs = all_runs() ?? []
+    for j in s.jobs.clone() {
+        let .Some((ended, status)) = j.end else { s.violate(.Liveness, "${j.id} goes on"); continue }
+        let marks = s.marks(j.id)
+        marks.sort_by { a, b => a.at.ns.cmp(b.at.ns) }
+        for i in 0..marks.len() {
+            let m = marks[i]
+            if m.at > ended { s.violate(.StoppedStops, "${j.id} ended, and then did ${m.run_id}") }
+            let is_again = marks.find_index({ x => x.run_id == m.run_id }) != .Some(i)
+            if is_again && !(j.deed == .Reset && s.may_reset_again(marks.view_of(), m.run_id)) { s.violate(.DoneOnce, "${j.id} did ${m.run_id} twice") }
+            if s.seen.get_view(m.run_id) is .Some(r) && !r.is_target() { s.violate(.OthersUntouched, "${j.id} did ${m.run_id}, a ${r.state.workflow_type}") }
+            // From this one on, no more than its burst and what came since.
+            for k in i..marks.len() {
+                let most = std.num.max(j.rate, 1.0) + j.rate * std.time.between(m.at, marks[k].at).ns.to_f64() / 1_000_000_000.0
+                if (k - i + 1).to_f64() > most + 0.01 { s.violate(.LimitHolds, "${j.id} did ${k - i + 1} in ${std.time.between(m.at, marks[k].at)}, at ${j.rate} a second"); break }
+            }
+        }
+        if status == .Terminated && !marks.is_empty() && marks.len() < j.targets.len() { s.cover(.StoppedInWait) }
+        if j.deed is .Delete && status == .Completed { for run_id in j.targets { if runs.any({ r => r.run_id == run_id }) { s.violate(.EveryTargetDone, "${j.id} left $run_id") } } }
+    }
+    for (run_id, r) in s.seen.entries() {
+        if r.is_target() || r.is_job() { continue }
+        if !runs.any({ x => x.run_id == run_id }) { s.violate(.OthersUntouched, "$run_id, a ${r.state.workflow_type}, is gone") }
+    }
+    let listed = (try temporal.BatchOperations.list_batch_operations(temporal.api.workflowservice.v1.ListBatchOperationsRequest {})).ok() ?? temporal.api.workflowservice.v1.ListBatchOperationsResponse {}
+    for j in s.jobs.clone() {
+        let want: temporal.api.enums.v1.BatchOperationState = if j.end is .Some((_, .Completed)) { .Completed } else { .Failed }
+        if !(listed.operation_info.any { x => x.job_id == j.id && x.state == want }) { s.violate(.ListedAsIs, "${j.id} should be listed as $want") }
+    }
+}
+
+/// One simulation, with faults for `chaos_steps` steps.
+pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.BatchOperations, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.scheduler.TimeZones } {
+    let s = Sim {}
+    let faults = temporal.testing.internal.Chaos.describe()
+    let moves = temporal.tests.moves.begin()
+    for _ in 0..4 + temporal.testing.internal.Chaos.pick(14) { s.start() }
+    for i in 0..2 + temporal.testing.internal.Chaos.pick(2) { s.pending.push(Pending { due: soon(i * 8_000, 6_000), what: .Job }) }
+    for _ in 0..temporal.testing.internal.Chaos.pick(12) {
+        let what: Delivery = match temporal.testing.internal.Chaos.pick(8) { 0 | 1 => .Terminate, 2 | 3 => .Delete, 4 => .SecondJob, 5 => .Stop, _ => .Start }
+        s.pending.push(Pending { due: soon(0, 30_000), what })
+    }
+    loop (idle: u64 = 0) {
+        if s.step >= max_steps { s.violate(.Liveness, "work remains after $max_steps steps"); break }
+        if s.step == chaos_steps { temporal.testing.internal.Chaos.heal(); s.note("faults healed") }
+        s.step += 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        s.may_restart()
+        if moves.step(s.step > chaos_steps) is .Some(what) { s.note(what) }
+        s.look()
+        if temporal.testing.internal.Chaos.pick(2) == 0 { if s.poll() || s.deliver_due() { continue(0) } } else if s.deliver_due() || s.poll() { continue(0) }
+        if s.pending.is_empty() && s.jobs.all({ j => j.checked }) { break }
+        if s.advance() { continue(0) }
+        if idle > 200 && s.step > chaos_steps { s.violate(.Liveness, "stuck, and nothing scheduled"); break }
+        continue(idle + 1)
+    }
+    temporal.testing.internal.Chaos.heal()
+    for i in 0..60u64 {
+        if i == 30 { temporal.server.restart_history() }
+        for host in temporal.server.hosts_behind() { temporal.server.tell_host(host) }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        s.tick()
+        s.look()
+    }
+    s.finish()
+    Report { faults, steps: s.step, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() }
+}

@@ -199,7 +199,7 @@ one task. The flag has to be checked in the handler too.
 
 ### Blood
 
-These were compiled with Blood 0.0.28, with empty `update` and `validator`
+These were compiled with Blood 0.0.26, with empty `update` and `validator`
 markers added and without the derive. None was run.
 
 ```blood
