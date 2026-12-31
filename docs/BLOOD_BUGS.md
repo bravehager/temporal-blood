@@ -19,6 +19,7 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [An `assert` or a trap in a property isn't made smaller](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller) | A wish. `temporal.testing.check` runs the cases in a second process, and each try for a smaller one in a process of its own (`pkg/testing/property.blood`) |
 | [`verify.property` uses one core](#14-verifyproperty-uses-one-core) | A wish. It is why a property is a function with `@derive(temporal.testing.Property)` and not a closure: a type can go to another thread |
 | [A derive can't write a test](#15-a-derive-cant-write-a-test) | A wish. A property that is a function with a derive needs a `test` beside it that only calls it |
+| [Two pieces of code can't take turns on one thread](#16-two-pieces-of-code-cant-take-turns-on-one-thread) | A wish. The client of a simulated workflow has a thread of its own, though it never runs at the same time as the simulation. A case with one takes about 40% longer on four cores |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -1036,6 +1037,72 @@ blood show std.meta.Item
 **Expected vs actual**
 - Wish: `@derive(Property) fn mailed_once(mut t: std.Tape) { ... }` is a test by itself, with the function's name.
 - Actual: one has to write `test "mailed once" { ... check(mailed_once_property) }` beside it. A derived function can't do that part either, as only `main` and a `test` may provide layers such as `std.tasks.PoolTasks`.
+
+**Kind**
+- Missing feature
+
+## 16. Two pieces of code can't take turns on one thread
+
+Title: [runtime] Let native code pause and go on later on the same thread, as fibers do on `--engine vm`
+
+Labels: `enhancement`, `runtime`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+Two pieces of code that take strict turns. Nothing here runs at the same time as anything else.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+fn turns(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let there: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let back: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let sum: u64 = 0
+    scope {
+        let other = fork { for _ in 0..n { let _ = back.send((there.recv() ?? 0) + 1) } }
+        for i in 0..n { let _ = there.send(i); sum += back.recv() ?? 0 }
+        let _ = other.join_ok()
+    }
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    sum
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let begun = std.sys.Clock.now()
+        let sum = turns(100_000)
+        std.sys.Stdio.eprintln("${(std.sys.Clock.now() - begun) / 200_000} ns for each change of turn, sum $sum")
+    }
+    0
+}
+```
+
+**Command**
+```sh
+blood build repro.main --release -o repro && ./repro
+```
+
+**Expected vs actual**
+- Wish: a change of turn costs about as much as a call, and stays on its core. Ruby's fibers and Python's coroutines do that.
+- Actual: each is a wait for another thread. It takes 0.8 to 2.4 µs here, over eight runs.
+
+That is the cheapest case, with little in the caches and nothing else to run. In our tests a client and a simulated workflow take turns like this, about five times in a run, while all cores have such runs to do. Per run, the median on 4 cores is 205 µs with a client that only waits for the result, and 147 without one.
+
+With this, workflow code could also wait in the middle of a function, as in Temporal's other SDKs ([survey](survey/concurrency.md)).
 
 **Kind**
 - Missing feature
