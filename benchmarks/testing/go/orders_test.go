@@ -62,23 +62,6 @@ func draw(t *rapid.T) (Order, *Shop, time.Duration) {
 	return order, NewShop(troubles), after
 }
 
-// Go's own test environment. It has no server.
-func TestInEnvironment(t *testing.T) {
-	inParts(t, "", func(t *rapid.T) {
-		order, shop, canceledAfter := draw(t)
-		var suite testsuite.WorkflowTestSuite
-		env := suite.NewTestWorkflowEnvironment()
-		env.RegisterActivity(&Activities{shop: func(string) *Shop { return shop }})
-		if canceledAfter > 0 {
-			env.RegisterDelayedCallback(env.CancelWorkflow, canceledAfter)
-		}
-		env.ExecuteWorkflow(FulfillOrder, order)
-		var end string
-		require.NoError(t, env.GetWorkflowResult(&end))
-		check(t, order, shop, end)
-	})
-}
-
 // Temporal's dev server. There are SERVERS of them, each with a worker.
 func TestOnDevServer(t *testing.T) {
 	servers, err := strconv.Atoi(os.Getenv("SERVERS"))

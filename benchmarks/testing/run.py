@@ -3,15 +3,16 @@
 this is measured.
 
 usage: benchmarks/testing/run.py [--rounds N] [--seconds N] [--work DIR]
+       benchmarks/testing/run.py --compare RESULTS.json...
 
 Needs Python, Go and Rust in the versions of versions.json, and the Blood version
 of workspace.blood. Writes the report to build/benchmark/report.md, and every
-measurement to results.csv beside it.
+measurement to results.json beside it. With --compare, prints a report on the
+results of several machines.
 """
 
 import argparse
 import datetime
-import hashlib
 import json
 import os
 import platform
@@ -21,10 +22,8 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -79,28 +78,16 @@ def tallied(output, tally, cases):
 # Preparing the setups
 
 
-def servers(work):
-    """Temporal's servers, for the environment."""
+def server():
+    """Temporal's dev server, for the environment."""
     sh(ROOT / "tools" / "dev-server.sh", "--help")  # downloads the CLI that the live tests use too
-    pin = PINS["temporal_test_server"]
-    system = {"Linux": "linux", "Darwin": "macOS"}[platform.system()]
-    machine = "arm64" if platform.machine() in ("arm64", "aarch64") else "amd64"
-    name = f"temporal-test-server_{pin['version']}_{system}_{machine}"
-    archive = work / f"{name}.tar.gz"
-    with urllib.request.urlopen(f"https://github.com/temporalio/sdk-java/releases/download/v{pin['version']}/{archive.name}") as answer, archive.open("wb") as file:
-        shutil.copyfileobj(answer, file)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != pin["sha256"][f"{system}_{machine}"]:
-        sys.exit(f"{archive.name}: wrong checksum")
-    with tarfile.open(archive) as tar:
-        tar.extractall(work, filter="data")
     return {
         "TEMPORAL_CLI": str(ROOT / "build" / "temporal-cli" / "temporal"),
         "TEMPORAL_DEV_SERVER": str(HERE / "dev-server.sh"),
-        "TEMPORAL_TEST_SERVER": str(work / name / "temporal-test-server"),
     }
 
 
-def python(work, servers):
+def python(work, server):
     log("Preparing Python")
     venv, project = work / "venv", work / "python"
     sh(sys.executable, "-m", "venv", venv)
@@ -108,18 +95,15 @@ def python(work, servers):
     sh(venv / "bin" / "python", "-m", "pip", "install", "-q", "--disable-pip-version-check", "--no-deps", *pins)
     shutil.copytree(HERE / "python", project, ignore=shutil.ignore_patterns("__pycache__"))
 
-    def setup(name, server, processes, at_once, cases):
-        command = [str(venv / "bin" / "python"), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", str(processes), "test_orders.py"]
-        extra = {"SERVER": server, "PROCESSES": str(processes), "AT_ONCE": str(at_once)}
-        return Setup(name, project, {**os.environ, **servers}, lambda n: (command, {**extra, "CASES": str(n)}), cases, processes * at_once, tallied)
-
-    return setup("Python", "dev", CORES, 80, 2800), setup("Python, older test server", "test", 2 * CORES, 1, 4600)
+    command = [str(venv / "bin" / "python"), "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", str(CORES), "test_orders.py"]
+    env = {**os.environ, **server, "PROCESSES": str(CORES), "AT_ONCE": "80"}
+    return Setup("Python", project, env, lambda n: (command, {"CASES": str(n)}), 2800, CORES * 80, tallied)
 
 
-def go(work, servers):
+def go(work, server):
     log("Preparing Go")
     project = shutil.copytree(HERE / "go", work / "go")
-    env = {**os.environ, **servers, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "", "GOGC": "400"}
+    env = {**os.environ, **server, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "", "GOGC": "400"}
     sh("go", "mod", "init", "bench", cwd=project, env=env)
     sh("go", "get", *(f"{module}@{version}" for module, version in PINS["go_modules"].items()), cwd=project, env=env)
     sh("go", "mod", "tidy", cwd=project, env=env)
@@ -128,21 +112,19 @@ def go(work, servers):
     def ran(output, tally, cases):
         return sum(int(n) for n in re.findall(r"\[rapid\] OK, passed (\d+) tests", output))
 
-    def setup(name, test, servers, at_once, cases):
-        shares = servers * at_once
+    at_once = 40
+    shares = CORES * at_once
 
-        def command(n):
-            return ["go", "test", "-count=1", "-v", "-parallel", str(shares), "-run", f"^{test}$", ".", "-args", f"-rapid.checks={n // shares}", "-rapid.nofailfile"], {}
+    def command(n):
+        return ["go", "test", "-count=1", "-v", "-parallel", str(shares), ".", "-args", f"-rapid.checks={n // shares}", "-rapid.nofailfile"], {}
 
-        return Setup(name, project, {**env, "SERVERS": str(servers), "AT_ONCE": str(at_once)}, command, cases, shares, ran)
-
-    return setup("Go", "TestOnDevServer", CORES, 40, 3400), setup("Go, its own test environment", "TestInEnvironment", 1, CORES, 200_000)
+    return Setup("Go", project, {**env, "SERVERS": str(CORES), "AT_ONCE": str(at_once)}, command, 3400, shares, ran)
 
 
-def rust(work, servers):
+def rust(work, server):
     log("Preparing Rust")
     project = shutil.copytree(HERE / "rust", work / "rust", ignore=shutil.ignore_patterns("target"))
-    env = {**os.environ, **servers, "SERVERS": str(CORES), "AT_ONCE": "80"}
+    env = {**os.environ, **server, "SERVERS": str(CORES), "AT_ONCE": "80"}
     env.pop("CARGO_TARGET_DIR", None)
     command = ["cargo", "test", "--release", "--locked", "--test", "orders"]
     sh(*command, "--no-run", cwd=project, env=env)
@@ -167,18 +149,36 @@ def blood(work):
     def ran(output, tally, cases):
         return cases if "passed=1 failed=0" in output else 0  # `check` passes only if all did
 
-    return Setup("temporal-blood", project, env, lambda n: (command, {"CASES": str(n)}), 250_000, 1, ran)
+    return Setup("temporal-blood", project, env, lambda n: (command, {"CASES": str(n)}), 350_000, 1, ran)
 
 
 # The report
 
 
-def table(head, setups, rates):
-    rows = [f"| {head} | Tests a minute | Lowest and highest |", "|---|---|---|"]
-    for setup in setups:
-        middle, low, high = (rounded(f(rates[setup.name])) for f in (statistics.median, min, max))
-        rows.append(f"| {setup.name} | **{middle}** | {low} to {high} |")
-    return "\n".join(rows)
+def middle(result):
+    """The median rate of each setup."""
+    return {name: statistics.median(rates) for name, rates in result["rates"].items()}
+
+
+def lead(result):
+    return middle(result)["temporal-blood"] / middle(result)["Python"]
+
+
+def report(results):
+    """The machine where temporal-blood's lead over Python is the middle one
+    gives the numbers. The others are beside it."""
+    quoted = sorted(results, key=lead)[len(results) // 2]
+    rows = [f"| {name} | **{rounded(statistics.median(rates))}** | {rounded(min(rates))} to {rounded(max(rates))} |" for name, rates in quoted["rates"].items()]
+    lines = ["# How many random tests of one workflow finish in a minute?", ""]
+    lines += [f"The median of {len(quoted['rates']['Python'])} rounds, on {quoted['cpu']}. Python, Go and Rust use Temporal's dev server, and temporal-blood its own. [How it is measured](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md)", ""]
+    lines += ["| | Tests a minute | Lowest and highest |", "|---|---|---|", *rows, ""]
+    if len(results) > 1:
+        names = list(quoted["rates"])
+        lines += [f"That is the machine where temporal-blood's lead over Python is the middle one of {len(results)}. The medians of all:", ""]
+        lines += [f"| Processor | {' | '.join(names)} |", "|---" * (len(names) + 1) + "|"]
+        lines += [f"| {result['cpu']} | {' | '.join(rounded(middle(result)[name]) for name in names)} |" for result in sorted(results, key=lead)]
+        lines += [""]
+    return "\n".join(lines + [f"- {fact}" for fact in quoted["facts"]]) + "\n"
 
 
 def rounded(x):
@@ -186,11 +186,10 @@ def rounded(x):
     return f"{float(f'{x:.2g}'):,.0f}"
 
 
-def machine():
-    cpu = platform.processor()
+def processor():
     if Path("/proc/cpuinfo").exists():
-        cpu = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())[1]
-    return f"{cpu}, {CORES} cores, {platform.platform()}"
+        return re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())[1]
+    return platform.processor()
 
 
 def versions():
@@ -199,7 +198,7 @@ def versions():
     crate = {name: re.search(rf'name = "{name}"\nversion = "(.*)"', lock)[1] for name in ("temporalio-sdk", "proptest")}
     cli = sh(ROOT / "build" / "temporal-cli" / "temporal", "--version").strip().removeprefix("temporal version ")
     return [
-        f"Temporal's dev server: CLI {cli}. Its older test server: {PINS['temporal_test_server']['version']}",
+        f"Temporal's dev server: CLI {cli}",
         f"Python {platform.python_version()}, SDK {packages['temporalio']}, Hypothesis {packages['hypothesis']}",
         f"{sh('go', 'env', 'GOVERSION').strip().replace('go', 'Go ')}, SDK {modules['go.temporal.io/sdk']}, rapid {modules['pgregory.net/rapid']}",
         f"Rust {sh('rustc', '--version').split()[1]}, SDK {crate['temporalio-sdk']}, proptest {crate['proptest']}",
@@ -209,30 +208,31 @@ def versions():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=60, help="how long each command takes, about")
     parser.add_argument("--work", type=Path, default=None, help="an empty directory for the projects, kept afterward")
+    parser.add_argument("--compare", type=Path, nargs="+", metavar="RESULTS.json", help="only reports on these")
     options = parser.parse_args()
+    if options.compare:
+        print(report([json.loads(path.read_text()) for path in options.compare]), end="")
+        return
     commit = sh("git", "rev-parse", "HEAD", cwd=ROOT).strip()
     if sh("git", "status", "--porcelain", cwd=ROOT).strip():
         commit += " with changes that aren't committed"
     work = (options.work or Path(tempfile.mkdtemp(prefix="temporal-benchmark-"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     try:
-        temporal = servers(work)
-        python_dev, python_test = python(work, temporal)
-        go_dev, go_environment = go(work, temporal)
-        setups = [python_dev, go_dev, rust(work, temporal), blood(work)]
-        others = [python_test, go_environment]
+        temporal = server()
+        setups = [python(work, temporal), go(work, temporal), rust(work, temporal), blood(work)]
         log("Warming up, not counted")
-        for setup in setups + others:
+        for setup in setups:
             setup.run(5, work)
-        rates, lines = {setup.name: [] for setup in setups + others}, ["setup,round,cases,seconds"]
+        rates, runs = {setup.name: [] for setup in setups}, []
         for number in range(1, options.rounds + 1):
-            for setup in random.sample(setups + others, len(setups + others)):
+            for setup in random.sample(setups, len(setups)):
                 cases, seconds = setup.run(options.seconds, work)
                 rates[setup.name].append(60 * cases / seconds)
-                lines.append(f'"{setup.name}",{number},{cases},{seconds:.2f}')
+                runs.append({"setup": setup.name, "round": number, "cases": cases, "seconds": round(seconds, 2)})
                 log(f"Round {number}: {setup.name}, {cases} cases in {seconds:.1f} s, {rounded(rates[setup.name][-1])} a minute")
     finally:
         if options.work is None:
@@ -240,20 +240,10 @@ def main():
 
     out = ROOT / "build" / "benchmark"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "results.csv").write_text("\n".join(lines) + "\n")
-    facts = [f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC, commit {commit}", machine(), *versions()]
-    (out / "report.md").write_text(f"""# How many random tests of one workflow finish in a minute?
-
-The median of {options.rounds} rounds. [How it is measured](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md)
-
-{table("Temporal's dev server, or ours for temporal-blood", setups, rates)}
-
-Without the dev server:
-
-{table("Setup", others, rates)}
-
-{chr(10).join("- " + fact for fact in facts)}
-""")
+    facts = [f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%d %H:%M} UTC, commit {commit}", f"{CORES} cores, {platform.platform()}", *versions()]
+    result = {"cpu": processor(), "facts": facts, "rates": rates, "runs": runs}
+    (out / "results.json").write_text(json.dumps(result, indent=1) + "\n")
+    (out / "report.md").write_text(report([result]))
     log(f"See {out / 'report.md'}")
 
 
