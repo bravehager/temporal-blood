@@ -182,7 +182,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | update/deduplication | works | "async_accepted, deduplication: a slow update is accepted first, and asked for by ID"; "one ID is one update" |
 | update/non_durable_reject | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
 | update/self | works | "update/self: an activity updates the workflow that runs it", with a client of its own |
-| update/task_failure | works | `tools/check-runners.sh`, with `WorkflowRunners.Forked`: a validator that traps rejects the update, and a handler that does fails the workflow task. The workflow goes on, and takes that update, once its code is put right |
+| update/task_failure | works | `tools/check-runners.sh`, with `temporal.runners.Forked`: a validator that traps rejects the update, and a handler that does fails the workflow task. The workflow goes on, and takes that update, once its code is put right |
 | update/validation_replay | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
 | update/worker_restart | works | "update/worker_restart: another worker finishes the update" |
 | worker_shutdown/poll_complete_on_shutdown | works | "activities are told to stop on a real server" |
@@ -276,7 +276,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: A changed activity ID or type | works | "a changed activity ID isn't deterministic"; "every kind of code change is caught on replay"; "code that no longer matches its history is told" | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | works | "code that starts another child than history has isn't deterministic" | `child_wf_id_or_type_change_is_nondeterministic` |
 | determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
-| determinism.rs: A panicking workflow fails the task | works | `tools/check-runners.sh`: with `WorkflowRunners.Forked`, and the worker goes on. `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
+| determinism.rs: A panicking workflow fails the task | works | `tools/check-runners.sh`: with `temporal.runners.Forked`, and the worker goes on. `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-refusals.sh` | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" | `eager_wf_start`, `eager_wf_start_different_clients` |

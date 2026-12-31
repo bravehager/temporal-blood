@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks what `temporal.WorkflowRunners.Forked` does with real processes, with
+# Checks what `temporal.runners.Forked` does with real processes, with
 # a program of its own (tests/runners.blood):
 #
 # - Workflows, queries, validators and handlers trap, and workflows never end.

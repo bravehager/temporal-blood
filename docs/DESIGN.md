@@ -304,7 +304,7 @@ A layer around `temporal.Frontend` notes the tasks as they come. That a worker i
 
 ### Workflow code in runners
 
-With `temporal.WorkflowRunners.Forked` ([`workflow_runners.blood`](../pkg/temporal/workflow_runners.blood)) the code of workflows runs in other processes. A trap can't be contained inside a Blood program, but it only ends its own process.
+With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) the code of workflows runs in other processes. A trap can't be contained inside a Blood program, but it only ends its own process.
 
 **The processes.** `Worker.run` forks before it opens anything and before it has threads. Each copy is a *keeper*, one for each processor. It forks a *runner*, waits for its end, tells the worker how that was, and forks the next. A keeper runs no code of the user, so it stays what it was at the start. That is why it forks the runners: the worker can't, as it has threads by then. `main` runs once, as a fork copies the program with its registered workflows. A fork without `exec` in a program with threads isn't safe, because a lock that another thread holds stays locked in the copy. So `run` counts the threads first, and fails if there is more than one.
 
@@ -320,7 +320,7 @@ With `temporal.WorkflowRunners.Forked` ([`workflow_runners.blood`](../pkg/tempor
 
 **Histories.** A runner keeps them as the worker does ([Kept histories](#kept-histories)), with what the engine has read of them. A run's next task goes to the same runner with only the new events, and names the request since which that runner has the others. The worker notes that only once the server has taken the answer. If that runner is busy for more than a millisecond, or no longer has the events, the task goes to any runner with the whole history. So does all that comes after a trap.
 
-**In the worker** little changes. It asks for runners in `temporal.Activity`, a service that it has in any case, so nobody who calls `Worker.run` has to name another. Without the layer it runs the code itself as before.
+**In the worker** little changes. It asks for runners in `temporal.Activity`, a service that it has in any case, so nobody who calls `Worker.run` has to name another. Without the layer it runs the code itself as before. What a runner does with a request is in [`code_runners.blood`](../pkg/temporal/code_runners.blood). The processes are in a package by themselves because it calls C functions: a project that fetches a package which declares any has to allow that, whether it uses them or not.
 
 **Cost.** On a machine with four processors that also ran the server and the client, with activities that do nothing:
 
@@ -335,7 +335,7 @@ With `temporal.WorkflowRunners.Forked` ([`workflow_runners.blood`](../pkg/tempor
 
 The times are medians, from the start of the workflow task to its answer. A trap and the task after it take 0.7 ms.
 
-`tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/temporal/workflow_runners_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
+`tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
 
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 

@@ -1738,7 +1738,7 @@ If a workflow's own code traps, every worker that takes the workflow ends too.
 There are two ways to go on after a trap. Both are off unless you ask for them, and
 a program can use both:
 
-| | `temporal.WorkflowRunners.Forked` | `temporal.with_restarts` |
+| | `temporal.runners.Forked` | `temporal.with_restarts` |
 |---|---|---|
 | **Use it if** | one workflow must not get in the way of the others | activities may trap, or the system may end the worker |
 | **Helps if** | a workflow, a handler, a validator or a query traps or never ends | anything on the worker traps |
@@ -1753,7 +1753,7 @@ Without either, use a supervisor that starts the program again.
 
 ```blood
 pub fn main() {
-    provide { temporal.Host, temporal.WorkflowRunners.Forked } {
+    provide { temporal.Host, temporal.runners.Forked } {
         // The client and the worker, as before.
     }
 }
@@ -1840,13 +1840,13 @@ After a crash, the parent:
   five minutes, until a worker has run for a minute.
 - **Sets a workflow aside** whose task was in progress in two crashes. No worker of
   this program runs it any more, so the others can go on. With
-  `WorkflowRunners.Forked` only a workflow whose local activities ran on the worker can be
+  `temporal.runners.Forked` only a workflow whose local activities ran on the worker can be
   the cause, so the others are never set aside.
 
 To have both, provide the runners around it:
 
 ```blood
-provide { temporal.Host, temporal.WorkflowRunners.Forked } { temporal.with_restarts() { .. } }
+provide { temporal.Host, temporal.runners.Forked } { temporal.with_restarts() { .. } }
 ```
 
 A signal that nobody sent through the parent is a crash too, as when the system
