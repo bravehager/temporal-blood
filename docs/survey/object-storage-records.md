@@ -93,15 +93,17 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 The medians are about the same. The 99th percentiles are higher with merging in most pairs, but the rounds differ from each other by as much. Two rounds don't settle it.
 
-**Memory hardly grows with closed history.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run:
+**Memory hardly grows with closed history.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run of 20 minutes:
 
 | Closed workflows | Bytes in runs | Server's memory |
 |---|---|---|
-| 7,600 | 78 MB | 230 MB |
-| 22,200 | 188 MB | 287 MB |
-| 42,500 | 315 MB | 379 MB, 501 MB at most |
+| 11,100 | 86 MB | 235 MB |
+| 42,800 | 310 MB | 412 MB |
+| 95,400 | 698 MB | 456 MB |
+| 185,200 | 1,364 MB | 522 MB, 614 MB at most |
 
-- That is about 4 KB for each closed workflow, and visibility, which is all in memory, is part of it. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
+- After the first minutes that is some 0.7 KB for each closed workflow. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
+- Most of it comes from the load and not from the data: a new server on a bucket with 56,500 closed workflows took 85 MB, and 360 MB after 90 seconds of the same load.
 - At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#12-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
 
 ## A read that isn't in memory
@@ -175,7 +177,29 @@ Tasks that live long do cost. Timers aren't merged until sixteen runs are of a s
 
 Pieces by due time, each merged once just before it is due, would take 6.9 KB (modeled), but 100 runs at once and a longer manifest. That isn't worth it.
 
-What isn't solved: a timeout of a workflow that has closed still needs the workflow's state, only to see that. If that isn't in memory, it is a read of the bucket. And tasks that wait for a worker are all in memory, in the store and in matching.
+What isn't solved: a timeout of a workflow that has closed still needs the workflow's state, only to see that. If that isn't in memory, it is a read of the bucket. Measured: a server took over from one that had just done 145 workflows a second. In its first 10 seconds it read 208 MB in 1,742 GETs, most of it probably for that. The others don't wait for these reads.
+
+**Tasks that wait for a worker** are all in memory, in the store and in matching. Measured with workflows that are started and that no worker takes, on a bucket close by:
+
+| Workflows that wait | Server's memory |
+|---|---|
+| 30,000 | 144 MB |
+| 120,000 | 387 MB |
+| 800,000 | 1,235 MB |
+
+- So 1 GB holds some 600,000, if they are as small as these. Starts stay as fast, some 4,800 a second.
+- **Beyond that the server dies.** It refuses nothing before. With a limit of 500 MB it was killed at some 220,000. A new one with the same limit was killed too, while it read the tasks. It needs more memory to start at all. Nothing that was answered is lost.
+- Temporal doesn't have this limit: a partition reads up to 1,000 tasks of a priority ahead, and the rest stay in its database ([pri_task_reader.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/pri_task_reader.go)).
+
+What it needs is the same here. A partition keeps a window of the next tasks, and the bucket has the rest. Then these have to change:
+
+1. Reading a queue can miss, like every other read. The poll waits, and the others go on.
+2. The order in the bucket has to be the order in which tasks are given out. So a group of keys is a partition, a priority and, for pinned tasks, a version, as Temporal has a queue of its own for each. Now it is a partition.
+3. How far each of those is done is a record of its own, as for history's queues.
+4. Tasks that aren't pinned go to a version when they are read, and stay in one order. If the first 1,000 are all for a version without workers, those behind wait. Temporal does the same.
+5. A new server reads the first window of a queue when it is first asked for, and nothing at the start.
+
+Tasks that a worker takes at once would never be read back. Not built.
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
