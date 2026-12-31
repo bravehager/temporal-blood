@@ -46,8 +46,8 @@ fn start<I: std.Json, O, H: temporal.Opens, W, R>(w: temporal.WorkflowDef<I, O, 
     temporal.Client.start_workflow(w, input, id: "wrapped", task_queue: "wrapped")?
 }
 
-fn start_spread<I: temporal.Spread, O, H: temporal.Opens, W, R>(w: temporal.WorkflowDef<I, O, H, W, R>, inputs: I) -> H needs { temporal.Client } fails { temporal.Error } {
-    temporal.Client.start_workflow_spread(w, inputs, id: "wrapped", task_queue: "wrapped")?
+fn start_any<I, O, H: temporal.Opens, W, R, N: temporal.Arguments<I>>(w: temporal.WorkflowDef<I, O, H, W, R, N>, input: I) -> H needs { temporal.Client } fails { temporal.Error } {
+    temporal.Client.start_workflow(w, input, id: "wrapped", task_queue: "wrapped")?
 }
 
 @derive(temporal.SearchAttributes)
