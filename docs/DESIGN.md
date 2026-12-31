@@ -198,6 +198,7 @@ A worker keeps the histories of up to `max_cached_workflows` runs between their 
 
 - A task takes the history out, and puts it back once the server has the answer. So a failed or lost answer leaves nothing behind.
 - If the new events don't follow what the worker has, it reads the whole history. What it has from the first new event on is dropped: it can be of a task that never got into history.
+- A task that brings an update is only in the server's memory, so a restart loses it. A history read after that doesn't end where the task starts, and later events can have the IDs that it names. Nor does it if the task's time was up before the worker read the history. The worker then drops the task, and the server gives out another. The Rust SDK gives such a task up too, if the history is too short.
 - A query uses what is there, and changes nothing.
 - The worker also keeps what the engine has read of the history, `internal.Past` ([`read_history.blood`](../pkg/temporal/read_history.blood)), and reads only the new events into it. The code changes nothing there: what it does is in the rest of `internal.Context`, which begins anew each time that it runs. If the task that was in flight never got its answer, or a reset is among the new events, all is read again.
 - `simulate` compares both with the server's history for each task: the events, and what the engine has read with reading all of them.
