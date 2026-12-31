@@ -195,7 +195,7 @@ blood test --tag live --skip-tag record
 |---|---|
 | [`template`](template) | A project that uses the SDK, to copy |
 | [`pkg/server`](pkg/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
-| [`pkg/sqlite`](pkg/sqlite) | The server's stores in an SQLite file |
+| [`pkg/server/sqlite`](pkg/server/sqlite) | The server's stores in an SQLite file |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
 | [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
 | [`pkg/runners`](pkg/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
