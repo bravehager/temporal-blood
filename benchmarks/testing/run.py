@@ -428,17 +428,18 @@ def prepare_blood(work, cells, checks):
     sh("blood", "pkg", "lock", cwd=base, env=env)
     env["BLOOD_OFFLINE"] = "1"
 
-    pool, compiling = ThreadPoolExecutor(2), []
+    pool, compiling = ThreadPoolExecutor(3), []
 
     def test(selection, *arguments):
         return ["blood", "test", *(["-k", selection] if selection else []), *arguments]
 
-    def project(name, kind, *selections, repeat=False, faults=False, empty=False):
+    def project(name, kind, *selections, repeat=False, faults=False, empty=False, checked=False):
         """A project with a compiler cache of its own, in which the tests in
         `selections` are compiled. Blood prepares one selection at a time, so
         projects that shared one would slow each other down. To save time, the
         cache begins as that of the first project of its `kind`, unless it is
-        `empty`."""
+        `empty`. That doesn't make the project one where `blood check` has run,
+        as Blood goes by its path. With `checked`, it runs there first."""
         path = copy_of(base, HERE / "blood" / kind, to=work / "blood" / name)
         if not faults:
             (path / "faults_tests.blood").unlink(missing_ok=True)
@@ -449,7 +450,8 @@ def prepare_blood(work, cells, checks):
             shutil.copytree(compiled, cache, symlinks=True)
         own = {**env, "XDG_CACHE_HOME": str(cache)}
         # In their order: Blood goes on from what it did last in a project.
-        compiling.append(pool.submit(lambda: [sh(*test(s), cwd=path, env=own) for s in selections for _ in range(2)]))
+        steps = [["blood", "check"]] * checked + [test(s) for s in selections for _ in range(2)]
+        compiling.append(pool.submit(lambda: [sh(*step, cwd=path, env=own) for step in steps]))
         return path, own, cache
 
     def test_run(output):
@@ -475,21 +477,23 @@ def prepare_blood(work, cells, checks):
     cells.append(Cell("hundred/blood/plain", test(""), path, own, 4 * REPEATS))
     inside("hundred", "", path, own, 4 * REPEATS)
 
-    path, own, _ = project("app", "app", "")
+    path, own, _ = project("app", "app", "", checked=True)
     cells.append(Cell("app/blood/all", test(""), path, own, APP_TESTS))
     inside("app", "", path, own, APP_TESTS)
-    path, own, _ = project("app-one", "app", SUCCEEDS[2])
+    path, own, _ = project("app-one", "app", SUCCEEDS[2], checked=True)
     cells.append(Cell("app/blood/one", test(SUCCEEDS[2]), path, own, 1))
     for what, name, file, line in (
         ("workflow", SUCCEEDS[2], "workflows.blood", Changed.WORKFLOW),
         ("handlers", NOBODY[2], "workflows.blood", Changed.HANDLERS),
         ("activity", DECLINED[2], "activities.blood", Changed.ACTIVITY),
     ):
-        path, own, _ = project(f"app-{what}", "app", name)
-        cells.append(Cell(f"app/blood/{what}-changed", test(name), path, own, 1, slow=what != "workflow", prepare=Changed(path / file, line)))
+        for state, checked in (("changed", True), ("changed-unchecked", False)):
+            path, own, _ = project(f"app-{what}-{state}", "app", name, checked=checked)
+            slow = (what, checked) != ("workflow", True)
+            cells.append(Cell(f"app/blood/{what}-{state}", test(name), path, own, 1, slow=slow, prepare=Changed(path / file, line)))
     # All tests have run, and then one of them. Nothing has changed since.
     for what, name in (("same", DECLINED[2]), ("other", YEAR[2])):
-        path, own, cache = project(f"app-another-{what}", "app", "", SUCCEEDS[2], empty=True)
+        path, own, cache = project(f"app-another-{what}", "app", "", SUCCEEDS[2], checked=True)
         prepare = restored(cache.with_name(f"app-another-{what}-kept"), cache, path)
         cells.append(Cell(f"app/blood/another-{what}", test(name), path, own, 1, slow=True, prepare=prepare))
     path, own, empty = project("app-first", "app", empty=True)
@@ -498,8 +502,13 @@ def prepare_blood(work, cells, checks):
         shutil.rmtree(empty, ignore_errors=True)
 
     cells.append(Cell("app/blood/first", test(""), path, own, APP_TESTS, slow=True, prepare=forget))
-    for what, file, line in (("workflow", "workflows.blood", Changed.WORKFLOW), ("activity", "activities.blood", Changed.ACTIVITY)):
-        path, own, cache = project(f"app-again-{what}", "app", "", empty=True)
+    # What the job before did: only the tests, or `blood check` too.
+    for what, file, line, checked in (
+        ("workflow", "workflows.blood", Changed.WORKFLOW, False),
+        ("activity", "activities.blood", Changed.ACTIVITY, False),
+        ("activity-checked", "activities.blood", Changed.ACTIVITY, True),
+    ):
+        path, own, cache = project(f"app-again-{what}", "app", "", empty=True, checked=checked)
         prepare = restored(cache.with_name(f"app-again-{what}-kept"), cache, path, Changed(path / file, line))
         cells.append(Cell(f"app/blood/restored-{what}", test(""), path, own, APP_TESTS, slow=True, prepare=prepare))
 

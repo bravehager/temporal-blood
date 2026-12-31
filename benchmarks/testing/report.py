@@ -42,10 +42,14 @@ APP = {
     "another-same": "Another test of the same workflow, not run alone before",
     "another-other": "A test of another workflow, not run alone before",
     "workflow-changed": "One test, after a change to its workflow, a plain function",
+    "workflow-changed-unchecked": "The same, where `blood check` never ran",
     "handlers-changed": "One test, after a change to its workflow, which takes updates",
+    "handlers-changed-unchecked": "The same, where `blood check` never ran",
     "activity-changed": "One test, after a change to its activity",
-    "restored-workflow": "All tests, first run in CI, with the compiler cache of the commit before, and a workflow changed that is a plain function",
-    "restored-activity": "The same, and an activity changed",
+    "activity-changed-unchecked": "The same, where `blood check` never ran",
+    "restored-workflow": "All tests, first run in CI, with the compiler cache of the commit before, whose job ran only the tests. A workflow changed that is a plain function",
+    "restored-activity": "The same, but an activity changed",
+    "restored-activity-checked": "The same, where the job before also ran `blood check`",
     "first": "All tests, first run in CI, without a cache",
 }
 INSIDE = {
@@ -159,7 +163,7 @@ def short(r):
         compared("All 35 tests of a small app", "app/{}/all"),
         f"- **The same without starting, compiling and linking:** {inside['python-skip']} s with Python, {inside['go']} s with Go, {inside['blood']} s with temporal-blood. They [don't do the same work](#inside-the-test-program).",
         compared("One test of the app after a change to its workflow, a plain function", "app/{}/workflow-changed"),
-        compared("One test of the app after a change to its activity", "app/{}/activity-changed", " When something in a `layer` changes, as here, Blood checks everything again."),
+        compared("One test of the app after a change to its activity", "app/{}/activity-changed", f" Where `blood check` never ran, temporal-blood takes {number(r.median('app/blood/activity-changed-unchecked'))} s."),
         compared("A workflow with 500 activities in a row", "long/{}"),
     ]
     return "## In short\n\nPython is with the time-skipping server.\n\n" + "\n".join(lines) + "\n\n0.50× is half as long, 2.00× twice as long."
@@ -172,7 +176,7 @@ def app(r):
         for language in LANGUAGES:
             key = f"app/{language}/{what}"
             if key not in r.samples:
-                row.append("no compiler, so as below" if language == "python-skip" and what.startswith("restored") else "as above" if what == "all-parallel" else "-")
+                row.append("as above" if what == "all-parallel" or what.endswith("checked") and language != "python-skip" or what.endswith("-unchecked") else "no compiler, so as below" if what.startswith("restored") else "-")
             else:
                 base = ours if ours in r.samples else "app/blood/all"
                 compared = "" if language == "blood" or what == "all-own" and language == "go" else f"<br>{r.ratio(key, base)}"
@@ -190,6 +194,8 @@ Five workflows, eleven activities on a store in memory, inputs of a few kilobyte
 The second line of a cell compares it with temporal-blood in the same situation: 2.00× is twice as long, 0.50× half as long.
 
 {table(["Situation", *LANGUAGES.values()], rows)}
+
+An activity and a workflow that takes updates are in a `layer` in Blood. After a change in one, Blood checks more again than after a change to a plain function, and most of all in a project where `blood check` has never run. Our documentation asks for one after edits, so the rows without a remark have had one before the first edit, and none since.
 
 In the two rows about tests that weren't run alone before, all tests have run together, then another one alone, and nothing has changed. Blood compiles for each new selection of tests.
 
