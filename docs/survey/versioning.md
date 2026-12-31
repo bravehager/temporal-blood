@@ -323,20 +323,9 @@ include the marker.
 The engine starts again for every task, so the answers are found again each time
 and nothing has to be stored.
 
-**Branches need care.** `temporal.all` and `temporal.both` run one branch as far
-as it goes, then the next from where the group began
-([DESIGN.md](../DESIGN.md#branches)). Suppose both ask for the same patch, in a
-run that started before the change:
-
-1. The first branch waits longer, and calls `patched` in the task in flight. It
-   gets true.
-2. The second called it in an earlier task. By the rule it should get false, and
-   so should the first, since that call came earlier in time.
-
-In other SDKs branches take turns, so the calls come in time order and both get
-false. Ours starts the pass again with the answer fixed at false. No command has
-been sent, so nothing has to be undone, and each restart settles one more ID.
-In a prototype without that, 11 of 16 upgrades of such a workflow failed.
+Branches and handlers take turns in the order of time
+([DESIGN.md](../DESIGN.md#branches)), so the first to ask is the first in time,
+as in other SDKs.
 
 ### Rust's histories and ours
 

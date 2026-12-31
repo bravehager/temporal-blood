@@ -575,8 +575,7 @@ state.wait_until { _ => temporal.Workflow.all_handlers_finished() }?
 ```
 
 A handler that asks counts itself, so one that waits for this waits forever. An
-update that its validator rejects never counts. A branch of `temporal.all` can't
-ask.
+update that its validator rejects never counts.
 
 If a workflow ends in any way while handlers haven't finished, the worker logs a
 warning that names them, once for updates and once for signals. The Rust SDK
@@ -729,8 +728,7 @@ refuses a change without any key. A change of over 2 MiB, or one that makes
 the memo larger than that, terminates the workflow.
 
 A replay checks that the memo changed at this point, and not to what. A query
-handler can read it but not change it, and a branch of `temporal.all` can
-change it but not read it.
+handler can read it but not change it.
 
 ### Search attributes
 
@@ -833,8 +831,7 @@ while a worker is there to answer. The answer has nothing else: the other SDKs
 also list the workflow's handlers, and the Rust SDK doesn't.
 
 `current_details()` gives what was set up to that point, or an empty string. As
-with the memo, a query handler can read the details but not set them, and a
-branch of `temporal.all` can set them but not read them.
+with the memo, a query handler can read the details but not set them.
 
 ### Headers
 
@@ -907,22 +904,38 @@ Branches can be nested, can fail with typed failures of their own, and run
 while handlers do. If one fails, the rest still finish, and then the first
 failure in item order is raised.
 
-A branch can't use the workflow's state, wait for it, receive a signal, or
-read the memo. It takes what it needs and returns a result. The other SDKs
-allow all of these, but
-our engine runs one branch as far as it gets before the next, so a branch
-would see changes too early or take a signal meant for another. The compiler
-can't refuse it, so the workflow task fails with a message that says what to
-do instead:
+A branch can do what the code around it can: use the workflow's
+[state](#state) and wait for it, receive a signal, and cancel what another
+branch waits for. Here the first branch ships each parcel as soon as the second
+has packed it:
 
-```
-a branch received signal note: receive it before temporal.all, or handle it with @temporal.signal
-a branch used the workflow's state: give it what it needs, and use what it returns
-a branch read the memo: read it before temporal.all, and give the branch what it needs
+```blood
+let _ = temporal.both({ =>
+    for n in 0..parcels {
+        state.wait_until { s => s.packed > n }?
+        Shop.execute_ship(n, options())?
+    }
+}, { =>
+    for n in 0..parcels {
+        Shop.execute_pack(n, options())?
+        state.update { mut s => s.packed += 1 }
+    }
+})?
 ```
 
-For the same reason, the task fails if a branch changes the memo and a signal
-handler reads it at a later time, before all branches are done.
+It can't continue the workflow as new. Do that after `temporal.all`.
+
+Branches take turns, and each goes on until it has to wait. In what order is
+fixed, as in the Rust SDK's `join_all`: handlers first, then the branches in
+item order, and all of them again if one of them changed something. So nothing
+else runs between two waits of a branch. If two branches wait for the same
+signal, the first in item order gets it.
+
+Share through the state, and not through a variable outside of the branches. A
+branch runs again from its start after each wait
+([What a wait does to your code](#what-a-wait-does-to-your-code)), and what it
+did to such a variable isn't undone. A branch may push to a list outside of it
+that is read only after `temporal.all`: that has each item once, in item order.
 
 Blood 0.0.26 doesn't accept `temporal.all { .. }` directly in a layer's
 operation that returns `str`. It says "unsupported closure". Put the call in a
@@ -1478,8 +1491,7 @@ quotes.cancel("one is enough")
 ```
 
 Canceling what has ended does nothing. What is canceled in the workflow task
-that started it is never sent to the server, as in the other SDKs. A branch of
-`temporal.all` can cancel only what it started itself.
+that started it is never sent to the server, as in the other SDKs.
 
 A handler that is waiting gets `temporal.Canceled` as well, as in Rust. A
 signal handler has to catch it, like any other failure:

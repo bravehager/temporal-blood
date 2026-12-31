@@ -73,9 +73,9 @@ This has a cost. Each task takes time proportional to the history so far, so a l
 
 A workflow with handlers ([DEFINITIONS.md](DEFINITIONS.md#with-handlers)) has more than one function in progress. The main function runs once per task, as above. Each time it waits, and before it starts, the engine runs the handlers of the signals that have come by the current workflow task, in the order they came, until none can go on. Then the main function continues.
 
-A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and a copy of the state before each use of it. The next run gets those back, and its updates change only the copy. A `wait_until` it got past isn't checked again.
+A handler that has to wait stops with `temporal.Suspend` and later runs again from its start, within the same task if history already has what it waits for. For that to come out the same, the engine keeps a list of what the handler has done: the timers and activities it started, the times it read, the signals it received, and which version of the state each use of it saw. The next run gets those back, and its changes to the state don't count again. A `wait_until` it got past isn't checked again.
 
-So a handler with many waits runs once for each, and the state is copied once for each use a handler makes of it. The main function uses the state directly, because it never runs again within a task.
+So a handler with many waits runs once for each, and the engine keeps a copy of the state for each change. The main function has such a list too. It is only used if there are [branches](#branches): outside of them, the main function goes on in history where it waits.
 
 Updates come after the signals of the same workflow task. A new one reaches the worker as a message beside the history. The engine asks its validator, which can only read the state, then accepts or rejects it and makes a handler for it, which runs like a signal's. An accepted update is an event, so a replay finds it in history, in the task that accepted it, and skips the validator. Accepting and completing each have a command that names a message, and are checked against history like other commands. A rejection has only the message, and changes nothing the workflow can see.
 
@@ -83,7 +83,7 @@ Queries run last, on the state as the main function and handlers left it.
 
 ### Logs
 
-The layer of `temporal.Workflow` that the engine provides is one of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For a handler, the engine counts the lines since the last thing on the list of what the handler has done, and skips as many when it runs again. If a denied patch makes the engine start over, the lines of the first run go with it. With no logger, nothing is kept.
+The layer of `temporal.Workflow` that the engine provides is one of `std.Log` too. The engine keeps a line if the code is in the task in flight and hasn't stopped to wait, and the worker writes what was kept once the code has run. For code that may run again, the engine counts the lines since the last thing on the list of what it has done, and skips as many the next time. With no logger, nothing is kept.
 
 It is a layer of `temporal.Metrics` in the same way, and the count covers metrics along with lines. What a workflow measures is kept even if nothing takes metrics, and then dropped by the worker.
 
@@ -99,17 +99,28 @@ A handler's list also has each `temporal.Canceled` it was given, so it gets the 
 
 ### Branches
 
-`temporal.all` runs its branches one after the other, in one pass. Each runs as far as it can, starting from the workflow task the group began in. A branch that stops or fails doesn't stop the next: a Blood function can't catch the failures of a closure it was given, but a `defer` runs whatever happens, so each branch runs the next one in a `defer`. That also makes the first failure in item order the one that is raised. The group ends in the latest task any branch reached, or stops if one did.
+The branches of `temporal.all` take turns in the order of time, and nothing runs ahead ([`routines.blood`](../pkg/temporal/routines.blood)). In each step of history the handlers run first, in the order they began. Then the branches run that can go on, in item order. If one of them changed something that others may wait for, all of that happens once more. When nothing moves any more, the engine goes to the next step in which a branch may be able to go on. So a branch sees what was changed before in time, takes the signals that are left by then, and starts its activities in the order in which history has them.
 
-The first run went differently: there, branches took turns as results came in. Commands were numbered in that order, so in a replay each command takes the number history gave it instead of the next one. History is checked for commands that nobody issued only once the whole group is done.
+The Rust SDK has the same order: in each activation it polls the handlers, then the main function, where `join_all` polls each branch in item order, and starts over if any of them changed the state. `FuturesUnordered` there polls only the branches that were woken, in the order in which that happened. That is another order if several wake at once, and nothing here does the same.
 
-In a handler, each branch has its own list of what it has done, by its place in the handler.
+A branch that has to wait stops, and runs again from its start with a list of its own, like a handler. How it goes on takes a detour. A Blood function can't catch the failures of a closure it was given, but a `defer` runs whatever happens. So `temporal.all` runs each branch in the `defer` of the one before it, whether that is the next item, or the first one again in the next step. All of these stay on the stack, and in the end the first `Suspend` goes up through them. The code around the group then leaves as well, and runs again from its start. This time each branch has all it needs on its list, so none stops, and the group gives their results, or raises the first failure in item order. After 1,000 runs of branches the main function starts over also without that, to get the stack back.
+
+In a handler, or in another branch, a group doesn't go through history. It runs each branch that can go on, once, and stops the code around it if one is left. What runs again then is the code around it.
+
+This has a cost. A branch with many waits runs once for each. The main function runs once more for each group that had to wait, with all groups before it. So a workflow with hundreds of groups one after the other should [continue as new](DEFINITIONS.md#continuing-as-new) now and then. The time to run the code on a whole history, which is what the last workflow task takes:
+
+| Workflow | Events | Time |
+|---|---|---|
+| 300 activities one after the other, without branches | 1,805 | 2.6 ms |
+| 10 branches, each with an activity, a sleep and an activity | 166 | 0.4 ms |
+| 100 such branches | 1,426 | 7 ms |
+| 20 groups of 10 such branches, one after the other | 3,225 | 24 ms |
+| 10 branches with 29 activities each | 1,786 | 15 ms |
+| 100 branches, each with a local activity, a sleep and a local activity | 426 | 12 ms |
 
 ### Patches
 
 `patched(id)` ([DEFINITIONS.md](DEFINITIONS.md#changing-a-workflow)) is true if history has the marker by the current workflow task, or if the task is the one in flight. Then the first call issues a `RecordMarker` command, and an upsert of the search attribute follows it. Otherwise it is false. The engine keeps each answer until the end of the pass, and finds it again in the next one.
-
-Branches don't ask in the order of time. One that runs first may ask in the task in flight and get true, and the next may ask in an earlier task, where the answer has to be false. The engine then starts the whole pass again with that answer fixed at false. If the answer stays true, only the command moves to the earlier task.
 
 A marker is compared with history like any other command, by its ID. A deprecated one that nobody issues is skipped, with its search attribute. The attribute's value isn't compared.
 
@@ -117,7 +128,7 @@ A marker is compared with history like any other command, by its ID. A deprecate
 
 An upsert is a command only if it changes something, so `Workflow.upsert_search_attributes` also reads. What a run has at a point of the code is what it started with, and the changes made before that point in time.
 
-Branches don't run in the order of time. One that runs first may already be in a later step than a change that the next branch is about to make. For the steps that history has, the engine takes the changes from history. In the task in flight it notes which code has looked at an attribute. If a change comes in an earlier step than such a look, the whole pass starts again, and is told what the code changed the last time. What a step changes depends only on the steps before it, so each pass gets at least one more step right.
+For the steps that history has, the engine takes the changes from history, which also has those of patches that the code no longer asks for.
 
 A handler runs again from its start when it waits. What it read and changed is kept with its other steps, so it gets the same answers.
 
@@ -131,13 +142,13 @@ A result comes in the middle of a workflow task, and what the code does next dep
 
 The code runs again from its start for each step, also while the worker holds the task. It gives a list of the local activities it waits for, and the caller runs them and calls the engine again with the results. The engine itself runs nothing.
 
-Local and other activities share one sequence of numbers, and a marker names its activity by number alone. A branch that runs ahead can't know its number yet, because the next branch may have started an activity in an earlier step. If history may have its result, no branch goes further than that step, because without the result the code could do something it never did. The engine then sees what all branches have started up to there, and starts the pass again with the numbers.
+Local and other activities share one sequence of numbers, in the order in which the code starts them, and a marker names its activity by number alone. If a marker of an older version turns out to belong to an activity that starts only in its own step, it begins a step after all, and the engine starts the pass again with that.
 
 If the wait before a retry is longer than `local_retry_threshold`, the marker says so. The engine then starts a timer for the wait, and starts the activity again when it fires.
 
 ### Random numbers
 
-Each draw ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)) is a hash of four things: the run's seed, the place that draws, the name of the stream, and how many times that place has drawn from it. The place is a handler or the main function, and a branch in it. A single sequence for the whole workflow, as in the Rust SDK, wouldn't do: here branches and handlers can take turns in another order when the code runs again. For the same reason the numbers aren't those that Rust would draw.
+Each draw ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)) is a hash of four things: the run's seed, the place that draws, the name of the stream, and how many times that place has drawn from it. The place is a handler or the main function, and a branch in it. With a single sequence for the whole workflow, as in the Rust SDK, one more draw in a handler or a branch would change the numbers of all the others. So the numbers aren't those that Rust would draw.
 
 The seed is the ID of the run that history began with. A reset puts its new run ID in the `WorkflowTaskFailed` event, which is the seed from the next workflow task on. The IDs that children get don't count as draws.
 
@@ -145,7 +156,7 @@ The seed is the ID of the run that history began with. A reset puts its new run 
 
 A child is one command with two answers: that it started or couldn't, and how it closed. So the engine keeps two entries for it, one after the other. History names both answers by the ID of the event that the command became, so a child has no number of its own, unlike a timer or an activity. That event is compared by the child's workflow ID and type.
 
-If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. Here branches can start children in another order when the code runs again, but history's order holds. So the ID is filled in only when the command is compared with history or sent. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
+If the code gives no workflow ID, the engine makes a UUID from the run ID the workflow began with and the child's place among all children in history. The Rust SDK draws it from random numbers in the order the code runs. The ID is filled in when the command is compared with history or sent, as a child that is canceled before that never gets one. After a reset, the new run's ID is used, so that a child gets no ID that the old run gave out.
 
 A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too. Signals and cancels to other workflows are the same kind of entry. One that is canceled in the workflow task that made it is never sent, and later nothing can take it back, so a wait for it isn't canceled with the workflow.
 
