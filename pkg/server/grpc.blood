@@ -444,6 +444,9 @@ priv fn method_of(path: str) -> str fails { grpc.Status } {
     path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
 }
 
+/// Whether requests of this kind never write anything.
+priv fn changes_nothing(method: str) -> bool { method.starts_with("Get") || method.starts_with("Describe") || method.starts_with("List") || method.starts_with("Count") }
+
 /// Brings to hand what `answer` is going to read for this request. Only this can
 /// miss something, and it changes nothing. The other requests, polls among
 /// them, read no run, or see to it themselves.
@@ -451,7 +454,7 @@ pub fn ahead(method: str, payload: [u8]) needs { temporal.server.persistence.exe
     if !temporal.server.persistence.executions.Executions.reads_ahead() { return }
     let o = proto.Options.standard()
     match method {
-        "StartWorkflowExecution" => if (try temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(payload, o)) is .Ok(req) { ahead_of_workflow(req.workflow_id)?; if req.request_eager_execution && (try temporal.server.persistence.executions.Executions.current_run(req.workflow_id)) is .Ok(.Some(id)) { ahead_of_first_page(id, false)? } },
+        "StartWorkflowExecution" => if (try temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(payload, o)) is .Ok(req) { ahead_of_workflow(req.workflow_id)?; if req.request_eager_execution && temporal.server.persistence.executions.Executions.current_at_hand(req.workflow_id) is .Some(id) { ahead_of_first_page(id, false)? } },
         "SignalWithStartWorkflowExecution" => if (try temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.decode(payload, o)) is .Ok(req) { ahead_of_workflow(req.workflow_id)? },
         "SignalWorkflowExecution" => if (try temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode(payload, o)) is .Ok(req) { ahead_of_named(req.workflow_execution)? },
         "RequestCancelWorkflowExecution" => if (try temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.decode(payload, o)) is .Ok(req) { ahead_of_named(req.workflow_execution)? },
@@ -490,8 +493,11 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, requ
         d.finish()?
         if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
         let method = method_of(head.path)?
+        if !changes_nothing(method) && ColdReads.is_behind() { fail grpc.Status.new(.ResourceExhausted, "the store can't keep up, please back off and retry") }
         if (try ahead(method, payloads[0].view_of())).is_err() {
-            if ColdReads.missed() is .Some(missed) { c.aside.push(Aside { missed: [missed], request: request.clone() }); return }
+            if ColdReads.missed() is .Some(missed) {
+                if ColdReads.is_busy() { ColdReads.forget(missed); fail grpc.Status.new(.ResourceExhausted, "too many requests wait for the store, please back off and retry") }
+                 c.aside.push(Aside { missed: [missed], request: request.clone() }); return }
             fail grpc.Status.new(.Internal, "a read misses nothing")
         }
         answer(mut queries, mut shutdowns, method, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", mono_now)?
@@ -655,9 +661,10 @@ priv fn Serving.note_missed(mut s: Serving) needs { ColdReads } { if ColdReads.m
 /// the pass (`PER_PASS`), so that a busy one doesn't hold up the others' answers.
 priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     // A timer that can't fire now (the store is down) fires on a later pass.
-    temporal.server.persistence.executions.Executions.let_go()
     let here = [m for m in s.missed if ColdReads.is_here(m)]
-    let _ = try s.queries.tick(std.sys.Clock.wall())
+    // What is due waits. It would write as well.
+    let is_behind = ColdReads.is_behind()
+    if !is_behind { let _ = try s.queries.tick(std.sys.Clock.wall()) }
     s.note_missed()
     let mono_now = std.sys.Clock.now()
     s.shutdowns.until.retain { _, until => until > mono_now }
@@ -672,7 +679,7 @@ priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executi
             let served: Option<bool> = try serve_conn(mut s.conns[i], mut s.queries, mut s.shutdowns)
             if served != .Some(true) { s.gone.push(s.conns[i].id); continue }
         }
-        retry_parked(mut s.conns[i], mut s.queries, s.shutdowns, std.sys.Clock.now())
+        if !is_behind { retry_parked(mut s.conns[i], mut s.queries, s.shutdowns, std.sys.Clock.now()) }
         s.note_missed()
     }
     for i in 0..s.conns.len() { if !s.conns[i].aside.is_empty() { redo(mut s.conns[i], mut s.queries, mut s.shutdowns, std.sys.Clock.now()) } }
