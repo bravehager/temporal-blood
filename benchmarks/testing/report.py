@@ -26,13 +26,46 @@ HUNDRED = {
     "python-skip/shared-parallel": ("python-skip", "one server for each pytest-xdist process"),
     "python-skip/own": ("python-skip", "a server for each test"),
     "python-skip/own-parallel": ("python-skip", "a server for each test, with pytest-xdist"),
-    "python-skip-v2/shared-parallel": ("python-skip-v2", "one server for each pytest-xdist process"),
     "python-local/shared-parallel": ("python-local", "75 tests, one server for each pytest-xdist process"),
-    "python-local/own-parallel": ("python-local", "75 tests, a server for each test, with pytest-xdist"),
     "go/plain": ("go", "one after another"),
     "go/parallel": ("go", "with `t.Parallel()`"),
     "blood/plain": ("blood", "as `blood test` runs them"),
 }
+
+
+LANGUAGES = {"python-skip": "Python, time-skipping server", "go": "Go, in memory", "blood": "temporal-blood, in memory"}
+APP = {
+    "all": "All 35 tests",
+    "all-parallel": "The same, with pytest-xdist or `t.Parallel()`",
+    "all-own": "The same, with a server for each test",
+    "one": "One test, nothing changed",
+    "another-same": "Another test of the same workflow, not run alone before",
+    "another-other": "A test of another workflow, not run alone before",
+    "workflow-changed": "One test, after a change to its workflow, a plain function",
+    "workflow-changed-unchecked": "The same, where `blood check` never ran",
+    "handlers-changed": "One test, after a change to its workflow, which takes updates",
+    "handlers-changed-unchecked": "The same, where `blood check` never ran",
+    "activity-changed": "One test, after a change to its activity",
+    "activity-changed-unchecked": "The same, where `blood check` never ran",
+    "restored-workflow": "All tests, first run in CI, with the compiler cache of the commit before, whose job ran only the tests. A workflow changed that is a plain function",
+    "restored-activity": "The same, but an activity changed",
+    "restored-activity-checked": "The same, where the job before also ran `blood check`",
+    "first": "All tests, first run in CI, without a cache",
+}
+INSIDE = {
+    "one": ("The smallest test", "test/{}/one"),
+    "hundred": ("100 small tests", "hundred/{}"),
+    "app": ("The app's 35 tests", "app/{}/all"),
+    "long": ("The long workflow", "long/{}"),
+}
+# Tests that Python and Go can write and temporal-blood can't yet.
+MISSING = [
+    "a subscription that is canceled after its third payment",
+    "a subscription whose plan changes after the second payment",
+    "the status of a subscription during its trial",
+    "the status of a subscription after its first payment",
+    "an expense that is approved after the reminder",
+]
 
 
 def quartiles(values):
@@ -44,6 +77,11 @@ def quartiles(values):
 def number(x):
     """Three digits at most, two after the point."""
     return f"{x:.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}"
+
+
+def spread(seconds):
+    low, middle, high = quartiles(seconds)
+    return f"**{number(middle)} s** ({number(low)} to {number(high)})"
 
 
 def ratio_of(ratios):
@@ -64,12 +102,15 @@ class Results:
     def seconds(self, key):
         return [s["seconds"] for s in self.samples[key].values()]
 
+    def inside(self, key):
+        """What the tests themselves took: a Go test program is measured whole."""
+        return [s.get("inside_seconds", s["seconds"]) for s in self.samples[key].values()]
+
     def median(self, key):
         return statistics.median(self.seconds(key))
 
     def time(self, key):
-        low, middle, high = quartiles(self.seconds(key))
-        return f"**{number(middle)} s** ({number(low)} to {number(high)})"
+        return spread(self.seconds(key))
 
     def ratio(self, key, base):
         """`key` compared with `base`, within each round that has both."""
@@ -111,19 +152,92 @@ def versus(r, name, key, base):
 
 
 def short(r):
-    def times(python, go, blood):
-        return f"{number(r.median(python))} s with Python and the time-skipping server, {number(r.median(go))} s with Go, {number(r.median(blood))} s with temporal-blood"
+    def compared(what, key, words=""):
+        keys = {language: key.format(language) for language in LANGUAGES}
+        times = ", ".join(f"{number(r.median(k))} s with {name}" for k, name in zip(keys.values(), ("Python", "Go", "temporal-blood")))
+        return f"- **{what}:** {times}. {versus(r, 'Python', keys['python-skip'], keys['blood'])} {versus(r, 'Go', keys['go'], keys['blood'])}{words}"
 
-    one = [f"test/{s}/one" for s in ("python-skip", "go", "blood")]
-    many = ["hundred/python-skip/shared-parallel", "hundred/go/parallel", "hundred/blood/plain"]
-    change = [f"change/{s}" for s in ("python-skip", "go", "blood")]
+    inside = {language: number(statistics.median(r.inside(f"inside/{language}/app"))) for language in LANGUAGES}
     lines = [
-        f"- **One test of one activity:** {times(*one)}. {versus(r, 'Python', one[0], one[2])} {versus(r, 'Go', one[1], one[2])}",
-        f"- **100 tests, with pytest-xdist and `t.Parallel()`:** {times(*many)}. {versus(r, 'Python', many[0], many[2])} {versus(r, 'Go', many[1], many[2])}",
-        f"- **One test after changing a line:** {times(*change)}. {versus(r, 'Python', change[0], change[2])} {versus(r, 'Go', change[1], change[2])}",
-        f"- **One test that wasn't selected before:** temporal-blood takes {number(r.median('another/blood'))} s, as it compiles for each new selection. The others don't.",
+        compared("The smallest test", "test/{}/one"),
+        compared("All 35 tests of a small app", "app/{}/all"),
+        f"- **The same without starting, compiling and linking:** {inside['python-skip']} s with Python, {inside['go']} s with Go, {inside['blood']} s with temporal-blood. They [don't do the same work](#inside-the-test-program).",
+        compared("One test of the app after a change to its workflow, a plain function", "app/{}/workflow-changed"),
+        compared("One test of the app after a change to its activity", "app/{}/activity-changed", f" Where `blood check` never ran, temporal-blood takes {number(r.median('app/blood/activity-changed-unchecked'))} s."),
+        compared("A workflow with 500 activities in a row", "long/{}"),
     ]
-    return "## In short\n\n" + "\n".join(lines) + "\n\n0.50× is half as long, 2.00× twice as long."
+    return "## In short\n\nPython is with the time-skipping server.\n\n" + "\n".join(lines) + "\n\n0.50× is half as long, 2.00× twice as long."
+
+
+def app(r):
+    rows = []
+    for what, words in APP.items():
+        row, ours = [words], f"app/blood/{what}"
+        for language in LANGUAGES:
+            key = f"app/{language}/{what}"
+            if key not in r.samples:
+                row.append("as above" if what == "all-parallel" or what.endswith("checked") and language != "python-skip" or what.endswith("-unchecked") else "no compiler, so as below" if what.startswith("restored") else "-")
+            else:
+                base = ours if ours in r.samples else "app/blood/all"
+                compared = "" if language == "blood" or what == "all-own" and language == "go" else f"<br>{r.ratio(key, base)}"
+                row.append(r.time(key) + compared)
+        rows.append(row)
+    compiling = [
+        [LANGUAGES[s], *(added(r, f"app/{s}/{what}", f"app/{s}/{base}") for what, base in (("workflow-changed", "one"), ("handlers-changed", "one"), ("activity-changed", "one"), ("restored-workflow", "all"), ("restored-activity", "all"), ("first", "all")))]
+        for s in ("go", "blood")
+    ]
+    bars = [(f"{name}: {words}", r.median(f"app/{s}/{what}")) for what, words in (("all", "all tests"), ("activity-changed", "one, activity changed")) for s, name in (("python-skip", "Python"), ("go", "Go"), ("blood", "temporal-blood"))]
+    return f"""## A small app
+
+Five workflows, eleven activities on a store in memory, inputs of a few kilobytes and 35 tests: orders that undo their steps, subscriptions, a month that closes region by region, imports in parallel and expenses that wait for approval. Each language has the same tests, which check the same facts. The [README](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md#the-app) lists them.
+
+The second line of a cell compares it with temporal-blood in the same situation: 2.00× is twice as long, 0.50× half as long.
+
+{table(["Situation", *LANGUAGES.values()], rows)}
+
+An activity and a workflow that takes updates are in a `layer` in Blood. After a change in one, Blood checks more again than after a change to a plain function, and most of all in a project where `blood check` has never run. Our documentation asks for one after edits, so the rows without a remark have had one before the first edit, and none since.
+
+In the two rows about tests that weren't run alone before, all tests have run together, then another one alone, and nothing has changed. Blood compiles for each new selection of tests.
+
+In ten of the tests a client cancels, signals or updates the workflow. With temporal-blood that comes as soon as the workflow waits. With Python and Go a signal or a cancellation comes half an hour to a day later, so they also move the clock that far first. The updates come at once, or in Go within two minutes. What the tests check is the same.
+
+{chart("The app", bars)}
+
+What compiling adds is the difference to the same command with nothing changed, in the same round. For the first three columns that is one test, for the last three all of them:
+
+{table(["Setup", "A workflow changed", "One that takes updates", "An activity changed", "First run with a cache, a workflow changed", "The same, an activity changed", "First run without a cache"], compiling)}
+
+Python and Go also have tests that temporal-blood can't write yet, because the client in its tests can neither wait nor query. They aren't measured: {"; ".join(MISSING)}."""
+
+
+def long(r):
+    row = [f"{r.time(f'long/{s}')}" + ("" if s == "blood" else f"<br>{r.ratio(f'long/{s}', 'long/blood')}") for s in LANGUAGES]
+    return f"""## A long workflow
+
+One test of a workflow that runs 500 activities in a row. The time of the whole command:
+
+{table(list(LANGUAGES.values()), [row])}"""
+
+
+def inside(r):
+    rows = []
+    for what, (words, whole) in INSIDE.items():
+        row = [words]
+        for language in LANGUAGES:
+            key = whole.format(language) + ({"python-skip": "/shared", "go": "/plain", "blood": "/plain"}[language] if what == "hundred" else "")
+            row.append(f"{spread(r.inside(f'inside/{language}/{what}'))}<br>of {number(r.median(key))} s")
+        rows.append(row)
+    return f"""## Inside the test program
+
+How much of the command is testing. The rest is starting the test runner, checking what has changed, compiling and linking.
+
+{table(["Tests", *LANGUAGES.values()], rows)}
+
+These numbers don't start at the same point, and the three don't do the same work:
+
+- **Python:** what pytest reports for the tests and their fixtures, so also starting the server. The workflow runs on a server in another program, which keeps its history. The worker talks to it over gRPC.
+- **Go:** the whole run of the compiled test program. There is no server and no history: the environment calls the workflow's code and moves a clock.
+- **temporal-blood:** what `blood test --self-profile` gives as `test_run`. The workflow runs on a server in the same program, which keeps its history. `blood test` compiles without optimizing unless it is told to."""
 
 
 def one_test(r):
@@ -140,9 +254,9 @@ def one_test(r):
                 row.append(f"{r.time(key)}<br>{r.ratio(key, f'test/blood/{workflow}')}")
         rows.append(row)
     bars = [(SETUPS[s], r.median(f"test/{s}/one")) for s in SETUPS]
-    return f"""## One test
+    return f"""## The smallest tests
 
-The time of the whole test command, from the shell, with everything it starts. The code is compiled. The second line of a cell compares it with temporal-blood: 2.00× is twice as long, 0.50× half as long.
+One test of a tiny workflow whose activities are mocked. The time of the whole test command, from the shell, with everything it starts. The code is compiled. The second line of a cell compares it with temporal-blood: 2.00× is twice as long, 0.50× half as long.
 
 {table(["Setup", *WORKFLOWS.values()], rows)}
 
@@ -165,7 +279,7 @@ def hundred(r):
         ("temporal-blood", "blood/plain"),
     ]
     bars = [(label, r.median(f"hundred/{key}")) for label, key in chosen]
-    return f"""## 100 tests in one command
+    return f"""### 100 of them in one command
 
 25 separate tests of each workflow. The dev server runs 75, without the sleep.
 
@@ -176,36 +290,16 @@ def hundred(r):
 The dev server waits for each retry in real time: three seconds in each of 25 tests."""
 
 
-def changes(r):
-    rows = [
-        [SETUPS["python-skip"], r.time("test/python-skip/one"), r.time("test/python-skip/ten"), r.time("change/python-skip"), r.time("first/python-skip")],
-        [SETUPS["go"], r.time("test/go/one"), r.time("test/go/ten"), r.time("change/go"), r.time("first/go")],
-        [SETUPS["blood"], r.time("test/blood/one"), r.time("another/blood"), r.time("change/blood"), r.time("first/blood")],
-    ]
-    compiling = [
-        [SETUPS[s], *(added(r, f"{what}/{s}", f"test/{s}/one") for what in ("change", "first"))] for s in ("go", "blood")
-    ]
-    return f"""## Compiling
-
-The same command for one test, in four situations. The first run has an empty compiler cache, and everything is downloaded. Another test means one that wasn't selected before, with nothing changed: temporal-blood compiles that selection first, and the others have nothing to do.
-
-{table(["Setup", "Nothing changed", "Another test", "One line changed", "First run"], rows)}
-
-What compiling adds is the difference to the first column in the same round:
-
-{table(["Setup", "One line changed", "First run"], compiling)}"""
-
-
 def added(r, key, base):
     a, b = r.samples[key], r.samples[base]
-    low, middle, high = quartiles([a[n]["seconds"] - b[n]["seconds"] for n in a])
-    return f"**{number(middle)} s** ({number(low)} to {number(high)})"
+    return spread([a[n]["seconds"] - b[n]["seconds"] for n in a])
 
 
 def faults(r):
     seeds, samples = r.raw["seeds"], r.samples
     each, fitting = [], []
-    for n, plain in samples["test/python-skip/one"].items():
+    for n in samples["faults/random/1"]:
+        plain = samples["test/python-skip/one"][n]
         first, all_seeds = (samples[f"faults/random/{k}"][n]["seconds"] for k in (1, seeds))
         each.append((all_seeds - first) / (seeds - 1))
         fitting.append(1 + (plain["seconds"] - first) / each[-1])
@@ -234,6 +328,16 @@ This is another kind of test, so don't compare it with the tables above. Tempora
 {table(["Test", "Runs of the workflow", "Time of the command"], rows)}"""
 
 
+def as_csv(raw):
+    """The quartiles of every command, for a chart or a spreadsheet."""
+    r = Results(raw)
+    lines = ["command,rounds,lower_quartile_seconds,median_seconds,upper_quartile_seconds,median_inside_seconds"]
+    for key, samples in r.samples.items():
+        inside = f"{statistics.median(r.inside(key)):.4f}" if key.startswith("inside/") else ""
+        lines.append(",".join([key, str(len(samples)), *(f"{x:.4f}" for x in quartiles(r.seconds(key))), inside]))
+    return "\n".join(lines) + "\n"
+
+
 def round_to(x):
     """Two digits, as more would say too much."""
     return f"{float(f'{x:.2g}'):.0f}"
@@ -241,23 +345,27 @@ def round_to(x):
 
 def render(raw):
     r = Results(raw)
-    machine, few = raw["machine"], len(r.samples["first/go"])
+    machine, few = raw["machine"], len(r.samples["app/go/first"])
     memory = f"{machine['memory_bytes'] / 2**30:.0f} GB" if machine["memory_bytes"] else "unknown"
     versions = ", ".join(f"{name} {version}" for name, version in raw["versions"].items())
     details = "\n".join(f"{key:42} {len(r.samples[key]):3}  {command}" for key, command in raw["commands"].items())
     return f"""# How long does testing a workflow take?
 
-This compares whole test setups: the language, its test runner, the SDK and the server. It says how long testing these four workflows this way took on this machine, and nothing about how fast a server or an SDK is in production.
+This compares whole test setups: the language, its test runner, the SDK and the server. It says how long testing these workflows this way took on this machine, and nothing about how fast a server or an SDK is in production.
 
 Each time is the median of {raw["rounds"]} rounds, with the middle half of them in brackets. In a round, every setup had its turn, in random order. What takes long ran in {few} of the rounds. Ratios are computed within each round, then their median is taken. A ratio is left out if it varied too much, or if the rounds disagree on which setup was faster.
 
 {short(r)}
 
+{app(r)}
+
+{long(r)}
+
+{inside(r)}
+
 {one_test(r)}
 
 {hundred(r)}
-
-{changes(r)}
 
 {faults(r)}
 
@@ -267,7 +375,7 @@ Each time is the median of {raw["rounds"]} rounds, with the middle half of them 
 - {machine["cpu"]}, {machine["cores"]} cores, {memory} memory, {machine["system"]}{f", runner image {machine['image']}" if machine["image"] else ""}
 - {versions}
 - {raw["total_seconds"] / 60:.0f} minutes, order seed {raw["order_seed"]}
-- Every counted run passed all its tests, and none came from a cache. In each setup, a workflow that was broken on purpose failed its test.
+- Every counted run passed all its tests, and none came from a cache. In each setup, a workflow that was broken on purpose failed its tests.
 
 <details><summary>The commands, and how many times each was measured</summary>
 

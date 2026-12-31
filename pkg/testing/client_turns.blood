@@ -1,0 +1,284 @@
+/// What a simulation does for its client (client.blood): it makes the calls that
+/// the client asks for, among whatever else happens, and gives the client its turn
+/// once it has the answer.
+///
+/// A call is made at the moment the client asks for it, as far as time goes. Which
+/// of the other things that are ready then come first is up to the tape. Time
+/// doesn't move on before the call is made, unless the server is down or has no
+/// room for it. A call that fails on the way is made again as the same request, as
+/// a real client does.
+namespace temporal.testing
+
+/// How often the client's next call goes ahead of what else could happen.
+/// Drawn once per run, and only for a run with a client. 0: once nothing else is
+/// ready. Otherwise one step in `n` has the call first.
+priv fn draw_pace(has_client: bool) -> u64 needs { internal.Chaos } {
+    if !has_client { return 0 }
+    let paces: [u64; 4] = [0, 2, 8, 32]
+    paces[internal.Chaos.pick(4)]
+}
+
+/// The client while a workflow runs.
+struct temporal.testing.internal.Client {
+    /// What it waits for. `.None`: it hasn't had its turn yet.
+    priv asked: Option<internal.Ask> = .None
+    /// It asks nothing more.
+    left: bool
+    /// See `draw_pace`.
+    priv pace: u64
+    /// Until when it holds back, as the server had no room for a call or couldn't
+    /// answer it now.
+    priv held_until: std.time.Timestamp = temporal.internal.epoch()
+    /// Until when it sleeps.
+    priv wakes: std.time.Timestamp = temporal.internal.epoch()
+    /// The query that waits for a worker, and until when the server keeps it.
+    priv query: Option<internal.SentQuery> = .None
+    priv updates: Vec<internal.UpdateCall> = []
+    /// How often it has sent an update or asked for one anew.
+    sent: u64 = 0
+}
+
+@derive(Eq) struct temporal.testing.internal.SentQuery { id: str, until: std.time.Timestamp }
+
+/// A call about an update that the client made, and may ask about later.
+struct temporal.testing.internal.UpdateCall {
+    /// `Update` or `FollowUpdate`.
+    priv ask: internal.Ask
+    /// The server's name for the call while it waits. Empty if it has to be made again.
+    priv wait_id: str = ""
+    priv outcome: Option<Result<temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse, temporal.Error>> = .None
+}
+
+/// How long a client waits before it calls a server without room for it
+/// again.
+priv const HOLD_BACK: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+fn temporal.testing.internal.new_client(has_client: bool) -> internal.Client needs { internal.Chaos } { internal.Client { left: !has_client, pace: draw_pace(has_client) } }
+
+fn temporal.testing.internal.Ask.describe(a: internal.Ask) -> str {
+    match a {
+        .Signal(r) => "signal ${r.signal_name}",
+        .Cancel(_) => "a request to cancel",
+        .Query(r) => "query ${if r.query is .Some(q) { q.query_type.clone() } else { "" }}",
+        .Update(r) => "update ${if r.request is .Some(q) && q.input is .Some(i) { i.name.clone() } else { "" }}",
+        .FollowUpdate(r) => "update ${if r.update_ref is .Some(u) { u.update_id.clone() } else { "" }}",
+        .UpdateOutcome { .. } => "an update",
+        .History(_) => "the workflow",
+        .Sleep(_) | .SleepUpTo(_) => "time to pass",
+    }
+}
+
+/// Whether it waits for a call to be made that can be made now.
+priv fn temporal.testing.internal.Client.can_call(c: internal.Client) -> bool needs { internal.Chaos, std.sys.Clock } {
+    let is_call = match c.asked { .Some(.Signal(_)) | .Some(.Cancel(_)) | .Some(.Update(_)) | .Some(.FollowUpdate(_)) => true, .Some(.Query(_)) => c.query.is_none(), _ => false }
+    is_call && internal.Chaos.down_until(.Server) is .None && std.sys.Clock.wall() >= c.held_until
+}
+
+/// Whether the client's call is made before anything else.
+fn temporal.testing.internal.Client.calls_first(c: internal.Client) -> bool needs { internal.Chaos, std.sys.Clock } { c.can_call() && c.pace > 0 && internal.Chaos.pick(c.pace) == c.pace - 1 }
+
+/// Whether it is made now that nothing else is ready.
+fn temporal.testing.internal.Client.calls_now(c: internal.Client) -> bool needs { internal.Chaos, std.sys.Clock } { c.can_call() }
+
+/// When there is something to do for the client next, if not before time moves on.
+fn temporal.testing.internal.Client.resumes(c: internal.Client) -> Option<std.time.Timestamp> needs { std.sys.Clock } {
+    if c.asked is .Some(.Sleep(_)) { return .Some(c.wakes) }
+    if c.query is .Some(q) { return .Some(q.until) }
+    if c.held_until > std.sys.Clock.wall() { .Some(c.held_until) } else { .None }
+}
+
+/// Whether it waits for what only the workflow can bring about.
+fn temporal.testing.internal.Client.waits_for_workflow(c: internal.Client) -> bool {
+    match c.asked { .Some(.History(_)) => true, .Some(.UpdateOutcome { wait_id, waits }) => waits && c.updates[place_of(wait_id)].is_with_server(), _ => false }
+}
+
+priv fn temporal.testing.internal.Client.give(mut c: internal.Client, a: internal.Answer) needs { Simulation } {
+    c.asked = .None
+    c.query = .None
+    Simulation.answer(a)
+}
+
+priv fn temporal.testing.internal.Client.hold_back(mut c: internal.Client, what: str, e: temporal.Error, mut log: internal.Story) needs { internal.Chaos, std.sys.Clock } {
+    if e.kind == .Unavailable { log.unavailable(what, e) } else {
+        log.say("$what has to wait: ${e.message}")
+        c.held_until = temporal.internal.later(std.sys.Clock.wall(), HOLD_BACK)
+    }
+}
+
+/// Whether the call is to be made again: it failed on the way, or the server
+/// refuses it only for now.
+priv fn is_passing(ask: internal.Ask, e: temporal.Error) -> bool {
+    // Temporal answers no query while the workflow's tasks keep failing or no
+    // worker has been there lately, and drops an update if the task fails that has
+    // it. All of this comes of the faults here.
+    match ask {
+        _ if e.kind is .Unavailable | .ResourceExhausted => true,
+        .Query(_) => e.kind == .FailedPrecondition && !e.message.starts_with("Workflow execution closed before"),
+        .Update(_) => e.kind == .FailedPrecondition && e.message.starts_with("Unable to perform workflow execution update"),
+        _ => false,
+    }
+}
+
+/// Makes the call that the client waits for.
+fn temporal.testing.internal.Client.make_call(mut c: internal.Client, mut log: internal.Story) needs { Simulation, temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    let ask = c.asked ?? return
+    let refused: Option<temporal.Error> = match ask {
+        .Signal(r) => (try temporal.Frontend.signal_workflow_execution(r)).err(),
+        .Cancel(r) => (try temporal.Frontend.request_cancel_workflow_execution(r)).err(),
+        .Query(r) => match try temporal.Frontend.query_workflow(r) {
+            .Ok(.Done(answer)) => { c.give(.Queried(answer.clone())); return },
+            .Ok(.Waiting { query_id }) => {
+                c.query = .Some(internal.SentQuery { id: query_id.clone(), until: temporal.internal.later(std.sys.Clock.wall(), temporal.server.QUERY_TIMEOUT) })
+                return
+            },
+            .Err(e) => .Some(e.clone()),
+        },
+        .Update(_) | .FollowUpdate(_) => {
+            let i = c.updates.len()
+            c.updates.push(internal.UpdateCall { ask: ask.clone() })
+            if ask is .Update(_) { log.say("the client sent ${ask.describe()}") }
+            c.call_update(i, mut log)
+            c.give(.Updated(c.updates[i].progress(i)))
+            return
+        },
+        _ => .None,
+    }
+    match refused {
+        .None => { log.say("the client sent ${ask.describe()}"); c.give(.Done) },
+        .Some(e) => {
+            if is_passing(ask, e) { c.hold_back("the client's ${ask.describe()}", e, mut log); return }
+            // The test's client can't know that the test stops the workflow here.
+            if e.kind == .NotFound && log.is_stopped && !(ask is .Query(_)) {
+                log.say("the client's ${ask.describe()} came after the workflow was stopped")
+                c.give(.Done)
+                return
+            }
+            log.say(if e.kind == .NotFound { "the client's ${ask.describe()} came after the workflow closed" } else { "the client's ${ask.describe()} was refused: ${e.message}" })
+            c.give(.Failed(e))
+        },
+    }
+}
+
+/// The name of call number `i` about an update, for the client.
+priv const CALL: str = "simulated/"
+priv fn place_of(wait_id: str) -> u64 { std.num.parse_u64(wait_id.replace(CALL, "")) ?? 0 }
+
+priv fn temporal.testing.internal.UpdateCall.progress(u: internal.UpdateCall, i: u64) -> temporal.UpdateProgress { if u.outcome is .Some(.Ok(r)) { .Done(r.clone()) } else { .Waiting { wait_id: "$CALL$i" } } }
+
+/// Whether the server has the call and hasn't answered it.
+priv fn temporal.testing.internal.UpdateCall.is_with_server(u: internal.UpdateCall) -> bool { u.outcome.is_none() && !u.wait_id.is_empty() }
+
+/// Makes update call `i`, or asks how it went.
+priv fn temporal.testing.internal.Client.call_update(mut c: internal.Client, i: u64, mut log: internal.Story) needs { temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    let u = c.updates[i].clone()
+    if u.wait_id.is_empty() { c.sent += 1 }
+    let got = if !u.wait_id.is_empty() { try temporal.Frontend.update_outcome(u.wait_id) } else {
+        match u.ask { .Update(r) => try temporal.Frontend.update_workflow_execution(r), .FollowUpdate(r) => try temporal.Frontend.poll_workflow_execution_update(r), _ => return }
+    }
+    match got {
+        .Ok(.Waiting { wait_id }) => c.updates[i].wait_id = wait_id.clone(),
+        .Ok(.Done(r)) => {
+            if r.outcome.is_some() { log.say("the client has the answer to ${u.ask.describe()}") }
+            c.updates[i].outcome = .Some(.Ok(r.clone()))
+        },
+        .Err(e) => {
+            // The server may have lost the call. With its ID it can be made again.
+            c.updates[i].wait_id = ""
+            if is_passing(u.ask, e) { c.hold_back("waiting for ${u.ask.describe()}", e, mut log); return }
+            log.say("the client's ${u.ask.describe()} came to nothing: ${e.message}")
+            c.updates[i].outcome = .Some(.Err(e))
+        },
+    }
+}
+
+/// Asks how the updates went that have no answer yet. Those with a call that
+/// waits come first: the server forgets old calls when it gets a new one, and time
+/// may have jumped far ahead.
+priv fn temporal.testing.internal.Client.follow_updates(mut c: internal.Client, mut log: internal.Story) needs { temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    if internal.Chaos.down_until(.Server) is .Some(_) { return }
+    for i in 0..c.updates.len() { if c.updates[i].is_with_server() { c.call_update(i, mut log) } }
+    for i in 0..c.updates.len() { if c.updates[i].outcome.is_none() && c.updates[i].wait_id.is_empty() && std.sys.Clock.wall() >= c.held_until { c.call_update(i, mut log) } }
+}
+
+/// Gives the client its turns, until it waits for something that takes a while.
+/// `is_over`: the workflow has closed for good.
+fn temporal.testing.internal.Client.take_turns(mut c: internal.Client, is_over: bool, mut log: internal.Story) needs { Simulation, temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    if c.left { return }
+    c.follow_updates(mut log)
+    loop {
+        if c.asked.is_none() {
+            let next = Simulation.next()
+            c.left = next.is_none()
+            if next is .Some(.Sleep(d)) { c.sleep_for(d, mut log) }
+            if next is .Some(.SleepUpTo(d)) {
+                let part = std.time.Duration { ns: internal.Chaos.pick(std.num.max(d.ns, 0).to_u64() / 1_000_000 + 1).to_i64() * 1_000_000 }
+                c.sleep_for(part, mut log)
+                next = .Some(.Sleep(part))
+            }
+            c.asked = next
+        }
+        let a = c.asked.clone() ?? return
+        let answer = c.answer_to(a, is_over, mut log) ?? return
+        c.give(answer)
+    }
+}
+
+priv fn temporal.testing.internal.Client.sleep_for(mut c: internal.Client, d: std.time.Duration, mut log: internal.Story) needs { std.sys.Clock } {
+    c.wakes = temporal.internal.later(std.sys.Clock.wall(), d)
+    log.say("the client waits ${internal.seconds_text(d)}")
+}
+
+/// The answer to `a`, if it is there without making a new call.
+priv fn temporal.testing.internal.Client.answer_to(mut c: internal.Client, a: internal.Ask, is_over: bool, mut log: internal.Story) -> Option<internal.Answer> needs { temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    match a {
+        .Sleep(_) => if std.sys.Clock.wall() >= c.wakes { .Some(.Done) } else { .None },
+        .History(r) => c.history(r, is_over, mut log),
+        .UpdateOutcome { wait_id, waits } => match c.updates[place_of(wait_id)].outcome {
+            .Some(.Err(e)) => .Some(.Failed(e.clone())),
+            .Some(.Ok(r)) => .Some(.Updated(.Done(r.clone()))),
+            .None => if waits { .None } else { .Some(.Updated(.Waiting { wait_id: wait_id.clone() })) },
+        },
+        .Query(_) => {
+            let q = c.query ?? return .None
+            if internal.Chaos.down_until(.Server) is .Some(_) { return .None }
+            match try temporal.Frontend.query_outcome(q.id) {
+                .Ok(.Done(answer)) => { log.say("the client has the answer to ${a.describe()}"); .Some(.Queried(answer.clone())) },
+                .Ok(.Waiting { .. }) => .None,
+                .Err(e) => {
+                    // As with an update. A server that has restarted has forgotten it.
+                    if e.kind != .NotFound && !is_passing(a, e) { return .Some(.Failed(e)) }
+                    c.query = .None
+                    if e.kind != .NotFound { c.hold_back("the client's ${a.describe()}", e, mut log) }
+                    .None
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// The history that the client asks for, or `.None` if it waits for the workflow
+/// to close. Its own workflow isn't asked for before that is so.
+priv fn temporal.testing.internal.Client.history(mut c: internal.Client, r: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, is_over: bool, mut log: internal.Story) -> Option<internal.Answer> needs { temporal.Frontend, internal.Chaos, std.sys.Clock } {
+    let of_simulated = r.execution is .Some(x) && x.workflow_id == "simulated"
+    if r.wait_new_event && of_simulated && !is_over || internal.Chaos.down_until(.Server) is .Some(_) { return .None }
+    match try temporal.Frontend.get_workflow_execution_history(r) {
+        .Ok(page) => {
+            if r.wait_new_event && (page.history ?? temporal.api.history.v1.History {}).events.is_empty() {
+                c.asked = .Some(.History(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { next_page_token: page.next_page_token.clone(), ..r.clone() }))
+                return .None
+            }
+            .Some(.History(page))
+        },
+        .Err(e) => if is_passing(.History(r.clone()), e) { log.unavailable("the client waits for the workflow", e); .None } else { .Some(.Failed(e)) },
+    }
+}
+
+/// The simulation is over, and went wrong if there is a `failure`. Sees the client
+/// off, if it hasn't left.
+fn temporal.testing.internal.end_simulation(failure: Option<temporal.Failure>) needs { Simulation } {
+    Simulation.end(failure)
+    let over = internal.Answer.Failed(misuse("the simulation is over${if failure is .Some(f) { ": ${f.message}" } else { "" }}"))
+    if Simulation.is_waited_for() { Simulation.answer(over) }
+    while Simulation.next() is .Some(_) { Simulation.answer(over) }
+}
