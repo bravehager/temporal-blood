@@ -9,7 +9,8 @@
 ///
 /// Which tasks are done is only kept in memory. About every 30 seconds
 /// history deletes them in one range, and after a restart it does those since
-/// then again.
+/// then again. With a store that has it for nearly nothing, that goes with each
+/// commit (`Queries.save_progress`).
 ///
 /// Speculative workflow tasks and lost updates are never stored, and neither
 /// are their timeouts. `tick` looks for them in memory.
@@ -18,6 +19,9 @@ namespace temporal.server
 /// How long finished tasks are kept before they are deleted
 /// (`history.timerProcessorUpdateAckInterval`).
 priv const DELETE_INTERVAL: std.time.Duration = std.time.Duration { ns: 30_000_000_000 }
+
+/// When to delete a task that is done at `now`.
+fn deletion_time(now: std.time.Timestamp) -> std.time.Timestamp needs { temporal.server.persistence.executions.Executions } { if temporal.server.persistence.executions.Executions.keeps_progress() { now } else { temporal.internal.later(now, DELETE_INTERVAL) } }
 
 /// The most tasks to read at once.
 priv const TASK_PAGE: u64 = 100
@@ -33,6 +37,8 @@ priv const TASK_PAGE: u64 = 100
     heartbeats: Vec<HeartbeatTask> = []
     /// Later tasks that `next_wakeup` found no longer matter.
     outdated: Set<u64> = Set.new()
+    /// The store has none that is due before this. `.None`: that isn't known.
+    next_due: Option<std.time.Timestamp> = .None
 }
 
 /// The task that now stands for an attempt's heartbeat timeout. Each looks
@@ -185,16 +191,13 @@ priv fn Queries.tick_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) nee
             }
         }
         qs.shards[s].done += 1
-        if qs.shards[s].timers.delete_at.is_none() { qs.shards[s].timers.delete_at = .Some(temporal.internal.later(now, DELETE_INTERVAL)) }
+        if qs.shards[s].timers.delete_at.is_none() { qs.shards[s].timers.delete_at = .Some(deletion_time(now)) }
     }
     qs.shards[s].timers.unfinished = again
     let early = Bugs.planted(.UnfinishedTaskDeleted) && failed.is_some()
     if qs.shards[s].timers.delete_at is .Some(at) && (at <= now || early) { qs.delete_timer_tasks(s, now) }
     for run_id in [m.run_id.clone() for m in qs.shards[s].runs if m.speculative_due() is .Some(at) && at <= now] {
-        if (try qs.time_out_at(s, run_id, now)) is .Err(e) {
-            if e.kind is .NotFound { qs.shards[s].runs.retain { m => m.run_id != run_id }; continue }
-            failed = .Some(failed ?? e)
-        }
+        if (try qs.time_out_at(s, run_id, now)) is .Err(e) { failed = .Some(failed ?? e) }
     }
     if failed is .Some(e) { fail e }
 }
@@ -211,14 +214,27 @@ priv fn Queries.tick_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) nee
 fn Queries.finished_tasks(qs: Queries) -> FinishedTasks { FinishedTasks { timers: qs.shards.any({ s => s.timers.delete_at.is_some() }), transfers: qs.shards.any({ s => s.transfers.delete_at.is_some() }), visibility: qs.shards.any({ s => s.visibility.delete_at.is_some() }), queued: qs.matching.has_finished() } }
 
 priv fn Queries.read_timer_tasks(mut qs: Queries, s: u64, upto: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if qs.shards[s].timers.next_due is .Some(at) && at > upto { return }
     temporal.server.persistence.executions.Executions.ahead(.TimerTasks { shard_id: qs.shards[s].info.id, after: qs.shards[s].timers.read_to, upto, limit: TASK_PAGE }) catch { temporal.server.persistence.executions.Missing {} => return }
     let tasks = temporal.server.persistence.executions.Executions.timer_tasks(qs.shards[s].info.id, qs.shards[s].timers.read_to, upto, TASK_PAGE) catch { e => fail error_from_executions(e) }
-    if tasks.is_empty() { return }
+    if tasks.is_empty() { return qs.find_next_due(s) }
     qs.shards[s].timers.read_to = tasks[tasks.len() - 1].key()
     for t in tasks { let _ = qs.shards[s].timers.outdated.remove(t.id) }
     let read_to = qs.shards[s].timers.read_to
     qs.shards[s].timers.heartbeats.retain { h => h.due >= read_to.due }
     qs.shards[s].timers.unfinished = tasks
+}
+
+/// Notes when the first task that isn't read yet is due, so that nobody has to
+/// look before. A write can bring an earlier one (`Queries.prepare`).
+priv fn Queries.find_next_due(mut qs: Queries, s: u64) needs { temporal.server.persistence.executions.Executions } {
+    // Another host could have had the shard since, unnoticed, and written one.
+    if qs.hosts.count > 1 { return }
+    let (shard_id, after, upto) = (qs.shards[s].info.id, qs.shards[s].timers.read_to, std.time.Timestamp { ns: i64.MAX })
+    // As long as it isn't known, the next `tick` looks again.
+    if (try temporal.server.persistence.executions.Executions.ahead(.TimerTasks { shard_id, after, upto, limit: 1 })).is_err() { return }
+    let .Ok(next) = try temporal.server.persistence.executions.Executions.timer_tasks(shard_id, after, upto, 1) else { return }
+    qs.shards[s].timers.next_due = .Some(if next.is_empty() { upto } else { next[0].due })
 }
 
 /// Deletes the tasks before the first that isn't done. If that fails, the next
@@ -232,6 +248,21 @@ priv fn Queries.delete_timer_tasks(mut qs: Queries, s: u64, now: std.time.Timest
     qs.shards[s].timers.delete_at = .None
     qs.shards[s].info.timers_done = if Bugs.planted(.PositionPastUnfinished) { qs.shards[s].timers.read_to } else { last }
     qs.tasks_deleted(s, now)
+}
+
+/// Has the store delete the tasks that are done, if it takes each time. A pass
+/// of the server ends with this, so its commit has what was done together with
+/// that it is.
+pub fn Queries.save_progress(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs } {
+    if temporal.server.persistence.executions.Executions.keeps_progress() {
+        for s in 0..qs.shards.len() {
+            if !qs.shards[s].open { continue }
+            if qs.shards[s].timers.delete_at.is_some() { qs.delete_timer_tasks(s, now) }
+            qs.delete_transfer_tasks(s, now)
+            if qs.shards[s].open && qs.shards[s].visibility.delete_at.is_some() { qs.delete_visibility_tasks(s, now) }
+        }
+    }
+    if temporal.server.persistence.tasks.Tasks.keeps_progress() { qs.matching.delete_finished(now) }
 }
 
 priv fn Queries.do_timer_task(mut qs: Queries, s: u64, task: temporal.server.persistence.executions.TimerTask, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
@@ -373,7 +404,10 @@ fn RunMemory.speculative_due(m: RunMemory) -> Option<std.time.Timestamp> {
 /// If something is missing, it is still due at the next `tick`.
 priv fn Queries.time_out_at(mut qs: Queries, s: u64, run_id: str, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     if (try ahead_of_run(run_id)).is_err() { return }
-    qs.at_place(s, { mut q => try q.time_out_speculative(run_id, now) })?
+    if (try qs.at_place(s, { mut q => try q.time_out_speculative(run_id, now) })) is .Err(e) {
+        // It was deleted.
+        if e.kind is .NotFound { qs.shards[s].runs.retain { m => m.run_id != run_id } } else { fail e }
+    }
 }
 
 priv fn Queries.time_out_speculative(mut qs: Queries, run_id: str, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
