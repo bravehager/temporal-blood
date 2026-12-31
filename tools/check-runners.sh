@@ -32,6 +32,7 @@ hear() { within "$1" has "$2" || fail "no '$2'"; }
 # has ended but that nobody asked for counts too.
 processes() { pgrep -f "^$program $1" || true; }
 none_left() { [ -z "$(processes "$1")" ]; }
+are_left() { [ "$(processes "$1" | wc -l)" = "$2" ]; }
 # Some that start programs ignore SIGCHLD, and then so does the program.
 begin() {
   : > "$log"
@@ -58,7 +59,8 @@ timeout 60 "$program" check "$queue" 2>&1 | tee "$work/checks"
 ! grep -q FAIL "$work/checks" || fail "not all went well"
 [ "$(grep -c '^ok' "$work/checks")" = 19 ] || fail "it didn't check everything"
 [ "$(grep -c "temporal.workflow: steady is done" "$log")" = 5 ] || fail "a workflow logs once"
-[ "$(processes work | wc -l)" = "$all" ] || fail "processes are missing or left over"
+# A runner that ended a moment ago may not have its successor yet.
+within 10 are_left work "$all" || fail "processes are missing or left over"
 
 echo "== A runner is killed while it has nothing to do, and stopped"
 for keeper in $(pgrep -P "$worker"); do kill -9 "$(child_of "$keeper")"; done
