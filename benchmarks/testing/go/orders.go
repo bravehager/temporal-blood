@@ -74,7 +74,19 @@ func (s *Shop) meet(ctx context.Context, name string, work func()) error {
 	return nil
 }
 
-func (s *Shop) ReserveStock(ctx context.Context, order Order) error {
+// Activities are those of all orders. Each order has a shop of its own.
+type Activities struct {
+	shop func(orderID string) *Shop
+	byID sync.Map
+}
+
+func (a *Activities) find(orderID string) *Shop {
+	shop, _ := a.byID.Load(orderID)
+	return shop.(*Shop)
+}
+
+func (a *Activities) ReserveStock(ctx context.Context, order Order) error {
+	s := a.shop(order.ID)
 	return s.meet(ctx, "reserve", func() {
 		if !s.closed["reserve"] && s.reserved == nil {
 			s.reserved = order.Lines
@@ -85,7 +97,8 @@ func (s *Shop) ReserveStock(ctx context.Context, order Order) error {
 	})
 }
 
-func (s *Shop) ReleaseStock(ctx context.Context, orderID string) error {
+func (a *Activities) ReleaseStock(ctx context.Context, orderID string) error {
+	s := a.shop(orderID)
 	return s.meet(ctx, "release", func() {
 		s.closed["reserve"] = true
 		for _, line := range s.reserved {
@@ -95,7 +108,8 @@ func (s *Shop) ReleaseStock(ctx context.Context, orderID string) error {
 	})
 }
 
-func (s *Shop) ChargeCard(ctx context.Context, charge Charge) error {
+func (a *Activities) ChargeCard(ctx context.Context, charge Charge) error {
+	s := a.shop(charge.OrderID)
 	return s.meet(ctx, "charge", func() {
 		if !s.closed["charge"] && len(s.charges) == 0 {
 			s.charges = append(s.charges, charge.Cents)
@@ -103,7 +117,8 @@ func (s *Shop) ChargeCard(ctx context.Context, charge Charge) error {
 	})
 }
 
-func (s *Shop) RefundCard(ctx context.Context, orderID string) error {
+func (a *Activities) RefundCard(ctx context.Context, orderID string) error {
+	s := a.shop(orderID)
 	return s.meet(ctx, "refund", func() {
 		s.closed["charge"] = true
 		s.refunded = 0
@@ -113,7 +128,8 @@ func (s *Shop) RefundCard(ctx context.Context, orderID string) error {
 	})
 }
 
-func (s *Shop) ShipParcel(ctx context.Context, orderID string) error {
+func (a *Activities) ShipParcel(ctx context.Context, orderID string) error {
+	s := a.shop(orderID)
 	return s.meet(ctx, "ship", func() {
 		if !s.closed["ship"] && s.shipments == 0 {
 			s.shipments++
@@ -121,19 +137,21 @@ func (s *Shop) ShipParcel(ctx context.Context, orderID string) error {
 	})
 }
 
-func (s *Shop) RecallParcel(ctx context.Context, orderID string) error {
+func (a *Activities) RecallParcel(ctx context.Context, orderID string) error {
+	s := a.shop(orderID)
 	return s.meet(ctx, "recall", func() {
 		s.closed["ship"] = true
 		s.recalled = s.shipments
 	})
 }
 
-func (s *Shop) SendEmail(ctx context.Context, orderID string) error {
+func (a *Activities) SendEmail(ctx context.Context, orderID string) error {
+	s := a.shop(orderID)
 	return s.meet(ctx, "email", func() { s.emails++ })
 }
 
 // To name the activities in the workflow, as the SDK's samples do.
-var shop *Shop
+var activities *Activities
 
 // FulfillOrder reserves, charges, waits an hour in which the customer can
 // cancel, and ships. If it fails or is canceled before it knows that the parcel
@@ -150,19 +168,19 @@ func FulfillOrder(ctx workflow.Context, order Order) (end string, err error) {
 	}
 	var undo []any
 	steps := func() error {
-		undo = append(undo, shop.ReleaseStock)
-		if err := workflow.ExecuteActivity(ctx, shop.ReserveStock, order).Get(ctx, nil); err != nil {
+		undo = append(undo, activities.ReleaseStock)
+		if err := workflow.ExecuteActivity(ctx, activities.ReserveStock, order).Get(ctx, nil); err != nil {
 			return err
 		}
-		undo = append(undo, shop.RefundCard)
-		if err := workflow.ExecuteActivity(ctx, shop.ChargeCard, Charge{order.ID, cents}).Get(ctx, nil); err != nil {
+		undo = append(undo, activities.RefundCard)
+		if err := workflow.ExecuteActivity(ctx, activities.ChargeCard, Charge{order.ID, cents}).Get(ctx, nil); err != nil {
 			return err
 		}
 		if err := workflow.Sleep(ctx, time.Hour); err != nil {
 			return err
 		}
-		undo = append(undo, shop.RecallParcel)
-		return workflow.ExecuteActivity(ctx, shop.ShipParcel, order.ID).Get(ctx, nil)
+		undo = append(undo, activities.RecallParcel)
+		return workflow.ExecuteActivity(ctx, activities.ShipParcel, order.ID).Get(ctx, nil)
 	}
 	if failed := steps(); failed != nil {
 		detached, _ := workflow.NewDisconnectedContext(ctx)
@@ -176,6 +194,6 @@ func FulfillOrder(ctx workflow.Context, order Order) (end string, err error) {
 		}
 		return "failed", nil
 	}
-	_ = workflow.ExecuteActivity(ctx, shop.SendEmail, order.ID).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ctx, activities.SendEmail, order.ID).Get(ctx, nil)
 	return "shipped", nil
 }
