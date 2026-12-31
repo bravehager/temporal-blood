@@ -2,9 +2,11 @@
 """Measures how many random cases of a workflow each setup tries in a given
 time, and how soon it finds a planted bug. README.md says what is compared.
 
-usage: benchmarks/testing/property.py [--rounds N] [--starts N] [--seed N] [--work DIR] [--out DIR]
+usage: benchmarks/testing/property.py [--main] [--rounds N] [--starts N] [--seed N] [--work DIR] [--out DIR]
 
-Needs what run.py needs. Writes property.json, property.csv and property.md.
+With --main, only the rows that compare Python, Rust, temporal-blood and Go
+without faults, which is quicker. Needs what run.py needs, and Rust. Writes
+property.json, property.csv and property.md, or main.json and so on.
 """
 
 import argparse
@@ -155,8 +157,9 @@ def first_failure(setup, work, smaller=False):
     return {**found, "smaller_seconds": ended - took, "smaller_cases": len(said) - first - 1, "over": over} if smaller else found
 
 
-def prepare(work, seeds):
-    """The setups by name, those with a planted bug, and the versions."""
+def prepare(work, seeds, only_main):
+    """The setups by name, those with a planted bug, and the versions. With
+    `only_main`, the ones in MAIN and none with a bug."""
     setups, planted, versions = {}, {}, {}
 
     python, env = bench.python_tools(work)
@@ -198,21 +201,26 @@ def prepare(work, seeds):
     env = {**os.environ, "TEMPORAL_TEST_SERVER": test_server}
     env.pop("CARGO_TARGET_DIR", None)
     compile_tests = ("cargo", "test", "--release", "--locked", "--no-run")
+
+    def broken_rust(orders):
+        """Starts from a copy of what is compiled, as the SDK takes some minutes.
+        It is changed only now, or Cargo would take it for the same. For that
+        reason the two can't share one directory either."""
+        broken = rust_project("orders-broken", r" *undo\.push\(Undo::Recall\);\n")
+        shutil.copytree(orders / "target", broken / "target", symlinks=True)
+        (broken / "src" / "lib.rs").touch()
+        sh(*compile_tests, cwd=broken, env=env)
+        return Setup(broken, env, rust(SERVERS)), Setup(broken, env, rust(1))
+
     orders = rust_project("orders")
     sh(*compile_tests, cwd=orders, env=env)
-    # The second starts from a copy of what the first compiled, as the SDK takes
-    # some minutes. It is changed only now, or Cargo would take it for the same.
-    # For that reason they can't share one directory either.
-    broken = rust_project("orders-broken", r" *undo\.push\(Undo::Recall\);\n")
-    shutil.copytree(orders / "target", broken / "target", symlinks=True)
-    (broken / "src" / "lib.rs").touch()
-    sh(*compile_tests, cwd=broken, env=env)
+    setups["rust-skip"], setups["rust-skip-core"] = Setup(orders, env, rust(SERVERS)), Setup(orders, env, rust(1)).on_one_core()
     versions["Rust"] = sh("rustc", "--version").split()[1]
     lock = (orders / "Cargo.lock").read_text()
     for package in ("temporalio-sdk", "proptest"):
         versions[f"{package} (Rust)"] = re.search(rf'name = "{package}"\nversion = "(.*)"', lock)[1]
-    setups["rust-skip"], setups["rust-skip-core"] = Setup(orders, env, rust(SERVERS)), Setup(orders, env, rust(1)).on_one_core()
-    planted["rust-skip"], planted["rust-skip-one"] = Setup(broken, env, rust(SERVERS)), Setup(broken, env, rust(1))
+    if not only_main:
+        planted["rust-skip"], planted["rust-skip-one"] = broken_rust(orders)
 
     env = bench.go_env(work)
 
@@ -269,6 +277,12 @@ def prepare(work, seeds):
     no_recall = ("orders.blood", r".*Work\.execute_recall_parcel.*\n")
     late_charge = ("orders_tests.blood", r"s\.no_more_charging = true; ")
     checked("property")
+    if only_main:
+        for how, arguments in (("", []), ("-release", ["--release"])):
+            setups["check" + how] = blood("check" + how, "property", OUR_CHECK, *arguments, form="check")
+        for compiled in compiling:
+            compiled.result()
+        return {name: setups[name] for name in MAIN}, {}, versions
     checked("family")
     for how, arguments in (("", []), ("-release", ["--release"])):
         for name, kind, selection in (("blood", "property", OURS), ("blood-faults", "property", OUR_FAULTS), ("blood-family", "family", OUR_FAMILY)):
@@ -313,11 +327,14 @@ CASES = {
 
 
 # What the main numbers come from is measured in more rounds.
-MAIN = ("python-skip", "rust-skip", "check-release", "go")
+MAIN = ("python-skip", "rust-skip", "check-release", "check", "go")
+# This takes minutes, so once has to do.
+ONCE = {"python-skip": 10_000, "rust-skip": 10_000}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--main", action="store_true", help="only the main rows")
     parser.add_argument("--rounds", type=int, default=7, help="of the main setups. The others have three")
     parser.add_argument("--starts", type=int, default=20, help="searches for each planted bug")
     parser.add_argument("--seed", type=int, default=None, help="of the order, and of Blood's cases")
@@ -330,7 +347,7 @@ def main():
     work = (options.work or Path(tempfile.mkdtemp(prefix="property-benchmark-"))).resolve()
     work.mkdir(parents=True, exist_ok=True)
     try:
-        setups, planted, versions = prepare(work, random.Random(seed))
+        setups, planted, versions = prepare(work, random.Random(seed), options.main)
         # Compiles, and warms up. The late charge has to go unnoticed without faults.
         for name, setup in setups.items():
             cases = 5 if name == "python-local-one" else CASES[name][0] if name in CASES else 1000
@@ -341,26 +358,31 @@ def main():
                 raise SystemExit(f"{name} found no planted bug in {PATIENCE} s: is it in the program that ran?")
             log(f"  {found['seconds']:7.2f} s  {name}: {'found its bug' if found['found'] else 'nothing found'} in {found['cases']} cases, not counted")
 
-        rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items()}
+        rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items() if name in setups}
         for number in range(options.rounds):
             log(f"Round {number + 1} of {options.rounds}")
-            turn = [(name, n) for name, counts in CASES.items() for n in counts if name in MAIN or number < OTHER_ROUNDS]
+            turn = [(name, n) for name, counts in CASES.items() for n in counts if name in setups and (name in MAIN or number < OTHER_ROUNDS)]
             order.shuffle(turn)
             for name, n in turn:
                 rates[name][str(n)].append(all_pass(setups[name], n, work))
-        # In real time, one after another: once is enough to see it.
-        rates["python-local-one"] = {"20": [all_pass(setups["python-local-one"], 20, work)]}
+        for name, n in ONCE.items() if options.main else ():
+            log(f"{n} cases once: {name}")
+            rates[name][str(n)] = [all_pass(setups[name], n, work)]
+        if not options.main:  # in real time, one after another: once is enough to see it
+            rates["python-local-one"] = {"20": [all_pass(setups["python-local-one"], 20, work)]}
 
         found = {name: [] for name in planted}
-        for number in range(options.starts):
+        for number in range(0 if options.main else options.starts):
             log(f"Start {number + 1} of {options.starts}")
             turn = [name for name in planted if number < SHRINKING or not name.endswith("-one")]
             order.shuffle(turn)
             for name in turn:
                 found[name].append(first_failure(planted[name], work, smaller=name.endswith("-one")))
-        log("Trying what the time-skipping server can do")
-        python, env = Path(setups["python-skip"].command(1)[0][0]), setups["python-skip"].env
-        can = json.loads(sh(python, HERE / "python" / "capabilities.py", env=env).splitlines()[-1])
+        can = []
+        if not options.main:
+            log("Trying what the time-skipping server can do")
+            python, env = Path(setups["python-skip"].command(1)[0][0]), setups["python-skip"].env
+            can = json.loads(sh(python, HERE / "python" / "capabilities.py", env=env).splitlines()[-1])
     finally:
         if options.work is None:
             shutil.rmtree(work, ignore_errors=True)
@@ -380,10 +402,11 @@ def main():
         "total_seconds": time.monotonic() - bench.BEGAN,
     }
     options.out.mkdir(parents=True, exist_ok=True)
-    (options.out / "property.json").write_text(json.dumps(results, indent=1))
-    (options.out / "property.csv").write_text(property_report.as_csv(results))
-    (options.out / "property.md").write_text(property_report.render(results))
-    log(f"Done in {results['total_seconds'] / 60:.0f} minutes. See {options.out / 'property.md'}")
+    name, render = ("main", property_report.render_main) if options.main else ("property", property_report.render)
+    (options.out / f"{name}.json").write_text(json.dumps(results, indent=1))
+    (options.out / f"{name}.csv").write_text(property_report.as_csv(results))
+    (options.out / f"{name}.md").write_text(render(results))
+    log(f"Done in {results['total_seconds'] / 60:.0f} minutes. See {options.out / name}.md")
 
 
 if __name__ == "__main__":

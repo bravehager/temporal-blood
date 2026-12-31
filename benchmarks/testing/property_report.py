@@ -66,10 +66,16 @@ def cases_in(samples):
     return median([s["cases"] for s in samples])
 
 
+def in_all_rounds(sizes):
+    """The numbers of cases that weren't measured only once."""
+    most = max(map(len, sizes.values()))
+    return sorted(int(n) for n, samples in sizes.items() if len(samples) == most)
+
+
 def per_minute(sizes):
     """Cases a minute once the tests run, from what more cases add. With one
     size only, starting counts too."""
-    counts = sorted(map(int, sizes))
+    counts = in_all_rounds(sizes)
     if len(counts) == 1:
         only = sizes[str(counts[0])]
         return 60 * cases_in(only) / median(seconds(only))
@@ -80,7 +86,7 @@ def per_minute(sizes):
 
 def rate_range(sizes):
     """Cases a minute in each round, the lowest and the highest."""
-    few, many = (sizes[str(n)] for n in sorted(map(int, sizes))[-2:])
+    few, many = (sizes[str(n)] for n in in_all_rounds(sizes)[-2:])
     each = [60 * (m["cases"] - f["cases"]) / (m["seconds"] - f["seconds"]) for f, m in zip(few, many)]
     return min(each), max(each)
 
@@ -110,7 +116,7 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
     lines = []
     for key, (name, how) in rows.items():
         measured = raw["rates"][key]
-        line = [name, how.format(parts=raw["servers"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "" if len(next(iter(measured.values()))) == 1 else " ({} to {})".format(*map(rounded, rate_range(measured))))]
+        line = [name, how.format(parts=raw["servers"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(in_all_rounds(measured)) == 1 else "" if len(next(iter(measured.values()))) == 1 else " ({} to {})".format(*map(rounded, rate_range(measured))))]
         for cases in sizes:
             if cases < min(map(int, measured)):
                 line.append("-")
@@ -179,10 +185,49 @@ def as_csv(raw):
     return "\n".join(lines) + "\n"
 
 
-def render(raw):
+def this_run(raw):
     machine = raw["machine"]
     memory = f"{machine['memory_bytes'] / 2**30:.0f} GB" if machine["memory_bytes"] else "unknown"
     versions = ", ".join(f"{name} {version}" for name, version in raw["versions"].items())
+    return f"""## This run
+
+- {raw["date"]}, commit {raw["commit"]}
+- {machine["cpu"]}, {machine["cores"]} cores, {memory} memory, {machine["system"]}{f", runner image {machine['image']}" if machine["image"] else ""}
+- {versions}
+- {raw["total_seconds"] / 60:.0f} minutes, seed {raw["seed"]}
+- All cases passed in every counted run. At least 95% of those asked for ran: they don't always divide evenly among the processes, and Hypothesis leaves out duplicates. Cases per minute go by those that ran.
+"""
+
+
+def render_main(raw):
+    """The rows without faults, measured by themselves."""
+    rounds = len(raw["rates"]["go"]["100"])
+    ours, python, rust = (per_minute(raw["rates"][k]) for k in ("check-release", "python-skip", "rust-skip"))
+    main = {key: ORDERS[key] for key in ("python-skip", "rust-skip", "check-release", "check")}
+    bars = [("Python", "python-skip"), ("Rust", "rust-skip"), ("temporal-blood --release", "check-release")]
+    return f"""# How many random cases of a workflow can you test?
+
+A property test runs a workflow with random input and random trouble, and checks what must hold each time. The workflow reserves, charges, waits an hour and ships an order, or undoes what it has done. Activities fail up to three times, and half of the customers cancel. The [README](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md#property-tests) says how the setups differ, and whom that favors.
+
+Once running, on this machine with {raw["machine"]["cores"]} cores, temporal-blood with `--release` tries {rounded(ours / python)} times as many cases as Python and {rounded(ours / rust)} times as many as Rust, which both use Temporal's time-skipping server. That server is a program of its own, which the tests call over gRPC. Ours is in the test's own process. This compares whole test setups, not servers.
+
+{rates(raw, main)}
+
+Cases per minute are counted once the tests run, without starting and compiling, with the lowest and highest of {rounds} rounds in brackets. The times are of the whole command, compiled before: medians, with the middle half of the rounds in brackets. For Python and Rust, 10,000 cases ran only once. Their rate comes from 100 and 1,000 cases.
+
+{chart("Seconds for 1,000 cases, with a server", [(label, median(seconds(raw["rates"][key]["1000"]))) for label, key in bars])}
+
+## Go, without a server
+
+Go's test environment calls the workflow's code and moves a clock. There is no server, no history and no replay, so it is apart:
+
+{rates(raw, IN_MEMORY)}
+
+{this_run(raw)}"""
+
+
+def render(raw):
+    machine = raw["machine"]
     rounds, starts = len(raw["rates"]["go"]["100"]), len(raw["found"]["go"])
     bars = [("Python", "python-skip"), ("Rust", "rust-skip"), ("temporal-blood --release", "check-release")]
     return f"""# How many random cases of a workflow can you test?
@@ -241,14 +286,7 @@ Each was tried in this run, with [capabilities.py](https://github.com/bravehager
 
 {capabilities(raw)}
 
-## This run
-
-- {raw["date"]}, commit {raw["commit"]}
-- {machine["cpu"]}, {machine["cores"]} cores, {memory} memory, {machine["system"]}{f", runner image {machine['image']}" if machine["image"] else ""}
-- {versions}
-- {raw["total_seconds"] / 60:.0f} minutes, seed {raw["seed"]}
-- All cases passed in every counted run. At least 95% of those asked for ran: they don't always divide evenly among the processes, and Hypothesis leaves out duplicates. Cases per minute go by those that ran.
-"""
+{this_run(raw)}"""
 
 
 if __name__ == "__main__":
