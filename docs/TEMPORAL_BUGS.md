@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow on 2026-12-31.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -12,6 +12,9 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A schedule loses one of two changes that come together](#a-schedule-loses-one-of-two-changes-that-come-together) | [#13538](https://github.com/temporalio/temporal/issues/13538), open; fix in [#13543](https://github.com/temporalio/temporal/pull/13543), open |
 | [A deployment that was terminated isn't heard at first](#a-deployment-that-was-terminated-isnt-heard-at-first) | none found |
 | [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
+| [An override that comes during a move has to wait](#an-override-that-comes-during-a-move-has-to-wait) | fix in [#14130](https://github.com/temporalio/temporal/pull/14130), open |
+| [The priority of an open workflow can't be taken away](#the-priority-of-an-open-workflow-cant-be-taken-away) | none found |
+| [A reset without an update mask crashes](#a-reset-without-an-update-mask-crashes) | none found |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
 
@@ -117,6 +120,42 @@ To see it, have a workflow that upgrades on version 1 start an activity, and fai
 **Cause.** When a move ends, `reschedulePendingActivities` (`service/history/workflow/mutable_state_impl.go`) gives matching every activity that hasn't started. A comment there says that those in backoff should be left out.
 
 **How we found it.** By reading that comment. The story `backoff` in the same file shows it.
+
+The same happens when a client changes the versioning override or the priority of a workflow. The story `tried again` in `tests/workflow_options_tests.blood` shows that.
+
+## An override that comes during a move has to wait
+
+Seen on v1.33.0. [#14130](https://github.com/temporalio/temporal/pull/14130), "Apply pinned overrides set during a version transition", is about it by its title.
+
+A workflow that upgrades is in transition from the moment a worker of the new version gets its workflow task until one completes such a task. If somebody pins it to the old version meanwhile, the tasks go on to the new one until that has completed one. A version that fails every task keeps the workflow for good, though a client has pinned it elsewhere, which is what the override is for.
+
+To see it, have a workflow that upgrades on version 1. Make version 2 current, signal the workflow, and take its workflow task on version 2. Pin it to version 1 with `temporal workflow update-options`, and fail the task. The next one goes to version 2 again.
+
+**Cause.** `updateVersioningOverride` (`service/history/workflow/mutable_state_impl.go`) ends the transition if the workflow's effective version has changed. But a transition decides the effective version, so with one that never differs before and after. A comment there says that this case is what the code is for.
+
+**How we found it.** By reading that comment. The story `moving` in `tests/workflow_options_tests.blood` shows it.
+
+## The priority of an open workflow can't be taken away
+
+Seen on v1.33.0. We found no report of it.
+
+`UpdateWorkflowExecutionOptions` with `priority` in its mask and no priority answers that the workflow has none. The workflow keeps the one that it had, as `describe` shows. Each such call writes another event to its history.
+
+To see it, start a workflow with `--priority-key 5`, and send it the RPC with `priority` as the `update_mask` and empty options.
+
+**Cause.** `ApplyWorkflowExecutionOptionsUpdatedEvent` (`service/history/workflow/mutable_state_impl.go`) takes an event without a priority for one that doesn't change it. For the versioning override the event has `unset_versioning_override`, and there is no such field for the priority.
+
+**How we found it.** By reading the code. The story `urgent` in `tests/workflow_options_tests.blood` shows it.
+
+## A reset without an update mask crashes
+
+Seen on v1.33.0. We found no report of it. Our server refuses the request with `InvalidArgument`, "UpdateMask is required", as both do for `UpdateWorkflowExecutionOptions`.
+
+`ResetWorkflowExecution` with an `update_workflow_options` operation that has no `update_mask` fails with `Internal`, "something went wrong, please retry". Trying again doesn't help. The workflow stays as it was.
+
+**Cause.** The reset hands the mask to `MergeAndApply` (`service/history/api/updateworkflowoptions/api.go`) without a check. Reading a mask that isn't there is a nil pointer, which the server catches.
+
+**How we found it.** By reading the code. The story `careless` in `tests/workflow_options_tests.blood` shows it.
 
 ## A time isn't equal to itself in a query
 
