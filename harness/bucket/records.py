@@ -14,7 +14,9 @@ written as a sorted run, and the log up to there is garbage. `state`,
 `visibility` and `history` are merged when there are `--fanout` runs of a size.
 With `--history-once`, history is merged only once, to put a run's events
 together, and again when half of a run is garbage. Tasks are
-in the order in which they are due. How far a queue is done is one number in the
+in the order in which they are due. With `--due-window`, each run of timers is cut
+at every so many minutes of due time, and only the pieces for the window that
+comes next are merged, once, just before it. How far a queue is done is one number in the
 manifest, so no task is deleted by itself: a run goes when all in it is done.
 """
 import argparse
@@ -35,6 +37,9 @@ p.add_argument("--takes", type=float, default=2, help="seconds from start to end
 p.add_argument("--timeout", type=float, default=10, help="seconds until a timeout's task is due")
 p.add_argument("--retention", type=float, default=20, help="minutes that a closed workflow is kept")
 p.add_argument("--task-life", type=float, default=0.05, help="seconds that a task waits for a worker")
+p.add_argument("--due-window", type=float, default=0, help="minutes of due time in a piece of a run of timers")
+p.add_argument("--bandwidth", type=float, default=0, help="MB/s that the one compactor reads and writes; 0: merges take no time")
+p.add_argument("--burst", type=float, default=1, help="so many times the load from minute 30 to 35")
 p.add_argument("--history-once", action="store_true")
 p.add_argument("--flush", type=float, default=16, help="MB in memory")
 p.add_argument("--fanout", type=int, default=4)
@@ -49,6 +54,8 @@ memory = defaultdict(dict)
 memory_bytes = 0
 log_bytes = 0
 biggest = 0
+busy_until = window_done = 0
+lateness = [0]  # when the compactor last looked for work
 history = []
 
 
@@ -76,6 +83,9 @@ def merge(family, some, level, last):
     if last:
         rows = {k: v for k, v in rows.items() if v is not None}
     n = sum(r[1] for r in some)
+    global busy_until
+    if a.bandwidth:
+        busy_until = max(busy_until, clock) + (n + size(rows)) / a.bandwidth / (1 << 20)
     read[family] += n
     gets[family] += sum(request_count(r[1]) for r in some)
     runs[family] = [r for r in runs[family] if not any(r is s for s in some)]
@@ -87,7 +97,8 @@ def merge(family, some, level, last):
 
 
 def flush(now):
-    global memory, memory_bytes, log_bytes
+    global memory, memory_bytes, log_bytes, clock
+    clock = now
     total = 0
     for family, rows in memory.items():
         if family in ("timers", "tasks"):
@@ -102,9 +113,22 @@ def flush(now):
         deletes[family] += len(runs[family]) - len(keep)
         runs[family] = keep
         # Many small runs of tasks that are due much later become one.
-        if len(runs[family]) >= 8:
+        if len(runs[family]) >= 8 and not (family == "timers" and a.due_window):
             merge(family, runs[family], 0, True)
             runs[family][0][0] = {k: v for k, v in runs[family][0][0].items() if k[0] > now} if runs[family] else {}
+
+
+def compact(now):
+    """Starts merges that are due, unless the compactor is still at one."""
+    global clock, window_done
+    clock = now
+    if a.due_window and now + 60 >= window_done:
+        upto = window_done + a.due_window * 60
+        piece = {k: v for r in runs["timers"] for k, v in r[0].items() if window_done < k[0] <= upto and k[0] > now}
+        n = size(piece)
+        read["timers"] += n; gets["timers"] += len(runs["timers"])
+        wrote["timers merges"] += n; puts["timers merges"] += request_count(n)
+        window_done = upto
     for family in ("state", "visibility", "history"):
         level = 0
         if family == "history" and a.history_once:
@@ -117,7 +141,13 @@ def flush(now):
         while level < (1 if family == "history" and a.history_once else 99):
             some = [r for r in runs[family] if r[2] == level]
             if len(some) < a.fanout:
-                break
+                # A higher level may have had to wait for the compactor.
+                if level >= max((r[2] for r in runs[family]), default=0):
+                    break
+                level += 1
+                continue
+            if a.bandwidth and busy_until > now:
+                return
             older = [r for r in runs[family] if r[2] > level]
             merge(family, some, level + 1, not older)
             level += 1
@@ -129,8 +159,9 @@ end = a.minutes * 60
 commits = len(trace)
 rows_done = 0
 events = []
-for i in range(int(end * a.rate)):
-    begun = random.random() * end
+begins = [random.random() * end for _ in range(int(end * a.rate))]
+begins += [1800 + random.random() * 300 for _ in range(int(300 * a.rate * (a.burst - 1)))]
+for i, begun in enumerate(begins):
     for c, rows in enumerate(trace):
         events.append((begun + a.takes * c / commits, i, c))
     events.append((begun + a.takes + a.retention * 60, i, -1))
@@ -167,6 +198,10 @@ for now, i, c in events:
             (live.setdefault((family, i), set()).discard if op == "DELETE" else live.setdefault((family, i), set()).add)(k)
     if memory_bytes > a.flush * (1 << 20):
         flush(now)
+        compact(now)
+    elif a.bandwidth and now >= busy_until and now - lateness[0] > 1:
+        lateness[0] = now
+        compact(now)
     if now >= next_look:
         next_look += 60
         stored = {f: sum(r[1] for r in rs) for f, rs in runs.items()}
@@ -177,7 +212,7 @@ for now, i, c in events:
         useful = {f: sum(v + KEY for k, v in rows.items() if v is not None and (f not in ("timers", "tasks") or k[0] > now)) for f, rows in newest.items()}
         history.append((now, sum(stored.values()), sum(useful.values()), {f: len(r) for f, r in runs.items()}, stored, useful))
 
-done = end * a.rate
+done = len(begins)
 print(f"{a.trace}, {a.rate:g} workflows/s for {a.minutes:g} min of virtual time, flush at {a.flush:g} MB, fanout {a.fanout}, timeouts {a.timeout:g} s, kept {a.retention:g} min")
 total = sum(wrote.values())
 print(f"written per workflow: {total / done / 1024:.1f} KB = log {wrote['log'] / done / 1024:.1f} + sorted runs {(total - wrote['log']) / done / 1024:.1f}; {total / wrote['log']:.2f} times the log")
@@ -189,5 +224,5 @@ print(f"requests per workflow: log {puts['log'] / done:.3f} PUTs, background {su
 rate = (total - wrote["log"] + sum(read.values())) / end / (1 << 20)
 print(f"largest merge reads {biggest / 1e6:.0f} MB; most runs at once {max((sum(h[3].values()) for h in history), default=0)}")
 print(f"background moves {rate:.2f} MB/s; at 100 MB/s it could keep up with {a.rate * 100 / rate:,.0f} workflows/s" if rate else "")
-for now, stored, useful, count, s, u in history[:: max(1, len(history) // 6)]:
+for now, stored, useful, count, s, u in history[:: 5 if a.burst > 1 else max(1, len(history) // 6)]:
     print(f"  after {now / 60:3.0f} min: {stored / 1e6:7.1f} MB in runs, {100 * (1 - useful / stored) if stored else 0:3.0f}% garbage, runs {count}")

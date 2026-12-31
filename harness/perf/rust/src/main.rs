@@ -2,7 +2,9 @@
 //! `../perf.blood`, a client that drives either worker, and a replayer.
 //!
 //!     temporal-perf-rust worker ADDRESS QUEUE
-//!     temporal-perf-rust load ADDRESS QUEUE KIND N OPEN SECONDS
+//!     temporal-perf-rust load ADDRESS QUEUE KIND N OPEN SECONDS [RATE]
+//!         RATE is how many start a second, if OPEN are enough for that
+//!     temporal-perf-rust start ADDRESS QUEUE ID
 //!     temporal-perf-rust calls ADDRESS QUEUE OPEN SECONDS
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
@@ -165,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         "load" => {
             let (queue, kind) = (args[2].clone(), args[3].clone());
             let (n, open, seconds): (u64, u64, u64) = (args[4].parse()?, args[5].parse()?, args[6].parse()?);
+            let rate: Option<f64> = args.get(7).map(|r| r.parse()).transpose()?;
             let c = Arc::new(c);
             let from = Instant::now();
             let tasks = (0..open).map(|k| {
@@ -172,6 +175,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     let mut took = vec![];
                     while from.elapsed() < Duration::from_secs(seconds) || took.is_empty() {
+                        if let Some(rate) = rate {
+                            let due = Duration::from_secs_f64((k + open * took.len() as u64) as f64 / rate);
+                            tokio::time::sleep(due.saturating_sub(from.elapsed())).await;
+                        }
                         let begun = Instant::now();
                         one(&c, &queue, &kind, n, format!("{kind}-{k}-{}", took.len())).await?;
                         took.push(begun.elapsed());
@@ -186,6 +193,10 @@ async fn main() -> anyhow::Result<()> {
             let all = from.elapsed().as_secs_f64();
             took.sort();
             println!("{} done, {:.1} a second, p50 {:.1} ms, p99 {:.1} ms", took.len(), took.len() as f64 / all, at(&took, 0.5), at(&took, 0.99));
+        }
+        // Only starts a workflow: how long a server takes until it can answer.
+        "start" => {
+            c.start_workflow(Counter::run, 1, WorkflowStartOptions::new(args[2].clone(), args[3].clone()).build()).await?;
         }
         "calls" => {
             let (queue, open, seconds): (String, u64, u64) = (args[2].clone(), args[3].parse()?, args[4].parse()?);

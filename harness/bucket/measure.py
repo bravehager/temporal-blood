@@ -106,14 +106,19 @@ def run(name, load, seconds, polls):
                 p.wait()
 
 
-args = argparse.ArgumentParser()
-args.add_argument("--seconds", type=int, default=5)
-args.add_argument("--polls", type=int, default=40)
-args.add_argument("--load", action="append")
-args.add_argument("servers", nargs="*", default=["file", "minio", "express", "standard"])
-args = args.parse_args()
-for load in args.load or LOADS:
-    if load not in LOADS:
-        sys.exit(f"no such load: {load}")
-    for name in args.servers:
-        print(f"{load:26} {name:9} {run(name, load, args.seconds, args.polls)}", flush=True)
+def main():
+    args = argparse.ArgumentParser()
+    args.add_argument("--seconds", type=int, default=5)
+    args.add_argument("--polls", type=int, default=40)
+    args.add_argument("--load", action="append")
+    args.add_argument("servers", nargs="*", default=["file", "minio", "express", "standard"])
+    args = args.parse_args()
+    for load in args.load or LOADS:
+        if load not in LOADS:
+            sys.exit(f"no such load: {load}")
+        for name in args.servers:
+            print(f"{load:26} {name:9} {run(name, load, args.seconds, args.polls)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
