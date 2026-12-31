@@ -658,7 +658,7 @@ Not traced.
 
 ## 10. `--seeds` starts a process for each seed
 
-Title: [test] Run the seeds of `--seeds` on all cores, or several in one process, when the test can reach a `Mutex`
+Title: [test] Run the seeds of `--seeds` on all cores, or several in one process, when the test can reach state such as a `Mutex`
 
 Labels: `enhancement`, `performance`
 
@@ -710,7 +710,11 @@ blood test --release --seeds 1000 -k "with a mutex" --self-profile
 - Wish: a sweep over many seeds takes about as long as its work, divided by the cores. A process for each seed can stay, since a trap then stops only that seed. But several could run at a time.
 - Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
 
-Real stdio and `std.sys.Clock.Test` do the same. A layer keeps its state in a `Mutex`, so it is so for any test with a layer that has state, and those are the ones that simulate something. In our case 500 seeds of a simulated workflow take 2.3 s with `--release`, and 1.0 s in a loop inside one test. On four cores, with `std.tasks.par_map_dynamic`, it is 0.3 s, but then Blood doesn't shrink a failure, a trap doesn't say which seed it was, and `--seed` can't repeat it. Four `blood test` commands at once, each with a quarter of the seeds, take longer than one, as they wait for each other.
+It is the same if the test's code can reach a `Cell`, `Atomic`, `Semaphore`, `Channel`, `WaitFlag` or `Shared`, real stdio, `dbg` or `std.perf.now_ns`, even if it never runs. `std.sys.Clock.Test` and `std.sim.SimTapeStore` count too, so no test that simulates something on a tape gets around it. A layer has no other place for state that changes.
+
+Sharing a process loses nothing here. When seed 57 of 200 traps, both kinds of test stop there, name the seed and print the same command to run it again.
+
+In our case 500 seeds of a simulated workflow take 2.3 s with `--release`, and 1.0 s in a loop inside one test. On four cores, with `std.tasks.par_map_dynamic`, it is 0.3 s, but then Blood doesn't shrink a failure, a trap doesn't say which seed it was, and `--seed` can't repeat it. Four `blood test` commands at once, each with a quarter of the seeds, take longer than one, as they wait for each other.
 
 **Cause**
 Not traced.
