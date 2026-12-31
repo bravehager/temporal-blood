@@ -50,11 +50,14 @@ For a workflow with 10 activities in turn:
 | As fast as it goes, 20 at a time, a bucket close by | 128 workflows a second, 64 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
 | Of that in the background | 36 KB, modeled | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
-| Start with a database of 115 MB, after a quiet time | manifest, log and indexes: under a second, modeled | 0.2 s, measured |
-| The same right after a load | the same, reasoned | 9 s, measured |
+| Start with a database of 115 MB, after a quiet time | | 0.2 s, measured |
+| The same right after a load | | 9 s, measured |
+| Start with 1.5 GB in 78 runs and some hundreds of schedules | 2.2, 2.6 and 2.7 s with S3 Standard's latency, 0.3 s with a bucket close by, measured | |
 | Move a part of the work to another server | a group of runs, reasoned | only the whole database |
 
 At the same load records send about a ninth of the bytes. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. Visibility is part of them.
+
+**What the requests cost** (calculated from these and S3's prices, $0.005 for 1,000 PUTs): $37 for a million of these workflows at 10 a second, so some $3 for a million actions. A server that writes without a pause makes some 70 PUTs a second, whatever it does, and that is about $900 a month. More work makes objects larger and not more: at 100 small workflows a second, each took 0.7 PUTs, $3.60 a million. An idle server makes one PUT a minute.
 
 **What a start waits for** (measured on a local MinIO, one run each):
 
@@ -67,7 +70,7 @@ At the same load records send about a ninth of the bytes. PUTs don't favor recor
 | 1 GB | `open_rw` | 540 s | 532 s |
 | | `open_rw_trusted` | 0.26 s | 0.26 s |
 
-The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before, not with the database. At 1 GB there was hardly anything to do again, probably because the server did so little there. Taking over from a busy server took 0.4 to 0.5 s at all three sizes. With records it isn't so: how far a queue is done goes along with every commit.
+The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before, not with the database. At 1 GB there was hardly anything to do again, probably because the server did so little there. Taking over from a busy server took 0.4 to 0.5 s at all three sizes. With records it isn't so: how far a queue is done goes along with every commit. What a start with records reads first are the indexes and all state machines, such as schedules, since these are always in memory. At first it read one machine after the other, and the start in the table above took 13 s.
 
 **What happens when the data doesn't fit in memory** (measured, 20 workflows at a time with 10 activities each, a bucket on the same machine):
 
@@ -105,6 +108,23 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 - After the first minutes that is some 0.7 KB for each closed workflow. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
 - Most of it comes from the load and not from the data: a new server on a bucket with 56,500 closed workflows took 85 MB, and 360 MB after 90 seconds of the same load.
 - At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#12-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
+
+## Temporal's own load generator
+
+[omes](https://github.com/temporalio/omes) with its Go worker, which is on Temporal's own SDK, against a server with S3 Standard's latency and 64 MB for blocks, on a bucket that already had 1.4 GB. omes checks each result, and at the end that visibility has every workflow and that none failed. One run each. `throughput_stress` mixes activities, children, signals, queries, updates, timers and continued runs, 14 workflows in an iteration, 20 iterations at a time:
+
+| The worker's pollers | Store | Iterations | In | One takes about |
+|---|---|---|---|---|
+| the SDK's default | in memory | 360 | 184 s | 10 s |
+| the SDK's default | the bucket | 160 | 661 s | 83 s |
+| Temporal's autoscaling, up to 100 of each kind | the bucket | 96 | 139 s | 29 s |
+| 40 of each kind | the bucket | 140 | 136 s | 19 s |
+
+- **All passed**, also with no state of open runs kept in memory between requests. No read was forgotten, in some 6,400 workflows.
+- **A worker needs more pollers with a store that is far away.** A poll gives its task only once the start is saved, so a poller gets some 8 tasks a second (calculated). The server isn't what waits: with the default it used a third of a core. One iteration alone takes 15 s, and 11 s in memory.
+- With 40 pollers each workflow took 4.5 PUTs, 176 KB sent and 64 ms of CPU. In memory it is 8 ms of CPU. What the rest goes to isn't measured. Merging is part of it.
+- These passed too: `ebb_and_flow` with a backlog of up to 2,000 (8,600 activities at least), `out_of_order_signals`, `workflow_with_many_timers`, `workflow_with_single_noop_activity`, `scheduler_stress`, and `state_transitions_steady` with 100 workflows a second for 2 minutes. `workflow_with_many_actions` passes with one iteration at a time. With more it gives different workflows children with the same ID, and fails in memory as well.
+- Two things were left out, as our server has neither with any store: Nexus, and starting a workflow with an update (`ExecuteMultiOperation`). omes starts half of its workflows so. We changed it to start them all the usual way.
 
 ## A read that isn't in memory
 
