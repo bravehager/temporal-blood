@@ -1,21 +1,17 @@
 /// `Executions` in memory: the default for simulation.
 namespace temporal.server.persistence.executions
 
-/// The nodes of a history branch that are its own.
-priv struct MemoryBranch {
-    priv id: str
-    priv batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
-}
-
-/// `Executions.Memory`'s state: runs in creation order.
+/// `Executions.Memory`'s state.
 priv struct MemoryExecutions {
-    priv runs: Vec<MutableState>
-    /// Where each run is in `runs`, by its ID. None is ever removed.
-    priv places: Map<str, u64>
+    /// By run ID, in creation order.
+    priv runs: std.OrderedMap<str, MutableState>
     priv current: Map<str, str>
-    priv branches: Vec<MemoryBranch> = []
-    /// The same for `branches`.
-    priv branch_places: Map<str, u64>
+    /// The same for activities without a workflow.
+    priv current_activities: Map<str, str>
+    /// By branch ID.
+    priv branches: Map<str, temporal.server.api.persistence.v1.HistoryBranch>
+    /// The nodes that are each branch's own, by its ID.
+    priv batches: Map<str, Vec<Vec<temporal.api.history.v1.HistoryEvent>>>
     priv shards: Vec<MemoryShard> = [MemoryShard { info: ShardInfo { id: 1 } }]
     /// Nothing can change how many there are.
     priv decided: bool = false
@@ -30,10 +26,16 @@ priv struct MemoryShard {
     priv visibility_tasks: Vec<VisibilityTask> = []
 }
 
-priv fn MemoryExecutions.new() -> MemoryExecutions { MemoryExecutions { runs: [], places: Map.new(), current: Map.new(), branch_places: Map.new() } }
+priv fn MemoryExecutions.new() -> MemoryExecutions { MemoryExecutions { runs: std.OrderedMap.new(), current: Map.new(), current_activities: Map.new(), branches: Map.new(), batches: Map.new() } }
 
-priv fn MemoryExecutions.index_of(m: MemoryExecutions, run_id: str) -> u64 fails { Executions.Error } {
-    m.places.lookup(run_id) ?? fail .NotFound { run_id: run_id.clone() }
+priv fn MemoryExecutions.load(m: MemoryExecutions, run_id: str) -> MutableState fails { Executions.Error } {
+    m.runs.get_cloned(run_id) ?? fail .NotFound { run_id: run_id.clone() }
+}
+
+/// Where the history of `run_id` is.
+priv fn MemoryExecutions.branch_of(m: MemoryExecutions, run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } {
+    let .Some(run) = m.runs.get_view(run_id) else { fail .NotFound { run_id: run_id.clone() } }
+    run.history_branch()
 }
 
 priv fn MemoryExecutions.shard_count(mut m: MemoryExecutions) -> u64 {
@@ -71,9 +73,10 @@ priv fn MemoryExecutions.update_shard(mut m: MemoryExecutions, info: ShardInfo, 
 
 priv fn MemoryExecutions.create(mut m: MemoryExecutions, shard: ShardRef, move run: RunWrite) fails { Executions.Error } {
     let s = m.held(shard)?
-    if m.current.get_view(run.state.workflow_id) is .Some(current) {
-        let running = m.places.lookup(current) is .Some(i) && m.runs[i].status == .Running
-        if running { fail .AlreadyExists { workflow_id: run.state.workflow_id.clone(), run_id: current.to_owned() } }
+    let id = run.state.workflow_id.clone()
+    if (if run.state.standalone.is_some() { m.current_activities.get_cloned(id) } else { m.current.get_cloned(id) }) is .Some(current) {
+        let running = m.runs.get_view(current) is .Some(r) && r.status == .Running
+        if running { fail .AlreadyExists { workflow_id: id, run_id: current } }
     }
     m.insert_run(s, move run)
 }
@@ -84,22 +87,20 @@ priv fn MemoryExecutions.insert_run(mut m: MemoryExecutions, s: u64, move run: R
     m.shards[s].add_tasks(move tasks)
     for t in move transfers { m.shards[s].transfer_tasks.push(move t) }
     if move visibility is .Some(t) { m.shards[s].visibility_tasks.push(move t) }
-    if begins_history(events) { m.add_branch(state.history_branch().branch_id) }
+    if begins_history(events) { m.add_branch(state.history_branch()) }
     m.append_events(state, move events)
-    m.current.insert(state.workflow_id.clone(), state.run_id.clone())
-    m.places.insert(state.run_id.clone(), m.runs.len())
-    m.runs.push(move state)
+    if state.standalone.is_some() { m.current_activities.insert(state.workflow_id.clone(), state.run_id.clone()) } else { m.current.insert(state.workflow_id.clone(), state.run_id.clone()) }
+    m.runs.insert(state.run_id.clone(), move state)
 }
 
-priv fn MemoryExecutions.add_branch(mut m: MemoryExecutions, id: str) {
-    m.branch_places.insert(id.clone(), m.branches.len())
-    m.branches.push(MemoryBranch { id: id.clone() })
+priv fn MemoryExecutions.add_branch(mut m: MemoryExecutions, branch: temporal.server.api.persistence.v1.HistoryBranch) {
+    m.branches.insert(branch.branch_id.clone(), branch.clone())
 }
 
 priv fn MemoryExecutions.append_events(mut m: MemoryExecutions, state: MutableState, move events: Vec<temporal.api.history.v1.HistoryEvent>) {
+    if events.is_empty() { return }
     let id = state.history_branch().branch_id
-    let .Some(i) = m.branch_places.lookup(id) else { return }
-    for batch in move cut_batches(move events) { m.branches[i].batches.push(fitted(move batch)) }
+    for batch in move cut_batches(move events) { m.batches.push_entry(id.clone(), fitted(move batch)) }
 }
 
 /// `batch` without the room for more that a list has once something was added:
@@ -156,18 +157,48 @@ priv fn MemoryShard.read_tasks(m: MemoryShard, after: TimerKey, upto: std.time.T
 priv fn MemoryExecutions.update(mut m: MemoryExecutions, shard: ShardRef, move run: RunWrite) fails { Executions.Error } {
     let s = m.held(shard)?
     let RunWrite { state, events, tasks, transfers, visibility } = run
-    let i = m.index_of(state.run_id)?
-    check_update(m.runs[i], state, events.view_of())?
+    let .Some(stored) = m.runs.get_view(state.run_id) else { fail .NotFound { run_id: state.run_id.clone() } }
+    check_update(stored, state, events.view_of())?
     m.append_events(state, move events)
     m.shards[s].add_tasks(move tasks)
     for t in move transfers { m.shards[s].transfer_tasks.push(move t) }
     if move visibility is .Some(t) { m.shards[s].visibility_tasks.push(move t) }
-    m.runs[i] = state
+    m.runs.insert(state.run_id.clone(), move state)
+}
+
+priv fn MemoryExecutions.add_queued(mut m: MemoryExecutions, shard: ShardRef, transfers: Vec<TransferTask>, visibility: Vec<VisibilityTask>) fails { Executions.Error } {
+    let s = m.held(shard)?
+    for t in transfers { m.shards[s].transfer_tasks.push(t.clone()) }
+    for t in visibility { m.shards[s].visibility_tasks.push(t.clone()) }
+}
+
+priv fn MemoryExecutions.delete_current(mut m: MemoryExecutions, shard: ShardRef, workflow_id: str, run_id: str) fails { Executions.Error } {
+    let _ = m.held(shard)?
+    if m.current.get_view(workflow_id) is .Some(current) && current == run_id { let _ = m.current.remove(workflow_id) }
+    if m.current_activities.get_view(workflow_id) is .Some(current) && current == run_id { let _ = m.current_activities.remove(workflow_id) }
+}
+
+/// Along with the run go the branches of its tree that no run has.
+priv fn MemoryExecutions.delete(mut m: MemoryExecutions, shard: ShardRef, run_id: str) fails { Executions.Error } {
+    let _ = m.held(shard)?
+    let .Some(run) = m.runs.remove(run_id) else { return }
+    let branch = run.history_branch()
+    let others: Vec<temporal.server.api.persistence.v1.HistoryBranch> = []
+    let unused: Vec<str> = []
+    for b in m.branches.values_view() {
+        if b.tree_id != branch.tree_id { continue }
+        if m.runs.contains(b.branch_id) { others.push(b.clone()) } else { unused.push(b.branch_id.clone()) }
+    }
+    for r in unshared_ranges(branch, others) {
+        let _ = m.batches.modify(r.branch_id) { mut own => own.retain { batch => batch[0].event_id < r.begin_node_id } }
+        if m.batches.get_view(r.branch_id) is .Some(left) && left.is_empty() { let _ = m.batches.remove(r.branch_id) }
+    }
+    for id in unused { let _ = m.branches.remove(id) }
 }
 
 priv fn MemoryExecutions.fork_events(mut m: MemoryExecutions, run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } {
-    let branch = forked(m.runs[m.index_of(run_id)?].history_branch(), fork_id.to_i64(), new_run_id)
-    m.add_branch(new_run_id)
+    let branch = forked(m.branch_of(run_id)?, fork_id.to_i64(), new_run_id)
+    m.add_branch(branch)
     branch
 }
 
@@ -175,14 +206,14 @@ priv fn MemoryExecutions.update_with_new(mut m: MemoryExecutions, shard: ShardRe
     let s = m.held(shard)?
     // Everything is checked before anything changes.
     check_new(run.state, updates, m.current.get_cloned(run.state.workflow_id))?
-    for w in updates { check_update(m.runs[m.index_of(w.state.run_id)?], w.state, w.events.view_of())? }
+    for w in updates { check_update(m.load(w.state.run_id)?, w.state, w.events.view_of())? }
     let id = run.state.history_branch().branch_id
-    if !begins_history(run.events) && !m.branch_places.contains(id) { fail .NotFound { run_id: run.state.run_id.clone() } }
+    if !begins_history(run.events) && !m.branches.contains(id) { fail .NotFound { run_id: run.state.run_id.clone() } }
     for w in updates { m.update(shard, w.clone())? }
     m.insert_run(s, move run)
 }
 
-/// Where a batch is: `branches[branch].batches[batch]`.
+/// Where a batch is: in the `branch`th entry of `batches`.
 @derive(Copy) priv struct BatchAt { priv branch: u64, priv batch: u64 }
 
 /// The batches of `branch` that begin at `from` or later and before `upto`.
@@ -191,9 +222,10 @@ priv fn MemoryExecutions.batches_in(m: MemoryExecutions, branch: temporal.server
     for r in branch_ranges(branch) {
         let lo = std.num.max(from, r.begin_node_id)
         let hi = std.num.min(upto, r.end_node_id)
-        let .Some(i) = m.branch_places.lookup(r.branch_id) else { continue }
-        for j in 0..m.branches[i].batches.len() {
-            let begins = m.branches[i].batches[j][0].event_id
+        let .Some(i) = m.batches.index_of_opt(r.branch_id) else { continue }
+        let own = m.batches.values_view()[i]
+        for j in 0..own.len() {
+            let begins = own[j][0].event_id
             if begins >= lo && begins < hi { out.push(BatchAt { branch: i, batch: j }) }
         }
     }
@@ -203,18 +235,15 @@ priv fn MemoryExecutions.batches_in(m: MemoryExecutions, branch: temporal.server
 /// The events of those batches.
 priv fn MemoryExecutions.read_events(m: MemoryExecutions, branch: temporal.server.api.persistence.v1.HistoryBranch, from: i64, upto: i64) -> Vec<temporal.api.history.v1.HistoryEvent> {
     let found = m.batches_in(branch, from, upto)
-    let out: Vec<temporal.api.history.v1.HistoryEvent> = Vec.with_capacity(found.fold(0, { n, at => n + m.branches[at.branch].batches[at.batch].len() }))
-    for at in found { for e in m.branches[at.branch].batches[at.batch] { out.push(e.clone()) } }
+    let all = m.batches.values_view()
+    let out: Vec<temporal.api.history.v1.HistoryEvent> = Vec.with_capacity(found.fold(0, { n, at => n + all[at.branch][at.batch].len() }))
+    for at in found { for e in all[at.branch][at.batch] { out.push(e.clone()) } }
     out
 }
 
 priv fn MemoryExecutions.history_by_batch(m: MemoryExecutions, run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } {
-    [m.branches[at.branch].batches[at.batch].clone() for at in m.batches_in(m.runs[m.index_of(run_id)?].history_branch(), 1, i64.MAX)]
+    [m.batches.values_view()[at.branch][at.batch].clone() for at in m.batches_in(m.branch_of(run_id)?, 1, i64.MAX)]
 }
-
-priv fn MemoryExecutions.load(m: MemoryExecutions, run_id: str) -> MutableState fails { Executions.Error } { m.runs[m.index_of(run_id)?].clone() }
-
-priv fn MemoryExecutions.run_ids(m: MemoryExecutions) -> Vec<str> { [r.run_id.clone() for r in m.runs] }
 
 pub layer Executions.Memory: Executions {
     let st: std.sync.Mutex<MemoryExecutions> = std.sync.Mutex.new(MemoryExecutions.new())
@@ -222,6 +251,7 @@ pub layer Executions.Memory: Executions {
     fn ahead(ask: Ask) {}
     fn run_at_hand(run_id: str) -> Option<MutableState> { .None }
     fn current_at_hand(workflow_id: str) -> Option<str> { .None }
+    fn current_activity_at_hand(activity_id: str) -> Option<str> { .None }
     fn events_at_hand(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> { [] }
     fn let_go() {}
     fn unprepared() -> Vec<str> { [] }
@@ -234,13 +264,17 @@ pub layer Executions.Memory: Executions {
     fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { st.with { mut m => m.create(shard, move run)? } }
     fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { st.with { mut m => m.update(shard, move run)? } }
     fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error } { st.with { mut m => m.update_with_new(shard, updates, move run)? } }
+    fn add_tasks(shard: ShardRef, transfers: Vec<TransferTask>, visibility: Vec<VisibilityTask>) fails { Executions.Error } { st.with { mut m => m.add_queued(shard, transfers, visibility)? } }
+    fn delete_current(shard: ShardRef, workflow_id: str, run_id: str) fails { Executions.Error } { st.with { mut m => m.delete_current(shard, workflow_id, run_id)? } }
+    fn delete(shard: ShardRef, run_id: str) fails { Executions.Error } { st.with { mut m => m.delete(shard, run_id)? } }
     fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } { st.with { mut m => m.fork_events(run_id, fork_id, new_run_id)? } }
     fn load(run_id: str) -> MutableState fails { Executions.Error } { st.with { m => m.load(run_id)? } }
-    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { st.with { m => m.read_events(m.runs[m.index_of(run_id)?].history_branch(), 1, i64.MAX) } }
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { st.with { m => m.read_events(m.branch_of(run_id)?, 1, i64.MAX) } }
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } { st.with { m => m.history_by_batch(run_id)? } }
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { st.with { m => m.read_events(branch, from.to_i64(), upto.to_i64()) } }
     fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error } { st.with { m => m.current.get_cloned(workflow_id) } }
-    fn runs() -> Vec<str> fails { Executions.Error } { st.with { m => m.run_ids() } }
+    fn current_activity(activity_id: str) -> Option<str> fails { Executions.Error } { st.with { m => m.current_activities.get_cloned(activity_id) } }
+    fn runs() -> Vec<str> fails { Executions.Error } { st.with { m => m.runs.keys() } }
     fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { st.with { m => m.shards[m.shard_at(shard_id)?].read_tasks(after, upto, limit) } }
     fn complete_timer_tasks(shard_id: u64, last: TimerKey) fails { Executions.Error } { st.with { mut m => let s = m.shard_at(shard_id)?; m.shards[s].timer_tasks.retain { t => last.before(t.key()) } } }
     fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error } { st.with { m => m.shards[m.shard_at(shard_id)?].read_transfers(after, limit) } }

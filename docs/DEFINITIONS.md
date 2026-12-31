@@ -22,6 +22,7 @@ The model is ahead of the code.
 | Activities, typed failures, heartbeats | built |
 | Local activities | built |
 | Finishing an activity later, from elsewhere | built |
+| Activities that a client starts without a workflow | built |
 | Workflows as plain functions | built |
 | `Workflow.recv`, clients, signals and queries from a client | built |
 | Workflows with signal and query handlers, `temporal.State` | built |
@@ -44,6 +45,7 @@ The model is ahead of the code.
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
 | Signals and cancels from one workflow to another | built |
+| Dynamic workflows | built |
 | Dynamic handlers | not part of the model yet |
 
 [handlers_tests.blood](../tests/handlers_tests.blood) has the example below
@@ -128,7 +130,8 @@ the compiler checks that a layer matches its service, and the layer can
   several activities can run at once;
 - for workers, `Greetings.activities()` and `Greetings.activity_greet()` to
   register, and `Greetings.Worker`, a layer that decodes an activity task's
-  arguments, calls the operation and encodes the result.
+  arguments, calls the operation and encodes the result. A client starts
+  `Greetings.activity_greet()` [without a workflow](#without-a-workflow).
 
 Each parameter of an operation is one activity argument, as it is on the
 wire in every SDK. That lets us declare activities written in Go or Java,
@@ -358,7 +361,7 @@ them. With the second, the server sends them. Our server has one option for both
 `--worker-commands`, and so has [`simulate`](TESTING.md#attempts-that-hang),
 `worker_commands: true`.
 
-Without this, a worker asks the namespace once and does nothing else, and an
+Without this, a worker asks the namespace once and takes no commands, and an
 activity has to send heartbeats to hear of anything but the time and a shutdown.
 
 - A command can be lost, or come late. So an activity that runs for long and can
@@ -396,7 +399,9 @@ else { h.complete("yes")? }
   retry policy says whether there is another, which runs the function again.
 - A token stands for one attempt. `.ById { workflow_id, activity_id }` stands for
   the one that runs when the call arrives, and needs nothing but the
-  `activity_id` in the activity's info.
+  `activity_id` in the activity's info. For an activity
+  [without a workflow](#without-a-workflow), that is
+  `.ByIdStandalone { activity_id }`.
 - The timeouts still count, so set a `StartToClose` that is long enough. With a
   `heartbeat_timeout`, whoever finishes the activity has to send the heartbeats
   too. They are sent as they come.
@@ -409,6 +414,90 @@ else { h.complete("yes")? }
 - The type of the result isn't checked against the activity's.
 - A [local activity](#local-activities) can't be finished later. It fails for
   good.
+
+### Without a workflow
+
+A client can start an activity by itself. For a single step that has to be
+retried, that is less to write and to run than a workflow:
+
+```blood
+let h = temporal.Client.start_activity(Payments.activity_charge(), ("order-1", 500),
+    id: "charge-order-1", task_queue: "payments", close_timeouts: .StartToClose(std.time.seconds(10)))?
+let receipt = h.result()?
+```
+
+The activity and its worker are the same as for a workflow, and need no change.
+The input is checked against the operation: a tuple for several arguments, and
+`temporal.NoValue {}` for none.
+
+`temporal.ActivityStartOptions` has the options of a workflow's activity, and
+these:
+
+| Option | |
+|---|---|
+| `id` | What the activity is called. Required. Use what it is about, such as an order |
+| `task_queue` | Required, as no workflow has one to pass on |
+| `id_conflict_policy` | While an activity with this ID is open, a start fails with `AlreadyExists`. `.UseExisting` returns a handle for that one |
+| `id_reuse_policy` | Once it is over, the ID can be used again. `.AllowDuplicateFailedOnly` allows that unless it completed, and `.RejectDuplicate` never does |
+| `retry_policy` | `.None`, the default, is the server's: again and again, with a growing wait |
+| `start_delay` | A wait before the first attempt. The timeouts count from its end |
+| `search_attributes`, `summary`, `static_details` | As for [a workflow](#clients). An activity has no memo |
+
+An activity and a workflow may have the same ID.
+
+The handle, a `temporal.ActivityExecutionHandle`, waits, asks and stops:
+
+| Call | |
+|---|---|
+| `h.result()` | Waits for the end. Fails with `temporal.Canceled` if the activity stopped because it was asked to, and with `temporal.Failure` if it failed, ran out of time or was terminated |
+| `h.describe()` | Its status, attempt, times and more. What can be large has to be asked for: `h.describe(include_outcome: true, include_last_failure: true)` |
+| `h.cancel("not needed")` | Asks it to stop. If a worker has it, it hears of that [with a heartbeat](#stopping-when-asked). If none has, it is over at once |
+| `h.terminate("stuck")` | Ends it at once. A worker that has it goes on until its next heartbeat, and its answer comes to nothing |
+
+`result` raises a declared failure as a `temporal.Failure`, since a client's call
+can't name the operation's failures. `ChargeError.from_failure(f)` gives it back as
+it was declared.
+
+Any program can get a handle by the ID, and find activities as it finds
+[workflows](#finding-workflows):
+
+```blood
+let same = temporal.Client.get_activity_handle(Payments.activity_charge(), "charge-order-1")
+for a in temporal.Client.list_activities("ActivityType = 'charge' AND ExecutionStatus = 'Failed'")? {
+    std.Log.warn("${a.activity_id()} failed", [])
+}
+let open = temporal.Client.count_activities("ExecutionStatus = 'Running'")?.count
+```
+
+`scan_activities` is there for very many. Lists of workflows don't have these
+activities. `start_activity_untyped` and `get_untyped_activity_handle` do without a
+definition.
+
+In the activity, `Activity.info()` has no `workflow_id`, `workflow_run_id` and
+`workflow_type`. They are optional, as in the Rust SDK, and `activity_run_id` is
+set instead.
+
+**An idempotency key** has to be the same for each attempt, and another for
+another charge. The IDs of a workflow's activities are numbers that begin again in
+each run. An activity without a workflow has an ID of its own. So this key is right
+for both:
+
+```blood
+let i = temporal.Activity.info()
+let key = if i.workflow_run_id is .Some(run) { "$run/${i.activity_id}" } else { i.activity_id.clone() }
+```
+
+Don't put `activity_run_id` in it, unless a second start with the same ID is to
+charge once more. [Tests](TESTING.md#activities-without-a-workflow) find both
+mistakes.
+
+The names are the Rust SDK's, but for the handle: `ActivityHandle` is what a
+workflow has here. As in Rust, no handle can delete an activity. The request itself
+can, as for [a workflow](#deleting-a-workflow):
+
+```blood
+temporal.Frontend.delete_activity_execution(temporal.api.workflowservice.v1.DeleteActivityExecutionRequest { activity_id: "charge-1" })?
+```
 
 ### Local activities
 
@@ -479,6 +568,43 @@ pub fn hello_world(name: str) -> str needs { temporal.Workflow } fails { tempora
 The derive writes `hello_world_workflow`, a definition that clients start and
 workers register. A function can't be passed as a value carrying its name,
 and nothing else can share its name, so the definition has its own.
+
+### For any type
+
+One function can run every workflow type that the worker has no other for:
+
+```blood
+@derive(temporal.DynamicWorkflow)
+pub fn anything(args: Vec<temporal.Payload>) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let kind = temporal.Workflow.info().workflow_type
+    let order = args[0].decode<str>()?
+    temporal.Payload.encode("$kind of $order")
+}
+
+temporal.Worker.new("orders").register_workflow(ship_workflow).register_dynamic_workflow(anything_workflow)
+```
+
+This is Python's `@workflow.defn(dynamic=True)`. A registered workflow goes first,
+in whatever order the two are registered, and a worker has at most one dynamic
+workflow. Queries, metrics, logs and the server see the real type.
+
+- `anything_workflow` has no name, so starting it doesn't compile. Clients start
+  such workflows by name, with `Client.start_workflow_untyped` or a
+  [definition by hand](#clients-without-the-workflows-code).
+- `anything_workflow.named("Order")` is an ordinary definition whose input is
+  the payloads: for tests, for `temporal.replay`, and to continue as new. Its
+  result is read as JSON.
+- It receives signals with [`recv`](#receiving-signals-in-order) and answers
+  queries with [`answer`](#queries-without-a-handler). It has no other handlers,
+  so it takes no updates.
+- With worker versioning, its behavior is the worker's default.
+
+```blood
+simulate(mut tape, anything_workflow.named("Order"), [temporal.text("tea")])?
+```
+
+A mistyped name is then no longer an unknown type, whose task fails until a worker has
+it. It runs here, so fail for the types that you don't expect.
 
 ### With handlers
 
@@ -983,7 +1109,7 @@ branch runs again from its start after each wait
 did to such a variable isn't undone. A branch may push to a list outside of it
 that is read only after `temporal.all`: that has each item once, in item order.
 
-Blood 0.0.26 doesn't accept `temporal.all { .. }` directly in a layer's
+Blood doesn't accept `temporal.all { .. }` directly in a layer's
 operation that returns `str`. It says "unsupported closure". Put the call in a
 function of its own.
 
@@ -1651,6 +1777,45 @@ worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
   seconds unless told otherwise. Choose a shorter period, so that activities have
   time to stop and the answers to get out.
 
+### Seeing the workers
+
+A worker tells the server about itself every minute, so the `temporal` CLI can
+say which ones are connected:
+
+```sh
+temporal worker list
+temporal worker list --query "TaskQueue = 'orders' AND Status = 'Running'"
+temporal worker describe --worker-instance-key <key from the list>
+```
+
+`describe` shows how many slots are in use and polls are waiting, how many tasks
+were done and failed, how many histories are kept, and how busy the computer is.
+Temporal calls this worker heartbeats. They have nothing to do with those of an
+activity. Temporal's server v1.33.0 takes them, and so does ours. A worker asks the
+namespace, and sends none to a server that doesn't.
+
+Two of the client's options are about this:
+
+```blood
+provide { temporal.Host, temporal.Client.Live(target: "temporal:7233", worker_heartbeat_interval: .Some(std.time.seconds(10)), disable_environment_info: true), .. } {
+```
+
+| Option | Default | |
+|---|---|---|
+| `worker_heartbeat_interval` | 60 s | From 1 s to 60 s. `.None` sends none |
+| `disable_environment_info` | `false` | Leaves out the operating system, the processor and where the program runs, such as Kubernetes or AWS Lambda |
+
+- All workers of a client share one call, however many there are.
+- A worker that stops is listed as `ShuttingDown`. The server forgets a worker
+  that it hasn't heard of for five minutes, so one that stopped or crashed stays
+  in the list that long.
+- A heartbeat that fails is logged, and the worker goes on as if nothing had
+  happened. The next one has what it would have said.
+- **A program without `temporal.Host` sends heartbeats that say nothing about the
+  computer**: no name, process ID, memory, processor or environment. It is
+  `temporal.Host` that reads them. Memory and processor are read on Linux only.
+  In a container with limits, they are shares of those limits.
+
 ### When a worker crashes
 
 A trap, such as an index out of bounds or a failed `assert`, ends a Blood
@@ -1944,8 +2109,35 @@ any other goes where the deployment sends new workflows.
 it, by a continue-as-new, a retry or a cron schedule. A child or a run on another
 task queue only keeps the version if a worker of that version polls the queue. A
 start fails if its override names a version that no worker of the task queue has
-had. A workflow keeps the override that it started with: a client can't change it
-later, and our server has no `UpdateWorkflowExecutionOptions`.
+had.
+
+A client can change the override of a workflow that is open. That moves a run to a
+version with a fix, or lets one that is pinned upgrade:
+
+```blood
+trial.update_workflow_execution_options(versioning_override: .Set(.Pinned(version)))?
+trial.update_workflow_execution_options(versioning_override: .Set(.AutoUpgrade))?
+trial.update_workflow_execution_options(versioning_override: .Remove)?
+```
+
+The next workflow task goes to the new version, and so do the activities that no
+worker has yet. A task that a worker has already goes on where it is. The code of
+the new version has to run the history of the old one, so it needs patches
+([Changing a workflow](#changing-a-workflow)), and `simulate` can
+[test that](TESTING.md#moving-open-runs). `.Remove` takes the override away: the
+workflow does what its worker says again. Left out, the override stays as it is,
+and the call only returns the options that the workflow has. The names are the Go
+SDK's, as the Rust SDK has none.
+
+A query of a pinned workflow needs a worker of its version, also once it has
+closed: if none has polled for 20 seconds, the query fails with
+`FailedPrecondition` just before the client would give up, and it fails at once if
+the version has drained and no worker polls the task queue at all.
+
+A change of the override fails with `NotFound` if the workflow has closed, and with
+`FailedPrecondition` if no worker of the version has polled the task queue. The
+priority of an open workflow and the options of a reset can only be changed with
+`temporal.Frontend`, or with the `temporal` command.
 
 ### Names
 
@@ -2365,6 +2557,21 @@ pub const ship: temporal.WorkflowDef<(str, u64), str, temporal.WorkflowHandle<st
 `temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 
+### Deleting a workflow
+
+A workflow that has closed stays until it is deleted. No handle has a method for
+it, as in the Rust SDK, whose client only has the request itself:
+
+```blood
+temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest {
+    workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "approval-1" }),
+})?
+```
+
+Without a `run_id` it deletes the current run. Earlier ones stay. A workflow
+that is still open is terminated first. The server does this a moment after
+the call returns, and a workflow that isn't there is `NotFound`.
+
 ### Finding workflows
 
 `list_workflows` gives the workflows that a query finds, and `count_workflows`
@@ -2414,6 +2621,30 @@ for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
 ```
 
 In `temporal.testing.simulate`, a test can't list or count workflows.
+
+### Many workflows at once
+
+A batch operation does one thing to each workflow that a query finds, or to
+those of a list: it terminates, cancels, signals, deletes or resets them. The
+server does this in the background, no more than 50 a second. The calls are in a
+service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
+provides. As in the Rust SDK they are only the requests themselves:
+
+```blood
+fn stop_old_ones() -> str needs { temporal.BatchOperations } fails { temporal.Error } {
+    temporal.BatchOperations.start_batch_operation(temporal.api.workflowservice.v1.StartBatchOperationRequest {
+        job_id: "stop-old-imports", reason: "replaced", visibility_query: "WorkflowType = 'import'",
+        operation: .Some(.TerminationOperation(temporal.api.batch.v1.BatchOperationTermination {})),
+    })?
+    let job = temporal.BatchOperations.describe_batch_operation(temporal.api.workflowservice.v1.DescribeBatchOperationRequest { job_id: "stop-old-imports" })?
+    "${job.state}: ${job.complete_operation_count} of ${job.total_operation_count}"
+}
+```
+
+`stop_batch_operation` ends a job, and what it has done stays.
+`list_batch_operations` gives all of them. A job ID can be used once, and only
+one job can be open at a time: another fails with `ResourceExhausted`.
+A workflow that has closed or gone by its turn counts as done.
 
 ### Describing a workflow
 

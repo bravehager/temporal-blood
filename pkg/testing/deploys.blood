@@ -44,6 +44,11 @@ struct temporal.testing.internal.Fleet {
     priv met: Vec<(str, u64)> = []
     /// The versions before `at` that have workers. Only with worker versioning.
     priv old: Vec<internal.OldVersion> = []
+    /// How many more moments pass after each version came before somebody moves
+    /// the open runs to it.
+    priv moves: Vec<u64> = []
+    /// The runs that have been moved, and to which version.
+    priv moved: Vec<(str, u64)> = []
     /// How often in a row a task waited, and no worker took one.
     unclaimed: u64 = 0
 }
@@ -70,6 +75,7 @@ fn temporal.testing.internal.check_deploys<W: temporal.WorkflowSet>(w: W) fails 
     let all = w.deploys()
     if all.any({ d => d.deploy == .Rainbow }) && !all.all({ d => d.deploy == .Rainbow }) { fail temporal.Failure.from_kind("VersionsNotSupported", "workers with worker versioning don't change to another way to deploy: make all of the deploys .Rainbow, or none") }
     if all.any({ d => d.deploy != .Rainbow && d.drains_within.is_some() }) { fail temporal.Failure.from_kind("VersionsNotSupported", "drains_within is for `deploy: .Rainbow`: otherwise no version keeps workers of its own") }
+    if all.any({ d => d.deploy != .Rainbow && d.moves_open_runs }) { fail temporal.Failure.from_kind("VersionsNotSupported", "moves_open_runs is for `deploy: .Rainbow`: otherwise the open runs go on with the new version by themselves") }
 }
 
 /// Whether the server sends each run to workers of its version.
@@ -85,13 +91,15 @@ fn temporal.testing.internal.Fleet.options_of(f: internal.Fleet, worker: str) ->
 /// Draws when each version comes. A rolling deploy is mostly under way when the
 /// workflow starts, or when the deploy before it is over: only then can each
 /// task of a short workflow go to either version. Several deploys are closer
-/// together, and shorter still, so that a run can meet them all.
+/// together, and shorter still, so that a run can meet them all. So is one whose
+/// open runs somebody moves, for there to be some.
 fn temporal.testing.internal.Fleet.draw(mut f: internal.Fleet) needs { std.sim.TapeCtrl } {
     let several = f.deploys.len() > 1
     for d in f.deploys {
         let tasks = if d.deploy == .Rolling { (if several { draw_within([2, 4, 16]) } else { draw_place() }) + 1 } else { 0 }
-        let wait = if tasks > 0 && std.sim.TapeCtrl.pick(4) > 0 { 0 } else if several { draw_within([4, 8, 32]) } else { draw_place() }
+        let wait = if tasks > 0 && std.sim.TapeCtrl.pick(4) > 0 { 0 } else if several || d.moves_open_runs { draw_within([4, 8, 32]) } else { draw_place() }
         f.plans.push(internal.DeployPlan { wait, tasks })
+        f.moves.push(if d.moves_open_runs { draw_within([1, 4, 16]) } else { 0 })
     }
 }
 priv fn draw_within(reach: [u64; 3]) -> u64 needs { std.sim.TapeCtrl } { std.sim.TapeCtrl.pick(reach[std.sim.TapeCtrl.pick(3)]) }
@@ -208,6 +216,64 @@ priv fn make_current(version: u64) -> bool needs { temporal.Frontend } fails { t
 priv fn went(how: Result<(), temporal.Error>) -> bool fails { temporal.Error } {
     if how is .Err(e) { if e.kind == .Unavailable { return false }; fail e.clone() }
     true
+}
+
+/// A moment at which somebody could move the open runs to the newest version.
+/// `closes` says that a worker holds an answer that closes one: a change that
+/// comes just before it is one to try.
+fn temporal.testing.internal.Story.may_move(mut s: internal.Story, during: str, closes: bool) needs { temporal.Frontend, internal.Chaos, std.sys.Clock } fails { temporal.Error } {
+    if s.fleet.at == 1 || !s.fleet.deploys[s.fleet.at - 2].moves_open_runs { return }
+    let to = s.fleet.at
+    if !closes && s.fleet.moves[to - 2] > 0 { s.fleet.moves[to - 2] -= 1; return }
+    let open: Vec<(str, str)> = if s.run_id.is_empty() || s.family.left_alone { [] } else { [("simulated", s.run_id.clone())] }
+    for c in s.family.open_children() { open.push(c.clone()) }
+    for (workflow_id, run_id) in open {
+        // Not all at once: each run has moments of its own.
+        if s.fleet.moved.contains((run_id.clone(), to)) || internal.Chaos.pick(2) == 1 { continue }
+        let who = if workflow_id == "simulated" { "the workflow" } else { "child $workflow_id" }
+        let execution = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone(), run_id: run_id.clone() })
+        // What a fault hides now can be done at the next moment.
+        let .Ok(is) = try temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: execution.clone() }) else { continue }
+        let from = version_on(is)
+        if from == 0 || from >= to { continue }
+        let version = temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: DEPLOYMENT, build_id: "$to" }
+        let what = "$who from version $from to version $to"
+        let after = if s.last.is_empty() { "" } else { ", after ${s.last}" }
+        match try temporal.Frontend.update_workflow_execution_options(temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest {
+            workflow_execution: execution,
+            workflow_execution_options: .Some(temporal.api.workflow.v1.WorkflowExecutionOptions { versioning_override: .Some(temporal.api.workflow.v1.VersioningOverride { override: .Some(.Pinned(temporal.api.workflow.v1.VersioningOverride_PinnedOverride { behavior: .Pinned, version: .Some(version) })) }) }),
+            update_mask: .Some(google.protobuf.FieldMask { paths: ["versioning_override"] }),
+            identity: "operator",
+        }) {
+            .Ok(_) => s.fault("somebody moved $what $during$after"),
+            .Err(e) => match e.kind {
+                // It may have been done all the same.
+                .Unavailable => { s.unavailable("moving $what $during", e); s.fleet.met.push((run_id.clone(), to)); continue },
+                // It has closed, or no worker of the version has polled the
+                // child's task queue yet.
+                .NotFound | .FailedPrecondition => continue,
+                _ => fail e.clone(),
+            },
+        }
+        s.fleet.moved.push((run_id.clone(), to))
+        s.fleet.met.push((run_id.clone(), to))
+    }
+}
+
+/// The version that an open run is on, or 0 if none has it yet.
+priv fn version_on(r: temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse) -> u64 {
+    let info = r.workflow_execution_info ?? return 0
+    let v = info.versioning_info ?? return 0
+    let on: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> =
+        if v.versioning_override is .Some(o) && o.override is .Some(.Pinned(p)) { p.version.clone() }
+        else if v.version_transition is .Some(t) { t.deployment_version.clone() }
+        else { v.deployment_version.clone() }
+    if on is .Some(d) { std.num.parse_u64(d.build_id) ?? 0 } else { 0 }
+}
+
+/// Whether a worker's answer closes its run.
+fn temporal.testing.internal.closes_run(reply: temporal.internal.WorkflowReply) -> bool {
+    reply is .Completed(r) && r.commands.any({ c => c.command_type is .CompleteWorkflowExecution | .FailWorkflowExecution | .CancelWorkflowExecution | .ContinueAsNewWorkflowExecution })
 }
 
 /// Version 1 has been there for a while when the workflow starts, and the

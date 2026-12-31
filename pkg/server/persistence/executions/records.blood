@@ -20,6 +20,12 @@ priv const VISIBILITY: u8 = 6
 priv const SHARDS: u8 = 7
 /// The runs of machines.
 priv const MACHINES: u8 = 8
+/// The current run of each activity without a workflow. The tables in between
+/// are matching's (persistence/tasks/records.blood).
+priv const CURRENT_ACTIVITIES: u8 = 12
+/// The branches of a history tree that resets have made. The first one has the
+/// tree's ID and isn't here.
+priv const FORKS: u8 = 13
 
 /// Parts of a run, in the order that `load` wants them in.
 priv const PART_RUN: u8 = 1
@@ -30,7 +36,8 @@ priv const PART_CANCEL: u8 = 5
 priv const PART_SIGNAL: u8 = 6
 priv const PART_REQUEST_ID: u8 = 7
 priv const PART_BUFFERED: u8 = 8
-priv const PART_MACHINE: u8 = 9
+/// A machine, or a part of an activity without a workflow, by its path.
+priv const PART_NODE: u8 = 9
 
 priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
 
@@ -44,6 +51,9 @@ priv fn digest(s: str) -> Vec<u8> {
 }
 
 priv fn current_key(workflow_id: str) -> Vec<u8> { temporal.server.persistence.records.key_of(CURRENT, digest(workflow_id).view_of(), b"") }
+priv fn current_activity_key(activity_id: str) -> Vec<u8> { temporal.server.persistence.records.key_of(CURRENT_ACTIVITIES, digest(activity_id).view_of(), b"") }
+priv fn machine_key(run_id: str) -> Vec<u8> { temporal.server.persistence.records.key_of(MACHINES, b"", bytes_of(run_id).view_of()) }
+priv fn fork_key(tree_id: str, branch_id: str) -> Vec<u8> { temporal.server.persistence.records.key_of(FORKS, bytes_of(tree_id).view_of(), bytes_of(branch_id).view_of()) }
 priv fn node_key(branch_id: str, node: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(HISTORY, bytes_of(branch_id).view_of(), number(node).view_of()) }
 priv fn part_key(run_id: str, part: Vec<u8>) -> Vec<u8> { temporal.server.persistence.records.key_of(RUNS, bytes_of(run_id).view_of(), part.view_of()) }
 priv fn task_key(table: u8, shard_id: u64, id: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(table, number(shard_id).view_of(), number(id).view_of()) }
@@ -76,7 +86,7 @@ priv fn parts_of(r: RunRecord) -> Map<Vec<u8>, Vec<u8>> {
     for c in r.signals { out.insert(part(PART_SIGNAL, number(c.initiated_event_id.to_u64())), c.encode()) }
     if !r.signal_requested_ids.is_empty() { out.insert([PART_REQUEST_ID], temporal.server.api.persistence.v1.WorkflowMutableState { signal_requested_ids: r.signal_requested_ids.clone() }.encode()) }
     if !r.buffered_events.is_empty() { out.insert([PART_BUFFERED], temporal.api.history.v1.History { events: r.buffered_events.clone() }.encode()) }
-    if r.machine is .Some(n) { out.insert([PART_MACHINE], n.encode()) }
+    for n in r.nodes { out.insert(part(PART_NODE, bytes_of(n.path)), n.node.encode()) }
     out
 }
 
@@ -101,7 +111,10 @@ priv fn run_of(parts: [(Vec<u8>, Vec<u8>)]) -> MutableState fails { Executions.E
             PART_SIGNAL => r.signals.push(temporal.server.api.persistence.v1.SignalInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable signal") }),
             PART_REQUEST_ID => r.signal_requested_ids = (temporal.server.api.persistence.v1.WorkflowMutableState.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable request IDs") }).signal_requested_ids.clone(),
             PART_BUFFERED => r.buffered_events = (temporal.api.history.v1.History.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable buffered events") }).events.clone(),
-            PART_MACHINE => r.machine = .Some(temporal.server.api.persistence.v1.ChasmNode.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable machine") }),
+            PART_NODE => r.nodes.push(NamedNode {
+                path: std.text.from_utf8_slice(key.view_of()[1..]) ?? fail corrupt("a part of a run without a name"),
+                node: temporal.server.api.persistence.v1.ChasmNode.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable machine or activity") },
+            }),
             _ => fail corrupt("an unknown part of a run"),
         }
         out = .Some(r)
@@ -146,6 +159,10 @@ priv struct AtHand {
     priv used: Map<str, bool>
     /// By workflow ID.
     priv current: Map<str, Option<str>>
+    /// By activity ID.
+    priv current_activities: Map<str, Option<str>>
+    /// By tree ID, the branches that resets have made.
+    priv forks: Map<str, Vec<temporal.server.api.persistence.v1.HistoryBranch>>
     priv branches: Map<str, HeldBranch>
     priv pages: Vec<(Ask, Page)> = []
     priv shards: Map<u64, ShardInfo>
@@ -158,7 +175,7 @@ priv struct AtHand {
     priv damage: Option<Executions.Error> = .None
 }
 
-priv fn new_at_hand() -> AtHand { AtHand { runs: Map.new(), used: Map.new(), current: Map.new(), branches: Map.new(), shards: Map.new(), first: Map.new() } }
+priv fn new_at_hand() -> AtHand { AtHand { runs: Map.new(), used: Map.new(), current: Map.new(), current_activities: Map.new(), forks: Map.new(), branches: Map.new(), shards: Map.new(), first: Map.new() } }
 
 /// The error of a read that wasn't made ahead.
 priv fn AtHand.unprepared(mut a: AtHand, what: str) -> Executions.Error {
@@ -177,6 +194,30 @@ priv fn AtHand.current_run(mut a: AtHand, workflow_id: str) -> Option<str> fails
     // All machines are at hand, so there is none by that ID.
     if workflow_id.starts_with(SYSTEM_PREFIX) && !a.current.contains(workflow_id) { return .None }
     if a.current.get_cloned(workflow_id) is .Some(c) { c } else { fail a.unprepared("the current run of $workflow_id") }
+}
+
+priv fn AtHand.current_activity(mut a: AtHand, activity_id: str) -> Option<str> fails { Executions.Error } {
+    if a.current_activities.get_cloned(activity_id) is .Some(c) { c } else { fail a.unprepared("the current run of activity $activity_id") }
+}
+
+/// Whether there is such a run.
+priv fn AtHand.has_run(mut a: AtHand, run_id: str) -> bool fails { Executions.Error } {
+    if a.runs.get_view(run_id) is .Some(h) { h.is_some() } else { fail a.unprepared("run $run_id") }
+}
+
+/// The other branches of the history tree that `branch` is in, and whether each
+/// still has a run.
+priv fn AtHand.others(mut a: AtHand, branch: temporal.server.api.persistence.v1.HistoryBranch) -> Vec<(temporal.server.api.persistence.v1.HistoryBranch, bool)> fails { Executions.Error } {
+    let .Some(forks) = a.forks.get_cloned(branch.tree_id) else { fail a.unprepared("the branches of ${branch.tree_id}") }
+    let out: Vec<(temporal.server.api.persistence.v1.HistoryBranch, bool)> = []
+    for b in with_first(branch.tree_id, forks) { if b.branch_id != branch.branch_id { out.push((b.clone(), a.has_run(b.branch_id)?)) } }
+    out
+}
+
+priv fn with_first(tree_id: str, forks: Vec<temporal.server.api.persistence.v1.HistoryBranch>) -> Vec<temporal.server.api.persistence.v1.HistoryBranch> {
+    let all = [new_branch(tree_id)]
+    for b in forks { all.push(b.clone()) }
+    all
 }
 
 priv fn HeldBranch.knows(b: HeldBranch, from: u64, upto: u64) -> bool { from >= upto || b.known.any { k => k.0 <= from && upto <= k.1 } }
@@ -221,19 +262,24 @@ priv fn AtHand.keep_first(mut a: AtHand, run_id: str) {
 priv fn AtHand.let_go(mut a: AtHand, most: u64) {
     a.pages.clear()
     a.branches = Map.new()
+    a.forks = Map.new()
     if a.runs.len() <= most { return }
     let gone: Vec<str> = []
     for i in 0..a.runs.len() {
         let stays = if a.runs.values_view()[i] is .Some(h) { h.state.machine.is_some() || (most > 0 && a.used.contains(h.state.run_id)) } else { false }
         if !stays { gone.push(a.runs.keys_view()[i].clone()) }
     }
-    for id in gone { if a.runs.remove(id) is .Some(.Some(h)) { let _ = a.current.remove(h.state.workflow_id) } }
+    for id in gone { let _ = a.runs.remove(id) }
     a.used = Map.new()
-    // Those of workflows without a run, and of runs that aren't at hand.
-    let kept = [w.clone() for w in a.current.keys_view() if a.current.get_cloned(w) is .Some(.Some(id)) && a.runs.contains(id)]
-    let current: Map<str, Option<str>> = Map.new()
-    for w in kept { if a.current.get_cloned(w) is .Some(c) { current.insert(w.clone(), c) } }
-    a.current = current
+    a.current = still_current(a.current, a.runs)
+    a.current_activities = still_current(a.current_activities, a.runs)
+}
+
+/// Without those of IDs that have no run, and of runs that aren't at hand.
+priv fn still_current(current: Map<str, Option<str>>, runs: Map<str, Option<Held>>) -> Map<str, Option<str>> {
+    let out: Map<str, Option<str>> = Map.new()
+    for id in current.keys_view() { if current.get_cloned(id) is .Some(.Some(run_id)) && runs.contains(run_id) { out.insert(id.clone(), .Some(run_id)) } }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +321,44 @@ priv fn read_current(hand: std.sync.Mutex<AtHand>, workflow_id: str) needs { tem
     let found = temporal.server.persistence.records.Records.get(current_key(workflow_id)) catch { _ => fail Missing {} }
     let id: Option<str> = if found is .Some(b) { (try std.text.from_utf8_slice(b.view_of())).ok() } else { .None }
     hand.with { mut a => a.current.insert(workflow_id.clone(), id) }
+}
+
+priv fn read_current_activity(hand: std.sync.Mutex<AtHand>, activity_id: str) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    if hand.with({ a => a.current_activities.contains(activity_id) }) { return }
+    let found = temporal.server.persistence.records.Records.get(current_activity_key(activity_id)) catch { _ => fail Missing {} }
+    let id: Option<str> = if found is .Some(b) { (try std.text.from_utf8_slice(b.view_of())).ok() } else { .None }
+    hand.with { mut a => a.current_activities.insert(activity_id.clone(), id) }
+}
+
+priv fn read_forks(hand: std.sync.Mutex<AtHand>, tree_id: str) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    if hand.with({ a => a.forks.contains(tree_id) }) { return }
+    let found = temporal.server.persistence.records.Records.scan(fork_key(tree_id, ""), after(fork_key(tree_id, "\u{7f}")), ALL) catch { _ => fail Missing {} }
+    hand.with { mut a =>
+        let all: Vec<temporal.server.api.persistence.v1.HistoryBranch> = []
+        for r in found {
+            match try temporal.server.api.persistence.v1.HistoryBranch.decode((value_of(r)).view_of(), proto.Options {}) {
+                .Ok(b) => all.push(b),
+                .Err(_) => a.damage = .Some(corrupt("undecodable history branch")),
+            }
+        }
+        a.forks.insert(tree_id.clone(), all)
+    }
+}
+
+/// What nobody but this run reads of its history has to go, record by record.
+priv fn read_deletion(hand: std.sync.Mutex<AtHand>, run_id: str) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    read_run(hand, run_id)?
+    let .Some(branch) = hand.with({ a => if a.runs.get_view(run_id) is .Some(.Some(h)) { Option.Some(h.state.history_branch()) } else { Option.None } }) else { return }
+    read_forks(hand, branch.tree_id)?
+    let misses = false
+    for b in with_first(branch.tree_id, hand.with { a => a.forks.get_cloned(branch.tree_id) ?? [] }) { if (try read_run(hand, b.branch_id)).is_err() { misses = true } }
+    if misses { fail Missing {} }
+    // Whatever is wrong with them shows when the run is deleted.
+    let .Ok(others) = hand.with({ mut a => try a.others(branch) }) else { return }
+    for r in unshared_ranges(branch, [b.0.clone() for b in others if b.1]) {
+        if (try read_branch(hand, new_branch(r.branch_id), r.begin_node_id.to_u64(), r.end_node_id.to_u64())).is_err() { misses = true }
+    }
+    if misses { fail Missing {} }
 }
 
 priv fn read_branch(hand: std.sync.Mutex<AtHand>, branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) needs { temporal.server.persistence.records.Records } fails { Missing } {
@@ -339,7 +423,9 @@ priv fn after(key: Vec<u8>) -> Vec<u8> { let k = key.clone(); k.push(0); k }
 priv fn read_ahead(hand: std.sync.Mutex<AtHand>, ask: Ask) needs { temporal.server.persistence.records.Records } fails { Missing } {
     match ask {
         .Current { workflow_id } => read_current(hand, workflow_id)?,
+        .CurrentActivity { activity_id } => read_current_activity(hand, activity_id)?,
         .Run { run_id } => read_run(hand, run_id)?,
+        .Deletion { run_id } => read_deletion(hand, run_id)?,
         .Events { branch, from, upto } => read_branch(hand, branch, from, upto)?,
         .TimerTasks { shard_id, after: k, upto, limit } => read_page(hand, ask, after(timer_key(shard_id, k)), after(timer_key(shard_id, TimerKey { due: upto, id: std.u64.MAX })), limit)?,
         .TransferTasks { shard_id, after: k, limit } => read_page(hand, ask, after(task_key(TRANSFERS, shard_id, k)), after(task_key(TRANSFERS, shard_id, std.u64.MAX)), limit)?,
@@ -360,10 +446,14 @@ priv fn put_run(mut a: AtHand, state: MutableState) needs { temporal.server.pers
     a.runs.insert(state.run_id.clone(), .Some(Held { state: state.clone(), parts }))
 }
 
+priv fn put_queued(shard_id: u64, transfers: Vec<TransferTask>, visibility: Vec<VisibilityTask>) needs { temporal.server.persistence.records.Records } {
+    for t in transfers { temporal.server.persistence.records.Records.put(task_key(TRANSFERS, shard_id, t.id), t.to_record().encode()) }
+    for t in visibility { temporal.server.persistence.records.Records.put(task_key(VISIBILITY, shard_id, t.id), t.to_record().encode()) }
+}
+
 priv fn put_rest(mut a: AtHand, shard_id: u64, state: MutableState, events: Vec<temporal.api.history.v1.HistoryEvent>, tasks: Vec<TimerTask>, transfers: Vec<TransferTask>, visibility: Option<VisibilityTask>) needs { temporal.server.persistence.records.Records } {
     for t in tasks { temporal.server.persistence.records.Records.put(timer_key(shard_id, t.key()), t.to_record().encode()) }
-    for t in transfers { temporal.server.persistence.records.Records.put(task_key(TRANSFERS, shard_id, t.id), t.to_record().encode()) }
-    if visibility is .Some(t) { temporal.server.persistence.records.Records.put(task_key(VISIBILITY, shard_id, t.id), t.to_record().encode()) }
+    put_queued(shard_id, transfers, if visibility is .Some(t) { [t.clone()] } else { [] })
     if events.is_empty() { return }
     let id = state.history_branch().branch_id
     let b = a.branches.remove(id) ?? HeldBranch { batches: Map.new() }
@@ -380,16 +470,23 @@ priv fn put_rest(mut a: AtHand, shard_id: u64, state: MutableState, events: Vec<
 
 priv fn add_run(mut a: AtHand, shard_id: u64, run: RunWrite) needs { temporal.server.persistence.records.Records } {
     put_run(mut a, run.state)
-    if run.state.machine.is_some() { temporal.server.persistence.records.Records.put(temporal.server.persistence.records.key_of(MACHINES, b"", bytes_of(run.state.run_id).view_of()), bytes_of(run.state.workflow_id)) }
-    a.current.insert(run.state.workflow_id.clone(), .Some(run.state.run_id.clone()))
-    temporal.server.persistence.records.Records.put(current_key(run.state.workflow_id), bytes_of(run.state.run_id))
+    if run.state.machine.is_some() { temporal.server.persistence.records.Records.put(machine_key(run.state.run_id), bytes_of(run.state.workflow_id)) }
+    let id = run.state.workflow_id.clone()
+    let run_id = run.state.run_id.clone()
+    if run.state.standalone.is_some() {
+        a.current_activities.insert(id.clone(), .Some(run_id.clone()))
+        temporal.server.persistence.records.Records.put(current_activity_key(id), bytes_of(run_id))
+    } else {
+        a.current.insert(id.clone(), .Some(run_id.clone()))
+        temporal.server.persistence.records.Records.put(current_key(id), bytes_of(run_id))
+    }
     put_rest(mut a, shard_id, run.state, run.events, run.tasks, run.transfers, run.visibility)
 }
 
 priv fn create_run(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run: RunWrite) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
     hand.with { mut a =>
         a.held(shard)?
-        if a.current_run(run.state.workflow_id)? is .Some(id) {
+        if (if run.state.standalone.is_some() { a.current_activity(run.state.workflow_id)? } else { a.current_run(run.state.workflow_id)? }) is .Some(id) {
             if a.load(id)?.status == .Running { fail .AlreadyExists { workflow_id: run.state.workflow_id.clone(), run_id: id.clone() } }
         }
         add_run(mut a, shard.id, run)
@@ -416,6 +513,57 @@ priv fn update_runs_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, updates: V
         for w in updates { check_update(a.load(w.state.run_id)?, w.state, w.events.view_of())? }
         for w in updates { update_run_of(mut a, shard.id, w) }
         add_run(mut a, shard.id, run)
+    }
+}
+
+priv fn fork_in(hand: std.sync.Mutex<AtHand>, run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        let branch = forked(a.load(run_id)?.history_branch(), fork_id.to_i64(), new_run_id)
+        temporal.server.persistence.records.Records.put(fork_key(branch.tree_id, new_run_id), branch.encode())
+        if a.forks.remove(branch.tree_id) is .Some(forks) { forks.push(branch.clone()); a.forks.insert(branch.tree_id.clone(), forks) }
+        branch
+    }
+}
+
+priv fn delete_current_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, workflow_id: str, run_id: str) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        a.held(shard)?
+        if a.current_run(workflow_id)? == .Some(run_id.clone()) { a.current.insert(workflow_id.clone(), .None); temporal.server.persistence.records.Records.delete(current_key(workflow_id)) }
+        if a.current_activity(workflow_id)? == .Some(run_id.clone()) { a.current_activities.insert(workflow_id.clone(), .None); temporal.server.persistence.records.Records.delete(current_activity_key(workflow_id)) }
+    }
+}
+
+/// Deletes the run's records and those of its history that no other run reads.
+/// The branches of its tree that no run has go too.
+priv fn delete_run_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run_id: str) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        a.held(shard)?
+        if !a.has_run(run_id)? { return }
+        let .Some(.Some(h)) = a.runs.get_cloned(run_id) else { return }
+        let branch = h.state.history_branch()
+        let others = a.others(branch)?
+        let ranges = unshared_ranges(branch, [b.0.clone() for b in others if b.1])
+        for r in ranges {
+            let known = if a.branches.get_view(r.branch_id) is .Some(b) { b.knows(r.begin_node_id.to_u64(), r.end_node_id.to_u64()) } else { false }
+            if !known { fail a.unprepared("the history of ${r.branch_id} from ${r.begin_node_id}") }
+        }
+        for k in h.parts.keys_view() { temporal.server.persistence.records.Records.delete(part_key(run_id, k)) }
+        if h.state.machine.is_some() { temporal.server.persistence.records.Records.delete(machine_key(run_id)) }
+        a.runs.insert(run_id.clone(), .None)
+        for r in ranges {
+            let .Some(b) = a.branches.remove(r.branch_id) else { continue }
+            for n in [n for n in b.batches.keys_view() if n >= r.begin_node_id.to_u64() && n < r.end_node_id.to_u64()] {
+                temporal.server.persistence.records.Records.delete(node_key(r.branch_id, n))
+                let _ = b.batches.remove(n)
+            }
+            a.branches.insert(r.branch_id.clone(), b)
+        }
+        let unused = [b.0.branch_id.clone() for b in others if !b.1]
+        unused.push(branch.branch_id.clone())
+        let forks = a.forks.remove(branch.tree_id) ?? []
+        for b in forks { if unused.contains(b.branch_id) { temporal.server.persistence.records.Records.delete(fork_key(branch.tree_id, b.branch_id)) } }
+        forks.retain { b => !unused.contains(b.branch_id) }
+        a.forks.insert(branch.tree_id.clone(), forks)
     }
 }
 
@@ -463,6 +611,7 @@ pub layer Executions.Records(most_runs: u64, bug: RecordsBug): Executions needs 
     }
     fn run_at_hand(run_id: str) -> Option<MutableState> { hand.with { a => if a.runs.get_view(run_id) is .Some(.Some(h)) { .Some(h.state.clone()) } else { .None } } }
     fn current_at_hand(workflow_id: str) -> Option<str> { hand.with { a => if a.current.get_cloned(workflow_id) is .Some(c) { c } else { .None } } }
+    fn current_activity_at_hand(activity_id: str) -> Option<str> { hand.with { a => if a.current_activities.get_cloned(activity_id) is .Some(c) { c } else { .None } } }
     fn events_at_hand(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> { hand.with { mut a => together(a.batches(branch, from, upto) ?? []) } }
     fn let_go() { hand.with { mut a => a.let_go(most_runs) } }
     fn unprepared() -> Vec<str> { hand.with { a => a.unprepared.clone() } }
@@ -486,14 +635,16 @@ pub layer Executions.Records(most_runs: u64, bug: RecordsBug): Executions needs 
     fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { create_run(hand, shard, run)? }
     fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { update_run_in(hand, shard, run)? }
     fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error } { update_runs_in(hand, shard, updates, run)? }
-    /// There is nothing to write: the new run's state says where its branch
-    /// begins.
-    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } { hand.with { mut a => forked(a.load(run_id)?.history_branch(), fork_id.to_i64(), new_run_id) } }
+    fn add_tasks(shard: ShardRef, transfers: Vec<TransferTask>, visibility: Vec<VisibilityTask>) fails { Executions.Error } { hand.with { mut a => a.held(shard)? }; put_queued(shard.id, transfers, visibility) }
+    fn delete_current(shard: ShardRef, workflow_id: str, run_id: str) fails { Executions.Error } { delete_current_in(hand, shard, workflow_id, run_id)? }
+    fn delete(shard: ShardRef, run_id: str) fails { Executions.Error } { delete_run_in(hand, shard, run_id)? }
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } { fork_in(hand, run_id, fork_id, new_run_id)? }
     fn load(run_id: str) -> MutableState fails { Executions.Error } { hand.with { mut a => a.load(run_id)? } }
     fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { hand.with { mut a => let b = a.load(run_id)?.history_branch(); together(a.batches(b, 1, i64.MAX.to_u64())?) } }
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } { hand.with { mut a => let b = a.load(run_id)?.history_branch(); a.batches(b, 1, i64.MAX.to_u64())? } }
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { hand.with { mut a => together(a.batches(branch, from, upto)?) } }
     fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error } { hand.with { mut a => a.current_run(workflow_id)? } }
+    fn current_activity(activity_id: str) -> Option<str> fails { Executions.Error } { hand.with { mut a => a.current_activity(activity_id)? } }
     fn runs() -> Vec<str> fails { Executions.Error } { every_run()? }
     fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { if hand.with({ mut a => a.page(.TimerTasks { shard_id, after, upto, limit })? }) is .Timers(t) { t.clone() } else { [] } }
     fn complete_timer_tasks(shard_id: u64, last: TimerKey) { temporal.server.persistence.records.Records.delete_before(after(timer_key(shard_id, last))) }

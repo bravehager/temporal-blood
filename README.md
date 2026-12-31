@@ -159,7 +159,7 @@ The `grants` are long because Blood asks you to approve what each package below 
 
 ## Development
 
-You need Blood 0.0.26, which `workspace.blood` pins.
+You need Blood 0.0.28, which `workspace.blood` pins.
 
 ```sh
 blood check
@@ -185,6 +185,7 @@ blood test --tag live --skip-tag record
 | [`harness/rust`](harness/rust) | Temporal's Rust SDK, run against the server in Docker to check it |
 | [`samples`](samples) | Temporal's samples, ported |
 | [`tests`](tests) | Our own tests of the server and SDK together: the simulator, and comparisons with Temporal's server and Rust SDK |
+| [`benchmarks/testing`](benchmarks/testing) | How long testing a workflow takes, here and with Temporal's Python and Go SDKs |
 
 - [Design](docs/DESIGN.md): how the server and the replay engine work
 - [Services](docs/SERVICES.md): how the server is divided, as Temporal's is

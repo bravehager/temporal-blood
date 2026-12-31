@@ -38,6 +38,7 @@ priv const MAX_RESULT: u64 = 2 * 1024 * 1024 - 1024
 enum Machine {
     Schedule(temporal.server.scheduler.Scheduler)
     Deployment(Deployment)
+    Batch(Batch)
 }
 
 /// What a client or another machine asks of a machine.
@@ -76,8 +77,11 @@ struct Action { what: u32, data: Vec<u8>, time: std.time.Duration = ACTION_TIME 
 struct Step {
     actions: Vec<Action> = []
     wake: Option<std.time.Timestamp> = .None
-    /// It has nothing left to do, and its run completes.
+    /// It has nothing left to do, and its run completes with `result`.
     done: bool = false
+    result: Option<temporal.api.common.v1.Payloads> = .None
+    /// It can't go on, and its run fails.
+    failure: Option<temporal.api.failure.v1.Failure> = .None
     /// Changes to the search attributes of its run, as in an upsert: what
     /// isn't in here stays, and a value of null takes one away.
     search_attributes: Option<temporal.api.common.v1.SearchAttributes> = .None
@@ -94,6 +98,10 @@ enum MachineCall {
     Terminate(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest)
     /// Visibility counts the runs of a query.
     CountRuns(str)
+    /// Visibility gives a page of the runs of a query.
+    ListTargets { query: str, page: Vec<u8> }
+    /// The same is done to a few workflows.
+    DoTargets(BatchCall)
     /// Matching learns something about a task queue.
     TellQueue(QueueNews)
 }
@@ -103,15 +111,17 @@ enum MachineCall {
 
 priv const SCHEDULE: u32 = 1
 priv const DEPLOYMENT: u32 = 2
+priv const BATCH: u32 = 3
 
-priv fn Machine.kind(m: Machine) -> u32 { match m { .Schedule(_) => SCHEDULE, .Deployment(_) => DEPLOYMENT } }
+priv fn Machine.kind(m: Machine) -> u32 { match m { .Schedule(_) => SCHEDULE, .Deployment(_) => DEPLOYMENT, .Batch(_) => BATCH } }
 
-fn Machine.encode(m: Machine) -> Vec<u8> { match m { .Schedule(s) => s.encode(), .Deployment(d) => d.encode() } }
+fn Machine.encode(m: Machine) -> Vec<u8> { match m { .Schedule(s) => s.encode(), .Deployment(d) => d.encode(), .Batch(b) => b.encode() } }
 
 fn Machine.decode(stored: temporal.server.persistence.executions.StoredMachine) -> Machine needs { temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let m: Option<Machine> = match stored.kind {
         SCHEDULE => temporal.server.scheduler.Scheduler.decode(stored.state).map { move s => Machine.Schedule(s) },
         DEPLOYMENT => Deployment.decode(stored.state).map { move d => Machine.Deployment(d) },
+        BATCH => Batch.decode(stored.state).map { move b => Machine.Batch(b) },
         _ => .None,
     }
     m ?? fail error(.Internal, "corrupt record: a machine of kind ${stored.kind}")
@@ -129,16 +139,21 @@ priv fn Machine.step(move m: Machine, input: MachineInput, busy: bool, now: std.
             let step = step_deployment(mut d, input, now)
             (.Deployment(d), step)
         },
+        .Batch(b) => {
+            let step = step_batch(mut b, input, now)
+            (.Batch(b), step)
+        },
     }
 }
 
 /// What `a` does now. `.None` if that has become impossible.
-fn Machine.call(m: Machine, a: temporal.server.persistence.executions.MachineAction, request_id: str) -> Option<MachineCall> { match m { .Schedule(s) => schedule_call(s, a, request_id), .Deployment(d) => deployment_call(d, a) } }
+fn Machine.call(m: Machine, a: temporal.server.persistence.executions.MachineAction, request_id: str) -> Option<MachineCall> { match m { .Schedule(s) => schedule_call(s, a, request_id), .Deployment(d) => deployment_call(d, a), .Batch(b) => batch_call(b, a) } }
 
 fn is_deployment(state: temporal.server.persistence.executions.MutableState) -> bool { state.machine is .Some(m) && m.kind == DEPLOYMENT }
+fn is_batch(state: temporal.server.persistence.executions.MutableState) -> bool { state.machine is .Some(m) && m.kind == BATCH }
 
 /// Whether `m` waits for the end of the workflow whose first run is `run_id`.
-priv fn Machine.awaits(m: Machine, run_id: str) -> bool { match m { .Schedule(s) => s.info.running_workflows.any { w => w.run_id == run_id }, .Deployment(_) => false } }
+priv fn Machine.awaits(m: Machine, run_id: str) -> bool { match m { .Schedule(s) => s.info.running_workflows.any { w => w.run_id == run_id }, .Deployment(_) | .Batch(_) => false } }
 
 // ---------------------------------------------------------------------------
 // Steps
@@ -160,9 +175,13 @@ fn Transaction.step(mut t: Transaction, move m: Machine, input: MachineInput) ne
     t.show(step)
     let over = step.done && stored.actions.is_empty()
     t.state.machine = .Some(stored)
-    if !over { return }
-    let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes {}))
-    t.close(.Completed)
+    if step.failure is .Some(why) {
+        let _ = t.add(.WorkflowExecutionFailed, .WorkflowExecutionFailedEventAttributes(temporal.api.history.v1.WorkflowExecutionFailedEventAttributes { failure: .Some(why.clone()), retry_state: .RetryPolicyNotSet }))
+        t.close(.Failed)
+    } else if over {
+        let _ = t.add(.WorkflowExecutionCompleted, .WorkflowExecutionCompletedEventAttributes(temporal.api.history.v1.WorkflowExecutionCompletedEventAttributes { result: step.result.clone() }))
+        t.close(.Completed)
+    }
 }
 
 /// Has lists show what `step` says. What they have already is no change.
@@ -183,13 +202,14 @@ priv fn Transaction.show(mut t: Transaction, step: Step) needs { Bugs } {
 }
 
 /// Starts machine `m` as a workflow. Fails `AlreadyExists` if there is an open
-/// one with that ID, unless `request_id` started it.
-fn Queries.start_machine(mut qs: Queries, move m: Machine, start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+/// one with that ID, unless `request_id` started it. `reuse` says whether one that
+/// has closed is in the way too.
+fn Queries.start_machine(mut qs: Queries, move m: Machine, start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, reuse: temporal.api.enums.v1.WorkflowIdReusePolicy, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let cur = temporal.server.persistence.executions.Executions.current_run(start.workflow_id) catch { e => fail error_from_executions(e) }
     if cur is .Some(current) {
         let state = temporal.server.persistence.executions.Executions.load(current) catch { e => fail error_from_executions(e) }
         if !start.request_id.is_empty() && state.start_request_id == start.request_id { return current }
-        if state.status == .Running { fail already_started(state, "Workflow execution is already running. WorkflowId: ${state.workflow_id}, RunId: ${state.run_id}.") }
+        let _ = IdPolicies { conflict: .Fail, reuse }.resolve(state)?
     }
     let run_id = new_id()?
     let a = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
@@ -269,6 +289,8 @@ fn Queries.do_action(mut qs: Queries, state: temporal.server.persistence.executi
         .Some(.Cancel(req)) if in_time => try { qs.between_runs({ mut qs => try qs.request_cancel(req, .None, now) })?; "" },
         .Some(.Terminate(req)) if in_time => try { qs.between_runs({ mut qs => try qs.terminate_run(req, .None, now) })?; "" },
         .Some(.CountRuns(query)) if in_time => try { "${qs.between_runs({ mut qs => try qs.count_runs(.Workflows, query, now) })?.0}" },
+        .Some(.ListTargets { query, page }) if in_time => try qs.between_runs { mut qs => try qs.list_targets(query, page, now) },
+        .Some(.DoTargets(call)) if in_time => .Ok(qs.do_targets(call, now)),
         .Some(.TellQueue(news)) if in_time => try { qs.matching.tell(news)?; "" },
         .Some(_) => .Err(too_late()),
         .None => .Err(error(.FailedPrecondition, "there is nothing to do any more")),
@@ -363,9 +385,9 @@ fn system_id(workflow_id: str) -> Option<str> {
 /// The error for a client that treats a machine as a workflow of its own.
 /// Temporal's server has its own worker answer a signal, an update, a query or
 /// a reset, which isn't for clients, and a request to cancel breaks the
-/// schedule. Ours refuses them all. Either can be terminated.
+/// schedule. Ours refuses them all. Either can be terminated or deleted.
 fn not_for_clients(state: temporal.server.persistence.executions.MutableState) -> temporal.Error {
-    error(.InvalidArgument, "workflow ${state.workflow_id} is the temporal-blood server's own, and can only be terminated")
+    error(.InvalidArgument, "workflow ${state.workflow_id} is the temporal-blood server's own, and can only be terminated or deleted")
 }
 
 /// `not_for_clients` if this run is a machine. For another workflow there is

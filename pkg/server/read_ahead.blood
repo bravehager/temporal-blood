@@ -22,11 +22,13 @@ priv fn ahead_of(asks: [temporal.server.persistence.executions.Ask]) needs { tem
 priv fn events_of(state: temporal.server.persistence.executions.MutableState, from: u64, upto: u64) -> temporal.server.persistence.executions.Ask { .Events { branch: state.history_branch(), from, upto } }
 
 /// What any write to the run can read: its state, whether it is its workflow's
-/// current run, and its first and last batch.
+/// current run, and its first and last batch. An activity without a workflow has
+/// no history.
 fn ahead_of_run(run_id: str) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
     if !temporal.server.persistence.executions.Executions.reads_ahead() || run_id.is_empty() { return }
     ahead_of([.Run { run_id: run_id.clone() }])?
     let .Some(state) = temporal.server.persistence.executions.Executions.run_at_hand(run_id) else { return }
+    if state.standalone.is_some() { return ahead_of([.CurrentActivity { activity_id: state.workflow_id.clone() }])? }
     ahead_of([.Current { workflow_id: state.workflow_id.clone() }, events_of(state, 1, 2), events_of(state, std.num.max(state.last_first_event_id, 1), END)])?
 }
 
@@ -35,6 +37,30 @@ fn ahead_of_workflow(workflow_id: str) needs { temporal.server.persistence.execu
     if !temporal.server.persistence.executions.Executions.reads_ahead() || workflow_id.is_empty() { return }
     ahead_of([.Current { workflow_id: workflow_id.clone() }])?
     if temporal.server.persistence.executions.Executions.current_at_hand(workflow_id) is .Some(run_id) { ahead_of_run(run_id)? }
+}
+
+/// An activity without a workflow: its current run, and the one that a client
+/// names.
+fn ahead_of_activity(activity_id: str, run_id: str) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
+    if !temporal.server.persistence.executions.Executions.reads_ahead() || activity_id.is_empty() { return }
+    let current = try ahead_of([.CurrentActivity { activity_id: activity_id.clone() }])
+    ahead_of_run(run_id)?
+    current?
+    if temporal.server.persistence.executions.Executions.current_activity_at_hand(activity_id) is .Some(id) { ahead_of_run(id)? }
+}
+
+/// The run of the activity that a worker names by its ID. If it names no
+/// workflow, it is one without.
+fn ahead_of_activity_by_id(workflow_id: str, run_id: str, activity_id: str) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
+    if workflow_id.is_empty() { ahead_of_activity(activity_id, run_id)? } else { ahead_of_named(.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone(), run_id: run_id.clone() }))? }
+}
+
+/// Deleting a run, and telling those who wait for it how it ended.
+priv fn ahead_of_deletion(state: temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
+    let id = state.workflow_id.clone()
+    let updates = try ahead_of_updates(state.run_id)
+    ahead_of([.Current { workflow_id: id.clone() }, .CurrentActivity { activity_id: id }, .Deletion { run_id: state.run_id.clone() }])?
+    updates?
 }
 
 /// The run that a client names. Some calls mean the current run although they
@@ -118,6 +144,7 @@ fn ahead_of_start(task: temporal.server.api.TaskRef, kind: temporal.server.api.T
     let .Some(state) = temporal.server.persistence.executions.Executions.run_at_hand(task.run_id) else { return }
     match kind {
         .Workflow => ahead_of_first_page(task.run_id, !state.sticky_task_queue.is_empty())?,
+        .Activity if state.standalone.is_some() => {},
         .Activity => for a in state.activities { if a.scheduled_id == task.scheduled_id { ahead_of([events_of(state, a.scheduled_batch_id, a.scheduled_id + 1)])? } },
     }
 }
@@ -154,14 +181,19 @@ fn ahead_of_transfer(t: temporal.server.persistence.executions.TransferTask) nee
             }
         },
         .Machine => ahead_of_action(state, t.task.scheduled_id)?,
-        .Close => {
-            let misses = false
-            if state.parent is .Some(p) && (try ahead_of_parent(p)).is_err() { misses = true }
-            if state.owner is .Some(o) && (try ahead_of_run(o.run_id)).is_err() { misses = true }
-            for c in state.children { if (try ahead_of_workflow(c.workflow_id)).is_err() { misses = true } }
-            if misses { fail temporal.server.persistence.executions.Missing {} }
-        },
+        .Close => ahead_of_close(state)?,
+        .CloseAndDelete => { let close = try ahead_of_close(state); ahead_of_deletion(state)?; close? },
+        .Delete => ahead_of_deletion(state)?,
     }
+}
+
+/// Everyone whom the end of the run concerns.
+priv fn ahead_of_close(state: temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
+    let misses = false
+    if state.parent is .Some(p) && (try ahead_of_parent(p)).is_err() { misses = true }
+    if state.owner is .Some(o) && (try ahead_of_run(o.run_id)).is_err() { misses = true }
+    for c in state.children { if (try ahead_of_workflow(c.workflow_id)).is_err() { misses = true } }
+    if misses { fail temporal.server.persistence.executions.Missing {} }
 }
 
 /// The run that is told how a child ended: the one that started it, or the one
@@ -184,8 +216,24 @@ priv fn ahead_of_action(state: temporal.server.persistence.executions.MutableSta
         .Some(.Start(req)) => ahead_of_workflow(req.workflow_id)?,
         .Some(.Cancel(req)) => ahead_of_named(req.workflow_execution)?,
         .Some(.Terminate(req)) => ahead_of_named(req.workflow_execution)?,
+        .Some(.DoTargets(call)) => {
+            let misses = false
+            for t in call.targets { if (try ahead_of_target(call.request, t)).is_err() { misses = true } }
+            if misses { fail temporal.server.persistence.executions.Missing {} }
+        },
         _ => {},
     }
+}
+
+/// What a batch operation does to `t`.
+priv fn ahead_of_target(req: temporal.api.workflowservice.v1.StartBatchOperationRequest, t: BatchTarget) needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Missing } {
+    let named: Option<temporal.api.common.v1.WorkflowExecution> = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: t.workflow_id.clone(), run_id: t.run_id.clone() })
+    let .Some(.ResetOperation(o)) = req.operation else { return ahead_of_named(named)? }
+    ahead_of_reset(named)?
+    // A build ID can stand for an earlier run.
+    let (.Some(options), .Some(state)) = (o.options.clone(), state_named(named)) else { return }
+    let .Some(.BuildId(build_id)) = options.target else { return }
+    for p in state.auto_reset_points { if p.build_id == build_id { ahead_of_reset(.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: t.workflow_id.clone(), run_id: p.run_id.clone() }))? } }
 }
 
 /// The run that a client names, and how its updates ended.
