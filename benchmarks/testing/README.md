@@ -89,7 +89,7 @@ await handle.result()
 print(await env.get_current_time())
 ```
 
-- **The clock leaves the calendar.** The workflow is canceled and over after half a minute. But the clock then stands ten years later, which seems to be the longest that a workflow may take. After about 800 such cases, at the year 9999, the server doesn't answer any more. With `execution_timeout=timedelta(days=1)`, the clock goes on by a day each time.
+- **The clock leaves the calendar.** The workflow is canceled and over after half a minute. But the clock then stands ten years later, which seems to be the longest that a workflow may take. After about 800 such cases, past the year 9999, the server doesn't answer any more. With `execution_timeout=timedelta(days=1)`, the clock goes on by a day each time.
 - **A cancellation at the wrong moment.** With that timeout, and `env.sleep(60)` or `env.sleep(180)` in turn, so that the cancellation comes in the same moment as a retry, the fourth case never ends here. With 30 and 150 seconds, 1,500 cases do. That is why the orders are canceled half a minute before a whole minute.
 
 ## Plain tests

@@ -61,7 +61,9 @@ def stop(process):
 
 
 def all_pass(setup, cases, work):
-    """Seconds until the whole command is over, after `cases` cases that pass."""
+    """Seconds until the whole command is over, and how many cases ran. All pass.
+    It can be a few less than `cases`, if those don't divide evenly among the
+    processes, or if Hypothesis left out a duplicate."""
     tally = work / "tally"
     with tempfile.TemporaryFile("w+") as out:
         start = time.perf_counter()
@@ -73,9 +75,9 @@ def all_pass(setup, cases, work):
         ran = sum(int(n) for n in re.findall(r"pass cases=(\d+)", output))
     else:
         ran = tally.stat().st_size
-    if status != 0 or ran != cases:
+    if status != 0 or not 0.95 * cases <= ran <= cases:
         raise SystemExit(f"exit status {status}, and {ran} of {cases} cases ran\n{output[-6000:]}")
-    return seconds
+    return {"seconds": seconds, "cases": ran}
 
 
 def first_failure(setup, work, whole=False):
@@ -227,7 +229,7 @@ def main():
         # Compiles, and warms up. The late charge has to go unnoticed without faults.
         for name, setup in setups.items():
             cases = 5 if name.endswith("local-one") else 100 if name.startswith("python") else 1000
-            log(f"  {all_pass(setup, cases, work):7.2f} s  {name}, {cases} cases, not counted")
+            log(f"  {all_pass(setup, cases, work)['seconds']:7.2f} s  {name}, {cases} cases, not counted")
         for name, setup in planted.items():
             found = first_failure(setup, work)
             log(f"  {found['seconds']:7.2f} s  {name} finds its bug, not counted")

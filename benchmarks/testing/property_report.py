@@ -44,23 +44,32 @@ def median(values):
     return statistics.median(values)
 
 
+def seconds(samples):
+    return [s["seconds"] for s in samples]
+
+
+def cases_in(samples):
+    return median([s["cases"] for s in samples])
+
+
 def per_minute(sizes):
     """Cases a minute once the tests run, from what more cases add. With one
     size only, starting counts too."""
     counts = sorted(map(int, sizes))
     if len(counts) == 1:
-        return 60 * counts[0] / median(sizes[str(counts[0])])
+        only = sizes[str(counts[0])]
+        return 60 * cases_in(only) / median(seconds(only))
     # The largest two: the difference is the clearest there.
-    few, many = counts[-2:]
-    return 60 * (many - few) / (median(sizes[str(many)]) - median(sizes[str(few)]))
+    few, many = (sizes[str(n)] for n in counts[-2:])
+    return 60 * (cases_in(many) - cases_in(few)) / (median(seconds(many)) - median(seconds(few)))
 
 
 def seconds_for(sizes, cases):
     """What `cases` cases take, and whether that was calculated."""
     if str(cases) in sizes:
-        return median(sizes[str(cases)]), False
+        return median(seconds(sizes[str(cases)])), False
     most = max(map(int, sizes))
-    return median(sizes[str(most)]) + 60 * (cases - most) / per_minute(sizes), True
+    return median(seconds(sizes[str(most)])) + 60 * (cases - most) / per_minute(sizes), True
 
 
 def time_of(seconds):
@@ -72,14 +81,18 @@ def rounded(x):
     return f"{float(f'{x:.2g}'):,.0f}"
 
 
+def one_or_spread(values):
+    return spread(values) if len(values) > 1 else f"**{number(values[0])} s** (once)"
+
+
 def rates(raw, rows, sizes=(100, 1000, 10_000)):
     lines = []
     for key, (name, how) in rows.items():
         measured = raw["rates"][key]
         line = [name, how.format(parts=raw["python_parts"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "")]
         for cases in sizes:
-            seconds, is_calculated = seconds_for(measured, cases)
-            line.append(f"({time_of(seconds)})" if is_calculated else spread(measured[str(cases)]))
+            took, is_calculated = seconds_for(measured, cases)
+            line.append(f"({time_of(took)})" if is_calculated else one_or_spread(seconds(measured[str(cases)])))
         lines.append(line)
     return table(["Setup", "How", "Cases per minute", *(f"{n:,} cases" for n in sizes)], lines)
 
@@ -124,7 +137,7 @@ def capabilities(raw):
 def as_csv(raw):
     lines = ["part,setup,cases,sample,seconds,cases_until_failure"]
     for key, sizes in raw["rates"].items():
-        lines += [f"rate,{key},{n},{i},{s:.3f}," for n, times in sizes.items() for i, s in enumerate(times)]
+        lines += [f"rate,{key},{n},{i},{s['seconds']:.3f}," for n, samples in sizes.items() for i, s in enumerate(samples)]
     for key, starts in raw["found"].items():
         lines += [f"first_failure,{key},,{i},{s['seconds']:.3f},{s['cases']}" for i, s in enumerate(starts)]
     for key, starts in raw["whole"].items():
@@ -153,7 +166,7 @@ Reserves, charges, waits an hour and ships, or undoes what it has done. Activiti
 
 {rates(raw, ORDERS)}
 
-{chart("Seconds for 1,000 cases", [(label, median(raw["rates"][key]["1000"])) for label, key in bars])}
+{chart("Seconds for 1,000 cases", [(label, median(seconds(raw["rates"][key]["1000"]))) for label, key in bars])}
 
 The same in Go's test environment. It calls the workflow's code and moves a clock. There is no server, no history and no replay:
 
@@ -189,7 +202,7 @@ Each was tried in this run, with [capabilities.py](https://github.com/bravehager
 - {machine["cpu"]}, {machine["cores"]} cores, {memory} memory, {machine["system"]}{f", runner image {machine['image']}" if machine["image"] else ""}
 - {versions}
 - {raw["total_seconds"] / 60:.0f} minutes, seed {raw["seed"]}
-- Every counted run tried all its cases, and all passed.
+- All cases passed in every counted run. At least 95% of those asked for ran: they don't always divide evenly among the processes, and Hypothesis leaves out duplicates. Cases per minute go by those that ran.
 """
 
 
