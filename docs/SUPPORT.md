@@ -127,7 +127,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 
 ## Activities without a workflow
 
-A client starts these by themselves ([DEFINITIONS.md](DEFINITIONS.md#without-a-workflow)). Attempts, timeouts, heartbeats and tokens are those above. `tests/fixtures/standalone_activities` has a real server's answers to seven scenarios, field by field, and ours gives the same.
+A client starts these by themselves ([DEFINITIONS.md](DEFINITIONS.md#without-a-workflow)). Attempts, timeouts, heartbeats and tokens are those above. `tests/fixtures/standalone_activities` has a real server's answers to eight scenarios, field by field, and ours gives the same.
 
 | Feature | Status | Ours | Temporal |
 |---|---|---|---|
@@ -141,7 +141,7 @@ A client starts these by themselves ([DEFINITIONS.md](DEFINITIONS.md#without-a-w
 | Finishing it later, by token and by ID | yes | `ActivityIdentifier.ByIdStandalone` | same |
 | Lists, counts and search attributes | yes | `Client.list_activities`, `scan_activities`, `count_activities`. Queries know `ActivityId`, `ActivityType` and `ExecutionStatus` | `ListActivityExecutions`, `CountActivityExecutions` |
 | Priority, headers, summary | yes | `ActivityStartOptions` | same |
-| Deleting one | no | `DeleteActivityExecution` answers `Unimplemented` | same |
+| Deleting one | yes | `delete_activity_execution` (`pkg/server/deletion.blood`), and `temporal.Frontend.delete_activity_execution` in the SDK, as the Rust SDK has no method for it. An open one is terminated first. Who waits for it hears of that, on ours always ([more](TEMPORAL_BUGS.md#a-client-may-not-hear-how-a-deleted-activity-ended)) | `DeleteActivityExecution` |
 | Pause, unpause, reset, new options | no | refused with Temporal's own error, and `DescribeNamespace` says so | off by default (`history.enableStandaloneActivityOperatorCommands`), but on in `temporal server start-dev` |
 | Completion callbacks | no | refused with Temporal's own error | off by default (`activity.enableCallbacks`) |
 | Worker versions | partial | A task goes to the version that new workflows go to. It can't be pinned to one, as Temporal's code has that still to do | same |

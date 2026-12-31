@@ -491,7 +491,12 @@ charge once more. [Tests](TESTING.md#activities-without-a-workflow) find both
 mistakes.
 
 The names are the Rust SDK's, but for the handle: `ActivityHandle` is what a
-workflow has here. Rust can't delete such an activity, and neither can we.
+workflow has here. As in Rust, no handle can delete an activity. The request itself
+can, as for [a workflow](#deleting-a-workflow):
+
+```blood
+temporal.Frontend.delete_activity_execution(temporal.api.workflowservice.v1.DeleteActivityExecutionRequest { activity_id: "charge-1" })?
+```
 
 ### Local activities
 

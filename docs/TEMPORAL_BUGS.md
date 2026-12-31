@@ -14,6 +14,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
+| [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | not looked for |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | not looked for |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | not looked for |
 
@@ -147,6 +148,21 @@ A schedule starts workflows with a search attribute that the namespace defines. 
 **Cause.** `DescribeSchedule` looks up the columns of the attributes that the schedule's workflows start with, and fails if one has none (`annotateSearchAttributes` in `service/frontend/workflow_handler.go`). Elsewhere, such an attribute is left out.
 
 **How we found it.** By comparing our server with a real one after an attribute was removed (`tests/custom_attributes_tests.blood`).
+
+## A client may not hear how a deleted activity ended
+
+Seen on v1.33.0, with activities that a client starts without a workflow. Ours doesn't copy it.
+
+Deleting an open activity terminates it first. A client that waits for its outcome should then get that, as one that waits for a workflow does. Often it is told `NotFound` instead, and so is one that waits for the next change with `DescribeActivityExecution`. Of 40 clients that waited while their activity was deleted, 14 got the outcome:
+
+```
+Delete activity execution:            14
+activity not found for ID: w-..:      26
+```
+
+To see it, with `temporal server start-dev`: start an activity on a queue without a worker, call `PollActivityExecution` for it, and call `DeleteActivityExecution` while that waits. Do it a few times.
+
+**Cause.** The write that terminates the activity also adds the task that deletes it. It wakes whoever waits, and `pollComponent` (`service/history/chasm_engine.go`) then loads the activity again to see how it ended. If the task was faster, the activity is gone.
 
 ## The Rust SDK hides the last worker of an activity
 

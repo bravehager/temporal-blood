@@ -668,6 +668,24 @@ blood test tests -k 'deleting workflows under faults' --seeds 0:250   # 2000 run
 
 It has the same two tests of the checks, with the planted bugs in `deletion_bugs`.
 
+### Activities that clients start
+
+`tests/standalone_sim.blood` has clients that start activities without a workflow under three IDs, again and again, with every ID policy, and then cancel, terminate, finish and delete them. Their workers fail, hang and die. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+
+- A start has one run, however often it is sent, and an ID one open run at most. It is used again only as the policy allows.
+- A worker gets each attempt once, not before its delay or backoff is over, and no more of them than the retry policy has. The next one gets the last heartbeat's details.
+- An attempt lasts as long as its timeouts allow, and not much longer. Only the one that runs can end it.
+- A canceled activity ends at once if no worker has it, and else its worker hears of it.
+- An activity ends as whoever ended it was told, and that never changes.
+- One that the server took a request to delete goes, and no other does.
+- When no visibility task waits, visibility has every activity as it is.
+
+```sh
+blood test tests -k 'activities without a workflow under faults' --seeds 0:250   # 2000 runs
+```
+
+It has the same two tests of the checks, with the planted bugs in `standalone_bugs`.
+
 ### Schedules
 
 `tests/machine_sim.blood` runs one schedule, which is a workflow of the server's own. It starts a workflow every few seconds, sometimes with jitter, an end or a limited number of actions, under each overlap policy. What it starts completes, fails, continues as new or waits to be stopped. A client triggers, backfills, pauses, resumes and changes the schedule, and cancels, terminates and resets what it started. The faults, shards and hosts are those of parents and children. Every run is checked for these:
