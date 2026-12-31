@@ -1,0 +1,127 @@
+/// Which workers are connected: matching's list of them, from the heartbeats
+/// that they send (service/matching/workers/registry_impl.go).
+///
+/// A heartbeat says all there is to know of a worker, and takes the place of the
+/// one before. It comes by itself, with `ShutdownWorker`, or with a poll of a
+/// control queue. The list is only in memory, so a restart empties it, and the
+/// next heartbeats fill it again.
+namespace temporal.server
+
+/// After how long without a heartbeat a worker is forgotten
+/// (`matching.workerRegistryEntryTTL`).
+priv const FORGET_AFTER: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+/// How often the server looks for those (`matching.workerRegistryEvictionInterval`).
+/// So a worker is listed for up to a minute more.
+priv const LOOK_EVERY: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// If there are too many workers, those that have been silent for longest are
+/// forgotten sooner, but not before this (`matching.workerRegistryMinEvictAge`).
+priv const KEEP_FOR: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// What the names of the task queues begin with that are for Temporal's own
+/// workers.
+priv const SYSTEM_QUEUES: str = "temporal-sys-"
+
+@derive(Eq, Show) priv struct KnownWorker {
+    heartbeat: temporal.api.worker.v1.WorkerHeartbeat
+    /// When the server got it, on its own clock.
+    heard_at: std.time.Timestamp
+}
+
+/// The workers, by their instance keys.
+@derive(Eq, Show) struct KnownWorkers {
+    priv all: Map<str, KnownWorker> = Map.new()
+    /// More are too many (`matching.workerRegistryMaxEntries`).
+    most: u64 = 1_000_000
+    /// When the server last looked for those to forget.
+    priv looked_at: Option<std.time.Timestamp> = .None
+}
+
+/// Where the next page of a list begins: after this instance key.
+@derive(Eq, Show, std.Json) priv struct WorkersPageToken { l: str = "" }
+
+/// Forgets the workers that a look every minute would have found by `now`.
+/// Nobody can tell when that was done, so it needs no timer.
+priv fn KnownWorkers.look(mut k: KnownWorkers, now: std.time.Timestamp) {
+    let last = k.looked_at ?? now
+    let looks = std.num.max(now.ns - last.ns, 0) / LOOK_EVERY.ns
+    let at = std.time.Timestamp { ns: last.ns + looks * LOOK_EVERY.ns }
+    k.looked_at = .Some(at)
+    if looks == 0 { return }
+    k.all.retain { _, w => w.heard_at.ns >= at.ns - FORGET_AFTER.ns }
+    if k.all.len() <= k.most { return }
+    let silent: Vec<(i64, str)> = []
+    k.all.for_each { key, w => if w.heard_at.ns < at.ns - KEEP_FOR.ns { silent.push((w.heard_at.ns, key.clone())) } }
+    silent.sort()
+    for (_, key) in silent {
+        if k.all.len() <= k.most { break }
+        let _ = k.all.remove(key)
+    }
+}
+
+/// Takes in heartbeats. A worker that says it has shut down is forgotten at
+/// once, though SDKs only say that they are about to.
+fn KnownWorkers.hear(mut k: KnownWorkers, heartbeats: Vec<temporal.api.worker.v1.WorkerHeartbeat>, now: std.time.Timestamp) {
+    k.look(now)
+    for h in heartbeats {
+        if h.status is .Shutdown { let _ = k.all.remove(h.worker_instance_key) } else { k.all.insert(h.worker_instance_key.clone(), KnownWorker { heartbeat: h.clone(), heard_at: now }) }
+    }
+}
+
+/// The workers that match `query`, in the order of their keys. Temporal's own
+/// are among them only `with_system`.
+priv fn KnownWorkers.matching(mut k: KnownWorkers, query: str, with_system: bool, now: std.time.Timestamp) -> Vec<temporal.api.worker.v1.WorkerHeartbeat> fails { temporal.Error } {
+    k.look(now)
+    let asked = WorkerQuery.parse(query)?
+    let found = [w.heartbeat.clone() for w in k.all.values_view() if (with_system || !w.heartbeat.task_queue.starts_with(SYSTEM_QUEUES)) && asked.matches(w.heartbeat)]
+    found.sort_by { a, b => std.text.cmp(a.worker_instance_key, b.worker_instance_key) }
+    found
+}
+
+/// What a list says of a worker.
+priv fn info_in_list(h: temporal.api.worker.v1.WorkerHeartbeat) -> temporal.api.worker.v1.WorkerListInfo {
+    let host = h.host_info ?? temporal.api.worker.v1.WorkerHostInfo {}
+    temporal.api.worker.v1.WorkerListInfo {
+        worker_instance_key: h.worker_instance_key.clone(), worker_identity: h.worker_identity.clone(), task_queue: h.task_queue.clone(), deployment_version: h.deployment_version.clone(),
+        sdk_name: h.sdk_name.clone(), sdk_version: h.sdk_version.clone(), status: h.status, start_time: h.start_time.clone(),
+        host_name: host.host_name.clone(), worker_grouping_key: host.worker_grouping_key.clone(), process_id: host.process_id.clone(), plugins: h.plugins.clone(), drivers: h.drivers.clone(),
+    }
+}
+
+/// Takes in `heartbeats`, unless the server has them off.
+fn Queries.hear_workers(mut qs: Queries, heartbeats: Vec<temporal.api.worker.v1.WorkerHeartbeat>, now: std.time.Timestamp) { if qs.worker_heartbeats { qs.matching.workers.hear(heartbeats, now) } }
+
+pub fn Queries.record_worker_heartbeat(mut qs: Queries, req: temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest, now: std.time.Timestamp) { qs.hear_workers(req.worker_heartbeat, now) }
+
+/// A page of the workers that match the query. As on Temporal's server, lists
+/// work even if heartbeats are off.
+pub fn Queries.list_workers(mut qs: Queries, req: temporal.api.workflowservice.v1.ListWorkersRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ListWorkersResponse fails { temporal.Error } {
+    let found = qs.matching.workers.matching(req.query, req.include_system_workers, now)?
+    // Temporal doesn't look at the token either if there is nothing to list.
+    if !found.is_empty() && !req.next_page_token.is_empty() {
+        let token = std.json.decode<WorkersPageToken>(std.text.from_utf8_slice(req.next_page_token.view_of()) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "invalid next_page_token") }
+        found.retain { h => h.worker_instance_key > token.l }
+    }
+    let next: Vec<u8> = []
+    if req.page_size > 0 && found.len() > req.page_size.to_u64() {
+        found.truncate(req.page_size.to_u64())
+        next = std.bytes.of_str(std.json.encode(WorkersPageToken { l: found[found.len() - 1].worker_instance_key.clone() }))
+    }
+    temporal.api.workflowservice.v1.ListWorkersResponse {
+        workers_info: [temporal.api.worker.v1.WorkerInfo { worker_heartbeat: .Some(h.clone()) } for h in found],
+        workers: [info_in_list(h) for h in found],
+        next_page_token: next,
+    }
+}
+
+pub fn Queries.count_workers(mut qs: Queries, req: temporal.api.workflowservice.v1.CountWorkersRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.CountWorkersResponse fails { temporal.Error } {
+    temporal.api.workflowservice.v1.CountWorkersResponse { count: qs.matching.workers.matching(req.query, req.include_system_workers, now)?.len().to_i64() }
+}
+
+/// All that a worker last said of itself.
+pub fn Queries.describe_worker(mut qs: Queries, req: temporal.api.workflowservice.v1.DescribeWorkerRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.DescribeWorkerResponse fails { temporal.Error } {
+    qs.matching.workers.look(now)
+    let .Some(w) = qs.matching.workers.all.get_view(req.worker_instance_key) else { fail error(.NotFound, "Worker ${req.worker_instance_key} not found") }
+    temporal.api.workflowservice.v1.DescribeWorkerResponse { worker_info: .Some(temporal.api.worker.v1.WorkerInfo { worker_heartbeat: .Some(w.heartbeat.clone()) }) }
+}
