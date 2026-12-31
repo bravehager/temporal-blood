@@ -1,0 +1,102 @@
+/// `Tasks` on a store of records in a bucket (persistence/records). All tasks
+/// that wait are in memory as well, and a server reads them when it starts.
+namespace temporal.server.persistence.tasks
+
+/// Tables, beside those of history (executions/records.blood).
+priv const TASKS: u8 = 9
+priv const USER_DATA: u8 = 10
+priv const LAST: u8 = 11
+
+priv fn number(n: u64) -> Vec<u8> { temporal.server.persistence.records.in_order(n) }
+
+/// A queue's name can be longer than a group of keys.
+priv fn digest(s: str) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(s).view_of())
+    h.finish()[0..16].to_vec()
+}
+
+priv fn queued_key(of: PartitionKey, id: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(TASKS, digest("${of.kind} ${of.partition} ${of.queue}").view_of(), number(id).view_of()) }
+
+/// What the partition is, and then the task.
+priv fn queued_value(of: PartitionKey, t: QueuedTask) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if of.kind == .Workflow { 0 } else { 1 })
+    out.push_u32_le(of.partition.to_u32())
+    out.push_u32_le(of.queue.len().to_u32())
+    out.push_str(of.queue)
+    out.push_bytes(t.to_record().encode().view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn queued_in(r: temporal.server.persistence.records.Record) -> (PartitionKey, QueuedTask) fails { Tasks.Error } {
+    let .Some(v) = r.value else { fail corrupt("a task without anything") }
+    let d = v.view_of()
+    if d.len < 9 { fail corrupt("a task") }
+    let end = 9 + std.bytes.load_u32_le(d, 5).to_u64()
+    if d.len < end { fail corrupt("a task's queue") }
+    let key = PartitionKey { kind: if d[0] == 0 { .Workflow } else { .Activity }, queue: std.text.from_utf8_slice(d[9..end]) ?? "", partition: std.bytes.load_u32_le(d, 1).to_u64() }
+    let task = temporal.server.api.persistence.v1.TaskInfo.decode(d[end..], proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable task") }
+    (key, QueuedTask { id: std.bytes.load_u64_be(r.key.view_of(), r.key.len() - 8), ..QueuedTask.from_record(task)? })
+}
+
+priv fn read_table(table: u8) -> Vec<temporal.server.persistence.records.Record> needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Tasks.Error } {
+    temporal.server.persistence.records.scan_now([table], [table + 1]) catch { e => fail .Unavailable { message: e.message.clone() } }
+}
+
+priv fn opened_records() -> std.sync.Mutex<MemoryTasks> needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Tasks.Error } {
+    let m = MemoryTasks {}
+    let found = [queued_in(r)? for r in read_table(TASKS)?]
+    found.sort_by { (a: (PartitionKey, QueuedTask), b: (PartitionKey, QueuedTask)) -> Ordering => a.1.id.cmp(b.1.id) }
+    for (key, task) in found {
+        let i = m.index_of(key)
+        m.partitions[i].tasks.push(task.clone())
+        m.last = task.id
+    }
+    for r in read_table(USER_DATA)? {
+        let .Some(v) = r.value else { continue }
+        let d = v.view_of()
+        let end = 12 + std.bytes.load_u32_le(d, 8).to_u64()
+        let data = temporal.server.api.persistence.v1.TaskQueueUserData.decode(d[end..], proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable user data") }
+        let _ = m.user_data.insert(std.text.from_utf8_slice(d[12..end]) ?? "", UserData { version: std.bytes.load_u64_le(d, 0), ..UserData.from_record(data) })
+    }
+    // Numbers of tasks that are done could be given out again, and those are
+    // deleted.
+    let taken = temporal.server.persistence.records.get_now(last_key()) catch { e => fail .Unavailable { message: e.message.clone() } }
+    if taken is .Some(b) { m.last = std.num.max(m.last, std.bytes.load_u64_be(b.view_of(), 0)) }
+    std.sync.Mutex.new(move m)
+}
+
+/// Has a number that no task has gone beyond.
+priv fn last_key() -> Vec<u8> { temporal.server.persistence.records.key_of(LAST, b"last", b"") }
+
+/// How many numbers a server takes at a time.
+priv const NUMBERS: u64 = 1_000
+
+pub layer Tasks.Records: Tasks needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Tasks.Error } {
+    let st: std.sync.Mutex<MemoryTasks> = opened_records()?
+    /// Up to which number they are taken. A server that starts takes new ones.
+    let taken: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn create_task(to: PartitionKey, task: QueuedTask) -> u64 {
+        let id = st.with { mut m => m.create_task(to, task) }
+        if taken.with({ mut t => if id > t { t = id + NUMBERS; true } else { false } }) { temporal.server.persistence.records.Records.put(last_key(), number(id + NUMBERS)) }
+        temporal.server.persistence.records.Records.put(queued_key(to, id), queued_value(to, task))
+        id
+    }
+    fn tasks(of: PartitionKey, after: u64, limit: u64) -> Vec<QueuedTask> { st.with { mut m => m.tasks(of, after, limit) } }
+    fn complete_tasks(of: PartitionKey, last: u64) {
+        st.with { mut m => let i = m.index_of(of); m.partitions[i].tasks.retain { t => t.id > last } }
+        temporal.server.persistence.records.Records.delete_before(queued_key(of, last + 1))
+    }
+    fn user_data(queue: str) -> UserData { st.with { m => m.user_data(queue) } }
+    fn update_user_data(queue: str, data: UserData) -> bool {
+        if !st.with({ mut m => m.update_user_data(queue, data) }) { return false }
+        let out = std.bytes.Bytes.new()
+        out.push_u64_le(data.version + 1)
+        out.push_u32_le(queue.len().to_u32())
+        out.push_str(queue)
+        out.push_bytes(data.to_record().encode().view_of())
+        temporal.server.persistence.records.Records.put(temporal.server.persistence.records.key_of(USER_DATA, digest(queue).view_of(), b""), std.bytes.Bytes.into_vec(move out))
+        true
+    }
+}
