@@ -144,7 +144,7 @@ Two things aren't covered. Workers are all gone or all there, so you can't test 
 | A worker crashes before or after running an activity | The activity runs again, perhaps for a second time |
 | A worker reports an activity after its timeout | The activity runs again, and the late result is dropped |
 | A worker begins an activity and [hangs](#attempts-that-hang) | The activity runs again, and later the first attempt does its work too, perhaps after the workflow has closed |
-| A worker shuts down while an activity runs | `Activity.is_worker_shutdown()` and `is_canceled()` become true, at one of the first four times that it asks. If it stops, it runs again, with the heartbeat details that it left. An activity that never asks notices nothing |
+| A worker shuts down while an activity runs | `Activity.is_worker_shutdown()` and `is_canceled()` become true, at one of the first four times that it asks. If it stops, it runs again, with the heartbeat details that it left. A local activity that stops starts over, and those that wait to run beside it do so on the next worker. An activity that never asks notices nothing |
 | An activity fails before it does anything, or after its work. `simulate` does this only if asked | The activity runs again after a backoff, or fails for good if it has no attempt left |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
@@ -673,6 +673,7 @@ Every run is checked for these:
 - An activity finds out that it should stop once a heartbeat's reply or a command from the server has said so, and not otherwise. One of the activities sends no heartbeats, so it depends on the command. If it then stops, it is reported as canceled, and no other is.
 - A worker that knows that the server has commands says with each poll where it takes them, and asks for them there and nowhere else.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
+- Once its grace period is over, a worker starts no local activity. It records nothing of one that stopped for that.
 
 As above, one test requires the rare situations to come up, and another makes mistakes on a worker's behalf and requires each to be caught.
 
