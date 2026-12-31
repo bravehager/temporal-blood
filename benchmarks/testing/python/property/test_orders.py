@@ -1,5 +1,6 @@
 import logging
 import os
+import random
 import uuid
 from datetime import timedelta
 
@@ -51,6 +52,24 @@ troubles = st.fixed_dictionaries(
 # Temporal's test server can stand still if a cancellation comes in the same
 # moment as an attempt of an activity.
 cancel_after = st.none() | st.integers(1, 120)
+cases = st.tuples(lines, troubles, cancel_after)
+
+
+def evenly(seed: bytes):
+    """A case drawn as in the other languages, each value as likely as any
+    other. Hypothesis prefers simple ones, with which more orders ship."""
+    r = random.Random(seed)
+
+    def trouble(can_refuse: bool) -> Trouble:
+        return Trouble(r.randint(0, 3), r.random() < 0.5, can_refuse and r.randrange(8) == 7)
+
+    lines = [Line(r.randrange(20), r.randint(1, 5), r.randint(1, 10_000)) for _ in range(r.randint(1, 20))]
+    troubles = {name: trouble(name in ("reserve", "charge", "ship")) for name in ("reserve", "charge", "ship", "release", "refund", "recall")}
+    return lines, troubles, r.randint(1, 120) if r.random() < 0.5 else None
+
+
+if os.environ.get("DRAW") == "evenly":
+    cases = st.binary(min_size=8, max_size=8).map(evenly)
 
 
 # Hypothesis runs one case after another, and the server has one clock for all.
@@ -58,8 +77,9 @@ cancel_after = st.none() | st.integers(1, 120)
 # In CI, Hypothesis would try the same cases each time, and in each part.
 @pytest.mark.parametrize("part", range(PARTS))
 @settings(max_examples=CASES // PARTS, deadline=None, database=None, derandomize=False)
-@given(lines=lines, troubles=troubles, cancel_after=cancel_after)
-async def test_an_order_is_never_left_half_done(running, part, lines, troubles, cancel_after):
+@given(case=cases)
+async def test_an_order_is_never_left_half_done(running, part, case):
+    lines, troubles, cancel_after = case
     env, activities = running
     order = Order(str(uuid.uuid4()), lines)
     shop = activities.shops[order.id] = Shop(troubles)

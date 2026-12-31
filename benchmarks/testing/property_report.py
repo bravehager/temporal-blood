@@ -13,13 +13,16 @@ from report import chart, number, quartiles, spread, table
 # Name, and how it runs.
 ORDERS = {
     "python-skip": ("Python, time-skipping server", "{parts} processes, each with a server and a worker of its own"),
+    "rust-skip": ("Rust, time-skipping server", "{parts} threads, each with a server and a worker of its own"),
     "check-release": ("temporal-blood, `--release`", "`temporal.testing.check`"),
     "check": ("temporal-blood", "the same without `--release`, which is the default"),
     "blood-release": ("temporal-blood, `--release`", "a process for each case: `blood test --seeds`"),
     "blood": ("temporal-blood", "the same without `--release`"),
+    "python-skip-hypothesis": ("Python, time-skipping server", "as the first row, but Hypothesis draws in its own way, and more orders ship"),
 }
 ONE_CORE = {
     "python-skip-core": ("Python, time-skipping server", "one process and its server"),
+    "rust-skip-core": ("Rust, time-skipping server", "one thread and its server"),
     "check-core-release": ("temporal-blood, `--release`", "`temporal.testing.check`"),
     "go-core": ("Go, no server", "one test"),
 }
@@ -38,6 +41,7 @@ DELIVERIES = {
 }
 BUGS = {
     "python-skip": "Python, time-skipping server",
+    "rust-skip": "Rust, time-skipping server",
     "go": "Go, no server",
     "check-release": "temporal-blood, `check --release`",
     "check": "temporal-blood, `check`",
@@ -106,7 +110,7 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
     lines = []
     for key, (name, how) in rows.items():
         measured = raw["rates"][key]
-        line = [name, how.format(parts=raw["python_parts"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "" if len(next(iter(measured.values()))) == 1 else " ({} to {})".format(*map(rounded, rate_range(measured))))]
+        line = [name, how.format(parts=raw["servers"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "" if len(next(iter(measured.values()))) == 1 else " ({} to {})".format(*map(rounded, rate_range(measured))))]
         for cases in sizes:
             if cases < min(map(int, measured)):
                 line.append("-")
@@ -142,7 +146,7 @@ def found(raw, rows):
 
 
 def short(raw):
-    ours, python, go = (per_minute(raw["rates"][k]) for k in ("check-release", "python-skip", "go"))
+    ours, python, rust, go = (per_minute(raw["rates"][k]) for k in ("check-release", "python-skip", "rust-skip", "go"))
     skip, calculated = seconds_for(raw["rates"]["python-skip"], 10_000)
     bug = {k: (median([s["seconds"] for s in raw["found"][k]]), median([s["cases"] for s in raw["found"][k]])) for k in raw["found"]}
     (ours_low, ours_high), (go_low, go_high) = (rate_range(raw["rates"][k]) for k in ("check-release", "go"))
@@ -150,10 +154,11 @@ def short(raw):
     dev, family = (per_minute(raw["rates"][k]) for k in ("python-local", "blood-family-release"))
     return f"""## In short
 
-- **Python with Temporal's time-skipping server** tries about {rounded(python)} random orders a minute on this machine, in {raw["python_parts"]} processes. 1,000 take {time_of(seconds_for(raw["rates"]["python-skip"], 1000)[0])}, and 10,000 would take about {time_of(skip)}{" (calculated)" if calculated else ""}. So it is slow, but it can be done.
-- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {rounded(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["check-release"], 10_000)[0])}.
+- **Python with Temporal's time-skipping server** tries about {rounded(python)} random orders a minute on this machine, in {raw["servers"]} processes. 1,000 take {time_of(seconds_for(raw["rates"]["python-skip"], 1000)[0])}, and 10,000 would take about {time_of(skip)}{" (calculated)" if calculated else ""}. So it is slow, but it can be done.
+- **Rust with the same server** tries about {rounded(rust)}. 1,000 take {time_of(seconds_for(raw["rates"]["rust-skip"], 1000)[0])}, and 10,000 would take about {time_of(seconds_for(raw["rates"]["rust-skip"], 10_000)[0])} (calculated).
+- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {rounded(ours / python)} times as many as Python and {rounded(ours / rust)} times as many as Rust. Its server is in the test's own process. 10,000 take {time_of(seconds_for(raw["rates"]["check-release"], 10_000)[0])}.
 - **Go's test environment** tries about {rounded(go)} a minute. {beside} It has no server and no history, so it checks less.
-- **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["check-release"][0])} s and {bug["check-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
+- **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["rust-skip"][0])} s and {bug["rust-skip"][1]:.0f} cases with Rust, {number(bug["check-release"][0])} s and {bug["check-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
 - **Where a full server is needed**, Python with the dev server tries about {rounded(dev)} deliveries a minute, {200 * raw["machine"]["cores"]} at once, and temporal-blood {rounded(family)}."""
 
 
@@ -179,42 +184,48 @@ def render(raw):
     memory = f"{machine['memory_bytes'] / 2**30:.0f} GB" if machine["memory_bytes"] else "unknown"
     versions = ", ".join(f"{name} {version}" for name, version in raw["versions"].items())
     rounds, starts = len(raw["rates"]["go"]["100"]), len(raw["found"]["go"])
-    bars = [("Python, time-skipping", "python-skip"), ("temporal-blood", "check"), ("temporal-blood --release", "check-release"), ("Go, no server", "go")]
+    bars = [("Python", "python-skip"), ("Rust", "rust-skip"), ("temporal-blood --release", "check-release")]
     return f"""# How many random cases of a workflow can you test?
 
 A property test runs a workflow with random input and random trouble, and checks what must hold each time. This compares how many cases each setup tries, and how soon it finds a bug. The [README](https://github.com/bravehager/temporal-blood/blob/main/benchmarks/testing/README.md#property-tests) says how, and what the workflows do.
 
-Times are of the whole command, compiled before. They are medians of {rounds} rounds for Python in its main form, `check --release` without faults and Go on all cores, and of {len(raw["rates"]["check"]["100"])} for the rest, with the middle half in brackets. A time that is only in brackets is calculated from the smaller runs. Cases per minute are counted once the tests run, with the lowest and highest of the rounds in brackets, or with starting where there is a *.
+Times are of the whole command, compiled before. They are medians of {rounds} rounds for Python and Rust in their main form, `check --release` without faults and Go on all cores, and of {len(raw["rates"]["check"]["100"])} for the rest, with the middle half in brackets. A time that is only in brackets is calculated from the smaller runs. Cases per minute are counted once the tests run, with the lowest and highest of the rounds in brackets, or with starting where there is a *.
 
 {short(raw)}
 
 ## An order with an hour's wait
 
-Reserves, charges, waits an hour and ships, or undoes what it has done. Activities fail up to three times, before or after their work, or for good. Half of the customers cancel at a random minute. All setups use all {machine['cores']} cores. They run the same workflow and the same activities, written out in each language and not mocked, on a store in memory. The random input, the cancellations and the checks are the same too. None of them has other faults here.
+Reserves, charges, waits an hour and ships, or undoes what it has done. Activities fail up to three times, before or after their work, or for good. Half of the customers cancel at a random minute. All setups use all {machine['cores']} cores. They run the same workflow and the same activities, written out in each language and not mocked, on a store in memory. The ranges of the random input, the cancellations and the checks are the same too. None of them has other faults here.
 
 {rates(raw, ORDERS)}
 
-{chart("Seconds for 1,000 cases", [(label, median(seconds(raw["rates"][key]["1000"]))) for label, key in bars])}
+{chart("Seconds for 1,000 cases, with a server", [(label, median(seconds(raw["rates"][key]["1000"]))) for label, key in bars])}
 
-The same in Go's test environment. It calls the workflow's code and moves a clock. There is no server, no history and no replay:
+### Go, without a server
+
+Go's test environment calls the workflow's code and moves a clock. There is no server, no history and no replay, so it is apart:
 
 {rates(raw, IN_MEMORY)}
 
-On one core, with the server where there is one:
+### On one core
+
+With the server on that core too, where there is one:
 
 {rates(raw, ONE_CORE)}
 
-With faults, which only temporal-blood injects. Each case does more, so don't compare this with the tables above:
+### With faults
+
+Only temporal-blood injects them. Each case does more, so don't compare this with the tables above:
 
 {rates(raw, FAULTS)}
 
 ## Finding a planted bug
 
-The workflow forgets to call back a parcel that has left, if it only knows that shipping failed. It shows when the reply of an attempt to ship is lost and the customer cancels before the next attempt. {starts} starts for each setup, with other random cases each time. For `check`, which reports only once it has a small case, the first time is what the cases before the failing one take. Python and Go look for a smaller case in one process, in the first starts only:
+The workflow forgets to call back a parcel that has left, if it only knows that shipping failed. It shows when the reply of an attempt to ship is lost and the customer cancels before the next attempt. {starts} starts for each setup, with other random cases each time. For `check`, which reports only once it has a small case, the first time is what the cases before the failing one take. The others look for a smaller case in one process, in the first starts only:
 
 {found(raw, BUGS)}
 
-A second bug is in an activity: a refund doesn't stop a charge that comes after it. It needs an attempt that hangs and does its work later. 1,000 cases without such faults pass, with temporal-blood and with Go. The Python and Go tests can't reach it, as nothing in Temporal's SDKs lets an attempt hang and go on. One would have to write such an activity for the test. With temporal-blood's faults:
+A second bug is in an activity: a refund doesn't stop a charge that comes after it. It needs an attempt that hangs and does its work later. 1,000 cases without such faults pass, with temporal-blood and with Go. The Python, Rust and Go tests can't reach it, as nothing in Temporal's SDKs lets an attempt hang and go on. One would have to write such an activity for the test. With temporal-blood's faults:
 
 {found(raw, LATE)}
 

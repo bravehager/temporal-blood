@@ -14,15 +14,47 @@ benchmarks/testing/property.py
 benchmarks/testing/run.py
 ```
 
-Each takes up to an hour, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
+Each takes up to an hour, as on GitHub. You need Python, Go and Rust in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
 
 ## Property tests
 
-A property test runs a workflow with random input and random trouble, and checks what must hold each time. Temporal's SDKs have no such tests of their own, so Python uses [Hypothesis](https://hypothesis.readthedocs.io) and Go [rapid](https://pkg.go.dev/pgregory.net/rapid), the usual libraries.
+A property test runs a workflow with random input and random trouble, and checks what must hold each time. Temporal's SDKs have no such tests of their own, so each language uses its usual library: [Hypothesis](https://hypothesis.readthedocs.io) for Python, [proptest](https://docs.rs/proptest) for Rust and [rapid](https://pkg.go.dev/pgregory.net/rapid) for Go.
+
+The main comparison is Python, Rust and temporal-blood. All three run the workflow against a server that keeps its history and skips waits. Go's test environment has no server, so its numbers are apart.
+
+### In short, for a critical reader
+
+| | Python | Rust | temporal-blood |
+|---|---|---|---|
+| Server | Temporal's time-skipping server, a program of its own | the same | ours, in the test's process |
+| Side by side | 8 processes on 4 cores, each with a server and a worker | 8 threads on 4 cores, each with a server and a worker | `temporal.testing.check`, a thread for each core |
+| Command | `pytest -q -n 8 test_orders.py` | `cargo test --release --test orders` | `blood test --release -k "check that no order is left half done" --exact` |
+| Tests | [python/property](python/property) | [rust/property](rust/property) | [blood/property](blood/property) |
+
+**What is equal.** The machine and the job. The workflow, written out in each language. The activities: real code on a store in memory, not mocks. The ranges of the input, when the customer cancels, and what is checked. About 8.5 attempts of activities for each case, and 48% to 49% of the orders ship. We counted that once, over 2,000 cases or more for each. None has injected faults in the main table.
+
+**What isn't, and whom it favors.**
+
+- *Ours has no network.* Temporal's server is another program, and each task goes to it and back. Ours is called in the same process and doesn't encode a message for the network. That is most of the difference, and it favors us. It is also the point: this is what a user of each gets.
+- *Ours isn't Temporal's server.* It is our own, written to behave the same, and [compared with it](../../docs/TESTING.md#conformance) in tests. The time-skipping server isn't the real one either, but it is Temporal's.
+- *Ours shuffles.* `simulate` picks the order in which tasks arrive, and replays the history to check the workflow. The others do neither. That favors them.
+- *Python runs without its sandbox* for workflow code and without logs of failed attempts. That favors Python: most projects have both.
+- *Rust gets time skipping that its SDK doesn't offer.* The SDK's `testing` module only starts the dev server, which waits in real time. The test starts the time-skipping server through the SDK's core, and moves its clock as the Python SDK does. That favors Rust.
+- *Optimized builds.* Rust and temporal-blood run with `--release`. Neither is the default. The table also has our default build.
+- *Python draws evenly for speed.* Hypothesis prefers simple values, with which 65% of the orders ship after 7.7 attempts of activities. For the main row each case comes from one random seed, so that it does the same work. Hypothesis's own draw is a row of its own, and it is what finds the bugs, as it can't make a case smaller otherwise.
+
+**How each was tuned.** On a machine with 4 cores:
+
+- Python: 1, 2, 3, 4, 6 and 8 processes gave 21, 37, 46, 57, 63 and 66 cases a second. Without the cache for workflows it was half as fast. The sandbox cost a tenth.
+- Rust: 1, 2, 4, 6, 8, 12 and 16 servers gave 41, 84, 120, 147, 163, 161 and 147. 1, 2 or 4 threads for each made no clear difference.
+- temporal-blood: nothing to set.
+- Go: 4, 8 and 16 tests at once were equally fast. `GOGC=400` saved a fifth.
+
+**Versions** are in [versions.json](versions.json), and for Rust's packages in [Cargo.lock](rust/property/Cargo.lock). The report names them.
 
 ### The order
 
-The workflow reserves stock, charges, waits an hour in which the customer can cancel, ships and sends an email. If it fails or is canceled before it knows that the parcel is on its way, it undoes each step that it has begun. It is the same in [Python](python/property), [Go](go/property) and [Blood](blood/property), and so are the cases:
+The workflow reserves stock, charges, waits an hour in which the customer can cancel, ships and sends an email. If it fails or is canceled before it knows that the parcel is on its way, it undoes each step that it has begun. It is the same in [Python](python/property), [Rust](rust/property), [Go](go/property) and [Blood](blood/property), and so are the cases:
 
 - 1 to 20 lines, each with a random article, quantity and price.
 - Each activity fails 0 to 3 times first, before it does anything or after its work, so that only the reply is lost. Retries start after a minute. One in eight of the activities that reserve, charge and ship refuses for good.
@@ -30,11 +62,12 @@ The workflow reserves stock, charges, waits an hour in which the customer can ca
 
 The property: nothing is charged or shipped twice. If the order shipped, it is paid and its stock is gone. If not, all is as before.
 
-The libraries draw in their own ways. Hypothesis prefers small and extreme values, so more of its orders ship: about 54% here, against 40% with the other two.
+rapid prefers small numbers, so with Go more orders are canceled early, and 41% ship after 7.9 attempts of activities.
 
 ### The setups
 
-- **Python with the time-skipping server** is the main comparison, as this is what Temporal offers to test a workflow with long waits outside Go and Java. We looked for its quickest form. pytest-xdist runs twice as many processes as there are cores, each with its own server, worker and share of the cases. More processes gave little more. The worker is shared by all cases of a process and keeps workflows in its cache. The sandbox for workflow code is off, which saves a tenth, and so is the log of failed attempts. Hypothesis has no database.
+- **Python with the time-skipping server** is the main comparison, as this is what Temporal offers to test a workflow with long waits. We looked for its quickest form. pytest-xdist runs twice as many processes as there are cores, each with its own server, worker and share of the cases. More processes gave little more. The worker is shared by all cases of a process and keeps workflows in its cache. The sandbox for workflow code is off, which saves a tenth, and so is the log of failed attempts. Hypothesis has no database.
+- **Rust with the time-skipping server.** One test starts a thread for each server, as proptest runs one case after another. With 8 of them, a case takes about 15 ms of processor time in the server and 9 ms in the test, so the server is the limit.
 - **temporal-blood** in the two ways that [our documentation](../../docs/TESTING.md) describes: `temporal.testing.check`, which tries many cases in one process on all cores, and `blood test --seeds`, which starts a process for each. Both run the same function, in the default build and with `--release`.
 - **Go's test environment** has no server, no history and no replay: it calls the workflow's code and moves a clock. It is there because Go users would use it. One test for each core runs at the same time, with activities that are real code and not mocks. More tests at once weren't quicker. `GOGC=400` has the garbage collector run less often, which saves a fifth. Starting a process for each core by hand would save another seventh, but `go test` doesn't do that.
 - **On one core**, each setup runs once more with one process, and Python's server is on that core too.
@@ -51,9 +84,9 @@ The time-skipping server has one clock for all its workflows, and the [SDK's ref
 Two bugs were chosen before anything was measured:
 
 1. **A parcel is forgotten.** The workflow plans to call the parcel back only once it knows that it has left. If the reply of the attempt to ship is lost and the customer cancels before the next attempt, a canceled order is delivered. Every setup can find it. There are 20 starts, each with new random cases. We take the time and the number of cases until one fails, counted over all processes. A start that finds nothing in three minutes counts with the cases it ran, and the report says so. The time to look for a smaller case after that is apart, as `--seeds` doesn't. `check` says nothing until it has a smaller case. So its cases before the one that failed run once more, and that is its time until then.
-2. **A late charge.** The payment provider takes a charge that comes after the refund. That needs an attempt that hangs, and does its work once another has long taken its place. Nothing in Temporal's SDKs does that in a test, so the Python and Go tests can't find it unless one writes such an activity for it. Only temporal-blood with faults is measured.
+2. **A late charge.** The payment provider takes a charge that comes after the refund. That needs an attempt that hangs, and does its work once another has long taken its place. Nothing in Temporal's SDKs does that in a test, so the Python, Rust and Go tests can't find it unless one writes such an activity for it. Only temporal-blood with faults is measured.
 
-A failed test prints a small case with Hypothesis, rapid and `check`, and a way to run it again: `@reproduce_failure`, a seed, or a token. temporal-blood also prints what happened in the case, step by step. With `--seeds` it is the case as it was, and a command that repeats it.
+A failed test prints a small case with Hypothesis, proptest, rapid and `check`, and a way to run it again: `@reproduce_failure`, a seed, or a token. The Rust test here only prints the case. temporal-blood also prints what happened in the case, step by step. With `--seeds` it is the case as it was, and a command that repeats it.
 
 ### What the time-skipping server can't do
 

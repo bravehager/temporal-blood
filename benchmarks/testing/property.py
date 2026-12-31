@@ -26,8 +26,9 @@ import run as bench
 from run import HERE, ROOT, change_first, copy_of, log, sh
 
 CORES = os.cpu_count()
-# More processes than cores, as each waits for its server part of the time.
-PYTHON_PARTS = 2 * CORES
+# Time-skipping servers side by side: more than cores, as a server and its test
+# wait for each other part of the time.
+SERVERS = 2 * CORES
 FIRST_BUG = 100_000  # more cases than any setup needs to find a planted bug
 PATIENCE = 180  # seconds for a planted bug
 SHRINKING = 3  # starts, in one process, whose search for a smaller case is waited for
@@ -164,21 +165,47 @@ def prepare(work, seeds):
     def python_project(name, kind):
         return copy_of(HERE / "python" / kind, to=copy_of(HERE / "python", to=work / "python" / name, only_files=True))
 
-    def pytest(parts, server="time-skipping", at_once=1):
+    def pytest(parts, server="time-skipping", at_once=1, draw=""):
         side_by_side = ["-n", str(parts)] if parts > 1 else []
         command = [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--workflow-environment={server}", *side_by_side]
-        return lambda cases: (command, {"CASES": str(cases), "PARTS": str(parts), "AT_ONCE": str(at_once)})
+        return lambda cases: (command, {"CASES": str(cases), "PARTS": str(parts), "AT_ONCE": str(at_once), "DRAW": draw})
 
     orders = python_project("orders", "property")
-    setups["python-skip"] = Setup(orders, env, pytest(PYTHON_PARTS))
-    setups["python-skip-core"] = Setup(orders, env, pytest(1)).on_one_core()
+    setups["python-skip"] = Setup(orders, env, pytest(SERVERS, draw="evenly"))
+    setups["python-skip-hypothesis"] = Setup(orders, env, pytest(SERVERS))
+    setups["python-skip-core"] = Setup(orders, env, pytest(1, draw="evenly")).on_one_core()
     broken = python_project("orders-broken", "property")
     change_first(broken / "orders.py", r" *undo\.append\(Activities\.recall_parcel\)\n", "")
-    planted["python-skip"] = Setup(broken, env, pytest(PYTHON_PARTS))
+    planted["python-skip"] = Setup(broken, env, pytest(SERVERS))
     planted["python-skip-one"] = Setup(broken, env, pytest(1))
     deliveries = python_project("deliveries", "family")
     setups["python-local"] = Setup(deliveries, env, pytest(CORES, "local", at_once=200))
     setups["python-local-one"] = Setup(deliveries, env, pytest(1, "local"))
+
+    test_server = env["TEMPORAL_TEST_SERVER"]
+    log("Preparing Rust")
+
+    def rust_project(name, without=None):
+        path = copy_of(HERE / "rust" / "property", to=work / "rust" / name)
+        shutil.rmtree(path / "target", ignore_errors=True)
+        if without:
+            change_first(path / "src" / "lib.rs", without, "")
+        return path
+
+    def rust(parts):
+        return lambda cases: (["cargo", "test", "--release", "--locked", "--offline", "--test", "orders"], {"CASES": str(cases), "PARTS": str(parts)})
+
+    orders, broken = rust_project("orders"), rust_project("orders-broken", r" *undo\.push\(Undo::Recall\);\n")
+    # They share what they compile, as the SDK takes some minutes.
+    env = {**os.environ, "TEMPORAL_TEST_SERVER": test_server, "CARGO_TARGET_DIR": str(work / "rust" / "target")}
+    for path in (orders, broken):
+        sh("cargo", "test", "--release", "--locked", "--no-run", cwd=path, env=env)
+    versions["Rust"] = sh("rustc", "--version").split()[1]
+    lock = (orders / "Cargo.lock").read_text()
+    for package in ("temporalio-sdk", "proptest"):
+        versions[f"{package} (Rust)"] = re.search(rf'name = "{package}"\nversion = "(.*)"', lock)[1]
+    setups["rust-skip"], setups["rust-skip-core"] = Setup(orders, env, rust(SERVERS)), Setup(orders, env, rust(1)).on_one_core()
+    planted["rust-skip"], planted["rust-skip-one"] = Setup(broken, env, rust(SERVERS)), Setup(broken, env, rust(1))
 
     env = bench.go_env(work)
 
@@ -256,7 +283,10 @@ def prepare(work, seeds):
 # How many cases each setup tries. The first number shows what starting costs.
 CASES = {
     "python-skip": (100, 1000),
+    "python-skip-hypothesis": (100, 1000),
     "python-skip-core": (100, 300),
+    "rust-skip": (100, 1000),
+    "rust-skip-core": (100, 300),
     "go": (100, 1000, 10_000),
     "go-core": (1000, 10_000),
     "check": (100, 1000, 10_000),
@@ -276,7 +306,7 @@ CASES = {
 
 
 # What the main numbers come from is measured in more rounds.
-MAIN = ("python-skip", "check-release", "go")
+MAIN = ("python-skip", "rust-skip", "check-release", "go")
 
 
 def main():
@@ -336,7 +366,7 @@ def main():
         "found": found,
         "patience": PATIENCE,
         "smaller_limit": SMALLER,
-        "python_parts": PYTHON_PARTS,
+        "servers": SERVERS,
         "capabilities": can,
         "total_seconds": time.monotonic() - bench.BEGAN,
     }
