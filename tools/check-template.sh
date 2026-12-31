@@ -136,6 +136,16 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
 }
 
 fn said() -> str { "Hello Ann! Hello Ann! false" }
+
+@derive(temporal.testing.Property)
+fn greets(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+    provide { temporal.testing.Simulated, hello.Greetings.Live, hello.Greetings.Worker } {
+        let name = "Ann ${tape.pick(100)}"
+        assert temporal.testing.simulate(mut tape, hello.hello_world_workflow, name)? == "Hello $name!"
+    }
+}
+
+test "a property holds" { provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(greets_property) } }
 BLOOD
 
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$work/cache}"

@@ -45,18 +45,67 @@ Provide what the workflow uses inside the loop, so every run starts afresh. A wo
 
 ## Simulate faults at random
 
-`simulate` finds what takes several faults, or an unusual order of tasks:
+`simulate` finds what takes several faults, or an unusual order of tasks. A property says what must hold in every such run, and `check` tries it on many:
+
+```blood
+layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker }
+
+@derive(temporal.testing.Property)
+fn charged_once(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+    provide { Shop } {
+        let order = "order-${tape.pick(100)}"
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, order)?
+        assert Ledger.charges(order) == 1
+    }
+}
+
+test "an order is charged once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property) }
+}
+```
+
+Faults stop after a while, so a correct workflow always finishes.
+
+### Many cases
+
+The tape gives each case its input and its faults. Draw input from it with `tape.pick(100)`, a number below 100, or `tape.vec(20) { mut t => .. }`, a list of up to 20. What the case uses goes in a `provide` of its own, so each starts afresh. A case fails if an `assert` in it does, if it raises a failure, or if it traps.
+
+`check` runs 1,000 cases on all cores, which takes about a second for a small workflow. `check(charged_once_property, cases: 10_000)` runs more. With `--release` they run four to five times as fast.
+
+When a case fails, `check` looks for a smaller one that fails too: with less input, fewer faults and round times. That takes a few seconds. It prints what happened in that one, what was wrong, and a token. With the token as `replay`, only that case runs. The smallest found can still have a fault that isn't needed. Lists from `tape.vec` get shorter more easily than those from a loop up to `tape.pick(20)`.
+
+The cases are the same each time, so a test doesn't fail one day and pass the next. To try others, set the first seed. In CI, for one, a job that isn't required can try new ones each time:
+
+```sh
+TEMPORAL_PROPERTY_SEED=$((GITHUB_RUN_NUMBER * 100000)) blood test --release -k "an order is charged once"
+```
+
+An `assert` that fails ends the whole process. So `check` runs the cases in a second one, which runs the same test from its start. Do nothing before `check` in a test that mustn't happen twice.
+
+### One run for each seed
+
+A test with a seed and a tape needs no function of its own:
 
 ```blood
 test "an order is charged once" (seed: u64, mut tape: std.Tape) {
-    provide { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker } {
+    provide { Shop } {
         let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
         assert Ledger.charges("order-1") == 1
     }
 }
 ```
 
-`blood test` runs the test for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--seeds 0:500`. Faults stop after a while, so a correct workflow always finishes.
+`blood test` runs it for eight seeds, always the same ones, which is too few to rely on. Ask for more with `--release --seeds 0:500`. It stops at the first that fails and prints how to repeat it.
+
+| | Property | Test with a seed |
+|---|---|---|
+| Runs by default | 1,000 | 8 |
+| 1,000 runs of a workflow with 4 activities, `--release` | 0.2 s | 3.5 s |
+| A failure | The smallest case found | The run as it was |
+| To repeat one | `replay: "bt1_.."` in the test | `--seeds 57:1` |
+| Good for | What must always hold | A few runs, and looking at one seed |
+
+### What goes wrong
 
 By default anything can go wrong with Temporal and the workers. In half of the runs, each seed picks a few of the faults and how often they strike. In the other half only workers fail, but often, because many mistakes show only after several lost attempts in a row. To test one situation in particular, list what goes wrong in it. The rest works as it should, though tasks still arrive in any order:
 
@@ -622,7 +671,7 @@ Four things make a difference on your side:
 - **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
 - **Keep long activities and handlers in functions.** If the operation in the `layer` only calls a plain function, a test after a change in that function takes 1.6 seconds there, not 5. The price is that the signature is written once more, so it isn't worth it for a few lines. This tip can go once Blood has fixed that bug.
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
-- **Use `--release` for hundreds of seeds.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
+- **Use `--release` for hundreds of seeds, or many thousand cases of a property.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
 
 ## Which test to write
 
@@ -632,7 +681,7 @@ Four things make a difference on your side:
 | What a workflow does with a given activity result | `execute_locally` with a fake layer |
 | What a workflow with handlers does in every order of signals and updates | `each_order` |
 | What must hold when any one thing fails | `each_fault` |
-| What must hold when several do, in any order | `simulate` |
+| What must hold when several do, in any order | `simulate` in a [property](#many-cases) |
 | What must hold when Temporal is slow or down, or all your workers are | `simulate` with `during` |
 | What must hold when activities fail for good | `simulate` with `activities_fail` |
 | What must hold wherever the workflow is terminated | `each_termination` |
@@ -885,7 +934,7 @@ blood test tests --tag docker -k 'record the Rust SDK'
 
 ### CI
 
-GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), looks at containers with limits as a tuner does (`tools/check-tuner.sh`, which needs Docker), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds that are always the same and 100 that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
+GitHub runs every test on each push to main and on pull requests ([ci.yml](../.github/workflows/ci.yml)), except the `record` tests. It also runs `blood lint`, builds and starts the server, stops a worker with signals (`tools/check-stopping.sh`), crashes workers (`tools/check-restarts.sh`) and the runners of workflow code (`tools/check-runners.sh`), looks at containers with limits as a tuner does (`tools/check-tuner.sh`, which needs Docker), checks the generated code, the counts in COMPATIBILITY.md and the list of public names (`tools/public-names.py`), checks that the compiler refuses workflows that read the real clock and calls with the wrong arguments (`tools/check-refusals.sh`), uses the packages from a project outside this repository (`tools/check-template.sh`), and simulates 100 seeds and 2,000 cases of properties that are always the same, and as many that are new each time. Main can be red for a while. To repeat a simulation failure, run the `rerun:` line it prints.
 
 The tests that need nothing run in four parts (`tools/test-part.sh`), since compiling and running all of them at once takes about 14 GB of memory.
 

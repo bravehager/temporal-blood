@@ -1,154 +1,339 @@
-/// Many random cases in one test.
+/// Many random cases in one test, and the smallest one that fails.
 namespace temporal.testing
 
-/// `replay` takes the token of a case that failed, and runs that one alone.
-pub struct PropertyOptions { pub cases: u64 = 1_000, pub replay: str = "" }
+/// Makes a function a property: what has to hold in every case that a tape can
+/// give. `check` tries many of them.
+///
+/// ```blood
+/// @derive(temporal.testing.Property)
+/// fn charged_once(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+///     provide { Shop } {
+///         let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-${tape.pick(100)}")?
+///         assert Ledger.charges("order-1") <= 1
+///     }
+/// }
+///
+/// test "an order is charged once" {
+///     provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property) }
+/// }
+/// ```
+///
+/// A case fails if an `assert` in it does, if it traps, or if it raises a
+/// failure. All it uses has to come from the tape, and from what it provides
+/// itself.
+@deriver(temporal.testing.derive_property,
+    uses: [temporal.testing.PropertyDef, temporal.testing.internal.Case, temporal.testing.internal.Pure],
+    outputs: ["struct {T}.Case", "impl temporal.testing.internal.Case for {T}.Case", "const {T}_property"])
+pub trait Property {}
 
-/// If a property is only searching, and tells the story of the smallest case later.
-pub fn temporal.testing.internal.is_quiet(t: std.Tape) -> bool { !t.tracing && t.notes.any({ n => n.name == "quiet" }) }
-
-/// If the draws of a case are to be told too.
-pub fn temporal.testing.internal.shows_draws(t: std.Tape) -> bool { t.notes.any({ n => n.name == "draws" }) }
-
-const DRAWS: str = "== draws "
-
-pub fn temporal.testing.internal.draws_line(t: std.Tape) -> str {
-    "$DRAWS${std.tape.replay_token("property", 0, t.used_draws())} ${std.text.join(["${s.len_slot}:${s.start}:${s.end}" for s in t.spans], " ")}"
-}
-
-/// What a case may use, for its `needs`.
-pub layer PropertyCase = { std.sys.SystemStdio, std.tasks.PoolTasks, temporal.testing.internal.Asserted }
-
-/// Lets a case use `assert`, which then shows what it compared.
-pub layer temporal.testing.internal.Asserted: std.test.Asserts { fn check(site: u64, ok: bool) { if !ok { assert ok } } }
-
-/// What `@derive(temporal.testing.Property)` writes for a function.
-pub trait temporal.testing.internal.Case { fn run(mut t: std.Tape) fails { temporal.Failure } }
+/// What a property may use, for its `needs`.
+pub layer PropertyCase = { std.sys.SystemStdio, std.tasks.PoolTasks, internal.Asserted }
 
 /// What `@derive(temporal.testing.Property)` makes of a function, for `check`.
-pub struct PropertyDef<C: temporal.testing.internal.Case> { pub name: str, pub case: C }
+pub struct PropertyDef<C: internal.Case> { pub name: str, pub case: C }
 
-@inline
-priv fn holds<C: temporal.testing.internal.Case>(mut t: std.Tape, tell_all: bool) -> bool {
-    if tell_all { t.tracing = true }
-    if !t.tracing { t.notes.push(std.tape.Note { name: "quiet", value: "" }) }
+/// `replay` runs one case alone: give it the token that a failure prints.
+pub struct PropertyOptions { pub cases: u64 = 1_000, pub replay: str = "" }
+
+/// Runs `property` for many cases, on all cores. They are the same each time. For
+/// others, set `TEMPORAL_PROPERTY_SEED` to the first seed. The default is 0.
+///
+/// When one fails, it looks for a smaller one that fails too: with less input
+/// and fewer faults. It prints what happened in that one, and a token for it.
+///
+/// An `assert` that fails or a trap ends the process, so the cases run in a second
+/// process of the same test. That one runs the test from its start. So do nothing
+/// before `check` that mustn't happen twice.
+pub fn check<C: internal.Case>(property: PropertyDef<C>, options: PropertyOptions = PropertyOptions {}) needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if internal.failing(property, options) is .Some(why) {
+        std.sys.Stdio.eprintln(why)
+        std.sys.Process.exit(FAILED)
+    }
+}
+
+/// What `check` says of a property that fails.
+pub fn temporal.testing.internal.failing<C: internal.Case>(property: PropertyDef<C>, options: PropertyOptions = PropertyOptions {}) -> Option<str> needs { std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let name = property.name
+    if std.sys.Env.var(PART) is .Some(part) { play<C>(name, part); return .None }
+    if !options.replay.is_empty() {
+        let t = tape_of(options.replay) ?? { return .Some("this isn't the token of a case: ${options.replay}") }
+        return if holds<C>(mut t) { .None } else { .Some("The case fails.") }
+    }
+    let first = match std.sys.Env.var("TEMPORAL_PROPERTY_SEED") {
+        .None => 0,
+        .Some(n) => std.text.parse_u64(n) ?? { return .Some("TEMPORAL_PROPERTY_SEED isn't a number: $n") },
+    }
+    let again = try { Again.of(name)? } catch { e => return .Some("can't start another process: $e") }
+    let search = again.run("search $first ${options.cases}")
+    if search.status == .Code(0) { return .None }
+    for seed in unfinished(search.stderr, first + options.cases) {
+        let ran = again.run("seed $seed")
+        if ran.status == .Code(0) { continue }
+        let (small, tries) = smaller(again, ran.stderr)
+        // Unless it wrote down all it drew before it ended.
+        let token = if tries == 0 { std.tape.replay_token(SEED, seed, []) } else { token_of(last_tape(small).draws) }
+        return .Some("${told_by(small)}\nCase ${seed - first + 1} of ${options.cases} fails, with seed $seed. Above is the smallest found that fails too, in $tries tries. To run it alone:\n\n    temporal.testing.check(${name}_property, replay: \"$token\")\n")
+    }
+    .Some("${told_by(search.stderr)}\nThe property $name failed, but none of its cases does alone.")
+}
+
+priv const FAILED: u8 = 101
+
+// ---------------------------------------------------------------------------
+// The other processes
+
+/// Tells a process which part of a `check` it does: the property's name, then
+/// `search FIRST CASES`, `seed SEED` or `token TOKEN`.
+priv const PART: str = "TEMPORAL_PROPERTY_PART"
+
+/// This test, to run it in other processes.
+priv struct Again { name: str, program: str, args: Vec<str>, env: Vec<str> }
+
+priv fn Again.of(name: str) -> Again needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    Again { name: name.clone(), program: std.sys.Process.self_path()?, args: std.os.args(), env: [std.text.from_utf8_lossy(e.view_of()) for e in std.os.environ_bytes()] }
+}
+
+priv fn Again.run(a: Again, part: str) -> std.sys.Output needs { std.sys.Process } {
+    let env = a.env.clone()
+    env.push("$PART=${a.name} $part")
+    match try { std.sys.Process.run_status(std.sys.Command { program: a.program.clone(), args: a.args.clone(), cwd: "", env: .Some(env), stdout: .Null, stderr: .Capture, timeout_ns: 0 })? } { .Ok(o) => o, .Err(e) => std.sys.Output { status: .Unknown, stdout: "", stderr: "can't start another process: $e" } }
+}
+
+/// Does `part`, if it is one of this property, and ends the process.
+priv fn play<C: internal.Case>(name: str, part: str) needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    let words = part.split(" ")
+    if words[0] != name { return }
+    let held = match words[1] {
+        "search" => { search<C>(std.text.parse_u64(words[2]) ?? 0, std.text.parse_u64(words[3]) ?? 0); true },
+        "seed" => plays<C>(std.tape.fresh(std.text.parse_u64(words[2]) ?? 0)),
+        _ => plays<C>(tape_of(words[2]) ?? std.tape.zeros()),
+    }
+    std.sys.Process.exit(if held { 0 } else { FAILED })
+}
+
+/// Cases with seeds in a row, which one core does.
+@derive(Copy)
+priv struct Batch { from: u64, to: u64 }
+
+/// Many times the cores, as a case with many faults takes longer than others.
+priv const BATCH: u64 = 25
+
+priv const BEGAN: str = "== began "
+priv const HELD: str = "== held "
+
+priv fn search<C: internal.Case>(first: u64, cases: u64) needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio } {
+    let batches = [Batch { from: first + i * BATCH, to: first + std.num.min<u64>((i + 1) * BATCH, cases) } for i in 0..(cases + BATCH - 1) / BATCH]
+    let _ = std.tasks.par_map_dynamic(batches, 1) { b => try_batch<C>(b) }
+}
+
+/// Ends the process at the first case that fails, as an `assert` in it does.
+priv fn try_batch<C: internal.Case>(b: Batch) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$BEGAN${b.from}")
+    for seed in b.from..b.to {
+        let t = std.tape.fresh(seed)
+        internal.mark(mut t, QUIET)
+        if !holds<C>(mut t) { std.sys.Process.exit(FAILED) }
+    }
+    std.sys.Stdio.eprintln("$HELD${b.from}")
+}
+
+/// The seeds of the batches that a search began and didn't end, in order. The
+/// first case that fails is among them, as batches begin in order.
+priv fn unfinished(told: str, end: u64) -> Vec<u64> {
+    let lines = std.text.lines(told)
+    let held = [l.replace(HELD, "") for l in lines if l.starts_with(HELD)]
+    let began = [l.replace(BEGAN, "") for l in lines if l.starts_with(BEGAN)]
+    let from = [std.text.parse_u64(b) ?? 0 for b in began if !held.contains(b)]
+    from.sort()
+    let seeds: Vec<u64> = []
+    for b in from { for seed in b..std.num.min<u64>(b + BATCH, end) { seeds.push(seed) } }
+    seeds
+}
+
+/// Runs one case, tells its story, and writes down its draws.
+priv fn plays<C: internal.Case>(move t: std.Tape) -> bool needs { std.sys.Stdio } {
+    internal.mark(mut t, DRAWS)
+    let held = holds<C>(mut t)
+    std.sys.Stdio.eprintln(internal.draws_line(t))
+    held
+}
+
+priv fn holds<C: internal.Case>(mut t: std.Tape) -> bool needs { std.sys.Stdio } {
     let went = try { C.run(mut t)? }
-    if went is .Err(f) { t.show("why", "${f.kind}: ${f.message}") }
+    if went is .Err(f) { std.sys.Stdio.eprintln("the case failed: ${f.kind}: ${f.message}") }
     went.is_ok()
 }
 
-pub fn temporal.testing.internal.part<C: temporal.testing.internal.Case>(o: verify.TrialOptions) -> bool {
-    let proof = verify.check(o.clone()) { mut t =>
-        t.tracing = false
-        holds<C>(mut t, false)
-    }
-    match proof { .Sampled { accepted: _, rejected: _, masked: _ } => true, _ => false }
+// ---------------------------------------------------------------------------
+// Smaller cases
+
+/// About the most tries for a smaller case. Each takes a process.
+priv const TRIES: u64 = 8_000
+
+/// How a case is made smaller. A draw of 0 is the simplest there is: no fault, the
+/// first in line, a list without elements.
+@derive(Copy)
+priv enum Step {
+    /// Makes so many draws in a row 0.
+    Clear { size: u64 },
+    /// Leaves out an element of a list.
+    Shorten,
+    /// Makes one draw 0, and leaves out some that follow. A fault takes further
+    /// draws, for how long it lasts and for the attempt after it. If those stay, all
+    /// later ones mean something else.
+    Undo,
+    /// Lowers one draw, first to a round time.
+    Lower,
 }
 
-/// Runs the property in a second process of the same test, since a trap ends the
-/// process it is in. If that happens, a third one runs the same cases in turn and
-/// tells each, and what it said last is the story of the case that trapped.
-pub fn check<C: temporal.testing.internal.Case>(def: PropertyDef<C>, options: PropertyOptions = PropertyOptions {}) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let role = std.sys.Env.var("TEMPORAL_PROPERTY") ?? ""
-    if role == "search" { return search<C>(options) }
-    if role == "tell" { return tell<C>(options) }
-    if !role.is_empty() { return once<C>(role) }
-    if !options.replay.is_empty() {
-        verify.check(verify.TrialOptions { replay: options.replay.clone() }) { mut t => holds<C>(mut t, true) }.assert_ok()
-        return
+/// What the smallest case told that fails like the one that told `told`, and how
+/// many were tried. None are if its draws alone don't fail.
+priv fn smaller(again: Again, told: str) -> (str, u64) needs { std.tasks.Tasks, std.sys.Process } {
+    let best = told.clone()
+    let tries = 0u64
+    if !fails(again.run("token ${token_of(last_tape(told).draws)}")) { return (best, tries) }
+    loop {
+        let before = best.clone()
+        let size = last_tape(best).draws.len()
+        while size > 0 { best = sweep(again, best, .Clear { size }, mut tries); size /= 2 }
+        for step in [Step.Shorten, .Undo, .Lower] { best = sweep(again, best, step, mut tries) }
+        if best == before || tries >= TRIES { return (best, tries) }
     }
-    let found = again("search")
-    if found.status == .Code(0) { return }
-    if found.stderr.contains(FOUND) {
-        std.sys.Stdio.eprintln(found.stderr.replace("$FOUND\n", ""))
-    } else {
-        let told = again("tell").stderr
-        let token = smaller(told)
-        let lines = [l.clone() for l in again(token).stderr.split("\n") if !l.starts_with(DRAWS)]
-        std.sys.Stdio.eprintln("${std.text.join(lines, "\n")}\nreplay token: $token")
-    }
-    std.sys.Process.exit(101)
 }
 
-/// The tape as a case last told it before it trapped.
-fn last_tape(told: str) -> std.Tape {
-    let parts = told.split(DRAWS)
-    let words = parts[parts.len() - 1].split("\n")[0].split(" ")
-    let t = std.Tape.replaying(draws_of(words[0]))
+/// Takes `step` at each place of the tape, and keeps what still fails.
+priv fn sweep(again: Again, told: str, step: Step, mut tries: u64) -> str needs { std.tasks.Tasks, std.sys.Process } {
+    let best = told.clone()
+    let tape = last_tape(best)
+    let place = 0u64
+    while place < tape.draws.len() && tries < TRIES {
+        let next: Vec<Try> = []
+        while place < tape.draws.len() && next.len() < AT_ONCE {
+            for draws in smaller_at(tape, step, place) { next.push(Try { again: again.clone(), draws: draws.clone(), place }) }
+            place += 1
+        }
+        tries += next.len()
+        let ran = std.tasks.par_map_dynamic(next, 1) { t => t.again.run("token ${token_of(t.draws)}") }
+        for i in 0..ran.len() {
+            if fails(ran[i]) && is_smaller(last_tape(ran[i].stderr).draws, tape.draws) {
+                best = ran[i].stderr.clone()
+                tape = last_tape(best)
+                place = next[i].place + 1
+                break
+            }
+        }
+    }
+    best
+}
+
+priv struct Try { again: Again, draws: Vec<u64>, place: u64 }
+
+priv const AT_ONCE: u64 = 16
+
+/// The smaller cases that `step` makes at `place`, the best first.
+priv fn smaller_at(tape: std.Tape, step: Step, place: u64) -> Vec<Vec<u64>> {
+    let draws = tape.draws
+    match step {
+        .Clear { size } => {
+            let (from, to) = (place * size, std.num.min<u64>((place + 1) * size, draws.len()))
+            if from >= to || choices(draws[from..to].to_vec()) == 0 { return [] }
+            [[if i >= from && i < to { 0 } else { draws[i] } for i in 0..draws.len()]]
+        },
+        .Shorten => {
+            if place >= tape.spans.len() { return [] }
+            let s = tape.spans[place]
+            if s.end > draws.len() || draws[s.len_slot] == 0 { return [] }
+            [[if i == s.len_slot { draws[i] - 1 } else { draws[i] } for i in 0..draws.len() if i < s.start || i >= s.end]]
+        },
+        .Undo => {
+            if draws[place] == 0 { return [] }
+            [[if i == place { 0 } else { draws[i] } for i in 0..draws.len() if i <= place || i > place + more] for more in 0u64..if choices(draws) < 20 { 64 } else { 12 }]
+        },
+        .Lower => {
+            let n = draws[place]
+            // Of milliseconds: hours, minutes, seconds.
+            let lower = [1u64, n - n % 3_600_000, n - n % 60_000, n - n % 1_000, n / 2, n - n / 4, if n > 0 && n < 100 { n - 1 } else { 0 }]
+            [[if i == place { l } else { draws[i] } for i in 0..draws.len()] for l in lower if l > 0 && l < n]
+        },
+    }
+}
+
+/// How many draws aren't the simplest.
+priv fn choices(draws: Vec<u64>) -> u64 { draws.count { d => d != 0 } }
+
+/// With fewer choices, or as many and lower ones.
+priv fn is_smaller(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if choices(a) != choices(b) { return choices(a) < choices(b) }
+    for i in 0..std.num.min<u64>(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// If a case failed, and not the start of its process.
+priv fn fails(ran: std.sys.Output) -> bool { ran.status != .Code(0) && ran.stderr.contains(DRAWS) }
+
+priv fn token_of(draws: Vec<u64>) -> str { std.tape.replay_token("property", 0, draws) }
+
+/// The name in a token that stands for all that its seed gives.
+priv const SEED: str = "seed"
+
+priv fn tape_of(token: str) -> Option<std.Tape> {
+    let read: Option<std.tape.Replay> = try { std.tape.decode_token(token)? }
+    match read { .Some(r) => .Some(if r.suite == SEED { std.tape.fresh(r.seed) } else { std.Tape.replaying_strict(r.draws) }), .None => .None }
+}
+
+/// The tape as a case last wrote it down, before it ended or trapped.
+priv fn last_tape(told: str) -> std.Tape {
+    let lines = [l.replace(DRAWS, "") for l in std.text.lines(told) if l.starts_with(DRAWS)]
+    let words = (if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }).split(" ")
+    let t = tape_of(words[0]) ?? std.tape.zeros()
     t.at = t.draws.len()
     for w in words[1..] {
-        let n = [x.parse_u64() ?? 0 for x in w.split(":")]
+        let n = [std.text.parse_u64(x) ?? 0 for x in w.split(":")]
         if n.len() == 3 { t.spans.push(std.tape.Span { len_slot: n[0], start: n[1], end: n[2] }) }
     }
     t
 }
 
-fn draws_of(token: str) -> Vec<u64> {
-    let read: Option<std.tape.Replay> = try { std.tape.decode_token(token)? }
-    match read { .Some(r) => r.draws.clone(), .None => [] }
+/// What a process told, without what was meant for this one.
+priv fn told_by(told: str) -> str { std.text.join([l.clone() for l in std.text.lines(told) if !l.starts_with("== ")], "\n") }
+
+// ---------------------------------------------------------------------------
+// What the simulation and the derive use
+
+/// `simulate` says nothing for a tape with this mark. Only the case that fails
+/// tells its story, in a process of its own.
+priv const QUIET: str = "== quiet "
+
+/// For a tape with this mark, `simulate` writes down its draws with each step.
+priv const DRAWS: str = "== draws "
+
+fn temporal.testing.internal.mark(mut t: std.Tape, what: str) { t.notes.push(std.tape.Note { name: what.clone(), value: "" }) }
+fn temporal.testing.internal.is_quiet(t: std.Tape) -> bool { t.notes.any { n => n.name == QUIET } }
+fn temporal.testing.internal.shows_draws(t: std.Tape) -> bool { t.notes.any { n => n.name == DRAWS } }
+
+/// The draws, and the parts of them that make one element of a list.
+fn temporal.testing.internal.draws_line(t: std.Tape) -> str {
+    "$DRAWS${std.tape.replay_token("property", 0, t.used_draws())} ${std.text.join(["${s.len_slot}:${s.start}:${s.end}" for s in t.spans], " ")}"
 }
 
-/// The smallest case that traps too, each tried in a process of its own.
-fn smaller(told: str) -> str needs { std.sys.Env, std.sys.Process } {
-    let c = std.tape.ShrinkCursor.new(last_tape(told), 3_000)
-    loop {
-        let .Some(t) = c.next_candidate() else { break }
-        let ran = again(std.tape.replay_token("property", 0, t.draws))
-        if ran.status == .Code(0) { c.record_reject() } else { let _ = c.record_tape(last_tape(ran.stderr)) }
-    }
-    std.tape.replay_token("property", 0, c.best().draws)
-}
+/// The code of a property. A type can go to another thread, and a closure can't.
+pub trait temporal.testing.internal.Case { fn run(mut t: std.Tape) fails { temporal.Failure } }
 
-fn once<C: temporal.testing.internal.Case>(token: str) {
-    let t = std.Tape.replaying_strict(draws_of(token))
-    t.notes.push(std.tape.Note { name: "draws", value: "" })
-    let _ = holds<C>(mut t, true)
-}
+/// Lets `run` of a trait, which may need nothing, call a function that needs
+/// `PropertyCase`. `temporal.testing.Simulated` provides the real ones.
+pub layer temporal.testing.internal.Pure = { std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, internal.Asserted }
 
-const FOUND: str = "== found"
-
-fn again(how: str) -> std.sys.Output needs { std.sys.Env, std.sys.Process } {
-    let env = [std.text.from_utf8_lossy(e.view_of()) for e in std.os.environ_bytes()]
-    env.push("TEMPORAL_PROPERTY=$how")
-    let args = std.os.args()
-    let ran = try { std.sys.Process.run_status(std.sys.Command { program: std.sys.Process.self_path()?, args, cwd: "", env: .Some(env), stdout: .Null, stderr: .Capture, timeout_ns: 0 })? }
-    match ran { .Ok(o) => o, .Err(e) => std.sys.Output { status: .Unknown, stdout: "", stderr: "$FOUND\n$e" } }
-}
-
-const EACH: u64 = 25
-
-fn parts(options: PropertyOptions) -> Vec<verify.TrialOptions> { [verify.TrialOptions { seed: i + 1, trials: EACH, shrink_replays: 0 } for i in 0u64..(options.cases + EACH - 1) / EACH] }
-
-fn tell<C: temporal.testing.internal.Case>(options: PropertyOptions) {
-    for o in parts(options) {
-        let _ = verify.check(o.clone()) { mut t =>
-            t.notes.push(std.tape.Note { name: "draws", value: "" })
-            holds<C>(mut t, true)
-        }
-    }
-}
-
-fn search<C: temporal.testing.internal.Case>(options: PropertyOptions) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Stdio } {
-    let held = std.tasks.par_map_dynamic(parts(options), 1) { o => temporal.testing.internal.part<C>(o) }
-    if held.all({ h => h }) { return }
-    let before = 0u64
-    for h in held { if !h { break }; before += 1 }
-    std.sys.Stdio.eprintln(FOUND)
-    verify.check(verify.TrialOptions { seed: before + 1, trials: EACH, shrink_replays: 3_000 }) { mut t => holds<C>(mut t, false) }.assert_ok()
-}
-
-/// Makes a function that takes a tape a property.
-@deriver(temporal.testing.derive_property,
-    uses: [temporal.testing.PropertyDef, temporal.testing.internal.Case, std.sys.Stdio.Null, temporal.testing.internal.Asserted, std.tasks.Tasks.Deterministic],
-    outputs: ["struct {T}.Case", "impl temporal.testing.internal.Case for {T}.Case", "const {T}_property"])
-pub trait Property {}
+/// Lets a property use `assert`, which then shows what it compared. Blood's own
+/// `assert` in a test doesn't call it.
+pub layer temporal.testing.internal.Asserted: std.test.Asserts { fn check(site: u64, ok: bool) { if !ok { assert ok } } }
 
 @budget(max_steps: 500000)
 priv fn derive_property(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let sig = match std.meta.def_info(s, s.target).shape {
         std.meta.DefShape.Fn { sig, doc: _ } => sig,
-        _ => fail std.meta.Refused { field: "", reason: "temporal.testing.Property is derived for a function" },
+        _ => fail std.meta.Refused { field: "", reason: "temporal.testing.Property is derived for a function that takes a tape" },
     }
+    if sig.params.len() != 1 || !(s.types[sig.return_type.id] is .Unit) { fail std.meta.Refused { field: sig.name.clone(), reason: "a property takes a tape and returns nothing: write it as fn name(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure }" } }
     let case_fn = s.target
     let b = std.meta.builder(s)
     let code = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
@@ -157,10 +342,11 @@ priv fn derive_property(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
     let value = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: std.meta.emitted_def(0), type_args: [], fields: [] })
     let name = std.meta.str_lit(mut b, sig.name)
     let whole = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: def, type_args: [code], fields: [std.meta.FieldInit { name: "name", value: name }, std.meta.FieldInit { name: "case", value }] })
+    let called = if sig.fails.is_empty() { quote { $case_fn(mut $tape) } } else { quote { $case_fn(mut $tape)? } }
     std.meta.items(b, [
         std.meta.Item.Struct { name: sig.name.concat(".Case"), fields: [] },
         std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "temporal.testing.internal.Case")?, self_type: code, fns: [
-            std.meta.ImplFn { name: "run", overflow: .Default, body: quote { provide { std.sys.Stdio.Null, temporal.testing.internal.Asserted, std.tasks.Tasks.Deterministic } { $case_fn(mut $tape)? } } },
+            std.meta.ImplFn { name: "run", overflow: .Default, body: quote { provide { temporal.testing.internal.Pure } { $called } } },
         ] },
         std.meta.Item.Const { name: sig.name.concat("_property"), ty: std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [code] }), value: whole },
     ])

@@ -16,8 +16,8 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 | [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
 | [Small blocks that another thread frees aren't used again](#12-small-blocks-that-another-thread-frees-arent-used-again) | Found in an experiment with a server that keeps its records in a bucket. It grew by 20 KB for each closed workflow, until the thread that made the records freed them too |
-| [An `assert` or a trap in a property isn't made smaller](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller) | A wish. A case has to return whether it held, and a trap doesn't say which case it was |
-| [`verify.property` uses one core](#14-verifyproperty-uses-one-core) | A wish. 1,000 simulated cases take about four times as long as on four cores |
+| [An `assert` or a trap in a property isn't made smaller](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller) | A wish. `temporal.testing.check` runs the cases in a second process, and each try for a smaller one in a process of its own (`pkg/testing/property.blood`) |
+| [`verify.property` uses one core](#14-verifyproperty-uses-one-core) | A wish. It is why a property is a function with `@derive(temporal.testing.Property)` and not a closure: a type can go to another thread |
 | [A derive can't write a test](#15-a-derive-cant-write-a-test) | A wish. A property that is a function with a derive needs a `test` beside it that only calls it |
 
 ## 1. Values in a `Mutex` are never freed
@@ -959,7 +959,7 @@ blood test
 - Wish: each test names the smallest case, 700, and prints a token for it.
 - Actual: only the first does. `asserts` prints the line of the `assert`, and `traps` prints `index 748 out of bounds for len 700`. Neither says which case it was or gives a token.
 
-`assert` is what one writes first in a test, and it says what it compared. A `bool` doesn't. A trap ends the process, so to shrink one, each smaller case needs a process of its own. We tried that with `std.sys.Process.self_path` and `std.tape.ShrinkCursor`, and it works.
+`assert` is what one writes first in a test, and it says what it compared. A `bool` doesn't. A trap ends the process, so to shrink one, each smaller case needs a process of its own. We do that with `std.sys.Process.self_path`. It relies on a test program doing the same test again when it gets the same arguments, which isn't documented.
 
 **Cause**
 Not traced.
