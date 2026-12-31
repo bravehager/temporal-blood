@@ -1,0 +1,191 @@
+/// How many polls a worker has waiting, and at which of its two queues: the
+/// rules of the Rust SDK (src/pollers/poll_buffer.rs and sticky.rs in
+/// temporalio-sdk-core 0.13.0). Nothing here polls, waits or looks at a clock.
+/// `scaled_polls.blood` does that, and says here what came of it.
+///
+/// - The server says with a task whether one poll more or less would be better.
+///   Advice for less always counts. Advice for more only counts while the worker
+///   gets more tasks than before: otherwise its own work is the limit.
+/// - A poll that finds nothing means one less, once the server is known to give
+///   advice. Without that, nothing would ever bring the poll back.
+/// - A server that has too much to do gets half as many.
+/// - A poll is never cut off, as it may have a task by then. One too many isn't
+///   followed by another when it comes back.
+namespace temporal
+
+/// How many polls for tasks a worker has waiting at once. A poll also needs a
+/// free slot, so there are fewer while most slots are taken.
+@derive(Copy, Eq, Show) pub enum PollerBehavior {
+    /// Up to this many, at least 1.
+    SimpleMaximum(u64)
+    /// As many as the server advises, from `minimum`, at least 1, to `maximum`.
+    /// The worker begins with `initial`. For workflow tasks these are the
+    /// numbers for each of its two queues, the normal one and its own.
+    Autoscaling { minimum: u64, maximum: u64, initial: u64 }
+}
+
+/// Whether the number of polls changes.
+priv fn is_autoscaling(b: PollerBehavior) -> bool { b is .Autoscaling { .. } }
+
+/// Whether any of the worker's polls follow the server's advice.
+priv fn follows_advice(options: WorkerOptions) -> bool { is_autoscaling(options.workflow_task_poller_behavior) || is_autoscaling(options.activity_task_poller_behavior) }
+
+/// What is wrong with it, if anything, in the Rust SDK's words.
+priv fn mistake_in_polls(b: PollerBehavior) -> Option<str> {
+    match b {
+        .SimpleMaximum(n) => if n == 0 { .Some("SimpleMaximum poller behavior must be at least 1") } else { .None },
+        .Autoscaling { minimum, maximum, initial } =>
+            if minimum == 0 { .Some("Autoscaling minimum poller behavior must be at least 1") }
+            else if maximum < minimum { .Some("Autoscaling maximum must be greater than or equal to minimum") }
+            else if initial < minimum || initial > maximum { .Some("Autoscaling initial must be between minimum and maximum") }
+            else { .None },
+    }
+}
+
+/// What came of a poll.
+@derive(Copy, Eq, Show) pub enum temporal.internal.PollEnd {
+    /// A task, and by how much the server would change the number of polls.
+    Task(i64)
+    /// The same, from a server that says nothing about that.
+    TaskOnly
+    Nothing
+    /// The server has too much to do (`ResourceExhausted`).
+    Refused
+}
+
+/// How long the worker counts tasks before it compares them with those of the
+/// time before.
+priv const PERIOD_NS: u64 = 100_000_000
+
+/// How many polls of one queue there are, and should be.
+@derive(Eq, Show) pub struct temporal.internal.PollScaler {
+    priv behavior: PollerBehavior
+    pub target: u64
+    /// How many there are.
+    pub active: u64 = 0
+    /// The server has given advice.
+    priv is_advised: bool = false
+    /// When the period began, and how many tasks came in it and in the last one.
+    priv since: u64
+    priv tasks: u64 = 0
+    priv tasks_before: u64 = 0
+    priv may_grow: bool = true
+    /// How many polls in a row were refused.
+    priv refused: u64 = 0
+}
+
+pub fn temporal.internal.PollScaler.new(behavior: PollerBehavior, now: u64) -> internal.PollScaler {
+    internal.PollScaler { behavior, target: match behavior { .SimpleMaximum(n) => n, .Autoscaling { initial, .. } => initial }, since: now }
+}
+
+/// Whether there may be one more.
+pub fn temporal.internal.PollScaler.may_poll(s: internal.PollScaler) -> bool { s.active < s.target }
+
+/// Ends the periods that are over by `now`. After three without a task, more
+/// of them change nothing.
+priv fn temporal.internal.PollScaler.count_until(mut s: internal.PollScaler, now: u64) {
+    if now < s.since { return }
+    let over = (now - s.since) / PERIOD_NS
+    s.since += over * PERIOD_NS
+    for _ in 0..std.num.min(over, 3) {
+        s.may_grow = s.tasks >= s.tasks_before * 11 / 10
+        s.tasks_before = s.tasks
+        s.tasks = 0
+    }
+}
+
+/// Whether tasks come so fast that the next poll should be a short one. After a
+/// burst, long ones would be left waiting for a minute.
+pub fn temporal.internal.PollScaler.is_busy(mut s: internal.PollScaler, now: u64) -> bool {
+    s.count_until(now)
+    is_autoscaling(s.behavior) && s.tasks > 1
+}
+
+/// A poll came back with `end`. `gives_advice` says that the server is known to
+/// give advice, though maybe none has come yet. Gives how long the worker waits
+/// before it takes the poll as over, in nanoseconds: 1 second after one that was
+/// refused, and then twice as long each time, up to 10 seconds.
+pub fn temporal.internal.PollScaler.heard(mut s: internal.PollScaler, end: internal.PollEnd, gives_advice: bool, now: u64) -> u64 {
+    if !(end is .Refused) { s.refused = 0 }
+    let .Autoscaling { minimum, maximum, .. } = s.behavior else { return 0 }
+    s.count_until(now)
+    if end is .Task(_) | .TaskOnly { s.tasks += 1 }
+    let may_shrink = s.is_advised || gives_advice
+    let wanted = match end {
+        .Task(by) => if by < 0 { s.target - std.num.min(s.target, (0 - by).to_u64()) } else if s.may_grow { s.target + by.to_u64() } else { s.target },
+        .TaskOnly => s.target,
+        .Nothing => if may_shrink { s.target - 1 } else { s.target },
+        .Refused => if may_shrink { s.target / 2 } else { s.target },
+    }
+    if end is .Task(_) { s.is_advised = true }
+    s.target = std.num.clamp(wanted, minimum, maximum)
+    if !(end is .Refused) { return 0 }
+    s.refused += 1
+    std.num.min(1u64 << std.num.min(s.refused - 1, 4), 10) * 1_000_000_000
+}
+
+/// Where a poll goes.
+@derive(Copy, Eq, Show) pub enum temporal.internal.PollQueue {
+    Normal
+    /// The worker's own queue, for the runs that it keeps in memory.
+    Own
+}
+
+/// All polls of a worker for one kind of task.
+@derive(Eq, Show) pub struct temporal.internal.PollPlan {
+    /// How many of these tasks the worker may have at once.
+    priv slots: u64
+    /// Of the normal queue, and then of the worker's own if it has one.
+    priv queues: Vec<internal.PollScaler>
+    /// How many tasks waited at its own queue when one last came from there.
+    priv own_backlog: u64 = 0
+}
+
+pub fn temporal.internal.PollPlan.new(behavior: PollerBehavior, slots: u64, has_own_queue: bool, now: u64) -> internal.PollPlan {
+    internal.PollPlan { slots, queues: if has_own_queue { [internal.PollScaler.new(behavior, now), internal.PollScaler.new(behavior, now)] } else { [internal.PollScaler.new(behavior, now)] } }
+}
+
+priv fn place_of(on: internal.PollQueue) -> u64 { match on { .Normal => 0, .Own => 1 } }
+
+/// Where the next poll goes, or `.None` if there are enough. With few slots, one
+/// queue mustn't take all of them, so the last one is kept for the queue that
+/// has no poll. While more tasks wait at the worker's own queue than it polls
+/// for there, that goes first. Otherwise it is the one with fewer polls: the
+/// Rust SDK leaves that to chance.
+pub fn temporal.internal.PollPlan.next(p: internal.PollPlan) -> Option<internal.PollQueue> {
+    let normal = p.queues[0].may_poll()
+    if p.queues.len() == 1 { return if normal { .Some(.Normal) } else { .None } }
+    let (at_normal, at_own) = (p.queues[0].active, p.queues[1].active)
+    let own = p.queues[1].may_poll()
+    let own_first = own && p.own_backlog > 1 && p.own_backlog > at_own
+    normal = normal && (at_normal == 0 || (!own_first && (at_own > 0 || at_normal + 1 < p.slots)))
+    own = own && (at_own == 0 || at_normal > 0 || at_own + 1 < p.slots)
+    if normal && own { return .Some(if at_normal < at_own { .Normal } else { .Own }) }
+    if normal { .Some(.Normal) } else if own { .Some(.Own) } else { .None }
+}
+
+/// The same, and counts that poll.
+pub fn temporal.internal.PollPlan.begin(mut p: internal.PollPlan) -> Option<internal.PollQueue> {
+    let on = p.next()
+    if on is .Some(q) { p.queues[place_of(q)].active += 1 }
+    on
+}
+
+/// A poll of `on` is over. Gives how many are left, at both queues.
+pub fn temporal.internal.PollPlan.end(mut p: internal.PollPlan, on: internal.PollQueue) -> u64 {
+    p.queues[place_of(on)].active -= 1
+    p.active()
+}
+
+/// How many polls there are at both queues.
+pub fn temporal.internal.PollPlan.active(p: internal.PollPlan) -> u64 { p.queues.fold(0, { n, s => n + s.active }) }
+
+/// How many there should be at `on`.
+pub fn temporal.internal.PollPlan.target(p: internal.PollPlan, on: internal.PollQueue) -> u64 { p.queues[place_of(on)].target }
+
+/// `internal.PollScaler.is_busy` and `heard`, for `on`.
+pub fn temporal.internal.PollPlan.is_busy(mut p: internal.PollPlan, on: internal.PollQueue, now: u64) -> bool { p.queues[place_of(on)].is_busy(now) }
+pub fn temporal.internal.PollPlan.heard(mut p: internal.PollPlan, on: internal.PollQueue, end: internal.PollEnd, gives_advice: bool, now: u64) -> u64 { p.queues[place_of(on)].heard(end, gives_advice, now) }
+
+/// A task came from `on`, where `waiting` more are.
+pub fn temporal.internal.PollPlan.saw_backlog(mut p: internal.PollPlan, on: internal.PollQueue, waiting: u64) { if on is .Own { p.own_backlog = waiting } }
