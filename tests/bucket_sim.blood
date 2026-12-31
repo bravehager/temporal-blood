@@ -1,0 +1,289 @@
+/// Whole servers whose data is in a bucket, with clients and workers, in
+/// virtual time. A server dies at some request to the bucket, or is paused
+/// while another takes over, and the bucket loses answers and does things late.
+/// Whatever happens, nothing that a client or a worker was told may be undone,
+/// and every workflow has to end as it should.
+///
+/// A server here works in passes as `serve_grpc` does, with the same `pass`,
+/// stores and frontend. Only the sockets are missing: an answer is told when
+/// `pass` lets it out, and lost when its server dies first.
+namespace temporal.tests.bucket_sim
+
+/// Every workflow runs one activity and a timer, and waits for these signals.
+priv const SIGNALS: u64 = 3
+priv const FLOWS: u64 = 3
+priv const WORKERS: u64 = 3
+priv const TIMER: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+
+/// What a client or a worker asks.
+priv enum Ask {
+    Start(u64)
+    Signal(u64, u64)
+    History(u64)
+    WorkflowTask
+    ActivityTask
+    CompleteWorkflowTask(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+    CompleteActivity(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest)
+}
+
+priv enum Told {
+    Run(str)
+    Done
+    Events(Vec<temporal.api.history.v1.HistoryEvent>)
+    Task(Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>)
+    Activity(Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse>)
+    Failed(temporal.Error.Kind)
+}
+
+/// Clients come first, one for each workflow, then the workers.
+priv struct Actor {
+    /// It waits for a server's answer.
+    priv waits: bool = false
+    /// What a worker has to answer yet.
+    priv owes: Option<Ask> = .None
+    /// For a client: how many of its signals the server has.
+    priv signaled: u64 = 0
+    priv ended: bool = false
+}
+
+priv struct Asked {
+    priv who: u64
+    priv ask: Ask
+    /// How much of the history someone had been told when this was asked.
+    priv seen: u64
+    priv told: Told = .Done
+    /// The commit that it waits for.
+    priv commit: Option<u64> = .None
+}
+
+priv struct World {
+    violations: Vec<str> = []
+    priv actors: Vec<Actor>
+    /// By workflow: the run that a client was told of, and the most that anyone
+    /// was told of its history.
+    priv runs: Vec<Option<str>>
+    priv seen: Vec<Vec<Vec<u8>>>
+    /// Tokens of the tasks that workers were told of.
+    priv tasks: Map<Vec<u8>, bool>
+    /// What each server has been asked, the innermost last.
+    priv asked: Vec<Vec<Asked>> = []
+    lives: u64 = 0
+    paused: u64 = 0
+    /// Answers that a server didn't get to give.
+    unheard: u64 = 0
+    /// Servers that found out that they had been replaced.
+    ousted: u64 = 0
+}
+
+priv fn new_world() -> World {
+    World { actors: [Actor {} for _ in 0..FLOWS + WORKERS], runs: [Option<str>.None for _ in 0..FLOWS], seen: [[] for _ in 0..FLOWS], tasks: Map.new() }
+}
+
+fn World.is_over(w: World) -> bool { [w.actors[k].ended for k in 0..FLOWS].all { e => e } }
+
+priv fn flow_id(k: u64) -> str { "flow-$k" }
+priv fn queue() -> Option<temporal.api.taskqueue.v1.TaskQueue> { temporal.internal.task_queue("q") }
+priv fn execution(k: u64) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: flow_id(k) }) }
+
+/// What the workflow's code does after this history.
+priv fn decided(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
+    let (begun, done, fired, signals) = (false, false, false, 0u64)
+    for e in events {
+        match e.event_type {
+            .ActivityTaskScheduled => begun = true,
+            .ActivityTaskCompleted => done = true,
+            .TimerFired => fired = true,
+            .WorkflowExecutionSignaled => signals += 1,
+            _ => {},
+        }
+    }
+    if !begun {
+        return [
+            temporal.api.command.v1.Command { command_type: .ScheduleActivityTask, attributes: .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+                activity_id: "a", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "act" }), task_queue: queue(), start_to_close_timeout: .Some(temporal.internal.to_wire_duration(std.time.seconds(5))),
+            })) },
+            temporal.api.command.v1.Command { command_type: .StartTimer, attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "t", start_to_fire_timeout: .Some(temporal.internal.to_wire_duration(TIMER)) })) },
+        ]
+    }
+    if done && fired && signals == SIGNALS { [temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) }] } else { [] }
+}
+
+/// What `who` asks next.
+priv fn World.next_ask(w: World, who: u64) -> Ask needs { std.sim.TapeCtrl } {
+    if who < FLOWS {
+        // It may repeat a start that it knows of, as a retry on its way does.
+        if w.runs[who].is_none() || std.sim.TapeCtrl.pick(8) == 0 { return .Start(who) }
+        return if w.actors[who].signaled < SIGNALS && std.sim.TapeCtrl.pick(3) > 0 { .Signal(who, w.actors[who].signaled) } else { .History(who) }
+    }
+    if w.actors[who].owes is .Some(answer) { return answer.clone() }
+    if std.sim.TapeCtrl.pick(2) == 0 { .WorkflowTask } else { .ActivityTask }
+}
+
+priv fn done_or_failed(r: Result<(), temporal.Error>) -> Told { match r { .Ok(_) => .Done, .Err(e) => .Failed(e.kind) } }
+
+/// The server's answer.
+priv fn answered(ask: Ask) -> Told needs { temporal.Frontend } {
+    match ask {
+        .Start(k) => match try temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: flow_id(k), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "flow" }), task_queue: queue(), request_id: "start-$k" }) { .Ok(r) => .Run(r.run_id.clone()), .Err(e) => .Failed(e.kind) },
+        .Signal(k, n) => done_or_failed(try temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: execution(k), signal_name: "s$n", request_id: "signal-$k-$n" })),
+        .History(k) => match try final_history_of(k) { .Ok(events) => .Events(events.clone()), .Err(e) => .Failed(e.kind) },
+        .WorkflowTask => match try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: queue(), identity: "w" }) { .Ok(t) => .Task(t.clone()), .Err(e) => .Failed(e.kind) },
+        .ActivityTask => match try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: queue(), identity: "w" }) { .Ok(t) => .Activity(t.clone()), .Err(e) => .Failed(e.kind) },
+        .CompleteWorkflowTask(r) => match try temporal.Frontend.respond_workflow_task_completed(r) { .Ok(_) => .Done, .Err(e) => .Failed(e.kind) },
+        .CompleteActivity(r) => done_or_failed(try temporal.Frontend.respond_activity_task_completed(r)),
+    }
+}
+
+priv fn final_history_of(k: u64) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.Frontend } fails { temporal.Error } {
+    (temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution(k) })?.history ?? temporal.api.history.v1.History {}).events.clone()
+}
+
+priv fn times(events: [temporal.api.history.v1.HistoryEvent], t: temporal.api.enums.v1.EventType) -> u64 {
+    let n: u64 = 0
+    for e in events { if e.event_type == t { n += 1 } }
+    n
+}
+
+/// In nanoseconds, or 0 if there is no such event.
+priv fn time_of(events: [temporal.api.history.v1.HistoryEvent], t: temporal.api.enums.v1.EventType) -> i64 {
+    for e in events { if e.event_type == t && e.event_time is .Some(at) { return at.seconds * 1_000_000_000 + at.nanos.to_i64() } }
+    0
+}
+
+/// How many of the events are in history for good. A workflow task that is
+/// tried again is shown at the end of it and never stored.
+priv fn lasting(events: [temporal.api.history.v1.HistoryEvent]) -> u64 {
+    let n = events.len
+    while n > 0 && events[n - 1].event_type is .WorkflowTaskScheduled | .WorkflowTaskStarted { n -= 1 }
+    n
+}
+
+/// Everything is as it should be in the whole history of a workflow that ended.
+priv fn World.check_ended(mut w: World, k: u64, events: [temporal.api.history.v1.HistoryEvent]) {
+    let signals: Vec<str> = []
+    for e in events { if e.attributes is .Some(.WorkflowExecutionSignaledEventAttributes(a)) { if signals.contains(a.signal_name) { w.violations.push("flow $k has ${a.signal_name} twice") }; signals.push(a.signal_name.clone()) } }
+    if signals.len() != SIGNALS { w.violations.push("flow $k has ${signals.len()} signals") }
+    if times(events, .ActivityTaskScheduled) != 1 || times(events, .ActivityTaskCompleted) != 1 || times(events, .TimerStarted) != 1 || times(events, .TimerFired) != 1 || times(events, .WorkflowExecutionCompleted) != 1 { w.violations.push("flow $k did something not once: ${[e.event_type for e in events]}") }
+    if time_of(events, .TimerFired) - time_of(events, .TimerStarted) < TIMER.ns { w.violations.push("flow $k's timer fired early") }
+}
+
+/// `a` was told to who asked. `answer` is all that anyone outside ever knows of
+/// a server.
+priv fn World.hear(mut w: World, a: Asked) {
+    w.actors[a.who].waits = false
+    match (a.ask, a.told) {
+        (.Start(k), .Run(id)) => {
+            if w.runs[k] is .Some(before) && before != id { w.violations.push("flow $k was told of two runs") }
+            w.runs[k] = .Some(id.clone())
+        },
+        (.Start(k), .Failed(.AlreadyExists)) => w.violations.push("flow $k's own start was refused"),
+        (.Signal(k, _), .Done) => w.actors[k].signaled += 1,
+        (.History(k), .Events(events)) => {
+            let now = [events[i].encode() for i in 0..lasting(events.view_of())]
+            let before = w.seen[k].clone()
+            for i in 0..std.num.min(before.len(), now.len()) { if before[i] != now[i] { w.violations.push("event ${i + 1} of flow $k is another than before"); break } }
+            if now.len() < a.seen { w.violations.push("flow $k had ${a.seen} events when it was asked for, and now has ${now.len()}") }
+            if now.len() > before.len() { w.seen[k] = now }
+            let last = events[events.len() - 1].event_type
+            if last is .WorkflowExecutionCompleted && !w.actors[k].ended { w.actors[k].ended = true; w.check_ended(k, events.view_of()) }
+        },
+        (.WorkflowTask, .Task(.Some(t))) => {
+            if w.tasks.contains(t.task_token) { w.violations.push("two workers got the same workflow task") }
+            w.tasks.insert(t.task_token.clone(), true)
+            let events: Vec<temporal.api.history.v1.HistoryEvent> = if t.history is .Some(h) { h.events.clone() } else { [] }
+            let commands = decided(events.view_of())
+            w.actors[a.who].owes = .Some(.CompleteWorkflowTask(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: t.task_token.clone(), commands }))
+        },
+        (.ActivityTask, .Activity(.Some(t))) => {
+            if w.tasks.contains(t.task_token) { w.violations.push("two workers got the same activity") }
+            w.tasks.insert(t.task_token.clone(), true)
+            w.actors[a.who].owes = .Some(.CompleteActivity(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: t.task_token.clone() }))
+        },
+        // Done, or too late: that task has timed out.
+        (.CompleteWorkflowTask(_), .Done) | (.CompleteWorkflowTask(_), .Failed(.NotFound)) | (.CompleteActivity(_), .Done) | (.CompleteActivity(_), .Failed(.NotFound)) => w.actors[a.who].owes = .None,
+        // It asks again, or for something else.
+        _ => {},
+    }
+}
+
+/// A server is gone, and with it what it didn't get to say.
+priv fn World.hang_up(mut w: World) {
+    if (try w.asked.remove(w.asked.len() - 1)) is .Ok(lost) { for a in lost { w.actors[a.who].waits = false; w.unheard += 1 } }
+}
+
+/// What `pass` does for the innermost server.
+priv fn World.work(mut w: World) needs { temporal.Frontend, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.scheduler.TimeZones, std.sys.Random, std.sys.Clock, std.sim.TapeCtrl } {
+    let _ = try temporal.server.tick(std.sys.Clock.wall())
+    for _ in 0..std.sim.TapeCtrl.pick(4) {
+        let who = std.sim.TapeCtrl.pick(FLOWS + WORKERS)
+        if w.actors[who].waits || w.actors[who].ended { continue }
+        let ask = w.next_ask(who)
+        let seen = if ask is .History(k) { w.seen[k].len() } else { 0 }
+        w.actors[who].waits = true
+        let told = answered(ask)
+        w.asked[w.asked.len() - 1].push(Asked { who, ask, seen, told })
+    }
+}
+
+priv fn World.answer(mut w: World, number: u64, safe: u64) {
+    let line = w.asked.len() - 1
+    let held: Vec<Asked> = []
+    for a in std.mem.replace(mut w.asked[line], []) {
+        let commit = a.commit ?? number
+        let next = Asked { commit: .Some(commit), ..a.clone() }
+        if commit <= safe { w.hear(next) } else { held.push(next) }
+    }
+    w.asked[line] = held
+}
+
+@derive(Copy) struct Setup {
+    disk_bug: temporal.server.persistence.bucket.Bug = .None
+}
+
+/// One server, from when it takes the bucket until it dies.
+priv fn World.live(mut w: World, setup: Setup, depth: u64, last: bool) needs { temporal.server.persistence.objects.Objects, temporal.server.persistence.objects.Climate, temporal.server.Bugs, std.sim.TapeCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.server.persistence.bucket.Lost, temporal.server.Unsaved, bsqlite.Error, std.sys.IoError, temporal.server.persistence.executions.Executions.Error, temporal.server.persistence.tasks.Tasks.Error, temporal.server.persistence.visibility.Visibility.Error } {
+    w.lives += 1
+    let left = temporal.server.persistence.objects.Climate.die_after(if last || std.sim.TapeCtrl.pick(4) == 0 { std.u64.MAX } else { 10 + std.sim.TapeCtrl.pick(150) })
+    defer { let _ = temporal.server.persistence.objects.Climate.die_after(left) }
+    let options = temporal.server.persistence.bucket.Options { waits: false, checkpoint_bytes: 600_000, cache_bytes: 600_000, log_writes: 3, seals: 2, give_up: std.time.seconds(20), bug: setup.disk_bug }
+    provide { temporal.server.persistence.bucket.Requests.InTurn, temporal.server.persistence.bucket.Disk.InBucket(options), std.sys.MemFs } { w.open(setup, depth, last)? }
+}
+
+priv fn World.open(mut w: World, setup: Setup, depth: u64, last: bool) needs { temporal.server.persistence.bucket.Disk, std.sys.Fs, temporal.server.persistence.objects.Objects, temporal.server.persistence.objects.Climate, temporal.server.Bugs, std.sim.TapeCtrl, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { temporal.server.persistence.bucket.Lost, temporal.server.Unsaved, bsqlite.Error, std.sys.IoError, temporal.server.persistence.executions.Executions.Error, temporal.server.persistence.tasks.Tasks.Error, temporal.server.persistence.visibility.Visibility.Error } {
+    provide { temporal.server.persistence.bucket.FileOnDisk("/temporal.db"), temporal.server.persistence.sqlite.Connection.FileWithoutLog("/temporal.db"), temporal.server.Persistence.InBucket, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } {
+        w.asked.push([])
+        defer w.hang_up()
+        let under_way: Vec<temporal.server.persistence.bucket.Job> = []
+        for _ in 0..if last { 3_000u64 } else { 20 + std.sim.TapeCtrl.pick(80) } {
+            if last && w.is_over() { break }
+            let went = try temporal.server.pass(mut w, { mut w => w.work() }, { _ => true }, { mut w, number, safe => w.answer(number, safe) })
+            if went is .Err(why) { if why.taken { w.ousted += 1 }; fail why.clone() }
+            std.sys.Clock.Test.advance(std.time.millis(match std.sim.TapeCtrl.pick(12) { 0 => 1_000, 1 => 3_000, 2 => if std.sim.TapeCtrl.pick(4) == 0 { 11_000 } else { 100 }, _ => 10 }))
+            for _ in 0..std.sim.TapeCtrl.pick(4) {
+                if !under_way.is_empty() && std.sim.TapeCtrl.pick(2) == 0 {
+                    if (try under_way.swap_remove(std.sim.TapeCtrl.pick(under_way.len()))) is .Ok(job) { temporal.server.persistence.bucket.Disk.run(job) }
+                } else if temporal.server.persistence.bucket.Disk.next_job() is .Some(job) { under_way.push(job) }
+            }
+            // It is paused, and another server starts meanwhile.
+            if !last && depth < 2 && std.sim.TapeCtrl.pick(40) == 0 {
+                w.paused += 1
+                let _: Option<()> = try w.live(setup, depth + 1, false)
+            }
+        }
+    }
+}
+
+/// Servers one after another in a rough bucket, and one more in fair weather,
+/// with which every workflow has to end.
+fn simulate(seed: u64, setup: Setup) -> World needs { temporal.server.Bugs } {
+    let w = new_world()
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, temporal.testing.internal.SeededRandom, temporal.server.persistence.objects.Objects.Simulated(temporal.server.persistence.objects.ROUGH) } {
+        std.sim.TapeCtrl.seed(seed)
+        for _ in 0..6 { let _: Option<()> = try w.live(setup, 0, false) }
+        temporal.server.persistence.objects.Climate.set(temporal.server.persistence.objects.FAIR)
+        let ended: Option<()> = try w.live(setup, 0, true)
+        if ended.is_none() { w.violations.push("a server failed in fair weather") }
+        if !w.is_over() { w.violations.push("not every workflow ended: ${[a.ended for a in w.actors]}") }
+    }
+    w
+}

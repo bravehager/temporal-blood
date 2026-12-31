@@ -3,6 +3,7 @@
 //!
 //!     temporal-perf-rust worker ADDRESS QUEUE
 //!     temporal-perf-rust load ADDRESS QUEUE KIND N OPEN SECONDS
+//!     temporal-perf-rust calls ADDRESS QUEUE OPEN SECONDS
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
 use std::{
@@ -127,6 +128,25 @@ async fn one(c: &Client, queue: &str, kind: &str, n: u64, id: String) -> anyhow:
     Ok(())
 }
 
+/// The time that is at `q`, from 0 to 1, in `took`.
+fn at(took: &[Duration], q: f64) -> f64 {
+    took[((took.len() - 1) as f64 * q) as usize].as_secs_f64() * 1000.0
+}
+
+/// How long a start, a signal and an update each take, one after the other, on
+/// workflows that then end.
+async fn calls(c: &Client, queue: &str, id: String) -> anyhow::Result<[Duration; 3]> {
+    let begun = Instant::now();
+    let h = c.start_workflow(Counter::run, 2, WorkflowStartOptions::new(queue, id).build()).await?;
+    let started = begun.elapsed();
+    h.signal(Counter::bump, (), WorkflowSignalOptions::default()).await?;
+    let signaled = begun.elapsed();
+    h.execute_update(Counter::add, (), WorkflowExecuteUpdateOptions::default()).await?;
+    let updated = begun.elapsed();
+    h.get_result(WorkflowGetResultOptions::default()).await?;
+    Ok([started, signaled - started, updated - signaled])
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -165,8 +185,31 @@ async fn main() -> anyhow::Result<()> {
             }
             let all = from.elapsed().as_secs_f64();
             took.sort();
-            let at = |q: f64| took[((took.len() - 1) as f64 * q) as usize].as_secs_f64() * 1000.0;
-            println!("{} done, {:.1} a second, p50 {:.1} ms, p99 {:.1} ms", took.len(), took.len() as f64 / all, at(0.5), at(0.99));
+            println!("{} done, {:.1} a second, p50 {:.1} ms, p99 {:.1} ms", took.len(), took.len() as f64 / all, at(&took, 0.5), at(&took, 0.99));
+        }
+        "calls" => {
+            let (queue, open, seconds): (String, u64, u64) = (args[2].clone(), args[3].parse()?, args[4].parse()?);
+            let c = Arc::new(c);
+            let from = Instant::now();
+            let tasks = (0..open).map(|k| {
+                let (c, queue) = (c.clone(), queue.clone());
+                tokio::spawn(async move {
+                    let mut took = vec![];
+                    while from.elapsed() < Duration::from_secs(seconds) || took.is_empty() {
+                        took.push(calls(&c, &queue, format!("calls-{k}-{}", took.len())).await?);
+                    }
+                    anyhow::Ok(took)
+                })
+            });
+            let mut all = vec![];
+            for t in futures::future::join_all(tasks).await {
+                all.extend(t??);
+            }
+            for (i, what) in ["start", "signal", "update"].into_iter().enumerate() {
+                let mut took: Vec<_> = all.iter().map(|t| t[i]).collect();
+                took.sort();
+                println!("{what}: p50 {:.1} ms, p99 {:.1} ms", at(&took, 0.5), at(&took, 0.99));
+            }
         }
         _ => {
             let h = c.get_workflow_handle::<Steps>(args[2].clone());
