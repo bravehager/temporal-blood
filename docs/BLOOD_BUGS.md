@@ -15,6 +15,7 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` and `Activity.WithRunners` in `pkg/temporal/code_runners.blood` have to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 | [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 | [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
+| [Small blocks that another thread frees aren't used again](#12-small-blocks-that-another-thread-frees-arent-used-again) | Found in an experiment with a server that keeps its records in a bucket. It grew by 20 KB for each closed workflow, until the thread that made the records freed them too |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -825,3 +826,83 @@ Not traced. `--self-profile` says `asks: 0 hit, 1 fresh, 0 stale` after the edit
 
 **Kind**
 - Slow compile
+
+## 12. Small blocks that another thread frees aren't used again
+
+Title: [runtime] A slab with one block in use never reuses the blocks that other threads freed, so memory grows with every survivor
+
+Labels: `bug`, `runtime`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`, and 0.0.26 as well
+
+**Platform**
+Linux x86_64
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Env, .Fs, .Stdio, .Scheduler, .Process] }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+priv fn rss() -> str needs { std.sys.Fs } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => return "?" }
+    for line in status.lines() { if line.starts_with("VmRSS:") { return line.clone() } }
+    "?"
+}
+
+/// Each round makes 1,000 vectors of 48 bytes and keeps one of them. The others
+/// are freed here, or by a task that runs on another thread.
+priv fn rounds(elsewhere: bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let ch = std.sync.Channel.new<Vec<Vec<u8>>>(4)
+    let kept: Vec<Vec<u8>> = []
+    scope {
+        let t = fork { let n: u64 = 0; while (try ch.recv()) is .Ok(all) { n += all.len() }; n }
+        for round in 0..20_000u64 {
+            let all: Vec<Vec<u8>> = []
+            for i in 0..1_000u64 { all.push(Vec.filled(48, 1u8)) }
+            kept.push(all.pop() ?? [])
+            if elsewhere { ch.send(move all) }
+            if round % 5_000 == 4_999 { std.sys.Stdio.eprintln("elsewhere=$elsewhere round ${round + 1}: kept ${kept.len()} of 48 bytes, ${rss()}") }
+        }
+        ch.close()
+        let _ = t.join_ok()
+    }
+    std.sync.Channel.release(move ch)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { rounds(false); rounds(true) }
+    0
+}
+```
+
+**Command**
+```sh
+blood build repro.main --release -o repro && ./repro
+BLOOD_RT_NOCACHE=1 ./repro
+```
+
+**Expected vs actual**
+- Expected: about 5 MB both ways. 20,000 vectors of 48 bytes are kept, which is 1 MB.
+- Actual: when another thread frees the rest, each vector that is kept takes 22 KB:
+
+| Rounds | Freed by the same thread | Freed by another | By another, `BLOOD_RT_NOCACHE=1` |
+|---|---|---|---|
+| 5,000 | 3 MB | 113 MB | 4 MB |
+| 10,000 | 4 MB | 224 MB | 4 MB |
+| 20,000 | 4 MB | 445 MB | 5 MB |
+
+**Cause**
+From the comments in `std/rt/slab.blood`. Blocks of 16, 32 and 64 bytes come from slabs of 16 KB that belong to a thread. A block that the owner frees goes on the slab's free list. One that another thread frees is only counted (`SLAB_REMOTE`), and the slab is used again once every block has come back (`slab_find_empty`). So one block that stays in use keeps its slab, and with it the hundreds that were freed. A program in which one thread makes records and another writes and frees them has that all the time.
+
+The owner could take such blocks back when it runs out: `SLAB_RFREED` has a bit for each.
+
+**Kind**
+- Memory grows without a bound
