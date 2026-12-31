@@ -1,0 +1,188 @@
+/// The app's workflows.
+namespace bench
+
+fn quick() -> temporal.ActivityOptions { temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) } }
+
+/// Gives up after ten minutes, however many attempts that was.
+fn for_ten_minutes() -> temporal.ActivityOptions {
+    temporal.ActivityOptions { close_timeouts: .ScheduleAndStartToClose { schedule_to_close: std.time.seconds(600), start_to_close: std.time.seconds(10) } }
+}
+
+fn hours(n: i64) -> std.time.Duration { std.time.seconds(n * 3600) }
+fn days(n: i64) -> std.time.Duration { hours(n * 24) }
+
+// ---------------------------------------------------------------------------
+// Orders
+
+/// Reserves, charges, waits an hour in which the customer can cancel, ships,
+/// and sends a receipt.
+@derive(temporal.WorkflowFunction)
+pub fn place_order(order: Order) -> Receipt needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if order.lines.is_empty() { fail final_failure("InvalidOrder", "the order is empty") }
+    let cents: u64 = 0
+    for line in order.lines { cents += line.quantity * line.cents }
+    let tracking = ship_paid(order, cents)?
+    let email = Email { to: order.customer.email.clone(), subject: "Your order ${order.id}", body: "$tracking: $cents cents" }
+    let options = temporal.ActivityOptions { retry: temporal.RetryPolicy { maximum_attempts: .Some(3) }, ..quick() }
+    let emailed = try { Work.execute_send_email(email, options)?; true } catch { temporal.Failure { .. } => false, _ => ? }
+    Receipt { order_id: order.id.clone(), cents, tracking, emailed }
+}
+
+/// If it fails or is canceled before it has shipped, it undoes what it did,
+/// the last step first.
+fn ship_paid(order: Order, cents: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Work.execute_reserve_stock(order, quick())?
+    errdefer { provide { temporal.Workflow.Detached } { Work.execute_release_stock(order.id, quick()) ?? () } }
+    Work.execute_charge_card(Charge { id: order.id.clone(), card: order.customer.card.clone(), cents }, quick())?
+    errdefer { provide { temporal.Workflow.Detached } { Work.execute_refund_card(order.id, quick()) ?? () } }
+    temporal.Workflow.sleep(hours(1))?
+    Work.execute_create_shipment(order, for_ten_minutes())?
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+
+pub struct Membership { pub status: SubscriptionStatus, pub canceled: bool = false }
+
+/// Two weeks of trial, then twelve payments, one for each month.
+@derive(temporal.WorkflowDefinition)
+pub service SubscribeWorkflow {
+    @temporal.init   fn init(subscription: Subscription) -> Membership;
+    @temporal.run    fn run(state: temporal.State<Membership>, subscription: Subscription) -> SubscriptionStatus fails { temporal.Suspend, temporal.Canceled };
+    @temporal.signal fn change_plan(mut m: Membership, plan: str);
+    @temporal.signal fn cancel_subscription(mut m: Membership);
+    @temporal.query  fn current_status(m: Membership) -> SubscriptionStatus;
+}
+
+fn price(plan: str) -> u64 { match plan { "basic" => 900, "pro" => 2900, _ => 4900 } }
+
+pub layer SubscribeWorkflow.Live: SubscribeWorkflow needs { temporal.Workflow } {
+    fn init(subscription: Subscription) -> Membership { Membership { status: SubscriptionStatus { state: "trial", plan: subscription.plan.clone(), charges: 0 } } }
+    fn run(state: temporal.State<Membership>, subscription: Subscription) -> SubscriptionStatus fails { temporal.Suspend, temporal.Canceled } {
+        if state.wait_until_within(days(14), { m => m.canceled })? { return ended(state, "canceled") }
+        state.update { mut m => m.status.state = "active" }
+        for month in 1..13 {
+            let charge = Charge { id: "${subscription.id}-$month", card: subscription.customer.card.clone(), cents: price(state.read { m => m.status.plan.clone() }) }
+            Work.execute_charge_card(charge, quick()) catch { temporal.Failure { .. } => return ended(state, "unpaid"), _ => ? }
+            state.update { mut m => m.status.charges += 1 }
+            if state.wait_until_within(days(30), { m => m.canceled })? { return ended(state, "canceled") }
+        }
+        ended(state, "completed")
+    }
+    fn change_plan(mut m: Membership, plan: str) { m.status.plan = plan.clone() }
+    fn cancel_subscription(mut m: Membership) { m.canceled = true }
+    fn current_status(m: Membership) -> SubscriptionStatus { m.status.clone() }
+}
+
+fn ended(state: temporal.State<Membership>, how: str) -> SubscriptionStatus needs { temporal.Workflow } {
+    state.update { mut m => m.status.state = how.clone(); m.status.clone() }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn subscribe(state: temporal.State<Membership>) -> SubscribeWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { SubscribeWorkflow.Live } { SubscribeWorkflow.serve(state)? }
+}
+
+// ---------------------------------------------------------------------------
+// The end of a month
+
+/// Waits an hour for late sales, then reports what a region sold.
+@derive(temporal.WorkflowFunction)
+pub fn close_region(place: Region) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    try {
+        temporal.Workflow.sleep(hours(1))?
+        Work.execute_build_report(place, quick())?
+    } catch {
+        temporal.Canceled { reason, details } => {
+            provide { temporal.Workflow.Detached } { Work.execute_record_decision(Record { subject: place.name.clone(), text: "canceled" }, quick())? }
+            fail temporal.Canceled { reason: reason.clone(), details: details.clone() }
+        },
+        _ => ?,
+    }
+}
+
+/// Closes every region at once, and mails a summary.
+@derive(temporal.WorkflowFunction)
+pub fn close_month(close: Close) -> Summary needs { temporal.Workflow } fails { temporal.ChildWorkflowStartError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let id = temporal.Workflow.info().workflow_id
+    let results = temporal.all(close.regions) { name =>
+        let place = Region { month: close.month.clone(), name: name.clone() }
+        try { Option.Some(close_region.execute_child(place, id: "$id-$name")?) } catch { temporal.Failure { .. } => .None, _ => ? }
+    }?
+    let summary = Summary { cents: 0, failed: [close.regions[i].clone() for i in 0..results.len() if results[i].is_none()] }
+    for cents in results { summary.cents += cents ?? 0 }
+    if !close.regions.is_empty() && summary.failed.len() == close.regions.len() { fail final_failure("NothingClosed", "no region could be closed") }
+    Work.execute_send_email(Email { to: "books@example.com", subject: "${close.month} is closed", body: "${summary.cents} cents" }, quick())?
+    summary
+}
+
+// ---------------------------------------------------------------------------
+// Imports
+
+/// Processes all parts at once, and merges them in their order.
+@derive(temporal.WorkflowFunction)
+pub fn import_rows(job: Import) -> ImportResult needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let parts = temporal.all(job.parts) { part => Work.execute_process_part(part, for_ten_minutes())? }?
+    Work.execute_merge_parts(Merge { import_id: job.id.clone(), parts }, quick())?
+}
+
+// ---------------------------------------------------------------------------
+// Expenses
+
+pub struct Approval { pub approver: Option<str> = .None, pub decision: Option<Decision> = .None }
+
+/// Asks for a decision, with a reminder after a day. After three days without
+/// one, the expense is rejected.
+@derive(temporal.WorkflowDefinition)
+pub service ApproveExpenseWorkflow {
+    @temporal.run    fn run(state: temporal.State<Approval>, expense: Expense) -> Decision fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.update fn approve(state: temporal.State<Approval>, by: str) fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "approve") fn check_approve(a: Approval, by: str) fails { temporal.Failure };
+    @temporal.update fn reject(state: temporal.State<Approval>, rejection: Rejection) fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.validator(of: "reject") fn check_reject(a: Approval, rejection: Rejection) fails { temporal.Failure };
+}
+
+pub layer ApproveExpenseWorkflow.Live: ApproveExpenseWorkflow needs { temporal.Workflow } {
+    fn run(state: temporal.State<Approval>, expense: Expense) -> Decision fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let cents: u64 = 0
+        for item in expense.items { cents += item.cents }
+        let reminded = false
+        if cents < 5000 {
+            state.update { mut a => a.decision = .Some(Decision { state: "approved", by: "policy", reminded: false }) }
+        } else {
+            let approver = Work.execute_find_approver(expense.employee, quick())?
+            state.update { mut a => a.approver = .Some(approver.clone()) }
+            if !state.wait_until_within(days(1), { a => a.decision.is_some() })? {
+                reminded = true
+                Work.execute_send_email(Email { to: approver.clone(), subject: "Expense ${expense.id} waits for you", body: "Please decide within two days" }, quick())?
+                if !state.wait_until_within(days(2), { a => a.decision.is_some() })? {
+                    state.update { mut a => a.decision = .Some(Decision { state: "rejected", by: "nobody", reminded: false }) }
+                }
+            }
+        }
+        let made = state.read { a => a.decision.clone() } ?? { fail final_failure("Undecided", "no decision") }
+        Work.execute_record_decision(Record { subject: expense.id.clone(), text: "${made.state} by ${made.by}" }, quick())?
+        // Paid with the next batch.
+        temporal.Workflow.sleep(hours(1))?
+        Decision { reminded, ..made }
+    }
+    fn approve(state: temporal.State<Approval>, by: str) fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { decide(state, "approved", by)? }
+    fn check_approve(a: Approval, by: str) fails { temporal.Failure } { check_open(a)? }
+    fn reject(state: temporal.State<Approval>, rejection: Rejection) fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { decide(state, "rejected", rejection.by)? }
+    fn check_reject(a: Approval, rejection: Rejection) fails { temporal.Failure } { check_open(a)? }
+}
+
+fn decide(state: temporal.State<Approval>, how: str, by: str) needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    state.wait_until { a => a.approver.is_some() }?
+    if state.read({ a => a.approver != .Some(by.clone()) }) { fail temporal.Failure.from_kind("WrongPerson", "$by can't decide this") }
+    state.update { mut a => a.decision = .Some(Decision { state: how.clone(), by: by.clone(), reminded: false }) }
+}
+
+fn check_open(a: Approval) fails { temporal.Failure } {
+    if a.decision is .Some(d) { fail temporal.Failure.from_kind("AlreadyDecided", "already ${d.state}") }
+}
+
+@derive(temporal.WorkflowWorker)
+pub fn approve_expense(state: temporal.State<Approval>) -> ApproveExpenseWorkflow.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    provide { ApproveExpenseWorkflow.Live } { ApproveExpenseWorkflow.serve(state)? }
+}
