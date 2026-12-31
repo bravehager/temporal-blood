@@ -469,38 +469,65 @@ A query replays a closed run, so if you query those, wait until they are gone to
 
 `each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/testing/deploys_tests.blood) one for each way to deploy it.
 
-## With signals and updates
+## With a client
 
 A workflow with handlers needs a client. `simulate`, `each_fault`, `each_termination`, `each_cancellation`, `each_reset`, `each_upgrade` and `execute_locally` each have a form that takes one:
 
 ```blood
-test "no guest is lost, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
-    provide { temporal.testing.Simulated, Desk.Live, Desk.Worker } {
-        let h = temporal.testing.simulate_with_client(mut tape, party_workflow, true, { h =>
-            h.invite("Cy")?
-            h.close()?
+test "a plan can be changed after the third charge" {
+    provide { temporal.testing.Simulated, Ledger.Memory, Bank.Live, Bank.Worker } {
+        let end = temporal.testing.execute_locally_with_client(subscription_workflow, 4, { h =>
+            temporal.testing.sleep(std.time.seconds(70 * 86_400))?
+            assert h.charges()? == 3
+            h.change("gold")?
+            h.result()?
         })?
-        assert h.result()? == "<Cy>"
+        assert end == "4 charges, ends on gold"
     }
 }
 ```
 
-The calls stay in order. `simulate_with_client` makes each at a random moment, and the others make it once nothing else is ready. A call that fails is made again, and one that comes after the workflow closed does nothing.
+This is client code as you'd write it anywhere. It runs beside the workflow, and what it returns is what the function returns. With the handle, it can signal the workflow, update it, query it, cancel it and wait for its result. `temporal.testing.sleep` lets time pass, which takes no real time. If the client returns first, the simulation goes on until the workflow has closed.
 
-The client only says which signals, updates and cancels to send. It runs before the workflow does, so it can't query the workflow or wait for its result. The handle that comes back has the result.
+`execute_locally_with_client` makes a call once nothing else is ready. So after a `sleep`, the client sees all that was due by then. The `each_*` functions do the same, except for the one thing that goes wrong.
 
-Send an update with `h.handle.send_update(..)`, which doesn't wait. The simulated client then does what a real one does: it waits, asks again, and sends the update again if the server lost it. The next call is made once the update is answered. Ask the update's handle for its `outcome()` after the simulation:
+### When things are late
+
+In `simulate_with_client` they often are. A client there looks until it sees what it waits for, as a real one would:
 
 ```blood
-let sent: Vec<temporal.UpdateHandle<str>> = []
-let h = temporal.testing.simulate_with_client(mut tape, tab_workflow, temporal.NoValue {}, { h =>
-    sent.push(h.handle.send_update(TabWorkflow.updates().buy, "tea")?)
-    h.close()?
-})?
-assert sent[0].outcome()? is .Some(_)
+test "a plan can be changed after the third charge, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { temporal.testing.Simulated, Ledger.Memory, Bank.Live, Bank.Worker } {
+        let end = temporal.testing.simulate_with_client(mut tape, subscription_workflow, 4, { h =>
+            while h.charges()? < 3 { temporal.testing.sleep(std.time.seconds(86_400))? }
+            h.change("gold")?
+            h.result()?
+        })?
+        assert end == "4 charges, ends on gold"
+    }
+}
 ```
 
-A real client gives up after ten tries or ten seconds of failed calls. `outcome()` then fails as its call did. [client_tests.blood](../pkg/testing/client_tests.blood) has more.
+The seed decides which of the things that are ready come before a call, such as the workflow's first task or the end of an activity. It doesn't decide when the client calls: that is at once. For a call that may come at any time, say so with `temporal.testing.sleep_up_to`. It waits up to so long, and the seed says how long:
+
+```blood
+temporal.testing.sleep_up_to(std.time.seconds(30 * 86_400))?
+h.change("gold")?
+```
+
+Each look is a query, and each step takes time to simulate. In the `each_*` functions, every call is also one more place for something to go wrong. There, one `sleep` for long enough is better than a loop.
+
+### What a call does
+
+- One that fails on the way is made again, as a real client does. A real one gives up after ten tries or ten seconds, and this one doesn't.
+- A query is answered as by Temporal's server: with the state after all that the workflow has been told, and also once it has closed. While the workflow's tasks keep failing, or no worker is there, Temporal refuses a query. The simulated client then asks again.
+- A signal that comes after the workflow has closed fails with `NotFound`. A test in which that can happen has to expect it. If `each_termination` or `each_cancellation` stopped the workflow, a late signal does nothing instead, since your client can't know of that. An update or `result()` still says what happened.
+- `h.handle.send_update(..)` doesn't wait, so several updates can be open at once. Ask its handle for the `result()` later. If the server loses the update, it is sent again.
+- The client can't start, terminate, reset, describe or list workflows.
+
+The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`.
+
+[acting_client_tests.blood](../pkg/testing/acting_client_tests.blood) and [client_tests.blood](../pkg/testing/client_tests.blood) have more.
 
 ## With child workflows
 

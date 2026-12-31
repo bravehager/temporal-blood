@@ -1,0 +1,219 @@
+/// A client that acts on what it hears from the workflow while that runs.
+namespace temporal.testing.acting_client_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Bank { fn charge(plan: str) -> str; fn remind(); }
+pub service Ledger { fn add(line: str); fn all() -> Vec<str>; }
+priv fn empty() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+pub layer Ledger.Memory: Ledger {
+    let made: std.sync.Mutex<Vec<str>> = empty()
+    fn add(line: str) { made.with { mut m => m.push(line.clone()) } }
+    fn all() -> Vec<str> { made.with { m => m.clone() } }
+}
+pub layer Bank.Live: Bank needs { Ledger } {
+    fn charge(plan: str) -> str { Ledger.add(plan); "paid $plan" }
+    fn remind() { Ledger.add("reminder") }
+}
+
+pub struct Plan { pub plan: str = "basic", pub charges: u64 = 0, pub reminded: bool = false, pub approved: bool = false, pub over: bool = false }
+
+@derive(temporal.WorkflowDefinition)
+pub service Subscription {
+    @temporal.run    fn run(state: temporal.State<Plan>, months: u64) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+    @temporal.signal fn change(mut s: Plan, plan: str);
+    @temporal.query  fn charges(s: Plan) -> u64;
+    @temporal.query  fn reminded(s: Plan) -> bool;
+    @temporal.update fn approve(state: temporal.State<Plan>, by: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled };
+}
+pub layer Subscription.Live: Subscription needs { temporal.Workflow } {
+    fn run(state: temporal.State<Plan>, months: u64) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        for _ in 0..months {
+            let plan = state.read { s => s.plan.clone() }
+            let _ = Bank.execute_charge(plan, temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+            state.update { mut s => s.charges += 1 }
+            temporal.Workflow.sleep(days(30))?
+        }
+        Bank.execute_remind(temporal.ActivityOptions { close_timeouts: .StartToClose(std.time.seconds(10)) })?
+        state.update { mut s => s.reminded = true }
+        state.wait_until { s => s.approved }?
+        state.read { s => "${s.charges} charges, ends on ${s.plan}" }
+    }
+    fn change(mut s: Plan, plan: str) { s.plan = plan.clone() }
+    fn charges(s: Plan) -> u64 { s.charges }
+    fn reminded(s: Plan) -> bool { s.reminded }
+    fn approve(state: temporal.State<Plan>, by: str) -> str fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { state.update { mut s => s.approved = true }; "thanks, $by" }
+}
+@derive(temporal.WorkflowWorker)
+pub fn subscription(state: temporal.State<Plan>) -> Subscription.Served needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { provide { Subscription.Live } { Subscription.serve(state)? } }
+
+priv const DAY: i64 = 86_400
+priv fn days(n: i64) -> std.time.Duration { std.time.seconds(n * DAY) }
+priv layer Shop = { temporal.testing.Simulated, Ledger.Memory, Bank.Live, Bank.Worker }
+
+test "a client waits, asks, and does something about the answer" {
+    provide { Shop } {
+        let end = temporal.testing.execute_locally_with_client(subscription_workflow, 4) { h =>
+            temporal.testing.sleep(days(70))?
+            assert h.charges()? == 3
+            assert std.sys.Clock.wall() == temporal.internal.later(temporal.internal.epoch(), days(70))
+            h.change("gold")?
+            temporal.testing.sleep(days(60))?
+            assert h.reminded()?
+            assert h.approve("Ann")? == "thanks, Ann"
+            let end = h.result()?
+            // A workflow that has closed still answers.
+            assert h.charges()? == 4
+            end
+        }?
+        assert end == "4 charges, ends on gold"
+        std.test.assert_eq("ledger", Ledger.all(), ["basic", "basic", "basic", "gold", "reminder"])
+    }
+}
+
+/// Changes the plan once it has seen three charges, and approves once it has seen
+/// the reminder. Returns the result, and when it saw what.
+priv fn follow(h: Subscription.Handle) -> (str, Vec<i64>) needs { temporal.testing.Simulation, temporal.Frontend, std.tasks.Tasks, std.sys.Random, std.sys.Clock } fails { temporal.Error, temporal.QueryError, temporal.Failure, temporal.Canceled } {
+    let seen: Vec<i64> = []
+    while h.charges()? < 3 { temporal.testing.sleep(days(1))? }
+    seen.push(std.sys.Clock.wall().ns)
+    h.change("gold")?
+    while !h.reminded()? { temporal.testing.sleep(days(1))? }
+    seen.push(std.sys.Clock.wall().ns)
+    let _ = h.approve("Ann")?
+    (h.result()?, seen)
+}
+
+test "a client sees what it waits for, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { Shop } {
+        let (end, _) = temporal.testing.simulate_with_client(mut tape, subscription_workflow, 4) { h => follow(h)? }?
+        std.test.assert_eq("end", end, "4 charges, ends on gold")
+        assert Ledger.all().contains("gold")
+    }
+}
+
+/// Two threads, and still one course of events.
+test "one seed is one run, with what the client saw" (seed: u64) {
+    let runs: Vec<str> = []
+    for _ in 0..2 {
+        provide { Shop } {
+            let tape = std.tape.fresh(seed)
+            let (_, seen) = temporal.testing.simulate_with_client(mut tape, subscription_workflow, 4) { h => follow(h)? }?
+            runs.push("$seen ${Ledger.all()} ${std.sys.Clock.wall().ns}")
+        }
+    }
+    std.test.assert_eq("runs", runs[0], runs[1])
+}
+
+/// Changes the plan at one time and approves at another, without looking.
+priv fn just_go(h: Subscription.Handle) -> str needs { temporal.testing.Simulation, temporal.Frontend, std.tasks.Tasks, std.sys.Random } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
+    temporal.testing.sleep(days(40))?
+    h.change("gold")?
+    temporal.testing.sleep(days(30))?
+    let _ = h.approve("Ann")?
+    h.result()?
+}
+
+test "a client sees what it waits for, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { Shop } {
+            let end = faults.simulate_with_client(subscription_workflow, 2) { h => just_go(h)? }?
+            assert end == "2 charges, ends on gold"
+        }
+    }
+    assert faults.report().repeated("charge") > 0
+}
+
+test "a client is answered wherever its workflow is reset to" {
+    let resets = temporal.testing.each_reset()
+    while resets.next()? {
+        provide { Shop } {
+            let end = resets.simulate_with_client(subscription_workflow, 2) { h => just_go(h)? }?
+            assert end == "2 charges, ends on gold"
+        }
+    }
+    assert resets.count() > 5
+}
+
+/// `just_go`, as text, if it goes wrong.
+priv fn heard(h: Subscription.Handle) -> str needs { temporal.testing.Simulation, temporal.Frontend, std.tasks.Tasks, std.sys.Random } {
+    try { just_go(h)? } catch { temporal.Failure { message, .. } => message.clone(), temporal.Canceled { .. } => "canceled", temporal.Error { kind, .. } => "$kind" }
+}
+
+/// The change to gold comes too late in most of these runs, and that is no error:
+/// the client can't know. The rest it is told.
+test "a client hears that its workflow was stopped" {
+    let all: Set<str> = Set.new()
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? { provide { Shop } { let _ = all.insert(terminations.simulate_with_client(subscription_workflow, 2) { h => heard(h) }?) } }
+    std.test.assert_eq("terminated", all.len(), 2)
+    assert all.contains("2 charges, ends on gold") && all.contains("Kind.NotFound")
+    let cancellations = temporal.testing.each_cancellation()
+    let canceled: Set<str> = Set.new()
+    while cancellations.next()? { provide { Shop } { let _ = canceled.insert(cancellations.simulate_with_client(subscription_workflow, 2) { h => heard(h) }?) } }
+    // The last is what a server says of an update if the task that has it fails.
+    std.test.assert_eq("canceled", canceled.len(), 3)
+    assert canceled.contains("2 charges, ends on gold") && canceled.contains("Kind.NotFound") && canceled.contains("Kind.FailedPrecondition")
+}
+
+test "a client and a workflow that wait for each other are told so" {
+    provide { Shop } {
+        let got = temporal.testing.execute_locally_with_client(subscription_workflow, 1) { h => h.result()? } catch { temporal.Error { message, .. } => message.clone(), _ => ? }
+        std.test.assert_eq("told", got, "the simulation is over: workflow Subscription waits for something that never comes, and its client waits for it")
+    }
+}
+
+test "a late signal fails, as for a real client" {
+    provide { Shop } {
+        let kind = temporal.testing.execute_locally_with_client(subscription_workflow, 0) { h =>
+            let _ = h.approve("Ann")?
+            let _ = h.result()?
+            if (try h.change("gold")) is .Err(e) { "${e.kind}" } else { "sent" }
+        }?
+        assert kind == "Kind.NotFound"
+    }
+}
+
+test "a client can come at any moment" {
+    let first: Set<str> = Set.new()
+    for seed in 0..60 {
+        provide { Shop } {
+            let tape = std.tape.fresh(seed)
+            let _ = temporal.testing.simulate_with_client(mut tape, subscription_workflow, 3, { h =>
+                temporal.testing.sleep_up_to(days(90))?
+                h.change("gold")?
+                while !h.reminded()? { temporal.testing.sleep(days(5))? }
+                h.approve("Ann")?
+            }, during: temporal.testing.Conditions {})?
+            let _ = first.insert("${Ledger.all().find_index({ x => x == "gold" })}")
+        }
+    }
+    // The first charge comes at once. Any of the others can be the first with gold, or none.
+    assert first.contains("Option.Some { value: 1 }") && first.contains("Option.Some { value: 2 }") && first.contains("Option.None")
+}
+
+test "a client is for the closure only" {
+    provide { Shop } {
+        let kept: Vec<Subscription.Handle> = []
+        temporal.testing.execute_locally_with_client(subscription_workflow, 0) { h => kept.push(h.clone()); let _ = h.approve("Ann")? }?
+        let why = kept[0].charges() catch { temporal.Error { message, .. } => { assert message.contains("in the closure"); 0 }, _ => ? }
+        assert why == 0
+        assert (try temporal.testing.sleep(days(1))) is .Err(_)
+    }
+}
+
+/// Signals from an activity, which it does through the test's client.
+priv layer Bank.Meddles: Bank needs { temporal.Frontend, std.sys.Random, Ledger } {
+    fn charge(plan: str) -> str {
+        let h: Subscription.Handle = Subscription.Handle.opened("simulated", .None)
+        if (try h.change("gold")) is .Err(e) { Ledger.add(e.message) }
+        "paid"
+    }
+    fn remind() {}
+}
+test "an activity can't use the client" {
+    provide { temporal.testing.Simulated, Ledger.Memory, Bank.Meddles, Bank.Worker } {
+        temporal.testing.execute_locally_with_client(subscription_workflow, 1) { h => let _ = h.approve("Ann")? }?
+        std.test.assert_eq("told", Ledger.all(), ["an activity can't use the client of a simulated workflow"])
+    }
+}
