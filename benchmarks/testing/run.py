@@ -209,7 +209,7 @@ def versions():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=60, help="how long each command takes, about")
     parser.add_argument("--work", type=Path, default=None, help="an empty directory for the projects, kept afterward")
     options = parser.parse_args()
@@ -223,7 +223,7 @@ def main():
         python_dev, python_test = python(work, temporal)
         go_dev, go_environment = go(work, temporal)
         setups = [python_dev, go_dev, rust(work, temporal), blood(work)]
-        others = [python_test, go_environment]
+        others = []
         log("Warming up, not counted")
         for setup in setups + others:
             setup.run(5, work)
