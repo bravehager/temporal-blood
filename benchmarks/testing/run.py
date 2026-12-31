@@ -290,7 +290,8 @@ def prepare_python(work, cells, checks):
         if skip:
             cells.append(Cell(f"hundred/{setup}/shared", pytest(*shared), hundred, env, tests))
             cells.append(Cell(f"hundred/{setup}/own", pytest(*own), hundred, env, tests, slow=True))
-        cells.append(Cell(f"hundred/{setup}/shared-parallel", pytest(*shared, *parallel), hundred, env, tests, slow=not skip))
+        if setup != "python-skip-v2":  # too slow for 100 tests, at a second or more for each wait
+            cells.append(Cell(f"hundred/{setup}/shared-parallel", pytest(*shared, *parallel), hundred, env, tests, slow=not skip))
         if skip:  # the others take about as long as with a shared one
             cells.append(Cell(f"hundred/{setup}/own-parallel", pytest(*own, *parallel), hundred, env, tests))
         checks.append((setup, pytest(*shared), broken, env, r"1 failed, (2|3) passed"))

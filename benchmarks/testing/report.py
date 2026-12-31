@@ -26,7 +26,6 @@ HUNDRED = {
     "python-skip/shared-parallel": ("python-skip", "one server for each pytest-xdist process"),
     "python-skip/own": ("python-skip", "a server for each test"),
     "python-skip/own-parallel": ("python-skip", "a server for each test, with pytest-xdist"),
-    "python-skip-v2/shared-parallel": ("python-skip-v2", "one server for each pytest-xdist process"),
     "python-local/shared-parallel": ("python-local", "75 tests, one server for each pytest-xdist process"),
     "go/plain": ("go", "one after another"),
     "go/parallel": ("go", "with `t.Parallel()`"),
@@ -288,7 +287,8 @@ def added(r, key, base):
 def faults(r):
     seeds, samples = r.raw["seeds"], r.samples
     each, fitting = [], []
-    for n, plain in samples["test/python-skip/one"].items():
+    for n in samples["faults/random/1"]:
+        plain = samples["test/python-skip/one"][n]
         first, all_seeds = (samples[f"faults/random/{k}"][n]["seconds"] for k in (1, seeds))
         each.append((all_seeds - first) / (seeds - 1))
         fitting.append(1 + (plain["seconds"] - first) / each[-1])

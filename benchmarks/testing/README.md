@@ -50,7 +50,7 @@ One test of a workflow that runs 500 activities in a row.
 
 ### The smallest tests
 
-Four workflows: one activity, ten activities in a row, an activity that fails twice and then works under the default retry policy, and a sleep of a day. Each test mocks its activities. They are measured alone, and 25 times each in one command. The two setups with Temporal's dev server are measured only here.
+Four workflows: one activity, ten activities in a row, an activity that fails twice and then works under the default retry policy, and a sleep of a day. Each test mocks its activities. They are measured alone, and 25 times each in one command. The two setups with Temporal's dev server are measured only here, and the experimental one only alone: it takes a second or more for each wait, so 100 tests take over 20 seconds.
 
 The versions are those that this repository names elsewhere, or else the latest. They are all in [versions.json](versions.json), except for Temporal's CLI ([dev-server.sh](../../tools/dev-server.sh)) and Blood (`workspace.blood`).
 
