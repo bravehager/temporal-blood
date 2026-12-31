@@ -322,18 +322,18 @@ With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) th
 
 **In the worker** little changes. It asks for runners in `temporal.Activity`, a service that it has in any case, so nobody who calls `Worker.run` has to name another. Without the layer it runs the code itself as before. What a runner does with a request is in [`code_runners.blood`](../pkg/temporal/code_runners.blood). The processes are in a package by themselves because it calls C functions: a project that fetches a package which declares any has to allow that, whether it uses them or not.
 
-**Cost.** On a machine with four processors that also ran the server and the client, with activities that do nothing:
+**Cost.** On a machine with four processors that also ran the server and the client, with activities that do nothing. Each number is the middle one of three runs:
 
 | Load | In the worker | In runners |
 |---|---|---|
-| One workflow, 100 activities one after the other | 0.5 ms a workflow task | 0.9 ms |
-| 50 workflows at once, 10 activities each | 5,500 tasks a second, 0.9 ms | 4,700, 1.9 ms |
-| 20 workflows at once, 100 activities each | 4,800 tasks a second, 1.2 ms | 2,800, 2.4 ms |
-| 4 workflows at once, 500 activities each (3,000 events) | 1,250 tasks a second, 1.8 ms | 1,340, 1.9 ms |
+| One workflow, 100 activities one after the other | 0.7 ms a workflow task | 1.0 ms |
+| 50 workflows at once, 10 activities each | 4,100 workflow tasks a second, 1.4 ms | 3,300, 2.1 ms |
+| 20 workflows at once, 100 activities each | 4,000 workflow tasks a second, 1.4 ms | 2,800, 2.2 ms |
+| 4 workflows at once, 500 activities each (3,000 events) | 1,500 workflow tasks a second, 1.5 ms | 1,300, 1.9 ms |
 | Memory at the start | 6 MB | 7 MB |
-| Memory after 20 workflows with 100 activities | 90 MB | 165 MB |
+| Memory after all of these | 180 MB | 290 MB |
 
-The times are medians, from the start of the workflow task to its answer. A trap and the task after it take 0.7 ms.
+The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing. A trap and the task after it take 0.7 ms.
 
 `tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
 
