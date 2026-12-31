@@ -590,8 +590,9 @@ Local activities that run at once also end in every order, and calls come betwee
 
 [A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
 
-Two things make a difference on your side:
+Three things make a difference on your side:
 
+- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
 - **Use `--release` for hundreds of seeds.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
 
