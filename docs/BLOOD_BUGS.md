@@ -14,6 +14,7 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
 | [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 | [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
+| [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -721,3 +722,106 @@ Not traced.
 
 **Kind**
 - Slow code
+
+## 11. An edit in a layer has everything checked again
+
+Title: [compiler] After an edit in the body of a layer's operation, `blood test` checks all that the test uses again, unless `blood check` has run before
+
+Labels: `bug`, `compiler`, `performance`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+A test uses a layer, and 1,000 functions that have nothing to do with it.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+service Work { fn thick() -> str; fn thin() -> str; }
+
+layer Work.Live: Work {
+    fn thick() -> str { "in the layer 0" }
+    fn thin() -> str { behind() }
+}
+
+fn behind() -> str { "behind the layer 0" }
+
+test "works" {
+    provide { Work.Live } { assert Work.thick() != Work.thin() }
+    assert all() > 0
+}
+```
+
+`repro.sh`, which writes the 1,000 functions and makes the edits:
+
+```sh
+{
+  echo 'namespace repro'
+  for i in $(seq 1000); do echo "fn f$i(xs: [u64]) -> str { std.text.join([\"\${x + $i}\" for x in xs], \",\") }"; done
+  echo 'fn all() -> u64 { let xs: Vec<u64> = [1, 2]; let n: u64 = 0'
+  for i in $(seq 1000); do echo "n += f$i(xs).len()"; done
+  echo 'n }'
+} > many.blood
+export BLOOD_NO_VERDICT_CACHE=1
+run() { blood test --self-profile 2>&1 | grep -E 'profile: wall|query wave'; }
+run > /dev/null
+echo "no change"; run
+sed -i 's/behind the layer 0/behind the layer 1/' main.blood; echo "a function that the layer calls"; run
+sed -i 's/in the layer 0/in the layer 1/' main.blood; echo "the layer"; run
+blood check
+sed -i 's/in the layer 1/in the layer 2/' main.blood; echo "the layer, after a check"; run
+```
+
+**Command**
+```sh
+sh repro.sh
+```
+
+**Expected vs actual**
+- Expected: an edit in the body of `thick` costs about as much as one in `behind`. Neither changes a signature.
+- Actual:
+
+| Edit | Time | Checks |
+|---|---|---|
+| None | 0.2 s | 0 |
+| In `behind`, which the layer calls | 0.3 s | 1 |
+| In `thick`, in the layer | 4.4 s | 1,005, with "1 rebuilds" |
+| The same, after `blood check` | 0.75 s | 1 |
+
+Start with an empty cache (`XDG_CACHE_HOME`), or the last result is there from the beginning: once `blood check` has run, each later edit in the layer is quick, too.
+
+It happens for each layer of a service that the test's code uses, also if the test doesn't provide that layer.
+
+There is a second cost, which `blood check` doesn't take away. After an edit in any layer, `stage` and `emit` take much longer. In our case the test uses 6,350 functions, and they take 4 s more, though nothing or one thing is checked.
+
+In our case the test uses a workflow, an activity and a server in memory:
+
+| Edit | Time |
+|---|---|
+| None | 0.6 s |
+| In a function | 1.6 s |
+| In a layer | 14 s |
+| In a layer, after a `blood check` at any time before | 5.3 s |
+| In a layer, with `blood check` between the edit and the test | 2.4 s and 1.5 s |
+
+Go takes about a second. Activities are operations of a service for us, so this is the edit that people make most.
+
+**Cause**
+Not traced. `--self-profile` says `asks: 0 hit, 1 fresh, 0 stale` after the edit in the layer, and `1 stale` after the one in the function. So it seems that the stored result of a test can't be used in part after such an edit, and that of a check can.
+
+**Kind**
+- Slow compile
