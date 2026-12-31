@@ -65,14 +65,36 @@ Measured with the SDK's own handling of a task, 3,000 rounds each, 300 for the l
 |---|---|
 | Permission | `fork` is FFI, in the SDK's package. A user who asks for runners writes `allow_ffi: true` in the dependency on it. Others notice nothing: that was tried |
 | Pipes | Each copy has to close the ends that it doesn't use, or it never hears that the worker is gone. The prototype got this wrong at first |
-| Connections | The copies have the worker's sockets and files too, and have to close them. Otherwise the server doesn't notice when the worker closes one |
+| What is open already | The copies have the worker's sockets, files and ports too, and have to close them: see below |
+| Threads | `run` lets a thread pass that holds back Ctrl-C and SIGTERM. For `fork` there must be none at all: a lock that another thread holds, such as the allocator's, would stay locked in the copy for good. With threads the worker has to refuse, or run the code in place |
 | Ctrl-C | It goes to the whole group, so the copies have to ignore it. They end when their pipe does |
 | Local activities | The code goes on after each. That is a new step for any runner, with what has ended so far. The attempts themselves stay in the worker |
 | Logs and metrics | The engine collects them, and the answer carries them. What the code writes to stderr itself comes from the runner |
 | Debugging | `workflow_runners: 0` runs the code in place, as today |
 | Where the code trapped | The runner's stderr goes to the worker, which looks for Blood's line as `with_restarts` does |
-| macOS | `fork` without `exec` works there in a program without threads. System libraries may have started some, for a name lookup for example. It has to be tried |
+| macOS | Not tried. `fork` without `exec` needs a program without threads, and system libraries may have started some, for a name lookup for example |
 | How many | One for each CPU is enough, as the code only computes |
+
+### Layers that are open before the worker starts
+
+A program often opens its database or its log before it calls `run`. This was tried with [`open_layers.blood`](runners/open_layers.blood): a client's connection to a server, a SQLite database, a port that it listens on, a file with a lock, and a log. Then 20 runners trapped, one after the other, while the worker went on using all of them.
+
+| | The copies close what they got | They keep it |
+|---|---|---|
+| The connection, the database and the log go on | yes | yes |
+| No line of the log is lost or there twice | yes | yes |
+| Nobody else gets the lock while the worker has it | yes | yes |
+| The lock is free once the worker closes the file | yes | **no** |
+| The port is free once the worker closes it | yes | **no** |
+| The database can be opened again and written | yes | yes |
+
+- **So the copies close everything** but their pipes and the standard streams, right after the fork. That takes nothing from the worker: a connection only ends when the last copy is closed, and nothing is sent on it.
+- **No layer is taken down in a copy.** It ends with `_exit`, or by its trap, and neither runs a `defer`. So nothing says goodbye to the database twice.
+- **Workflow code can't reach a layer anyway,** as it has no services.
+- **What a layer holds in memory is copied too,** such as a password. It stays on the same computer, with the same user.
+- **A listener for metrics that has a thread of its own** is the case that doesn't work, if it starts before `run`.
+
+This was tried on Linux, where `/proc/self/fd` lists what is open. On macOS that is `/dev/fd`.
 
 ## Activities
 
