@@ -14,14 +14,21 @@ namespace temporal
 /// What the names of all control queues begin with, as in the Rust SDK.
 priv const CONTROL_QUEUES: str = "temporal-sys/worker-commands"
 
-/// What the server can do for this namespace. `.None` if it couldn't say, and
-/// may later.
-priv fn capabilities() -> Option<temporal.api.namespace.v1.NamespaceInfo_Capabilities> needs { Frontend, std.Log } {
+/// What the namespace has for workers.
+@derive(Copy, Eq, Show) priv struct NamespaceCapabilities {
+    worker_commands: bool = false
+    worker_heartbeats: bool = false
+    /// It gives advice on the number of polls.
+    poller_autoscaling: bool = false
+}
+
+/// Asks the server for them. `.None` if it couldn't say, and may later.
+priv fn ask_capabilities() -> Option<NamespaceCapabilities> needs { Frontend, std.Log } {
     match try Frontend.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: Frontend.temporal_namespace() }) {
-        .Ok(r) => .Some(if r.namespace_info is .Some(n) && n.capabilities is .Some(c) { c.clone() } else { temporal.api.namespace.v1.NamespaceInfo_Capabilities {} }),
+        .Ok(r) => .Some(if r.namespace_info is .Some(n) && n.capabilities is .Some(c) { NamespaceCapabilities { worker_commands: c.worker_commands, worker_heartbeats: c.worker_heartbeats, poller_autoscaling: c.poller_autoscaling } } else { NamespaceCapabilities {} }),
         .Err(e) => {
             std.Log.log(.Debug, WORKER_LOG_TARGET, "Can't ask what the namespace can do", [.Str("error", e.message)])
-            if e.is_transient() { .None } else { .Some(temporal.api.namespace.v1.NamespaceInfo_Capabilities {}) }
+            if e.is_transient() { .None } else { .Some(NamespaceCapabilities {}) }
         },
     }
 }
@@ -29,35 +36,39 @@ priv fn capabilities() -> Option<temporal.api.namespace.v1.NamespaceInfo_Capabil
 /// Has the worker name its control queue from now on.
 priv fn open_control_queue() needs { internal.ActivityWork, Frontend } { internal.ActivityWork.take_commands("$CONTROL_QUEUES/${Frontend.temporal_namespace()}/${internal.ActivityWork.worker()}") }
 
-/// Asks what the namespace can do, if that matters to the worker: whether it
-/// sends commands, for one that has activities, and whether it gives advice on
-/// the number of polls, for one that follows it. Gives whether there are commands
-/// to take, or `.None` if the server couldn't say.
-///
-/// The worker does so before it polls for tasks: a poll that doesn't name the
-/// control queue can wait for a minute, and what it brings then can't be canceled
-/// this way.
-priv fn first_ask(has_activities: bool, options: WorkerOptions) -> Option<bool> needs { internal.ActivityWork, Frontend, std.Log } {
-    let commandable = has_activities && !internal.ActivityWork.worker().is_empty()
-    if !commandable && !is_autoscaling(options.workflow_task_poller_behavior) && !is_autoscaling(options.activity_task_poller_behavior) { return .Some(false) }
-    let can = capabilities() ?? return .None
+/// Asks for the first time, before the worker polls for tasks: a poll that
+/// doesn't name the control queue can wait for a minute, and what it brings then
+/// can't be canceled this way. A worker without activities takes no commands,
+/// and asks only if its client sends heartbeats, or if it follows the server's
+/// advice on the number of polls.
+priv fn first_ask(has_activities: bool, options: WorkerOptions) -> Option<NamespaceCapabilities> needs { internal.ActivityWork, Frontend, std.Log } {
+    let has_key = !internal.ActivityWork.worker().is_empty()
+    if !(has_key && (has_activities || sends_heartbeats())) && !follows_advice(options) { return .Some(NamespaceCapabilities {}) }
+    let known = ask_capabilities()?
+    let can = NamespaceCapabilities { worker_commands: known.worker_commands && has_activities && has_key, ..known }
     if can.poller_autoscaling { internal.ActivityWork.learn_of_poll_advice() }
-    if commandable && can.worker_commands { open_control_queue() }
-    .Some(commandable && can.worker_commands)
+    if can.worker_commands { open_control_queue() }
+    .Some(can)
+}
+
+/// `known`, or if that is nothing, what the server says once it can be asked.
+/// `.None` if the worker is over first, or this is canceled.
+priv fn ask_until_known(known: Option<NamespaceCapabilities>, has_activities: bool, options: WorkerOptions) -> Option<NamespaceCapabilities> needs { internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log } {
+    let b = Backoff {}
+    loop (now: Option<NamespaceCapabilities> = known) {
+        if now is .Some(can) { break .Some(can) }
+        if internal.ActivityWork.is_over() || !wait_longer(mut b) { break .None }
+        continue(first_ask(has_activities, options))
+    }
 }
 
 /// Takes the worker's commands until it has nothing left to run, or this is
 /// canceled. `known` is what `first_ask` found out.
-priv fn hear_commands(identity: str, known: Option<bool>, has_activities: bool, options: WorkerOptions) needs { internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log } {
+priv fn hear_commands(identity: str, known: Option<NamespaceCapabilities>, has_activities: bool, options: WorkerOptions) needs { internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log } {
+    let .Some(can) = ask_until_known(known, has_activities, options) else { return }
+    if !can.worker_commands { return }
     let b = Backoff {}
-    let has = loop (now: Option<bool> = known) {
-        if now is .Some(yes) { break yes }
-        if internal.ActivityWork.is_over() || !wait_longer(mut b) { return }
-        continue(first_ask(has_activities, options))
-    }
-    if !has { return }
     let on = temporal.api.taskqueue.v1.TaskQueue { name: internal.ActivityWork.control_queue(), kind: .WorkerCommands }
-    b = Backoff {}
     scope {
         // Of this task: it is canceled when the last activity has ended.
         let stop = std.tasks.scope_token()

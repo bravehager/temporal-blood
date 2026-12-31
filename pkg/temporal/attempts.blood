@@ -194,19 +194,31 @@ priv fn watch(stop: std.tasks.CancelToken) needs { internal.ActivityWork, std.ta
 /// The pollers run beside it, and say `.Over` when they are done. It works in
 /// a `defer`, since it still has work to do when the scope it is in is
 /// canceled. It only wakes up for news and for what is due. The server's
-/// commands are news too, if `commands` says that there are any (`first_ask`).
-priv fn oversee(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>, identity: str, commands: Option<bool>, stop: std.tasks.CancelToken, options: WorkerOptions) needs { internal.ActivityWork, Frontend, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
+/// commands are news too, if there are any. `can` is what `first_ask` found out.
+priv fn oversee(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>, identity: str, can: Option<NamespaceCapabilities>, stop: std.tasks.CancelToken, options: WorkerOptions) needs { internal.ActivityWork, Frontend, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
     defer {
         scope {
             let watcher = fork { watch(stop) }
-            if commands == .Some(false) { follow_attempts(key, queue, own, types, options.graceful_shutdown_period) } else {
-                let listener = fork { hear_commands(identity, commands, types.contains(.Activity), options) }
-                follow_attempts(key, queue, own, types, options.graceful_shutdown_period)
-                listener.cancel()
-            }
+            if sends_heartbeats() && !(can is .Some(c) && !c.worker_heartbeats) {
+                let beater = fork { keep_beating(can, has_activities(types), options) }
+                listen_and_follow(key, queue, own, types, identity, can, options)
+                beater.cancel()
+            } else { listen_and_follow(key, queue, own, types, identity, can, options) }
+            forget_worker()
             watcher.join_ok()
             Activity.worker_stops(key, false)
         }
+    }
+}
+
+/// `oversee`, without the heartbeats.
+priv fn listen_and_follow(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>, identity: str, can: Option<NamespaceCapabilities>, options: WorkerOptions) needs { internal.ActivityWork, Frontend, Activity, std.tasks.Tasks, std.sys.Clock, std.Log } {
+    // Even without activities it may have to ask again about its polls.
+    if (!has_activities(types) && !follows_advice(options)) || (can is .Some(c) && !c.worker_commands) { follow_attempts(key, queue, own, types, options.graceful_shutdown_period); return }
+    scope {
+        let listener = fork { hear_commands(identity, can, has_activities(types), options) }
+        follow_attempts(key, queue, own, types, options.graceful_shutdown_period)
+        listener.cancel()
     }
 }
 
@@ -226,9 +238,10 @@ priv fn follow_attempts(key: str, queue: str, own: Option<temporal.api.taskqueue
                 if (n is .Stops || n is .Over) && o.stopping_since.is_none() {
                     o.shut_down(std.sys.Clock.now())
                     Activity.worker_stops(key, true)
+                    count_for_heartbeat { mut t => t.is_stopping = true }
                     // No poller starts another poll from here on. One that was
                     // about to is answered at once by a server that knows.
-                    if !key.is_empty() || own.is_some() { said.push(fork { say_shutdown(key, queue, own, types) }) }
+                    if !key.is_empty() || own.is_some() { said.push(fork { say_shutdown(key, queue, own, types, last_heartbeat()) }) }
                 }
                 o.hear(n)
                 news = internal.ActivityWork.next_news(0)
@@ -252,6 +265,8 @@ priv fn do_due(mut o: internal.Oversight) needs { internal.ActivityWork, Activit
     if o.stopping_since is .Some(from) { for a in o.reminders(now) { log_waiting(a, std.time.nanos(now - from)) } }
 }
 
+priv fn has_activities(types: Vec<temporal.api.enums.v1.TaskQueueType>) -> bool { types.any { t => t is .Activity } }
+
 /// How long it is from `now` until `at`, or an hour if that is never.
 priv fn until(at: Option<u64>, now: u64) -> u64 { if at is .Some(t) { if t > now { t - now } else { 1 } } else { 3_600_000_000_000 } }
 
@@ -259,8 +274,8 @@ priv fn until(at: Option<u64>, now: u64) -> u64 { if at is .Some(t) { if t > now
 /// the worker's polls, gives none of them a task, and leaves nothing on `own`. As in the Rust SDK this
 /// is tried once, and a server that can't be reached or doesn't know the call
 /// is no trouble.
-priv fn say_shutdown(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>) needs { Frontend, std.Log } {
-    let said = try Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { worker_instance_key: key.clone(), sticky_task_queue: if own is .Some(q) { q.name.clone() } else { "" }, task_queue: queue.clone(), task_queue_types: types.clone(), reason: "graceful shutdown" })
+priv fn say_shutdown(key: str, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, types: Vec<temporal.api.enums.v1.TaskQueueType>, heartbeat: Option<temporal.api.worker.v1.WorkerHeartbeat>) needs { Frontend, std.Log } {
+    let said = try Frontend.shutdown_worker(temporal.api.workflowservice.v1.ShutdownWorkerRequest { worker_instance_key: key.clone(), worker_heartbeat: heartbeat.clone(), sticky_task_queue: if own is .Some(q) { q.name.clone() } else { "" }, task_queue: queue.clone(), task_queue_types: types.clone(), reason: "graceful shutdown" })
     if said is .Err(e) && !e.is_transient() { std.Log.log(.Warn, WORKER_LOG_TARGET, "Can't tell the server that the worker is shutting down", [.Str("error", e.message)]) }
 }
 
@@ -268,10 +283,15 @@ priv fn say_shutdown(key: str, queue: str, own: Option<temporal.api.taskqueue.v1
 /// shuts down. They also say where the worker takes commands, if it does, for
 /// the activities that it gets with the answer. The poll for those commands has
 /// no key: the server would end it as soon as the worker stops, while activities
-/// still run.
-layer temporal.internal.Frontend.OfWorker(key: str): Frontend needs { Frontend, internal.ActivityWork } {
+/// still run. It counts the polls for the worker's heartbeats.
+layer temporal.internal.Frontend.OfWorker(key: str): Frontend needs { Frontend, internal.ActivityWork, std.sys.Clock } {
     fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { Error } {
-        Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { worker_instance_key: key.clone(), worker_control_task_queue: internal.ActivityWork.control_queue(), ..req.clone() })?
+        let kind: PollKind = if req.task_queue is .Some(q) && q.kind is .Sticky { .Sticky } else { .Workflow }
+        note_polling(kind, true)
+        defer note_polling(kind, false)
+        let got = Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { worker_instance_key: key.clone(), worker_control_task_queue: internal.ActivityWork.control_queue(), ..req.clone() })?
+        note_polled(kind)
+        got
     }
     fn respond_workflow_task_completed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse fails { Error } {
         let on = internal.ActivityWork.control_queue()
@@ -279,7 +299,26 @@ layer temporal.internal.Frontend.OfWorker(key: str): Frontend needs { Frontend, 
         Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { worker_control_task_queue: on, ..req.clone() })?
     }
     fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { Error } {
-        Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { worker_instance_key: key.clone(), worker_control_task_queue: internal.ActivityWork.control_queue(), ..req.clone() })?
+        note_polling(.Activity, true)
+        defer note_polling(.Activity, false)
+        let got = Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { worker_instance_key: key.clone(), worker_control_task_queue: internal.ActivityWork.control_queue(), ..req.clone() })?
+        note_polled(.Activity)
+        got
     }
     ..
+}
+
+@derive(Copy) priv enum PollKind { Workflow, Sticky, Activity }
+
+priv fn change_polls(kind: PollKind, change: |mut internal.PollTally| -> ()) needs { internal.ActivityWork, Frontend } {
+    count_for_heartbeat { mut t => match kind { .Workflow => change(mut t.workflow_polls), .Sticky => change(mut t.sticky_polls), .Activity => change(mut t.activity_polls) } }
+}
+/// A poll waits at the server, or no longer does.
+priv fn note_polling(kind: PollKind, waits: bool) needs { internal.ActivityWork, Frontend } { change_polls(kind) { mut p => if waits { p.waiting += 1 } else if p.waiting > 0 { p.waiting -= 1 } } }
+/// How many there should be has changed.
+priv fn note_target(kind: PollKind, polls: u64) needs { internal.ActivityWork, Frontend } { change_polls(kind) { mut p => p.most = polls } }
+/// One came back without an error.
+priv fn note_polled(kind: PollKind) needs { internal.ActivityWork, Frontend, std.sys.Clock } {
+    let at = std.sys.Clock.wall()
+    change_polls(kind) { mut p => p.succeeded_at = .Some(at) }
 }

@@ -358,7 +358,7 @@ them. With the second, the server sends them. Our server has one option for both
 `--worker-commands`, and so has [`simulate`](TESTING.md#attempts-that-hang),
 `worker_commands: true`.
 
-Without this, a worker asks the namespace once and does nothing else, and an
+Without this, a worker asks the namespace once and takes no commands, and an
 activity has to send heartbeats to hear of anything but the time and a shutdown.
 
 - A command can be lost, or come late. So an activity that runs for long and can
@@ -460,10 +460,10 @@ than a context parameter as in Go and Rust. A helper that schedules
 activities or waits on timers declares the same need, like any other Blood
 dependency.
 
-A workflow takes one input. Rust requires this, and Python and .NET
-recommend it, because a struct can gain fields compatibly and positional
-arguments can't. A worker can also declare its workflows' inputs as one enum
-with `@derive(temporal.WorkflowInput)` ([DESIGN.md](DESIGN.md#arguments)).
+A new workflow should take one input, a struct if it has several values. Rust
+requires this, and Python and .NET recommend it, because a struct can gain
+fields compatibly and positional arguments can't. A workflow can also take
+[several arguments](#several-arguments), or none.
 
 ### Without handlers
 
@@ -505,8 +505,8 @@ written in another language ([below](#clients-without-the-workflows-code)).
   goes on. See [Updates](#updates).
 - `@temporal.validator(of: "add")` marks the validator of update `add`.
 
-A handler takes the [state](#state) if it wants it, and at most one input,
-for the same reason a workflow does. One
+A handler takes the [state](#state) first, if it wants it, and then its
+arguments. It should have at most one, for the same reason a workflow should. One
 that can wait, for an activity or a timer, lists `temporal.Suspend` in its
 `fails` row. This is the difference between `def` and `async def` in Python.
 
@@ -520,6 +520,49 @@ A signal whose input can't be read fails the workflow task, as in Rust: the
 workflow waits for a worker that can read it. A query whose input can't be
 read fails by itself. A signal without a handler is kept, and the main
 function or a handler can receive it with [`recv`](#receiving-signals-in-order).
+
+### Several arguments
+
+Programs in other SDKs have workflows and handlers with several arguments. To
+write or call one, list them. Workflows, signals, queries, updates and validators
+take up to six:
+
+```blood
+@derive(temporal.WorkflowFunction)
+pub fn ship(item: str, count: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { .. }
+
+@temporal.signal fn move_item(mut s: Cart, item: str, count: u64);
+```
+
+The functions that the derives write take the arguments one by one. Calls that
+work for any definition take them as a tuple:
+
+```blood
+h.move_item("tea", 3)?
+ship.execute_child("tea", 3, id: "ship-1")?
+temporal.Client.start_workflow(ship_workflow, ("tea", 3), id: "ship-1", task_queue: "orders")?
+```
+
+- A tuple owns its values, so one that you only read needs a `.clone()`:
+  `(item.clone(), 3)`.
+- A workflow function without parameters is started with `temporal.NoValue {}`,
+  like one with handlers that takes no input.
+- `@temporal.init` and `@temporal.run` take the same arguments if both take
+  some, and so do an update and its validator.
+- A definition written by hand says how many arguments its tuple is, with
+  `temporal.Args2` to `temporal.Args6`. `recv` then gives a tuple:
+
+```blood
+pub const moved: temporal.Signal<Shipping, (str, u64), temporal.Args2> = temporal.Signal { name: "moved" }
+
+let (item, count) = temporal.Workflow.recv(moved)?
+```
+
+As in Rust, several arguments have to arrive in exactly that number. Another
+number counts as an input that can't be read: a workflow fails, a signal with a
+handler fails the workflow task, `recv` skips it, and a query or an update fails.
+With one parameter, further arguments are ignored. So adding a parameter breaks
+runs that are open, while a new field with a default in a struct doesn't.
 
 ### Updates
 
@@ -542,7 +585,7 @@ pub layer CartWorkflow.Live: CartWorkflow needs { temporal.Workflow } {
 let count = h.add("tea")?
 ```
 
-The validator is optional. It takes the same input as its update and reads the
+The validator is optional. It takes the same arguments as its update and reads the
 state, and it rejects the update by failing. A rejected update leaves nothing in
 history. The compiler refuses a validator that changes the state, waits or
 returns something. If one starts an activity or a timer and drops the failure,
@@ -1181,8 +1224,7 @@ but a failure the child declares is then a `temporal.Failure`, as it is for `tem
 which does both steps for any definition.
 
 Without a definition, `start_child_workflow_untyped("Ship", [payload], ..)` starts
-a workflow by name, and its result is JSON. `start_child_workflow_spread` sends a
-tuple as one payload per element.
+a workflow by name, and its result is JSON.
 
 The options are those of the other SDKs:
 
@@ -1263,7 +1305,7 @@ pub fn collect(collected: u64) -> u64 needs { temporal.Workflow } fails { tempor
 
 `Workflow.continue_as_new` takes a workflow and its input, both checked
 against each other. The workflow can be another one.
-`Workflow.continue_as_new_spread` takes several inputs, as a tuple.
+[Several arguments](#several-arguments) are a tuple.
 
 It returns what ends the run, so it needs `fail`, as it needs `return` in Go.
 If the function returns its result instead, the workflow task fails with a
@@ -1634,6 +1676,45 @@ worker.run(graceful_shutdown_period: .Some(std.time.seconds(20)))?
 - Whoever stops the program often kills it after a while. Kubernetes does after 30
   seconds unless told otherwise. Choose a shorter period, so that activities have
   time to stop and the answers to get out.
+
+### Seeing the workers
+
+A worker tells the server about itself every minute, so the `temporal` CLI can
+say which ones are connected:
+
+```sh
+temporal worker list
+temporal worker list --query "TaskQueue = 'orders' AND Status = 'Running'"
+temporal worker describe --worker-instance-key <key from the list>
+```
+
+`describe` shows how many slots are in use and polls are waiting, how many tasks
+were done and failed, how many histories are kept, and how busy the computer is.
+Temporal calls this worker heartbeats. They have nothing to do with those of an
+activity. Temporal's server v1.33.0 takes them, and so does ours. A worker asks the
+namespace, and sends none to a server that doesn't.
+
+Two of the client's options are about this:
+
+```blood
+provide { temporal.Host, temporal.Client.Live(target: "temporal:7233", worker_heartbeat_interval: .Some(std.time.seconds(10)), disable_environment_info: true), .. } {
+```
+
+| Option | Default | |
+|---|---|---|
+| `worker_heartbeat_interval` | 60 s | From 1 s to 60 s. `.None` sends none |
+| `disable_environment_info` | `false` | Leaves out the operating system, the processor and where the program runs, such as Kubernetes or AWS Lambda |
+
+- All workers of a client share one call, however many there are.
+- A worker that stops is listed as `ShuttingDown`. The server forgets a worker
+  that it hasn't heard of for five minutes, so one that stopped or crashed stays
+  in the list that long.
+- A heartbeat that fails is logged, and the worker goes on as if nothing had
+  happened. The next one has what it would have said.
+- **A program without `temporal.Host` sends heartbeats that say nothing about the
+  computer**: no name, process ID, memory, processor or environment. It is
+  `temporal.Host` that reads them. Memory and processor are read on Linux only.
+  In a container with limits, they are shares of those limits.
 
 ### When a worker crashes
 
@@ -2339,10 +2420,13 @@ pub const ship: temporal.WorkflowDef<Order, str, temporal.WorkflowHandle<str, Sh
 pub const packed: temporal.Signal<Shipping, Box> = temporal.Signal { name: "packed" }
 ```
 
-If it takes several arguments, give the definition a tuple of 2 to 6 as its
-input and start it with
-`temporal.Client.start_workflow_spread(def, (a, b), id: .., task_queue: ..)`, which
-sends one payload per element. `temporal.Client.start_workflow` refuses a tuple.
+If it takes [several arguments](#several-arguments), its input is a tuple, and
+the last type says how many they are:
+
+```blood
+pub const ship: temporal.WorkflowDef<(str, u64), str, temporal.WorkflowHandle<str, Shipping>, Shipping, temporal.External, temporal.Args2> = ..
+```
+
 `temporal.Client.start_workflow_untyped(name, payloads, id: .., task_queue: ..)`
 starts a workflow by name alone, and its handle reads the result as JSON.
 

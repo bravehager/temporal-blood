@@ -164,14 +164,7 @@ A request to cancel a child is a command of its own, with an answer of its own. 
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.
 
-A worker that serves several workflows can declare their inputs as one enum and derive the dispatch:
-
-```blood
-@derive(temporal.WorkflowInput)
-enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
-```
-
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
+A definition has one input type, and a last type parameter that says how many arguments that is: `temporal.OneArg`, the default, or `temporal.Args2` to `temporal.Args6`, whose input is a tuple. Each implements `temporal.Arguments<T>`, which writes and reads the payloads ([`arguments.blood`](../pkg/temporal/arguments.blood)). So one `start_workflow` does for any number, and so does each other call. The tuples can't implement a trait of their own beside every other type: Blood refuses overlapping implementations. The derives write the parameter, so only definitions written by hand name it.
 
 ## The worker
 
@@ -265,7 +258,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
+- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one for [its heartbeats](#worker-heartbeats) if the server takes them, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
@@ -294,12 +287,24 @@ An activity that was told that its time is up, or that the server no longer know
 
 An activity without heartbeats hears of a cancellation by a [worker command](DEFINITIONS.md#without-heartbeats). Temporal sends these to a task queue that belongs to one worker, its control queue, as Nexus tasks.
 
-- A worker with activities calls `DescribeNamespace` once, before it polls. If the namespace has the capability `worker_commands`, the worker polls its control queue, and names it in each poll and in each answer to a workflow task, for the activities that come with those. Otherwise that one call is all. The capability is off by default, in Temporal's server v1.33.0 and in ours.
+- A worker calls `DescribeNamespace` once, before it polls, to hear of this and of [heartbeats](#worker-heartbeats). One without activities takes no commands, and only asks if its client sends heartbeats. If the namespace has the capability `worker_commands`, the worker polls its control queue, and names it in each poll and in each answer to a workflow task, for the activities that come with those. Otherwise it does nothing for commands. The capability is off by default, in Temporal's server v1.33.0 and in ours.
 - The call comes first because a poll can wait for a minute. An activity that comes with a poll that didn't name the queue can't be canceled this way. If the server can't be reached then, the worker starts all the same and asks again.
 - The queue is `temporal-sys/worker-commands/<namespace>/<key>`, as in the Rust SDK. There the workers of a process share one, and here each has its own, named by its `worker_instance_key`.
 - The poll is one more thread and connection, and costs nothing else while there are no commands. It goes on while a worker that stops waits for its last activities, and is cut off when they have ended. So it doesn't have the worker's key: the server would end it too soon.
 - A command names an attempt by its task token. If that runs here, it is told to stop with the reason `Requested`, just as a heartbeat's reply would. The Rust SDK does the same. Any other token is ignored.
-- The Rust SDK only polls for commands if the namespace also has `worker_heartbeats` and the program hasn't turned off its own. The server doesn't need them for this, and our worker sends none.
+- The Rust SDK only polls for commands if the namespace also has `worker_heartbeats` and the program hasn't turned off its own. The server doesn't need them for this, so ours polls without them too.
+
+### Worker heartbeats
+
+A worker [tells the server about itself](DEFINITIONS.md#seeing-the-workers) ([`worker_heartbeats.blood`](../pkg/temporal/worker_heartbeats.blood)), as the Rust SDK does.
+
+- **The client has the list of its workers,** and one call says it for all. Each worker has a thread that sleeps until the next call is due, and whichever wakes first sends it. So no thread belongs to the client, which a layer couldn't end, and it goes on when any of the workers stops.
+- **The loops count** in that list what they do: slots, polls, tasks and kept histories. A `Frontend` that keeps no list ignores it. Those of the tests don't, so workers there send no heartbeats unless a test provides `temporal.internal.Frontend.WithHeartbeats`.
+- What a heartbeat says of the time since the last one is counted from the last that the server took. The Rust SDK counts from the last that it tried to send, so the tasks of a lost one are missing there.
+- If the namespace can't be asked at the start, the worker asks again later. The Rust SDK then sends none.
+- If the server answers `Unimplemented`, the client sends no more. After any other error it goes on at the next interval.
+- A stopping worker's last heartbeat goes with `ShutdownWorker`.
+- **What is known of the computer** comes from [`machine.blood`](../pkg/temporal/machine.blood), a service with one job. `Machine.Live` reads `/proc` and the limits of a container under `/sys/fs/cgroup`. `Worker.run` gets it through `temporal.Activity`, so programs needn't provide one more service. Without `temporal.Host` it reads nothing, and so do the tests.
 
 ### Restarting a worker
 
@@ -332,6 +337,7 @@ Each RPC is one transaction: load the run's state, append events, and write both
 - **Invalid commands.** They fail the workflow task with Temporal's cause and message, and nothing else from that completion is applied.
 - **Cancellation.** The first request to cancel a workflow is recorded, and the workflow decides what to do. A canceled activity that no worker has ends at once. One that is running finds out from its next heartbeat or by a command, and isn't retried if it fails.
 - **Commands to workers.** They are off by default, as on Temporal's server, and `--worker-commands` turns them on. The namespace then says that it has them. History notes with each attempt that starts on which queue its worker takes them. If the workflow cancels the activity, or closes in any way, the write is followed by a command with the attempt's token (`pkg/server/worker_commands.blood`). A worker gets one request for all of its activities in a write. An attempt that times out sends none, and no worker has one that waits for a retry. These are Temporal's cases ([workflow_task_completed_handler.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go#L828), [mutable_state_impl.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/workflow/mutable_state_impl.go#L4893)). A command that no worker takes within five seconds is dropped, as there. Temporal stores a command until it has tried to deliver it. Ours are only in memory, since nothing may depend on them.
+- **The list of workers.** It is only in memory too, as in Temporal ([`registry_impl.go`](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/workers/registry_impl.go)): [`workers.blood`](../pkg/server/workers.blood) keeps each worker's last heartbeat for five minutes, and looks for old ones every minute. It holds a million, and then forgets the oldest that are over a minute old. `ShutdownWorker` can bring a last heartbeat, and so can a poll. [`worker_query.blood`](../pkg/server/worker_query.blood) reads the filter with the parser of workflow lists. `tests/workers_tests.blood` compares its answers with those that a real server gave to 107 queries. Ours always sorts by the worker's key, and doesn't notice a namespace that isn't there, like the rest of the server.
 - **Reset.** The new run starts with a copy of the old one's history up to the point, which has to be in a workflow task. That task fails, which marks the reset, and a new one runs the workflow from there. An activity that was pending starts over, and a timer keeps its deadline. The run that was open, if any, is terminated in the same write that creates the new one. Updates that the old run took after the point are in the new history as admitted, with their input, so its first task gets them again. Copying the history is a step before that: if the write then fails, the copy belongs to no run and nothing sees it.
 - **Continue-as-new.** The run closes and the next one starts in the same write, so the workflow ID always has a current run. The next run waits for the interval the workflow asked for, and starts at least a second after the last one did. An update that no worker has accepted is sent to the next run.
 - **Signal-with-start.** The signal goes to the open run. Without one, the server creates a run that has the signal before its first workflow task, in one write. The request ID is the signal's, so a request sent again finds the current run by it, open or closed, before the ID policies are looked at. A run that waits to retry gets its first task at once, as in Temporal. A signal by itself doesn't end that wait.
