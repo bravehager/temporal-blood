@@ -1,0 +1,122 @@
+/// Deleting workflows (pkg/server/deletion.blood): clients that wait for one
+/// that goes, a server that stops halfway, and a schedule. What a client sees
+/// otherwise is in deletion_scenarios.blood, what the stores do in
+/// deletion_store_tests.blood, and the faults are in deletion_sim.blood.
+namespace temporal.tests
+
+priv fn delete_named(id: str, run_id: str = "") needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: execution_of(id, run_id) })?
+}
+
+/// Executions that can't delete a run, though they do all that comes before.
+priv layer temporal.server.persistence.executions.Executions.KeepsRuns: temporal.server.persistence.executions.Executions needs { temporal.server.persistence.executions.Executions } {
+    fn delete(shard: temporal.server.persistence.executions.ShardRef, run_id: str) fails { temporal.server.persistence.executions.Executions.Error } { fail .Unavailable { message: "the disk is away" } }
+    ..
+}
+
+/// Closed run `run_id` of "w" as it stands: whether it is there, whether it is
+/// the current one, and what visibility has.
+priv fn left_of(run_id: str) -> str needs { temporal.Frontend, temporal.server.persistence.visibility.Visibility } {
+    let there = if describe("w", run_id) is .Ok(_) { "there" } else { "gone" }
+    let current = if describe("w", "") is .Ok(_) { "current" } else { "not current" }
+    "$there, $current, listed ${listed_runs()}"
+}
+
+test "a server that stopped halfway through a deletion goes on from its file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, temporal.testing.internal.SeededRandom } {
+        let run = ""
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), temporal.server.Persistence.Sqlite, temporal.server.persistence.executions.Executions.KeepsRuns, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } {
+            start_live("w", "anything", "q", [])?
+            answer_task([complete_plain()])?
+            go_to(1)?
+            run = temporal.server.describe_run("w")?.run_id.clone()
+            std.test.assert_eq("before", left_of(run), "there, current, listed [w Completed after 0s and 5 events ]")
+            delete_named("w")?
+            for second in 2..5i64 { let _ = (try go_to(second)).is_ok() }
+            std.test.assert_eq("halfway", left_of(run), "there, not current, listed []")
+        }
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), OnFile } {
+            std.test.assert_eq("in the file", left_of(run), "there, not current, listed []")
+            go_to(6)?
+            std.test.assert_eq("after", left_of(run), "gone, not current, listed []")
+            // The workflow ID is free, and what is new has nothing of the old one.
+            start_live("w", "anything", "q", [])?
+            answer_task([start_timer("a", std.time.seconds(5))])?
+            go_to(60)?
+            answer_task([complete_plain()])?
+            std.test.assert_eq("the next run", final_history("w")?.len(), 10)
+        }
+    }
+}
+
+test "a schedule that is deleted starts nothing more, and another can have its name" {
+    provide { Machines } {
+        let _ = temporal.server.start_schedule("s", each_second(.AllowAll), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "first" })?
+        go_to(2)?
+        std.test.assert_eq("started", temporal.server.schedule_of("s")?.info.action_count, 2)
+        delete_named(SCHEDULE_ID)?
+        go_to(3)?
+        std.test.assert_eq("schedule", if (try temporal.server.schedule_of("s")) is .Err(e) { "${e.kind}" } else { "there" }, "Kind.NotFound")
+        go_to(10)?
+        // What it started is there.
+        std.test.assert_eq("listed", listed_runs(), ["w-1970-01-01T00:00:01Z Running ", "w-1970-01-01T00:00:02Z Running "])
+        let _ = temporal.server.start_schedule("s", each_second(.AllowAll), .None, temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { request_id: "second" })?
+        go_to(11)?
+        std.test.assert_eq("the new one", temporal.server.schedule_of("s")?.info.action_count, 1)
+    }
+}
+
+/// What three clients get that wait for a workflow while it is deleted: for
+/// its end, for an update and for a query. No worker ever takes its task.
+priv fn waits_at(at: temporal.ClientOptions, id: str) -> Vec<str> needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+        start_live(id, "anything", "nobody-$id", [])?
+        scope {
+            let end = fork { temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: execution_of(id, ""), wait_new_event: true, history_event_filter_type: .CloseEvent })? }
+            let update = fork { temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+                workflow_execution: execution_of(id, ""), wait_policy: .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Completed }),
+                request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "up" }) }),
+            })? }
+            let query = fork { temporal.Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest { execution: execution_of(id, ""), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) })? }
+            let _ = (try std.tasks.sleep(std.time.millis(700))).is_ok()
+            let deleted = try delete_named(id)
+            let (closed, updated, answered) = (end.join(), update.join(), query.join())
+            deleted?
+            let events = (closed?.history ?? temporal.api.history.v1.History {}).events
+            [
+                "end: ${[e.event_type for e in events]}",
+                "update: ${if updated is .Err(e) { "${e.kind}: ${e.message}" } else { "answered" }}",
+                "query: ${if answered is .Err(e) { "${e.kind}" } else { "answered" }}",
+            ]
+        }
+    }
+}
+
+priv fn assert_told(got: [str]) needs { std.test.Asserts } {
+    std.test.assert_eq("told", got, ["end: [EventType.WorkflowExecutionTerminated]", "update: Kind.NotFound: Code.NotFound: workflow update was aborted by closing workflow", "query: Kind.NotFound"])
+}
+
+test "clients that wait for a workflow hear that it was deleted" {
+    provide { std.Log.Null, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let got = try waits_at(temporal.ClientOptions { target: "127.0.0.1:$port" }, "goes")
+            stop.cancel()
+            if server.join() is .Err(e) { std.test.fail_msg("server: $e") }
+            assert_told(got?)
+        }
+    }
+}
+
+@tag("live")
+test "clients that wait for a workflow hear that it was deleted on a real server" {
+    provide { std.Log.Null, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        assert_told(waits_at(at, "goes-${fresh_suffix()}")?)
+    }
+}
