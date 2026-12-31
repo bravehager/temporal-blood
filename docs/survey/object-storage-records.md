@@ -41,10 +41,10 @@ For a workflow with 10 activities in turn:
 | | Records | SQLite's file in the bucket |
 |---|---|---|
 | Rows that change | 44 KB, measured | the same |
-| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 71 KB, measured. The model said 65 KB | 642 KB, measured |
+| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 65 KB, measured, as the model said | 642 KB, measured |
 | The same without merging | 53 KB, measured | |
 | PUTs, the same load | 7.1, measured | 6.9, measured |
-| GETs and bytes read, the same load | 1.0 and 38 KB, measured. All of it is merging | |
+| GETs and bytes read, the same load | 0.7 and 29 KB, measured. All of it is merging | |
 | Sent with a bucket close by, so that hardly any commits share an object | 89 KB in 26 PUTs, measured | 1,359 KB in 32 PUTs, measured |
 | As fast as it goes, 20 at a time, a bucket close by | 111 workflows a second, 63 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
@@ -66,7 +66,7 @@ At the same load records send about a ninth of the bytes. PUTs don't favor recor
 | 1 GB | `open_rw` | 540 s | 532 s |
 | | `open_rw_trusted` | 0.26 s | 0.26 s |
 
-The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before, not with the database. At 1 GB there was hardly anything to do again, probably because the server did so little there. Taking over from a busy server took 0.4 to 0.5 s at all three sizes. With records it needn't be so: how far a queue is done is one number and can go along with every commit (reasoned).
+The first call checks every page of the file, which grows with the database. The second doesn't. What stays is work that is done again: finished tasks are deleted only about every 30 seconds, and a new server does the rest again before its first answer. That grows with the load just before, not with the database. At 1 GB there was hardly anything to do again, probably because the server did so little there. Taking over from a busy server took 0.4 to 0.5 s at all three sizes. With records it isn't so: how far a queue is done goes along with every commit.
 
 **What happens when the data doesn't fit in memory** (measured, 20 workflows at a time with 10 activities each, a bucket on the same machine):
 
@@ -159,9 +159,22 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss doesn't stop the server: see above.
 
-**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A merge holds its output in memory until it is written, so runs of more than 64 MB aren't merged further. A closed history of many GB is therefore in many runs of that size. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
+**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. For queues it is sixteen, see below. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A merge holds its output in memory until it is written, so runs of more than 64 MB aren't merged further. A closed history of many GB is therefore in many runs of that size. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
-**Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one number, so no task leaves a tombstone, and most are done before memory is written out: 0 to 1.2 KB a workflow (modeled). Tasks that live long do cost. Timers cut into pieces of 5 minutes by due time, each merged once just before it is due, take 5.6 KB with timeouts of an hour, against 44 KB when all are merged together. That leaves about 100 small runs. With their pieces listed in the manifest, 29 KB more of it, a takeover needs one GET for the piece that is due, or 100 GETs and 0.2 s if that wasn't merged yet.
+**Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one small record that goes with the commit that has the work, and everything before it is gone. So no task leaves a tombstone, and a server that starts does nothing again that is saved. *Simulated*: at the end of each world of whole servers another one looks, and finds nothing left to do. By itself such a record never causes a commit. At first it did, and a new server that went through 200 timeouts of workflows long closed made as many PUTs.
+
+A new server takes a queue's position from that same record. If it took an older one, and its clock were behind, it could write a timer where nobody looks any more. *Simulated*, with that mistake planted.
+
+Tasks that live long do cost. Timers aren't merged until sixteen runs are of a size, and a run goes without being read once all in it is done. Measured in virtual time, with 21 timers for each workflow that are due an hour later, 10 workflows a second for 3 hours:
+
+| How many runs become one | Sent for a workflow's timers | Runs at most |
+|---|---|---|
+| 16 | 8.2 KB | 23 |
+| 4, as other tables | 10.6 KB | 13 |
+
+Pieces by due time, each merged once just before it is due, would take 6.9 KB (modeled), but 100 runs at once and a longer manifest. That isn't worth it.
+
+What isn't solved: a timeout of a workflow that has closed still needs the workflow's state, only to see that. If that isn't in memory, it is a read of the bucket. And tasks that wait for a worker are all in memory, in the store and in matching.
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
