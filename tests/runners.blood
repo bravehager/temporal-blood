@@ -1,0 +1,176 @@
+/// Prototype (docs/survey/surviving-a-panic.md): workflow code that runs in a
+/// process of its own, a runner. A trap ends the runner, and the worker takes
+/// the next one. Measures what that costs.
+///
+/// The worker forks once, before it has threads. That copy, the nursery, has
+/// the registered workflows and does nothing but fork runners and wait for
+/// them. So `main` runs once, and a new runner is there in less than a
+/// millisecond.
+namespace temporal.tests.runners
+
+shareable extern service Unix {
+    fn r#fork() -> i32 fails { std.os.Errno } = "fork";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn pipe(mut ends: Ends) -> i32 fails { std.os.Errno } = "pipe";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn exit(code: i32) = "_exit";
+}
+@repr(C) @derive(Copy) struct Ends { from: i32, to: i32 }
+
+/// Where the worker reaches its runner.
+@derive(Copy) pub struct Runner { to: i32, from: i32 }
+
+priv fn put(fd: i32, kind: u8, bytes: [u8]) needs { Unix } fails { std.os.Errno } {
+    let n = bytes.len()
+    let head: [u8; 5] = [kind, (n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 24) & 255).to_u8()]
+    let _ = Unix.write(fd, head[..])?
+    let at = 0u64
+    while at < n { at += Unix.write(fd, bytes[at..])?.to_u64() }
+}
+
+/// The next message, or `.None` once the other side is gone.
+priv fn get(fd: i32) -> Option<(u8, Vec<u8>)> needs { Unix } fails { std.os.Errno } {
+    let head: Vec<u8> = Vec.filled(5, 0)
+    if Unix.read(fd, mut head[..])? < 5 { return .None }
+    let n = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+    let body: Vec<u8> = Vec.filled(n, 0)
+    let at = 0u64
+    while at < n { at += Unix.read(fd, mut body[at..])?.to_u64() }
+    .Some((head[0], body))
+}
+
+priv const LARGE: u64 = 64_000_000
+priv fn options() -> proto.Options { proto.Options { max_message_bytes: LARGE, max_unknown_bytes: LARGE } }
+
+/// Does the tasks that come, one after the other, until there are no more.
+priv fn run_tasks<W: temporal.WorkflowSet>(w: W, from: i32, to: i32) needs { Unix } fails { std.os.Errno, proto.Error } {
+    loop {
+        let .Some((_, bytes)) = get(from)? else { return }
+        let task = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(bytes.view_of(), options())?
+        match temporal.internal.handle_workflow_task(w, task, "runner") {
+            .Completed(r) => put(to, 1, r.encode().view_of())?,
+            .Failed(r) => put(to, 2, r.encode().view_of())?,
+            .Query(r) => put(to, 3, r.encode().view_of())?,
+        }
+    }
+}
+
+/// Starts the nursery with its first runner. The caller must have no threads.
+pub fn Runner.start<W: temporal.WorkflowSet>(w: W) -> Runner needs { Unix } fails { std.os.Errno } {
+    let tasks = Ends { from: 0, to: 0 }
+    let answers = Ends { from: 0, to: 0 }
+    let _ = Unix.pipe(mut tasks)?
+    let _ = Unix.pipe(mut answers)?
+    if Unix.r#fork()? != 0 { let _ = Unix.close(tasks.from)?; let _ = Unix.close(answers.to)?; return Runner { to: tasks.to, from: answers.from } }
+    // Whoever keeps an end that it doesn't use never hears that the other is gone.
+    let _ = Unix.close(tasks.to)?
+    let _ = Unix.close(answers.from)?
+    loop {
+        let pid = Unix.r#fork()?
+        if pid == 0 {
+            let ended: Option<()> = try run_tasks(w, tasks.from, answers.to)
+            Unix.exit(if ended.is_some() { 0 } else { 1 })
+        }
+        let status = 0i32
+        let _ = Unix.waitpid(pid, mut status, 0)?
+        // The worker is gone.
+        if status == 0 { Unix.exit(0) }
+        put(answers.to, 9, [])?
+    }
+}
+
+/// The answer to `task`, or `.None` if its code ended the runner.
+pub fn Runner.does(r: Runner, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse) -> Option<temporal.internal.WorkflowReply> needs { Unix } fails { std.os.Errno, proto.Error } {
+    put(r.to, 0, task.encode().view_of())?
+    let .Some((kind, bytes)) = get(r.from)? else { return .None }
+    match kind {
+        1 => .Some(.Completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(bytes.view_of(), options())?)),
+        2 => .Some(.Failed(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(bytes.view_of(), options())?)),
+        3 => .Some(.Query(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode(bytes.view_of(), options())?)),
+        _ => .None,
+    }
+}
+
+/// Sleeps `n` times, a second each, and then traps if `n` is odd. For 3 it
+/// runs out of stack.
+@derive(temporal.WorkflowFunction)
+pub fn sleeper(n: u64) -> u64 needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    for _ in 0..n { temporal.Workflow.sleep(std.time.seconds(1))? }
+    if n == 3 { return deep(n) }
+    let xs = [1u64]
+    xs[n % 2]
+}
+
+/// Fills the stack.
+priv fn deep(n: u64) -> u64 { if n == 0 { 0 } else { deep(n + 1) % 7 + deep(n + 2) % 3 } }
+
+/// The last workflow task of `sleeper(n)`, with all of its history.
+priv fn last_task(n: u64) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { temporal.Frontend, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let _ = temporal.Client.start_workflow_untyped("sleeper", [temporal.Payload { json: "$n" }], id: "s$n", task_queue: "q")?
+    let done: u64 = 0
+    loop {
+        let .Some(task) = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), identity: "w" })? else {
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = temporal.server.tick(std.sys.Clock.wall())?
+            continue
+        }
+        let full = temporal.internal.with_full_history(task)?
+        if done == n { return full }
+        done += 1
+        if temporal.internal.handle_workflow_task(sleeper_workflow, full, "w") is .Completed(r) { let _ = temporal.Frontend.respond_workflow_task_completed(r)? }
+    }
+}
+
+priv layer Server = { std.sys.Clock.Test, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
+
+priv fn micros(from: u64, count: u64) -> str needs { std.sys.Clock } { let ns = (std.sys.Clock.now() - from) / count; "${ns / 1000}.${(ns % 1000) / 100} us" }
+
+/// Proportional memory of each process of this program, in KiB.
+priv fn memory(pid: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/$pid/smaps_rollup")
+    std.text.join([l.clone() for l in std.text.split(text ?? "", "\n") if l.starts_with("Pss:") || l.starts_with("Private_Dirty:") || l.starts_with("Rss:")], " ")
+}
+
+priv fn measure(tasks: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>, r: Runner) needs { Unix, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.os.Errno, proto.Error } {
+    for t in tasks {
+        let events = if t.history is .Some(h) { h.events.len() } else { 0 }
+        let rounds: u64 = if events > 500 { 300 } else { 3_000 }
+        let warm = r.does(t)?
+        assert warm is .Some(.Completed(_))
+        let from = std.sys.Clock.now()
+        for _ in 0..rounds { let _ = temporal.internal.handle_workflow_task(sleeper_workflow, t, "w") }
+        let here = micros(from, rounds)
+        let from = std.sys.Clock.now()
+        for _ in 0..rounds { let _ = r.does(t)? }
+        std.sys.Stdio.eprintln("$events events, ${t.encode().len()} bytes: in place $here, in a runner ${micros(from, rounds)}")
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, Unix } {
+        let r = Runner.start(sleeper_workflow) catch { e => { std.sys.Stdio.eprintln("no runner: $e"); return } }
+        let tasks: Vec<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = provide { Server } { [last_task(2) ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}, last_task(20) ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}, last_task(200) ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}] }
+        let odd = provide { Server } { last_task(1) ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {} }
+        let ended: Option<()> = try measure(tasks, r)
+        if ended.is_none() { std.sys.Stdio.eprintln("it failed") }
+        let from = std.sys.Clock.now()
+        let crashes = 50u64
+        for _ in 0..crashes {
+            let lost: Option<Option<temporal.internal.WorkflowReply>> = try r.does(odd)
+            assert lost is .Some(.None)
+            let next: Option<Option<temporal.internal.WorkflowReply>> = try r.does(tasks[0])
+            assert next is .Some(.Some(.Completed(_)))
+        }
+        std.sys.Stdio.eprintln("a trap and the next task: ${micros(from, crashes)}")
+        let overflow = provide { Server } { last_task(3) ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {} }
+        let lost: Option<Option<temporal.internal.WorkflowReply>> = try r.does(overflow)
+        let next: Option<Option<temporal.internal.WorkflowReply>> = try r.does(tasks[0])
+        std.sys.Stdio.eprintln("out of stack: the runner is lost ${lost is .Some(.None)}, the next task is done ${next is .Some(.Some(.Completed(_)))}")
+        std.sys.Stdio.eprintln("this process: ${memory("self")}")
+        for e in std.sys.Fs.list("/proc") ?? [] {
+            if (std.num.parse_u64(e.name) ?? 0) > std.sys.Process.pid().to_u64() && memory(e.name).contains("Pss") { std.sys.Stdio.eprintln("process ${e.name}: ${memory(e.name)}") }
+        }
+    }
+}
