@@ -1,0 +1,158 @@
+/// How the worker talks to a runner and its keeper, with a runner that does
+/// what the test says. tools/check-runners.sh has real ones.
+namespace temporal
+
+/// What a runner does once there is a request.
+@derive(Copy, Eq, Show) priv enum Act {
+    Answers
+    /// It ends before it reads the request, or in the middle of that.
+    EndsBefore
+    EndsReading
+    Traps
+    /// It is killed when it has written half of its answer.
+    CutsShort
+    /// It ends right after its answer.
+    AnswersAndEnds
+    /// It says nothing, until it is killed.
+    Hangs
+    /// It answers another request.
+    Mistakes
+    /// Its keeper is gone, and it with it.
+    KeeperEnds
+}
+
+/// A keeper with one runner after the other, all played by a process that this
+/// forks. They do `acts`, and then answer until there are no more requests.
+priv fn start_acting(acts: [Act]) -> internal.RunnerSlot needs { internal.Unix, std.sys.Fs } fails { std.os.Errno } {
+    let pipes: Vec<internal.PipeEnds> = []
+    for _ in 0..4u64 { let p = internal.PipeEnds {}; let _ = internal.Unix.pipe(mut p)?; pipes.push(p) }
+    let (requests, answers, news, orders) = (pipes[0], pipes[1], pipes[2], pipes[3])
+    let pid = internal.Unix.r#fork()?
+    if pid == 0 {
+        close_all_but([requests.from, answers.to, news.to, orders.from])
+        for a in acts { play(a, requests.from, answers.to, news.to, orders.from) }
+        while read_frame(requests.from) is .Some((number, _)) { let _ = write_frame(answers.to, number, [1u8, 2, 3]) }
+        internal.Unix.exit(0)
+    }
+    close_fds([answers.to, news.to])
+    internal.RunnerSlot { keeper: pid, requests, orders, answers: answers.from, news: news.from }
+}
+/// The runner has ended, and the keeper starts the next once it may.
+priv fn play_end(news: i32, orders: i32, status: i64, trap: str = "") needs { internal.Unix } {
+    let body: Vec<u8> = []
+    put_i64(mut body, status)
+    put_str(mut body, trap)
+    if !write_frame(news, 0, body) || !hears_go(orders) { internal.Unix.exit(0) }
+}
+priv fn play(a: Act, requests: i32, answers: i32, news: i32, orders: i32) needs { internal.Unix } {
+    if a == .EndsBefore || a == .EndsReading {
+        let _ = can_read(requests, -1)
+        if a == .EndsReading { let _ = read_some(requests, 5) }
+        play_end(news, orders, 9)
+        return
+    }
+    let .Some((number, _)) = read_frame(requests) else { return }
+    let answer = frame(number, [1u8, 2, 3])
+    match a {
+        .Answers => { let _ = write_whole(answers, answer) },
+        .Traps => play_end(news, orders, 101 << 8, "blood trap: bounds_check in wf at f.blood:3: index 7 out of bounds for len 1"),
+        .CutsShort => { let _ = write_whole(answers, answer[..answer.len() - 1]); play_end(news, orders, 9) },
+        .AnswersAndEnds => { let _ = write_whole(answers, answer); play_end(news, orders, 9) },
+        .Hangs => { let _ = read_some(orders, 1); play_end(news, orders, 9) },
+        .Mistakes => { let _ = write_frame(answers, number + 1, [9u8]); let _ = read_some(orders, 1); play_end(news, orders, 9) },
+        .KeeperEnds | .EndsBefore | .EndsReading => internal.Unix.exit(0),
+    }
+}
+
+/// What comes of `count` requests, which a slot gets one after the other. They
+/// have `size` bytes, more than a pipe holds unless a test says otherwise.
+priv fn asks(acts: [Act], count: u64, size: u64 = 200_000) -> str needs { internal.Unix, std.sys.Fs, std.sys.Clock } {
+    let slot = start_acting(acts) catch { e => return "can't fork: ${e.message()}" }
+    let out = [match slot.ask(Vec.filled(size, 7), std.sys.Clock.now() + 400_000_000) {
+        .Ran(b) => if b == [1u8, 2, 3] { "ran" } else { "ran wrong" },
+        .Lost(l) => "lost, ${l.kind}: ${l.told}",
+        .Nobody => "nobody",
+    } for _ in 0..count]
+    slot.stop()
+    std.text.join(out, "; ")
+}
+
+test "a runner's end is taken for what it is, and never for another request's" {
+    provide { std.sys.Host, internal.Unix } {
+        let killed = "lost, LossKind.Other: ended by signal 9"
+        std.test.assert_eq("well", asks([], 3), "ran; ran; ran")
+        std.test.assert_eq("a trap", asks([.Answers, .Traps], 3), "ran; lost, LossKind.Code: blood trap: bounds_check in wf at f.blood:3; ran")
+        std.test.assert_eq("before", asks([.EndsBefore, .Answers], 2), "ran; ran")
+        std.test.assert_eq("while it reads", asks([.EndsReading], 2), "ran; ran")
+        std.test.assert_eq("before, a short request", asks([.EndsBefore, .Answers], 2, 10), "ran; ran")
+        std.test.assert_eq("again and again", asks([.EndsBefore, .EndsReading, .EndsBefore], 2), "lost, LossKind.Other: its runners end before they begin; ran")
+        std.test.assert_eq("in its answer", asks([.CutsShort], 2), "$killed; ran")
+        // The second request isn't to blame for what came before it.
+        std.test.assert_eq("after its answer", asks([.AnswersAndEnds, .Answers], 3), "ran; ran; ran")
+        std.test.assert_eq("after its answer, and then a trap", asks([.AnswersAndEnds, .Traps], 3), "ran; lost, LossKind.Code: blood trap: bounds_check in wf at f.blood:3; ran")
+    }
+}
+
+test "a runner that says nothing is ended in time" {
+    provide { std.sys.Host, internal.Unix } {
+        let silent = "lost, LossKind.Silence: its runner gave no answer before the task was about to time out"
+        std.test.assert_eq("it hangs", asks([.Hangs], 2), "$silent; ran")
+        std.test.assert_eq("it answers another", asks([.Mistakes], 2), "$silent; ran")
+    }
+}
+
+test "a slot whose keeper is gone says so" { provide { std.sys.Host, internal.Unix } { std.test.assert_eq("gone", asks([.KeeperEnds], 1), "nobody") } }
+
+test "how a runner ended is told without what the code worked with" {
+    let of = [
+        ((101i64 << 8, "blood trap: overflow in wf at f.blood:3: 1 + 2"), internal.LossKind.Code, "blood trap: overflow in wf at f.blood:3")
+        ((101i64 << 8, ""), .Code, "it ran out of stack, or used memory that it doesn't have")
+        ((11i64, ""), .Code, "it ran out of stack, or used memory that it doesn't have")
+        ((27i64, ""), .Code, "it computed for 2 seconds without an end")
+        ((9i64, ""), .Other, "ended by signal 9")
+        ((3i64 << 8, ""), .Other, "exit code 3")
+        ((101i64 << 8, "blood trap: requires_violation in temporal:temporal.a_loop_catches_every_wait at core.blood:1"), .Endless, "it has a loop that catches every wait")
+    ]
+    for (end, kind, told) in of {
+        let body: Vec<u8> = []
+        put_i64(mut body, end.0)
+        put_str(mut body, end.1)
+        let l = loss_of(body, false)
+        std.test.assert_eq(told, (l.kind, l.told.clone()), (kind, told.clone()))
+    }
+}
+
+/// `Activity.WithRunners` names each private operation. One that is left out
+/// would do what the service does without a layer.
+test "an activity knows its attempt and hears of a cancellation with runners too" {
+    provide { Activity.Live, internal.CodeRunners.Absent, Activity.WithRunners } {
+        let job = std.tasks.job_id()
+        let at = internal.epoch()
+        let info = ActivityInfo { workflow_id: "w", run_id: "r", workflow_type: "t", activity_id: "1", activity_type: "a", task_queue: "q", attempt: 3, scheduled_at: at, attempt_scheduled_at: at, started_at: at, schedule_to_close_timeout: .None, start_to_close_timeout: .None, heartbeat_timeout: .None }
+        Activity.open(job, "me", info, Headers.new(), [])
+        std.test.assert_eq("attempt", Activity.info().attempt, 3)
+        heartbeat(7u64)
+        std.test.assert_eq("heartbeat", Activity.take_heartbeat(job), .Some([Payload.encode(7u64)]))
+        Activity.beat(job, 5)
+        std.test.assert_eq("heard", Activity.heard(job), 5)
+        assert !Activity.is_worker_shutdown()
+        Activity.worker_stops("me", true)
+        assert Activity.is_worker_shutdown() && Activity.state(job) == (.None, true)
+        Activity.shut_down_at(job, 100)
+        assert !Activity.is_canceled() && Activity.looked(job).0 > 0
+        Activity.cancel(job, .Requested)
+        std.test.assert_eq("reason", Activity.cancel_reason(), .Some(.Requested))
+        Activity.close(job)
+        assert Activity.current().is_none()
+        Activity.watched(internal.Watch { notes: "n", set_aside: [] })
+        assert Activity.watch().is_some()
+    }
+}
+priv layer internal.CodeRunners.Absent: internal.CodeRunners {
+    fn start(count: u64) -> bool fails { Error } { false }
+    fn count() -> Option<u64> { .None }
+    fn run(request: Vec<u8>, within: std.time.Duration) -> internal.Tried { .Nobody }
+    fn stop() {}
+    fn next_request() -> Option<Vec<u8>> { .None }
+    fn answer(run: Vec<u8>) {}
+}
