@@ -21,8 +21,8 @@
 ///
 /// A checkpoint writes the pages that have changed since the last one, and
 /// where every page is, and then replaces the manifest. What nobody needs any
-/// more is deleted after that, but never a seal: the former server may still be
-/// about to write that number, however long it has been paused.
+/// more is deleted after that, but never a log's first seal: the former server
+/// may still be about to write that number, however long it has been paused.
 ///
 ///     manifest                the epoch, the last checkpoint, the logs since
 ///     log/<epoch>/<number>    changed pages, or a seal
@@ -68,6 +68,13 @@ namespace temporal.server.persistence.bucket
     pub log_writes: u64 = 4
     /// How many of them a server that takes the disk reads at once.
     pub log_reads: u64 = 16
+    /// How many seals a server that takes the disk writes at once.
+    pub seals: u64 = 16
+    /// A number for this server, for as long as it runs.
+    pub owner: u64 = 0
+    /// Whether it had the disk and lost sight of the bucket. Then it takes the
+    /// disk again only if no other server has since.
+    pub again: bool = false
     /// How long the bucket may give no answer before the server gives up.
     pub give_up: std.time.Duration = std.time.seconds(30)
     pub bug: Bug = .None
@@ -103,6 +110,8 @@ pub shareable service Disk {
     /// What is to be done next, if anything is: to write an object of the log,
     /// or a checkpoint. Whoever takes it has to `run` it.
     fn next_job() -> Option<Job>;
+    /// Waits for one, up to `wait`.
+    fn await_job(wait: std.time.Duration) -> Option<Job>;
     /// Several can run at once, and the disk can be used meanwhile.
     fn run(job: Job);
     fn usage() -> DiskUsage;
@@ -346,8 +355,13 @@ priv fn delete(keys: Vec<str>) needs { temporal.server.persistence.objects.Objec
 // Taking the disk
 
 /// Ends the log of `epoch`, which has objects from `from` on. The number of
-/// its seal: the first that is missing, or where a seal is already.
-priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+/// its first seal, or one that comes after it (`State.read_log`).
+///
+/// The server that writes the log may be busy, so by the time that a seal gets
+/// to the first number that is missing, it may be taken. So there is one for
+/// each of the next numbers, all at once. The one in the first gap ends the log,
+/// and the others say nothing.
+priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs { temporal.server.persistence.objects.Objects, std.sys.Clock, std.tasks.Tasks } fails { Lost } {
     let after = if from == 0 { log_prefix(epoch) } else { log_key(epoch, from - 1) }
     let n = from
     for k in keys_after(log_prefix(epoch), after, options)? {
@@ -358,16 +372,20 @@ priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs {
     if options.bug == .NoSeal { return n }
     // The last of them may be a seal.
     if n > from { n -= 1 }
-    loop {
-        match create(log_key(epoch, n), LogObject.Seal.encode(nonce), options)? {
-            .Made => break n,
-            .Other(data) => {
-                let there = LogObject.decode(data.clone(), log_key(epoch, n)) catch { c => fail corrupt(c) }
-                if there is .Seal { break n }
-            },
+    let count = std.num.max(options.seals, 1)
+    loop (first: u64 = n) {
+        let went = std.tasks.for_n_bounded(count, std.num.max(options.log_reads, 1), { i => try create(log_key(epoch, first + i), LogObject.Seal.encode(nonce), options) })
+        for i in 0..count {
+            match went[i] {
+                .Ok(.Made) => return first + i,
+                .Ok(.Other(data)) => {
+                    let there = LogObject.decode(data.clone(), log_key(epoch, first + i)) catch { c => fail corrupt(c) }
+                    if there is .Seal { return first + i }
+                },
+                .Err(e) => fail e.clone(),
+            }
         }
-        n += 1
-        continue
+        continue(first + count)
     }
 }
 
@@ -381,6 +399,8 @@ priv fn take(options: Options) -> State needs { temporal.server.persistence.obje
     let (m, etag) = loop {
         let old = read(MANIFEST_KEY, options)?
         let next = if old is .Some(o) { Manifest.decode(o.data.clone()) catch { c => fail corrupt(c) } } else { Manifest { epoch: 0, nonce, logs: [] } }
+        if options.again && next.owner != options.owner { fail taken() }
+        next.owner = options.owner
         if !next.logs.is_empty() {
             let last = next.logs[next.logs.len() - 1]
             next.logs[next.logs.len() - 1].upto = .Some(seal(last.epoch, last.from, nonce, options)?)
@@ -795,7 +815,7 @@ priv fn write_checkpoint(state: std.sync.Mutex<State>, snapshot: Snapshot, optio
     if old.root != NO_OBJECT { garbage.push(root_key(old.root)) }
     for p in old.logs { if p.upto is .Some(upto) { for n in p.from..upto + (if options.bug == .SealDeleted { 1 } else { 0 }) { garbage.push(log_key(p.epoch, n)) } } }
     if options.bug == .DeletesEarly { delete(garbage) }
-    let m = Manifest { epoch: old.epoch, nonce: old.nonce, root: id, swept: state.with { s => s.swept }, logs: [LogPart { epoch: old.epoch, from: snapshot.log_from, upto: .None }] }
+    let m = Manifest { epoch: old.epoch, nonce: old.nonce, owner: old.owner, root: id, swept: state.with { s => s.swept }, logs: [LogPart { epoch: old.epoch, from: snapshot.log_from, upto: .None }] }
     let .Some(new_etag) = replace_manifest(m, .Some(snapshot.etag.clone()), options)? else { fail taken() }
     let trim = state.with { mut s => s.checkpointed(d, m, new_etag, snapshot) }
     for n in trim.0..trim.1 { garbage.push(log_key(old.epoch, n)) }
@@ -834,6 +854,8 @@ priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.s
     let (m, used) = state.with { s => (s.manifest.clone(), [pages_key(o) for o in s.root.objects.keys_view()]) }
     let garbage = [k.clone() for k in pages if epoch_of(k, "pages/") < mine && !used.contains(k)]
     for k in roots { if epoch_of(k, "root/") < mine && k != root_key(m.root) { garbage.push(k.clone()) } }
+    // The keys come in order, so the first seal of a log comes before others.
+    let sealed: Vec<u64> = []
     for k in logs {
         let epoch = epoch_of(k, "log/")
         if epoch >= mine { continue }
@@ -841,12 +863,16 @@ priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.s
         let is_needed = m.logs.any { p => p.epoch == epoch && n >= p.from && n < (p.upto ?? std.u64.MAX) }
         if is_needed { continue }
         let .Some(o) = read(k, options)? else { continue }
-        if (try LogObject.decode(o.data, k)) is .Ok(.Seal) { continue }
+        if (try LogObject.decode(o.data, k)) is .Ok(.Seal) {
+            // One can come before the part that the manifest names, and then the
+            // next one ends that. So those stay until a checkpoint has it all.
+            if m.logs.any({ p => p.epoch == epoch }) || !sealed.contains(epoch) { sealed.push(epoch); continue }
+        }
         garbage.push(k.clone())
     }
     delete(garbage)
     // The next checkpoint puts it in the manifest.
-    state.with { mut s => { s.swept = mine } }
+    state.with { mut s => { s.swept = m.logs[0].epoch } }
 }
 
 // ---------------------------------------------------------------------------
@@ -858,6 +884,13 @@ priv fn State.usage(s: State) -> DiskUsage {
     // A checkpoint can have what isn't in the log yet.
     let from = s.manifest.logs[s.manifest.logs.len() - 1].from
     DiskUsage { unsaved: s.cuts - s.saved, pages_in_memory: s.kept.len(), checkpoints: s.checkpoints, epoch: s.epoch, file_bytes: s.len, pages_bytes: bytes, log_objects: std.num.max(s.next, from) - from }
+}
+
+/// Cuts, and wakes whoever waits for a job.
+priv fn cut_and_ring(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, always: bool, options: Options) -> u64 fails { Lost } {
+    let (before, number) = state.with { mut s => (s.cuts, s.cut(always, options)?) }
+    if number > before { ring(bell) }
+    number
 }
 
 priv fn do_job(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, job: Job, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
@@ -888,11 +921,18 @@ pub layer Disk.InBucket(options: Options): Disk needs { temporal.server.persiste
         // Nobody else may be there to do it.
         if state.with({ mut s => s.next_job(options) }) is .Some(job) { do_job(state, bell, job, options) }
     }
-    fn cut() -> u64 fails { Lost } { state.with { mut s => s.cut(false, options)? } }
-    fn mark() -> u64 fails { Lost } { state.with { mut s => s.cut(true, options)? } }
+    fn cut() -> u64 fails { Lost } { cut_and_ring(state, bell, false, options)? }
+    fn mark() -> u64 fails { Lost } { cut_and_ring(state, bell, true, options)? }
     fn saved() -> u64 fails { Lost } { state.with { s => s.now_saved()? } }
     fn wait(cut: u64) fails { Lost } { temporal.server.persistence.bucket.wait(state, bell, options, cut)? }
     fn next_job() -> Option<Job> { state.with { mut s => s.next_job(options) } }
+    fn await_job(wait: std.time.Duration) -> Option<Job> {
+        let flag = bell.with { b => b.share() }
+        defer std.sync.Shared.release(move flag)
+        if state.with({ mut s => s.next_job(options) }) is .Some(job) { return .Some(job) }
+        let _ = flag.with { f => f.wait_timeout(wait.ns.to_u64()) }
+        state.with { mut s => s.next_job(options) }
+    }
     fn run(job: Job) { do_job(state, bell, job, options) }
     fn usage() -> DiskUsage { state.with { s => s.usage() } }
 }
