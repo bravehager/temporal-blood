@@ -176,7 +176,8 @@ blood test --tag live --skip-tag record
 | Path | |
 |---|---|
 | [`template`](template) | A project that uses the SDK, to copy |
-| [`pkg/server`](pkg/server) | The server, with its stores in `persistence` and Temporal's records in `api` |
+| [`pkg/server`](pkg/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
+| [`pkg/sqlite`](pkg/sqlite) | The server's stores in an SQLite file |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
 | [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
 | [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |

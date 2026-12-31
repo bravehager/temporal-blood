@@ -185,8 +185,8 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 | Package | Holds | May use |
 |---|---|---|
 | `temporal.server.api` | The interfaces between services, and Temporal's records | nothing below |
-| `temporal.server.persistence.sqlite` | The connection to a SQLite file, which stores can share | nothing |
-| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory and in SQLite | `api`, `persistence.sqlite` |
+| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory | `api` |
+| `temporal.server.sqlite` | The same stores in an SQLite file, and the connection to it, which they share | `api`, `persistence` |
 | `temporal.server.history` | Runs, history's queues, queries, updates | `api`, `persistence.executions` |
 | `temporal.server.matching` | Partitions, forwarding, polls, `Dispatch` | `api`, `persistence.tasks` |
 | `temporal.server.visibility` | Records, the search language | `api`, `persistence.visibility` |
@@ -198,7 +198,7 @@ A dependency covers a whole package. With one persistence package per owner, his
 `api` and the packages under `persistence` exist. The services are still one package, `temporal.server`, which lists all stores. So this is what Blood refuses today:
 
 - One store using the other, or the server.
-- The server using the SQLite connection, and so any table except through a store.
+- The server using `temporal.server.sqlite`, and so its connection or any table except through a store.
 - A function using a store that its `needs` doesn't name. None in `matching.blood` names history's.
 
 It doesn't refuse a function of history's that names matching's store. Many have to, because they call matching's functions, and those use it.
