@@ -29,12 +29,41 @@ pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.
 }
 ```
 
-The test runs it once per seed, each time with different faults:
+A property says what must hold whatever goes wrong. The test tries it on 1,000 cases, each with different faults:
 
 ```blood
 /// Virtual time, a payment provider in memory, and the activity under test.
 layer Shop = { temporal.testing.Simulated, Ledger.Memory, Payments.Live, Payments.Worker }
 
+@derive(temporal.testing.Property)
+fn charged_once(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+    provide { Shop } {
+        let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
+        assert Ledger.charges("order-1") == 1
+    }
+}
+
+test "an order is charged once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { temporal.testing.check(charged_once_property) }
+}
+```
+
+If `Payments.Live` charges every time it is called, `blood test` fails. It looks for the smallest case that goes wrong, and prints that one, abridged:
+
+```text
+3600.000s the worker ran charge, attempt 1, then crashed before reporting it
+3611.000s the worker ran charge, attempt 2
+assert failed: 2 != 1
+Case 2 of 1000 fails, with seed 1. Above is the smallest found that fails too, in 599 tries. To run it alone:
+
+    temporal.testing.check(charged_once_property, replay: "bt1_8_property_0_1_z2_1_z23_8000_z21")
+```
+
+Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes.
+
+For a few runs, [a test with a seed](docs/TESTING.md#the-same-test-in-both-ways) is shorter:
+
+```blood
 test "an order is charged once" (seed: u64, mut tape: std.Tape) {
     provide { Shop } {
         let _ = temporal.testing.simulate(mut tape, checkout_workflow, "order-1")?
@@ -43,18 +72,7 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 }
 ```
 
-If `Payments.Live` charges every time it is called, `blood test` fails at seed 0 and prints, abridged:
-
-```text
-3600.000s the worker ran charge, attempt 1, then crashed before reporting it
-3611.000s the worker crashed before running charge, attempt 2
-3623.000s the worker ran charge, attempt 3
-assert failed: 2 != 1
-
-rerun: blood test 'an order is charged once' --seeds 0:1
-```
-
-Temporal runs an activity at least once, so the activity has to be idempotent. With that fixed, the test passes.
+`blood test` runs that with 8 seeds, and with `--release --seeds 0:500` with 500.
 
 Random faults can miss a rare case. [`each_fault`](docs/TESTING.md#try-every-single-fault) tries every single fault in every place instead, which takes a few dozen runs for a workflow like this. The full example is in [`simulate_tests.blood`](pkg/testing/simulate_tests.blood).
 
@@ -176,9 +194,11 @@ blood test --tag live --skip-tag record
 | Path | |
 |---|---|
 | [`template`](template) | A project that uses the SDK, to copy |
-| [`pkg/server`](pkg/server) | The server, with its stores in `persistence` and Temporal's records in `api` |
+| [`pkg/server`](pkg/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
+| [`pkg/sqlite`](pkg/sqlite) | The server's stores in an SQLite file |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
 | [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
+| [`pkg/runners`](pkg/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
 | [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
 | [`pkg/protobuf`](pkg/protobuf) | Protobuf's own types, such as `google.protobuf.Timestamp`, generated the same way |
 | [`cmd/server`](cmd/server) | The server as a program |

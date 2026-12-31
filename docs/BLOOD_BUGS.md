@@ -10,12 +10,16 @@ Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/bl
 | [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes five times as long |
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
-| [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/server/commits.blood`), since its memory is then ahead of the file anyway |
+| [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/sqlite/persistence.blood`), since its memory is then ahead of the file anyway |
 | [bproto makes a message as large as the largest part of its `oneof`](#8-bproto-makes-a-message-as-large-as-the-largest-part-of-its-oneof) | `tools/box_large_events.py` has to put the four largest kinds of `HistoryEvent` in a box. Without that, each event takes 3.4 KB instead of 1.2, and a simulation a fifth longer |
-| [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` has to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
+| [`..` in a layer leaves out `priv` operations](#9--in-a-layer-leaves-out-priv-operations) | `Activity.OnMachine` in `pkg/temporal/machine.blood` and `Activity.WithRunners` in `pkg/temporal/code_runners.blood` have to name each one. A new one that is forgotten there does nothing in programs with `temporal.Host` |
 | [`--seeds` starts a process for each seed](#10---seeds-starts-a-process-for-each-seed) | Not a bug but a wish. 500 seeds of `simulate` use one core, and spend half of the time starting processes |
 | [An edit in a layer has everything checked again](#11-an-edit-in-a-layer-has-everything-checked-again) | After an edit in an activity or a workflow with handlers, a test takes 14 s in a project of 11 activities, or 5 if `blood check` has run there before. After one in a plain function it takes 1.6 |
 | [Small blocks that another thread frees aren't used again](#12-small-blocks-that-another-thread-frees-arent-used-again) | A server on records in a bucket grew by 20 KB for each closed workflow. `State.written` in `pkg/server/persistence/records/store.blood` has the server's thread free what it made. `BLOOD_RT_NOCACHE=1` helps too |
+| [An `assert` or a trap in a property isn't made smaller](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller) | A wish. `temporal.testing.check` runs the cases in a second process, and each try for a smaller one in a process of its own (`pkg/testing/property.blood`) |
+| [`verify.property` uses one core](#14-verifyproperty-uses-one-core) | A wish. It is why a property is a function with `@derive(temporal.testing.Property)` and not a closure: a type can go to another thread |
+| [A derive can't write a test](#15-a-derive-cant-write-a-test) | A wish. A property that is a function with a derive needs a `test` beside it that only calls it |
+| [Two pieces of code can't take turns on one thread](#16-two-pieces-of-code-cant-take-turns-on-one-thread) | A wish. The client of a simulated workflow has a thread of its own, though it never runs at the same time as the simulation. A case with one takes about 40% longer on four cores |
 
 ## 1. Values in a `Mutex` are never freed
 
@@ -906,3 +910,199 @@ The owner could take such blocks back when it runs out: `SLAB_RFREED` has a bit 
 
 **Kind**
 - Memory grows without a bound
+
+## 13. An `assert` or a trap in a property isn't made smaller
+
+Title: [verify] Treat a failed `assert` or a trap in the body of `verify.property` as a failed case: shrink it, and print its replay token
+
+Labels: `enhancement`, `verify`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main", test_deps: [Dep { name: "verify", source: .Blood }] }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn small(n: u64) -> bool { n < 700 }
+
+test "says whether it held" { verify.property(trials: 100) { mut t => small(t.pick(1_000)) } }
+
+test "asserts" { verify.property(trials: 100) { mut t => assert small(t.pick(1_000)); true } }
+
+test "traps" {
+    verify.property(trials: 100) { mut t =>
+        let xs = [0u8; 700]
+        xs[t.pick(1_000)] == 0
+    }
+}
+```
+
+**Command**
+```sh
+blood test
+```
+
+**Expected vs actual**
+- Wish: each test names the smallest case, 700, and prints a token for it.
+- Actual: only the first does. `asserts` prints the line of the `assert`, and `traps` prints `index 748 out of bounds for len 700`. Neither says which case it was or gives a token.
+
+`assert` is what one writes first in a test, and it says what it compared. A `bool` doesn't. A trap ends the process, so to shrink one, each smaller case needs a process of its own. We do that with `std.sys.Process.self_path`. It relies on a test program doing the same test again when it gets the same arguments, which isn't documented.
+
+**Cause**
+Not traced.
+
+**Kind**
+- Missing feature
+
+## 14. `verify.property` uses one core
+
+Title: [verify] Run the trials of `verify.property` on all cores
+
+Labels: `enhancement`, `performance`, `verify`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+With the `package.blood` of [the one above](#13-an-assert-or-a-trap-in-a-property-isnt-made-smaller), and in `main.blood`:
+
+```blood
+namespace repro
+
+pub fn main() -> u8 { 0 }
+
+fn work(n: u64) -> u64 {
+    let x = n + 1
+    for _ in 0..1_000_000 { x = x ^ x.wrapping_mul(6364136223846793005u64) >> 7 }
+    x
+}
+
+test "slow cases" { verify.property(trials: 2_000) { mut t => work(t.pick_any() >> 1) != 1 } }
+```
+
+**Command**
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --release --self-profile
+```
+
+**Expected vs actual**
+- Wish: `test_run` takes the time of the work, divided by the cores.
+- Actual: 3.3 to 3.9 s, on one core.
+
+Each trial has a seed of its own, so they don't depend on each other. A caller can't spread them either: the body is a closure, and one that is a parameter can't go to `std.tasks.par_map_dynamic`. A named function can.
+
+**Cause**
+`verify.check` runs its trials in a loop.
+
+**Kind**
+- Slow code
+
+## 15. A derive can't write a test
+
+Title: [compiler] Let a derive write a `test`
+
+Labels: `enhancement`, `compiler`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+None: `std.meta.Item` has `Layer`, `Fn`, `Type`, `Struct`, `Impl` and `Const`, and nothing for a test.
+
+**Command**
+```sh
+blood show std.meta.Item
+```
+
+**Expected vs actual**
+- Wish: `@derive(Property) fn mailed_once(mut t: std.Tape) { ... }` is a test by itself, with the function's name.
+- Actual: one has to write `test "mailed once" { ... check(mailed_once_property) }` beside it. A derived function can't do that part either, as only `main` and a `test` may provide layers such as `std.tasks.PoolTasks`.
+
+**Kind**
+- Missing feature
+
+## 16. Two pieces of code can't take turns on one thread
+
+Title: [runtime] Let native code pause and go on later on the same thread, as fibers do on `--engine vm`
+
+Labels: `enhancement`, `runtime`
+
+**Version**
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+
+**Platform**
+Linux x86_64, 4 cores
+
+**Minimal reproduction**
+Two pieces of code that take strict turns. Nothing here runs at the same time as anything else.
+
+`package.blood`:
+
+```blood
+Package { name: "repro", version: "0.1.0", entry: "repro.main" }
+```
+
+`main.blood`:
+
+```blood
+namespace repro
+
+fn turns(n: u64) -> u64 needs { std.tasks.Tasks } {
+    let there: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let back: std.sync.Channel<u64> = std.sync.Channel.new(1)
+    let sum: u64 = 0
+    scope {
+        let other = fork { for _ in 0..n { let _ = back.send((there.recv() ?? 0) + 1) } }
+        for i in 0..n { let _ = there.send(i); sum += back.recv() ?? 0 }
+        let _ = other.join_ok()
+    }
+    std.sync.Channel.release(move there)
+    std.sync.Channel.release(move back)
+    sum
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let begun = std.sys.Clock.now()
+        let sum = turns(100_000)
+        std.sys.Stdio.eprintln("${(std.sys.Clock.now() - begun) / 200_000} ns for each change of turn, sum $sum")
+    }
+    0
+}
+```
+
+**Command**
+```sh
+blood build repro.main --release -o repro && ./repro
+```
+
+**Expected vs actual**
+- Wish: a change of turn costs about as much as a call, and stays on its core. Ruby's fibers and Python's coroutines do that.
+- Actual: each is a wait for another thread. It takes 0.8 to 2.4 µs here, over eight runs.
+
+That is the cheapest case, with little in the caches and nothing else to run. In our tests a client and a simulated workflow take turns like this, about five times in a run, while all cores have such runs to do. Per run, the median on 4 cores is 205 µs with a client that only waits for the result, and 147 without one.
+
+With this, workflow code could also wait in the middle of a function, as in Temporal's other SDKs ([survey](survey/concurrency.md)).
+
+**Kind**
+- Missing feature

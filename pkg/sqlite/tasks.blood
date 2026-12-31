@@ -1,0 +1,95 @@
+/// `Tasks` on SQLite: the `tasks` and `task_queue_user_data` tables of Temporal's SQL persistence
+/// (schema/sqlite/v3), with its records in it (pkg/server/persistence/tasks/record.blood). The database
+/// numbers the tasks. `temporal.server.sqlite.Executions` can use the same file.
+namespace temporal.server.sqlite.tasks
+
+/// We have one namespace.
+priv const NAMESPACE_ID: str = "default"
+priv const ENCODING: str = "Proto3"
+
+priv fn schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS tasks (range_hash INTEGER NOT NULL, task_queue_id TEXT NOT NULL, task_id INTEGER PRIMARY KEY AUTOINCREMENT, data BLOB NOT NULL, data_encoding TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS tasks_by_queue ON tasks (range_hash, task_queue_id, task_id);
+    CREATE TABLE IF NOT EXISTS task_queue_user_data (namespace_id TEXT NOT NULL, task_queue_name TEXT NOT NULL, data BLOB NOT NULL, data_encoding TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (namespace_id, task_queue_name));
+    """
+}
+
+priv fn sql_err(e: bsqlite.Error) -> temporal.server.persistence.tasks.Tasks.Error { temporal.server.persistence.tasks.Tasks.Error.Unavailable { message: "sqlite: $e" } }
+
+priv fn exec(mut db: bsqlite.Database, sql: str, move params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    db.exec_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, move params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    db.query_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+}
+
+priv fn int(v: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(v) }
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn blob(b: Vec<u8>) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(b.view_of()) }
+priv fn cell_int(r: bsqlite.RowSet, row: u64, col: u64) -> i64 { if r.cell(row, col) is .Some(.Int(v)) { v } else { 0 } }
+priv fn cell_blob(r: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> { if r.cell(row, col) is .Some(.Blob(b)) { b.clone() } else { [] } }
+
+/// Temporal hashes a queue's ID to spread queues over several databases.
+priv const RANGE_HASH: i64 = 0
+
+/// The name of a partition: the root is called what the queue is.
+priv fn name_of(k: temporal.server.persistence.tasks.PartitionKey) -> str {
+    let name = if k.partition == 0 { k.queue.clone() } else { "/_sys/${k.queue}/${k.partition}" }
+    "$NAMESPACE_ID/${k.kind}/$name"
+}
+
+priv fn sqlite_create_task(mut db: bsqlite.Database, to: temporal.server.persistence.tasks.PartitionKey, task: temporal.server.persistence.tasks.QueuedTask) -> u64 needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let _ = exec(mut db, "INSERT INTO tasks (range_hash, task_queue_id, data, data_encoding) VALUES (?, ?, ?, ?)", [int(RANGE_HASH), txt(name_of(to)), blob(task.to_record().encode()), txt(ENCODING)])?
+    cell_int(query(mut db, "SELECT last_insert_rowid()", [])?, 0, 0).to_u64()
+}
+
+priv fn sqlite_tasks(mut db: bsqlite.Database, of: temporal.server.persistence.tasks.PartitionKey, after: u64, limit: u64) -> Vec<temporal.server.persistence.tasks.QueuedTask> needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let rows = query(mut db, "SELECT task_id, data FROM tasks WHERE range_hash = ? AND task_queue_id = ? AND task_id > ? ORDER BY task_id LIMIT ?", [int(RANGE_HASH), txt(name_of(of)), int(after.to_i64()), int(limit.to_i64())])?
+    let out: Vec<temporal.server.persistence.tasks.QueuedTask> = []
+    for i in 0..rows.len() {
+        let r = temporal.server.api.persistence.v1.TaskInfo.decode(cell_blob(rows, i, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail temporal.server.persistence.tasks.corrupt("undecodable task") }
+        out.push(temporal.server.persistence.tasks.QueuedTask { id: cell_int(rows, i, 0).to_u64(), ..temporal.server.persistence.tasks.QueuedTask.from_record(r)? })
+    }
+    out
+}
+
+priv fn sqlite_complete_tasks(mut db: bsqlite.Database, of: temporal.server.persistence.tasks.PartitionKey, last: u64) needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let _ = exec(mut db, "DELETE FROM tasks WHERE range_hash = ? AND task_queue_id = ? AND task_id <= ?", [int(RANGE_HASH), txt(name_of(of)), int(last.to_i64())])?
+}
+
+priv fn sqlite_user_data(mut db: bsqlite.Database, queue: str) -> temporal.server.persistence.tasks.UserData needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let rows = query(mut db, "SELECT version, data FROM task_queue_user_data WHERE namespace_id = ? AND task_queue_name = ?", [txt(NAMESPACE_ID), txt(queue)])?
+    if rows.len() == 0 { return temporal.server.persistence.tasks.UserData {} }
+    let r = temporal.server.api.persistence.v1.TaskQueueUserData.decode(cell_blob(rows, 0, 1).view_of(), proto.Options {}) catch { proto.Error { .. } => fail temporal.server.persistence.tasks.corrupt("undecodable user data") }
+    temporal.server.persistence.tasks.UserData { version: cell_int(rows, 0, 0).to_u64(), ..temporal.server.persistence.tasks.UserData.from_record(r) }
+}
+
+priv fn sqlite_update_user_data(mut db: bsqlite.Database, queue: str, data: temporal.server.persistence.tasks.UserData) -> bool needs { std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let record = blob(data.to_record().encode())
+    let written = if data.version == 0 {
+        exec(mut db, "INSERT OR IGNORE INTO task_queue_user_data (namespace_id, task_queue_name, data, data_encoding, version) VALUES (?, ?, ?, ?, 1)", [txt(NAMESPACE_ID), txt(queue), record, txt(ENCODING)])?
+    } else {
+        exec(mut db, "UPDATE task_queue_user_data SET data = ?, data_encoding = ?, version = ? WHERE namespace_id = ? AND task_queue_name = ? AND version = ?",
+            [record, txt(ENCODING), int(data.version.to_i64() + 1), txt(NAMESPACE_ID), txt(queue), int(data.version.to_i64())])?
+    }
+    written == 1
+}
+
+/// The connection, once it has this store's tables.
+priv fn opened() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { temporal.server.sqlite.Connection } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    temporal.server.sqlite.Connection.exec(schema()) catch { e => fail sql_err(e) }
+    temporal.server.sqlite.Connection.share()
+}
+
+/// `Tasks` in the file that `Connection` has open.
+pub layer temporal.server.sqlite.Tasks: temporal.server.persistence.tasks.Tasks needs { temporal.server.sqlite.Connection, std.sys.Fs } fails { temporal.server.persistence.tasks.Tasks.Error } {
+    let db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = opened()?
+    defer temporal.server.sqlite.release(move db)
+    fn create_task(to: temporal.server.persistence.tasks.PartitionKey, task: temporal.server.persistence.tasks.QueuedTask) -> u64 fails { temporal.server.persistence.tasks.Tasks.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_create_task(mut d, to, task)? } }
+    fn tasks(of: temporal.server.persistence.tasks.PartitionKey, after: u64, limit: u64) -> Vec<temporal.server.persistence.tasks.QueuedTask> fails { temporal.server.persistence.tasks.Tasks.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_tasks(mut d, of, after, limit)? } }
+    fn complete_tasks(of: temporal.server.persistence.tasks.PartitionKey, last: u64) fails { temporal.server.persistence.tasks.Tasks.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_complete_tasks(mut d, of, last)? } }
+    fn user_data(queue: str) -> temporal.server.persistence.tasks.UserData fails { temporal.server.persistence.tasks.Tasks.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_user_data(mut d, queue)? } }
+    fn update_user_data(queue: str, data: temporal.server.persistence.tasks.UserData) -> bool fails { temporal.server.persistence.tasks.Tasks.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_update_user_data(mut d, queue, data)? } }
+}

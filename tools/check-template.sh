@@ -4,7 +4,8 @@
 # HEAD, and checks, tests and builds it. Functions of its own around those of
 # the packages show that public names are enough for such wrappers. If a Temporal server is on port 7233,
 # it also runs the worker and the starter, which find it by name, and stops
-# the worker with SIGTERM.
+# the worker with SIGTERM. That worker runs its workflows with `temporal.runners`,
+# which only a project that adds the package has to allow anything for.
 #
 # usage: tools/check-template.sh
 set -eu
@@ -98,9 +99,13 @@ fn survives_each_fault<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(
     last ?? { fail temporal.Failure.application("no run") }
 }
 
-fn with_client<I: std.Json, O, H: temporal.Opens, W, R: temporal.WorkflowSet>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, H, W, R>, input: I) -> H
-    needs { temporal.Activities, temporal.Activity, temporal.testing.Recorder, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
-    temporal.testing.simulate_with_client(mut tape, d, input, { _ => () })?
+/// For any workflow, with a client that comes for the result at some time.
+fn with_client<I: std.Json, O: std.Json, W, R: temporal.WorkflowSet + std.Portable>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, temporal.WorkflowHandle<O, W>, W, R>, input: I) -> O
+    needs { temporal.testing.Simulation, temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Error, temporal.Canceled } {
+    temporal.testing.simulate_with_client(mut tape, d, input, { h =>
+        temporal.testing.sleep_up_to(std.time.seconds(5))?
+        h.result()?
+    })?
 }
 
 test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
@@ -108,7 +113,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
         assert survives(mut tape, with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives(mut tape, rolled_out(with_hello(twice_workflow.clone()), twice_workflow), "Ann")? == said()
-        let _ = with_client(mut tape, hello.hello_world_workflow, "Ann")?
+        assert with_client(mut tape, hello.hello_world_workflow, "Ann")? == "Hello Ann!"
         assert survives(mut tape, defining(visit_workflow.clone(), Guest {}), "Ann")? == 1
     }
     let orders = temporal.testing.each_order()
@@ -133,6 +138,42 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
 fn said() -> str { "Hello Ann! Hello Ann! false" }
 BLOOD
 
+# The two forms of a random test, just as docs/TESTING.md shows them.
+{
+  cat <<'BLOOD'
+namespace hello.random_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Payments { fn charge(order: str, cents: u64) -> str; }
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(3600))?
+    Payments.execute_charge(order, 500, close_timeouts: .StartToClose(std.time.seconds(10)))?
+}
+
+pub service Ledger { fn add(order: str); fn charges(order: str) -> u64; }
+
+pub layer Ledger.Memory: Ledger {
+    let made: std.sync.Mutex<Vec<str>> = no_charges()
+    fn add(order: str) { made.with { mut m => m.push(order.clone()) } }
+    fn charges(order: str) -> u64 { made.with { m => m.count { o => o == order } } }
+}
+
+fn no_charges() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+pub layer Payments.Live: Payments needs { Ledger } {
+    fn charge(order: str, cents: u64) -> str {
+        if Ledger.charges(order) == 0 { Ledger.add(order) }
+        "charged $order"
+    }
+}
+
+BLOOD
+  awk '/^### /{ on = /^### (The same test in both ways|More about `check`)$/ } on && /^```/{ code = $0 == "```blood"; next } on && code' "$root/docs/TESTING.md"
+} > random_tests.blood
+[ "$(grep -c '^test ' random_tests.blood)" = 3 ]
+
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$work/cache}"
 blood pkg lock
 blood check
@@ -141,6 +182,33 @@ blood test
 blood build hello.worker.main -o worker
 blood build hello.starter.main -o starter
 
+# The tests of the benchmark, which run each week in projects like this one.
+mkdir "$work/bench"
+sed '/^ *entry: /d' package.blood > "$work/bench.package"
+for app in "$root"/benchmarks/testing/blood/*; do
+  rm -f "$work"/bench/*.blood
+  cp "$app"/*.blood "$work/bench"
+  cp "$work/bench.package" "$work/bench/package.blood"
+  (cd "$work/bench" && blood pkg lock && blood check)
+done
+
+# The worker again, with runners. They are in a package that calls C functions,
+# and nobody has to allow that who doesn't use it.
+cp package.blood without-runners
+runners="Dep { name: \"temporal.runners\", source: .Git { url: \"file://$work/temporal-blood.git\", branch: \"main\", path: \"pkg/runners\" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+add_runners() { awk -v dep="        $runners$1 }" '{ print } /^    deps: \[/ { print dep }' without-runners > package.blood; }
+sed -i.bak 's/provide { temporal.Host,/provide { temporal.Host, temporal.runners.Forked,/' worker.blood
+rm worker.blood.bak
+add_runners ""
+if said=$(blood pkg lock 2>&1) || ! echo "$said" | grep -q "'temporal.runners' requires allow_ffi: true"; then
+  echo "check-template: it doesn't say that the runners need allow_ffi, but: $said" >&2
+  exit 1
+fi
+add_runners ", allow_ffi: true"
+blood pkg lock
+blood check
+blood build hello.worker.main -o worker
+
 if ! nc -z 127.0.0.1 7233; then
   echo "check-template: no Temporal server on 127.0.0.1:7233, so the worker and the starter were not run" >&2
   exit 0
@@ -148,6 +216,9 @@ fi
 export TEMPORAL_ADDRESS=localhost:7233
 ./worker &
 worker=$!
+# A keeper and its runner for each processor.
+for _ in $(seq 100); do [ "$(pgrep -P "$worker" | wc -l)" -gt 0 ] && break; sleep 0.1; done
+[ "$(pgrep -P "$worker" | wc -l)" -gt 0 ]
 said=$(timeout 60 ./starter 2>&1)
 echo "$said"
 [ "$said" = "Hello Temporal!" ]

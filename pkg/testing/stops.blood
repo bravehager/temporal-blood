@@ -67,7 +67,7 @@ priv fn may_stop(during: str, mut log: internal.Story) -> bool needs { temporal.
     log.may_move(during, false)?
     if log.fleet.is_due() { log.deploy("$during${if log.last.is_empty() { "" } else { ", after ${log.last}" }}")? }
     // Its children go on, but it can't be stopped any more.
-    if log.family.left_alone { return false }
+    if log.is_over { return false }
     let execution: Option<temporal.api.common.v1.WorkflowExecution> = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "simulated" })
     let after = if log.last.is_empty() { "" } else { ", after ${log.last}" }
     if log.alone { return may_stop_activity("$during$after", mut log)? }
@@ -75,11 +75,13 @@ priv fn may_stop(during: str, mut log: internal.Story) -> bool needs { temporal.
         .None | .Some(.Reset) => false,
         .Some(.Termination) | .Some(.TerminationAndReset) => {
             temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: execution, reason: "each_termination" })?
+            log.is_stopped = true
             log.fault("terminated $during${after}")
             true
         },
         .Some(.Cancellation) => {
             temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: execution, reason: "each_cancellation", request_id: "each_cancellation" })?
+            log.is_stopped = true
             log.fault("canceled $during${after}")
             false
         },
@@ -117,7 +119,7 @@ fn temporal.testing.internal.Moments.count(m: internal.Moments) -> u64 { if m.at
 
 /// One run of `w`, with its stop.
 fn temporal.testing.internal.Moments.run<W: temporal.WorkflowSet>(mut m: internal.Moments, w: W, job: internal.Job) -> internal.Finished
-    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
+    needs { Simulation, temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
     let story = internal.Story { tells: if m.at.is_none() { .Lines } else { .Faults }, head: match m.at { .None => "when nothing stops it:\n", .Some(n) => "moment ${n + 1}: " } }
     std.sys.Clock.Test.reset()
     let result = provide { temporal.server.Bugs.None, internal.Stops.At(m.stop, m.at), internal.Telling.Aloud } {
@@ -158,7 +160,7 @@ pub struct EachTermination { priv moments: internal.Moments }
 pub fn each_termination() -> EachTermination { EachTermination { moments: internal.Moments { stop: .Termination } } }
 
 fn EachTermination.run_job(mut all: EachTermination, job: internal.Job) -> internal.Finished
-    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } { all.moments.run(temporal.NoWorkflows {}, job)? }
+    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } { provide { internal.Simulation.NoClient } { all.moments.run(temporal.NoWorkflows {}, job)? } }
 
 /// Moves on to the next run. False when every moment has been tried.
 pub fn EachTermination.next(mut all: EachTermination) -> bool fails { temporal.Failure } { all.moments.next()? }
@@ -171,18 +173,37 @@ pub fn EachTermination.count(all: EachTermination) -> u64 { all.moments.count() 
 /// workflow can't finish, or doesn't replay to the same history.
 pub fn EachTermination.simulate<I, O: std.Json, H, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut all: EachTermination, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I)
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
-    let _ = all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)))?
+    provide { internal.Simulation.NoClient } {
+        let _ = all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)))?
+    }
 }
 
-/// `simulate` for a workflow with handlers, whose `client` signals it: see
+/// `simulate` for a workflow with handlers, with a `client` that runs beside it: see
 /// `temporal.testing.simulate_with_client`. The client makes each call once
 /// nothing else is ready.
-pub fn EachTermination.simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut all: EachTermination, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> () fails E) -> H
-    needs { temporal.Activities, temporal.Activity, Recorder, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
-    let h: H = H.opened("simulated", .None)
-    let calls = recorded_calls(h, client)?
-    Recorder.finished(all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), calls))?)
-    h
+///
+/// `client` can't know that the workflow is terminated here, so a signal or a
+/// request to cancel that comes later does nothing. An update or a wait for the result
+/// fails, as for a real client.
+@inline(always)
+pub fn EachTermination.simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet + std.Portable, N: temporal.Arguments<I>, T>(mut all: EachTermination, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> T fails E) -> T
+    needs { Simulation, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
+    let job = internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), true)
+    let given = std.mem.replace(mut all, each_termination())
+    Simulation.begin()
+    let got = scope {
+        let run = fork {
+            Simulation.wait_for_client()
+            let mine = given.clone()
+            internal.end_simulation((try mine.moments.run(def, job)).err())
+            mine
+        }
+        defer { internal.take_back(run.join(), mut all) }
+        defer { Simulation.leave() }
+        client(H.opened("simulated", .None))?
+    }
+    internal.check_simulation()?
+    got
 }
 
 /// Every run with a cancel, one after another: see `each_cancellation`.
@@ -207,7 +228,7 @@ pub struct EachCancellation { priv moments: internal.Moments }
 pub fn each_cancellation() -> EachCancellation { EachCancellation { moments: internal.Moments { stop: .Cancellation } } }
 
 fn EachCancellation.run_job(mut all: EachCancellation, job: internal.Job) -> internal.Finished
-    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } { all.moments.run(temporal.NoWorkflows {}, job)? }
+    needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } { provide { internal.Simulation.NoClient } { all.moments.run(temporal.NoWorkflows {}, job)? } }
 
 /// Moves on to the next run. False when every moment has been tried.
 pub fn EachCancellation.next(mut all: EachCancellation) -> bool fails { temporal.Failure } { all.moments.next()? }
@@ -219,20 +240,39 @@ pub fn EachCancellation.count(all: EachCancellation) -> u64 { all.moments.count(
 /// all the same. Fails with `Canceled` if it closes as canceled.
 pub fn EachCancellation.simulate<I, O: std.Json, H, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut all: EachCancellation, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I) -> O
     needs { temporal.Activities, temporal.Activity, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Canceled } {
-    let events = all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)))?.history
-    if events[events.len() - 1].attributes is .Some(.WorkflowExecutionCanceledEventAttributes(a)) {
-        fail temporal.Canceled { reason: "each_cancellation", details: temporal.internal.from_wire_args(a.details) }
+    provide { internal.Simulation.NoClient } {
+        let events = all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input)))?.history
+        if events[events.len() - 1].attributes is .Some(.WorkflowExecutionCanceledEventAttributes(a)) {
+            fail temporal.Canceled { reason: "each_cancellation", details: temporal.internal.from_wire_args(a.details) }
+        }
+        result_of<O>(def.name, events)?
     }
-    result_of<O>(def.name, events)?
 }
 
-/// `simulate` for a workflow with handlers, whose `client` signals it: see
+/// `simulate` for a workflow with handlers, with a `client` that runs beside it: see
 /// `temporal.testing.simulate_with_client`. The client makes each call once
 /// nothing else is ready.
-pub fn EachCancellation.simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet, N: temporal.Arguments<I>>(mut all: EachCancellation, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> () fails E) -> H
-    needs { temporal.Activities, temporal.Activity, Recorder, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
-    let h: H = H.opened("simulated", .None)
-    let calls = recorded_calls(h, client)?
-    Recorder.finished(all.moments.run(def, internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), calls))?)
-    h
+///
+/// Once the workflow has closed for this, a signal does nothing, as in
+/// `each_termination`. Waiting for the result fails with `Canceled` if it closed as
+/// canceled.
+@inline(always)
+pub fn EachCancellation.simulate_with_client<I, O, H: temporal.Opens, W, R: temporal.WorkflowSet + std.Portable, N: temporal.Arguments<I>, T>(mut all: EachCancellation, def: temporal.WorkflowDef<I, O, H, W, R, N>, input: I, client: H -> T fails E) -> T
+    needs { Simulation, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
+    let job = internal.Job.of(def.name, temporal.Arguments.to_payloads<N>(input), true)
+    let given = std.mem.replace(mut all, each_cancellation())
+    Simulation.begin()
+    let got = scope {
+        let run = fork {
+            Simulation.wait_for_client()
+            let mine = given.clone()
+            internal.end_simulation((try mine.moments.run(def, job)).err())
+            mine
+        }
+        defer { internal.take_back(run.join(), mut all) }
+        defer { Simulation.leave() }
+        client(H.opened("simulated", .None))?
+    }
+    internal.check_simulation()?
+    got
 }
