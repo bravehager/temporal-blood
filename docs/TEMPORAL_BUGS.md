@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about activities without a workflow on 2026-12-31, two of them in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -14,10 +14,10 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A workflow that moves cuts its activities' backoff short](#a-workflow-that-moves-cuts-its-activities-backoff-short) | fix in [#14126](https://github.com/temporalio/temporal/pull/14126), open |
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
-| [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | not looked for |
+| [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | none found |
 | [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
-| [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | not looked for |
-| [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | not looked for |
+| [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
+| [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
 ## An update that a reset carried over never ends
 
