@@ -1,0 +1,137 @@
+/// Has a workflow task's code run by somebody who can lose it, such as a
+/// runner (workflow_runners.blood), and finds out what to answer if that
+/// happens.
+///
+/// This file only decides. It has no processes, so that the test tools can
+/// lose what they like.
+namespace temporal
+
+/// Why whoever ran the code gave no answer.
+@derive(Copy, Eq, Show) pub enum temporal.internal.LossKind {
+    /// The code trapped, or went on for too long. It would do so again.
+    Code
+    /// It has a loop that catches every wait.
+    Endless
+    /// It gave no answer for so long that the task is about to time out.
+    Silence
+    /// Something else, such as another program that ended it.
+    Other
+}
+@derive(Eq, Show) pub struct temporal.internal.Loss {
+    kind: internal.LossKind
+    /// What the server may hear of it, which has nothing of what the code
+    /// worked with.
+    told: str
+    /// All that is known, for this program's log.
+    why: str
+}
+
+/// Runs the code for a request once: its `internal.CodeRun`, in bytes.
+/// `.None` if there is nobody to run it.
+pub enum temporal.internal.Tried { Ran(Vec<u8>), Lost(internal.Loss), Nobody }
+
+priv fn temporal.internal.Loss.is_of_code(l: internal.Loss) -> bool { l.kind == .Code || l.kind == .Endless }
+/// `what` went wrong for a workflow of this type, and why. The same as in the
+/// worker if a loop catches every wait.
+priv fn temporal.internal.Loss.message(l: internal.Loss, what: str, type_name: str) -> str { if l.kind == .Endless { endless_message(type_name) } else { "$what: ${l.told}" } }
+priv fn temporal.internal.CodeRequest.failed(q: internal.CodeRequest, what: str, l: internal.Loss) -> internal.CodeRun { internal.CodeRun { reply: failed_reply(q.task, l.message(what, type_of(q.task)), q.identity) } }
+
+/// How often something is run that was lost for no fault of its own.
+priv const TRIES: u64 = 2
+
+/// Has `q` run, whose task comes without its `history`. A query whose handler
+/// traps fails, and an update whose validator does is rejected. For anything
+/// else the task fails. `.None` if there is nobody to run it.
+pub fn temporal.internal.CodeRequest.run_by(q: internal.CodeRequest, history: [u8], once: (Vec<u8>) -> internal.Tried) -> Option<internal.CodeRun> {
+    let lost = match run_with_retry(q, history, once) { .Ran(run) => return .Some(run), .Nobody => return .None, .Lost(l) => l }
+    let type_name = type_of(q.task)
+    if !lost.is_of_code() { return .Some(q.failed("the code of $type_name wasn't run", lost)) }
+    if q.task.query.is_some() { return .Some(q.failed("the code of $type_name failed at a query", lost)) }
+    // Queries change nothing, so first without them.
+    let bare = internal.CodeRequest { task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { queries: [], ..q.task.clone() }, ..q.clone() }
+    let run = if q.task.queries.is_empty() { CodeOutcome.Lost(lost) } else { run_with_retry(bare, history, once) }
+    let run = match run {
+        .Lost(l) if l.is_of_code() && !q.task.messages.is_empty() => without_bad_validators(bare, history, l.clone(), once),
+        _ => run,
+    }
+    let run = match run {
+        .Nobody => return .None,
+        .Lost(l) => return .Some(q.failed("the code of $type_name failed", l)),
+        .Ran(run) => run,
+    }
+    if q.task.queries.is_empty() { return .Some(run) }
+    let .Completed(c) = run.reply else { return .Some(run) }
+    let results: Vec<temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_QueryResultsEntry> = []
+    for asked in q.task.queries {
+        let one = internal.CodeRequest { task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { queries: [asked.clone()], ..bare.task.clone() }, by: bare.by.clone(), ..bare.clone() }
+        match run_with_retry(one, history, once) {
+            .Ran(r) => if r.reply is .Completed(answered) { for a in answered.query_results { results.push(a.clone()) } },
+            .Nobody => return .None,
+            .Lost(l) => {
+                results.push(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest_QueryResultsEntry { key: asked.key.clone(), value: .Some(query_result(.Failed { message: l.message("the code of $type_name failed at a query", type_name) })) })
+                run.logs.push(loss_log("A query handler failed", l))
+            },
+        }
+    }
+    run.reply = .Completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { query_results: results, ..c.clone() })
+    .Some(run)
+}
+
+priv enum CodeOutcome { Ran(internal.CodeRun), Lost(internal.Loss), Nobody }
+
+priv fn run_with_retry(q: internal.CodeRequest, history: [u8], once: (Vec<u8>) -> internal.Tried) -> CodeOutcome {
+    let bytes = q.to_bytes(history)
+    loop (tries: u64 = 1) {
+        let lost = match once(bytes) {
+            .Nobody => return .Nobody,
+            .Ran(run) => {
+                let read = try internal.CodeRun.from_bytes(run)
+                if read is .Ok(run) { return .Ran(run) }
+                internal.Loss { kind: .Other, told: "the answer of its runner can't be read", why: "the answer of its runner can't be read" }
+            },
+            .Lost(l) => l,
+        }
+        if lost.kind != .Other || tries == TRIES { return .Lost(lost) }
+        continue(tries + 1)
+    }
+}
+
+/// Runs `q`, which was `lost` with its new updates, with those rejected whose
+/// validators trap. If something else does, that is lost too.
+///
+/// It takes the updates one after the other, and rejects the later ones for
+/// the time being. If the code only gets through without update `i`, either its
+/// validator traps, or what follows from accepting it.
+priv fn without_bad_validators(q: internal.CodeRequest, history: [u8], move lost: internal.Loss, once: (Vec<u8>) -> internal.Tried) -> CodeOutcome {
+    let ids = [m.protocol_instance_id.clone() for m in q.task.messages]
+    let bad: Vec<internal.Verdict> = []
+    let logs: Vec<internal.WorkflowLog> = []
+    for i in 0..ids.len() {
+        let later = ids[i + 1..]
+        let l = match run_with_retry(q.given(bad, .None, later), history, once) { .Ran(_) => continue, .Nobody => return .Nobody, .Lost(l) => l }
+        if !l.is_of_code() { return .Lost(l) }
+        match run_with_retry(q.given(bad, .Some(internal.Verdict { update_id: ids[i].clone(), rejected: .Some("") }), later), history, once) { .Ran(_) => {}, .Nobody => return .Nobody, .Lost(l) => return .Lost(l) }
+        match run_with_retry(q.given(bad, .Some(internal.Verdict { update_id: ids[i].clone(), rejected: .None }), later), history, once) {
+            .Ran(_) => {},
+            .Nobody => return .Nobody,
+            // The same place says that its validator had let it pass.
+            .Lost(after) => if after.told == l.told { return .Lost(after) },
+        }
+        bad.push(internal.Verdict { update_id: ids[i].clone(), rejected: .Some(l.message("the update's validator failed", type_of(q.task))) })
+        logs.push(loss_log("An update's validator failed", l))
+    }
+    if bad.is_empty() { return .Lost(lost) }
+    let run = run_with_retry(q.given(bad, .None, []), history, once)
+    if run is .Ran(r) { let r = r.clone(); for l in logs { r.logs.push(l.clone()) }; return .Ran(r) }
+    run
+}
+
+/// `q` with these verdicts, and with the updates `later` rejected.
+priv fn temporal.internal.CodeRequest.given(q: internal.CodeRequest, bad: Vec<internal.Verdict>, mine: Option<internal.Verdict>, later: [str]) -> internal.CodeRequest {
+    let verdicts = bad.clone()
+    if mine is .Some(v) { verdicts.push(v.clone()) }
+    for id in later { verdicts.push(internal.Verdict { update_id: id.clone(), rejected: .Some("") }) }
+    internal.CodeRequest { by: internal.TaskWorker { verdicts, ..q.by.clone() }, ..q.clone() }
+}
+
+priv fn loss_log(what: str, l: internal.Loss) -> internal.WorkflowLog { internal.WorkflowLog { level: .Error, target: WORKER_LOG_TARGET, message: what.clone(), fields: [internal.LogField { key: "error", value: .Str(l.why.clone()) }] } }

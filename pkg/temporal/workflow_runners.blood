@@ -1,0 +1,490 @@
+/// Runs the code of workflows in processes of their own, the runners, so that
+/// one that traps doesn't end the worker (docs/DESIGN.md, "Workflow code in
+/// runners"). Only for programs that ask for it, with
+/// `WorkflowRunners.Forked`.
+///
+/// The worker forks before it opens anything and before it has threads. Each
+/// of these copies, a keeper, does nothing but fork a runner, wait for its end,
+/// tell the worker of that and fork the next. So `main` runs once, and a new
+/// runner is there in less than a millisecond.
+///
+/// A keeper and its runner reach the worker by four pipes:
+///
+/// - requests, from the worker to the runner, and answers, back;
+/// - news, from the keeper: a runner has ended, and how;
+/// - orders, to the keeper: `g` says to go on with the next runner, and `k` to
+///   end this one.
+///
+/// Every process closes the ends that aren't its own. So the end of the orders
+/// says to a keeper that the worker is gone, however that happened.
+namespace temporal
+
+pub shareable extern service temporal.internal.Unix {
+    fn r#fork() -> i32 fails { std.os.Errno } = "fork";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn pipe(mut ends: internal.PipeEnds) -> i32 fails { std.os.Errno } = "pipe";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, bytes: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn poll(mut fds: [internal.PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn setitimer(which: i32, timer: internal.CpuTimer, mut before: internal.CpuTimer) -> i32 fails { std.os.Errno } = "setitimer";
+    fn ioctl(fd: i32, request: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn exit(code: i32) = "_exit";
+}
+@repr(C) @derive(Copy) pub struct temporal.internal.PipeEnds { from: i32 = -1, to: i32 = -1 }
+@repr(C) @derive(Copy) pub struct temporal.internal.PollFd { fd: i32, events: i16, revents: i16 = 0 }
+@repr(C) @derive(Copy) pub struct temporal.internal.CpuTimer { every_s: i64 = 0, every_us: i64 = 0, in_s: i64 = 0, in_us: i64 = 0 }
+
+priv const POLL_IN: i16 = 1
+priv const POLL_OUT: i16 = 4
+/// What `signal` takes for a signal to be ignored.
+priv const IGNORED: u64 = 1
+priv const SIGHUP: i32 = 1
+priv const SIGINT: i32 = 2
+priv const SIGKILL: i32 = 9
+priv const SIGSEGV: u8 = 11
+priv const SIGPIPE: i32 = 13
+priv const SIGTERM: i32 = 15
+priv const SIGPROF: u8 = 27
+/// Has `ioctl` close a descriptor in programs that this one starts: on Linux,
+/// and on Apple's systems. Each refuses the other's.
+priv const FIOCLEX: [u64; 2] = [0x5451, 0x20006601]
+/// The timer that counts the processor's time.
+priv const ITIMER_PROF: i32 = 2
+
+/// How long the code of a workflow may compute for one task. The Rust SDK has
+/// no such limit. Go's takes a workflow for stuck after a second, and Python's
+/// after two. This counts only the time that the processor is at it, so a busy
+/// machine makes no difference.
+priv const MOST_CPU_S: i64 = 2
+/// How long the worker waits for a runner, which can only take that long if the
+/// machine doesn't let it run. Then there are two seconds left of the server's
+/// default timeout for a workflow task, in which to tell it.
+priv const LONGEST_ANSWER: std.time.Duration = std.time.seconds(8)
+/// How long a keeper may take to end a runner.
+priv const LONGEST_END: std.time.Duration = std.time.seconds(5)
+
+/// The worker's ends of the pipes of one keeper. It has the other ends of the
+/// two that it writes to as well: so it never writes to a pipe that nobody
+/// reads, which could end the program, and it can take back what a runner left.
+@derive(Copy) priv struct RunnerSlot {
+    keeper: i32
+    requests: internal.PipeEnds
+    orders: internal.PipeEnds
+    answers: i32
+    news: i32
+    /// The number of its last request.
+    number: u64 = 0
+}
+/// A runner's ends.
+@derive(Copy) priv struct RunnerEnds { requests: i32, answers: i32, number: u64 = 0 }
+
+/// What a worker knows of its runners.
+priv struct Runners {
+    /// Those that have nothing to do.
+    free: Vec<RunnerSlot> = []
+    /// How many keepers there are, once the worker has started them.
+    alive: Option<u64> = .None
+    /// Whether this process is a runner.
+    own: Option<RunnerEnds> = .None
+}
+priv fn no_runners() -> std.sync.Mutex<Runners> { std.sync.Mutex.new(Runners {}) }
+priv fn no_permits() -> std.sync.Semaphore { std.sync.Semaphore.new(0) }
+
+/// Has a worker run the code of workflows in processes of their own. If it
+/// traps or never ends, only that workflow task fails, and the worker goes on.
+///
+/// ```blood
+/// provide { temporal.Host, temporal.WorkflowRunners.Forked } { .. }
+/// ```
+///
+/// It uses C functions, so a package that provides it has `allow_ffi: true` in
+/// its dependency on `temporal`. `Worker.run` has to come before the program
+/// starts tasks of its own. Activities still run in the worker: see
+/// `with_restarts` for those. docs/DEFINITIONS.md, "When a worker crashes", says
+/// when to use which.
+pub bundle WorkflowRunners.Forked = { internal.Unix, WorkflowRunners.OfActivity }
+
+/// `Activity`, with runners: it is a service that every worker has.
+layer WorkflowRunners.OfActivity: Activity needs { Activity, internal.Unix, std.sys.Fs, std.sys.Clock, std.Log } {
+    let runners: std.sync.Mutex<Runners> = no_runners()
+    let permits: std.sync.Semaphore = no_permits()
+
+    fn start_runners(count: u64) -> bool fails { Error } {
+        if runners.with({ r => r.alive.is_some() }) { fail error(.FailedPrecondition, "WorkflowRunners.Forked is for one worker at a time, and another runs already") }
+        if thread_count() > 1 { fail error(.FailedPrecondition, "WorkflowRunners.Forked copies the program, which can't be done once it has threads: call Worker.run before the program starts tasks, and before a layer that has a thread of its own") }
+        for _ in 0..count {
+            match (try start_keeper()) {
+                .Ok(.Worker(slot)) => runners.with { mut r => r.free.push(slot); r.alive = .Some((r.alive ?? 0) + 1) },
+                .Ok(.Runner(ends)) => { runners.with { mut r => r.own = .Some(ends) }; return true },
+                .Err(e) => {
+                    let why = e.message()
+                    let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
+                    for s in slots { s.stop() }
+                    fail error(.FailedPrecondition, "can't start the processes of WorkflowRunners.Forked: $why")
+                },
+            }
+        }
+        permits.release(count)
+        false
+    }
+    fn runner_count() -> Option<u64> { runners.with { r => r.alive } }
+    fn run_apart(request: Vec<u8>) -> internal.Tried {
+        // A keeper that is gone says nothing of the task, so another gets it.
+        loop {
+            permits.acquire(1)
+            let slot = runners.with { mut r => (try r.free.pop()).ok() }
+            // None is left. The next who waits is to find that too.
+            let .Some(s) = slot else { permits.release(1); return .Nobody }
+            let tried = s.ask(request)
+            if tried is .Nobody {
+                s.stop()
+                let left = runners.with { mut r => let n = (r.alive ?? 1) - 1; r.alive = .Some(n); n }
+                std.Log.log(.Error, WORKER_LOG_TARGET, "A process that starts runners for workflow code is gone", [.Uint("left", left)])
+                if left == 0 { permits.release(1) }
+                continue
+            }
+            runners.with { mut r => r.free.push(s) }
+            permits.release(1)
+            return tried
+        }
+    }
+    fn stop_runners() {
+        let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
+        for s in slots { let _ = permits.try_acquire_one(); s.stop() }
+    }
+    fn next_request() -> Option<Vec<u8>> {
+        let r = runners.with { mut r => r.own } ?? RunnerEnds { requests: -1, answers: -1 }
+        let .Some((number, request)) = read_frame(r.requests) else { internal.Unix.exit(0); return .None }
+        runners.with { mut all => all.own = .Some(RunnerEnds { number, ..r }) }
+        limit_cpu(MOST_CPU_S)
+        .Some(request)
+    }
+    fn answer(run: Vec<u8>) {
+        limit_cpu(0)
+        if runners.with({ r => r.own }) is .Some(r) && !write_frame(r.answers, r.number, run) { internal.Unix.exit(0) }
+    }
+
+    // `..` passes on only what is public. Without these an activity would have
+    // no attempt to ask about.
+    fn open(job: u64, worker: str, info: ActivityInfo, headers: Headers, details: Vec<Payload>) { Activity.open(job, worker, info, headers, details) }
+    fn take_heartbeat(job: u64) -> Option<Vec<Payload>> { Activity.take_heartbeat(job) }
+    fn cancel(job: u64, reason: ActivityCancelReason) { Activity.cancel(job, reason) }
+    fn beat(job: u64, now: u64) { Activity.beat(job, now) }
+    fn heard(job: u64) -> u64 { Activity.heard(job) }
+    fn shut_down_at(job: u64, look: u64) { Activity.shut_down_at(job, look) }
+    fn state(job: u64) -> (Option<ActivityCancelReason>, bool) { Activity.state(job) }
+    fn looked(job: u64) -> (u64, bool) { Activity.looked(job) }
+    fn worker_stops(worker: str, stops: bool) { Activity.worker_stops(worker, stops) }
+    fn close(job: u64) { Activity.close(job) }
+    fn watched(by: internal.Watch) { Activity.watched(by) }
+    fn watch() -> Option<internal.Watch> { Activity.watch() }
+    ..
+}
+
+/// Starts the runners of worker `w`, if it is to have any: one for each
+/// processor, and no more than it does workflow tasks at once. Doesn't return in
+/// a runner, which runs the code for one request after the other.
+priv fn start_runners<W: WorkflowSet + Registrable>(w: Worker<W>, options: WorkerOptions) needs { Activity, std.tasks.Tasks } fails { Error } {
+    if w.workflows.names().is_empty() { return }
+    if !Activity.start_runners(std.num.max(std.num.min(std.tasks.Tasks.width(), options.max_outstanding_workflow_tasks), 1))? { return }
+    while Activity.next_request() is .Some(bytes) {
+        // The worker doesn't get to see why, as only another version of this
+        // program would write what it can't read.
+        let q = internal.CodeRequest.from_bytes(bytes) catch { std.Malformed { .. } => { Activity.answer([]); continue } }
+        let past: Option<internal.Past> = .None
+        Activity.answer(handle_settled(w.workflows, q.task, q.identity, q.settled.view_of(), .None, q.log_from, q.by, mut past).to_bytes())
+    }
+}
+
+/// How many threads this process has, or 1 if the system doesn't say.
+priv fn thread_count() -> u64 needs { std.sys.Fs } { std.num.max((std.sys.Fs.list("/proc/self/task") ?? []).len(), 1) }
+
+/// Has the processor's time for this process end it after `seconds`, or never
+/// for 0.
+priv fn limit_cpu(seconds: i64) needs { internal.Unix } {
+    let before = internal.CpuTimer {}
+    let _ = try internal.Unix.setitimer(ITIMER_PROF, internal.CpuTimer { in_s: seconds }, mut before)
+}
+
+// ---------------------------------------------------------------------------
+// Pipes
+
+priv const EINTR: str = "EINTR"
+
+/// Waits until one of `fds` can be used, for up to `timeout_ms`, or as long as
+/// it takes if that is negative.
+priv fn wait_for(mut fds: Vec<internal.PollFd>, timeout_ms: i32) -> bool needs { internal.Unix } {
+    loop {
+        match try internal.Unix.poll(mut fds[..], timeout_ms) {
+            .Ok(n) => return n > 0,
+            .Err(e) => if e.name() != EINTR { return false },
+        }
+    }
+}
+priv fn can_read(fd: i32, timeout_ms: i32 = 0) -> bool needs { internal.Unix } {
+    let fds: Vec<internal.PollFd> = [internal.PollFd { fd, events: POLL_IN }]
+    wait_for(mut fds, timeout_ms)
+}
+
+/// Up to `most` bytes, for which it may wait. None if there will be no more.
+priv fn read_some(fd: i32, most: u64) -> Vec<u8> needs { internal.Unix } {
+    let into: Vec<u8> = Vec.filled(most, 0)
+    loop {
+        match try internal.Unix.read(fd, mut into[..]) {
+            .Ok(n) => { into.truncate(n.to_u64()); return into },
+            .Err(e) => if e.name() != EINTR { return [] },
+        }
+    }
+}
+/// Writes the start of `bytes`, and gives how much that was. 0 if nobody reads it.
+priv fn write_some(fd: i32, bytes: [u8]) -> u64 needs { internal.Unix } {
+    loop {
+        match try internal.Unix.write(fd, bytes) {
+            .Ok(n) => return n.to_u64(),
+            .Err(e) => if e.name() != EINTR { return 0 },
+        }
+    }
+}
+priv fn write_whole(fd: i32, bytes: [u8]) -> bool needs { internal.Unix } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = write_some(fd, bytes[at..])
+        if n == 0 { return false }
+        at += n
+    }
+    true
+}
+priv fn read_whole(fd: i32, count: u64) -> Option<Vec<u8>> needs { internal.Unix } {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    while out.len() < count {
+        let more = read_some(fd, std.num.min(count - out.len(), PIPE_CHUNK))
+        if more.is_empty() { return .None }
+        out.push_bytes(more)
+    }
+    .Some(out)
+}
+priv const PIPE_CHUNK: u64 = 65_536
+/// So much a pipe takes at once if it takes anything.
+priv const PIPE_PAGE: u64 = 4_096
+
+/// A message has its length and its number before it, 8 bytes each. An answer
+/// has the number of its request.
+priv const FRAME_HEAD: u64 = 16
+priv fn frame(number: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(FRAME_HEAD + body.len())
+    put_u64(mut out, body.len())
+    put_u64(mut out, number)
+    out.push_bytes(body)
+    out
+}
+priv fn u64_at(bytes: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8u64 { n |= bytes[at + i].to_u64() << (8 * i) }
+    n
+}
+priv fn write_frame(fd: i32, number: u64, body: [u8]) -> bool needs { internal.Unix } { write_whole(fd, frame(number, body).view_of()) }
+priv fn read_frame(fd: i32) -> Option<(u64, Vec<u8>)> needs { internal.Unix } {
+    let .Some(head) = read_whole(fd, FRAME_HEAD) else { return .None }
+    let .Some(body) = read_whole(fd, u64_at(head, 0)) else { return .None }
+    .Some((u64_at(head, 8), body))
+}
+
+priv fn close_fds(fds: [i32]) needs { internal.Unix } { for fd in fds { let _ = try internal.Unix.close(fd) } }
+
+/// Closes all that this copy has of the worker's: the connections, files and
+/// ports of the layers around it, and other keepers' pipes. `mine` stays, and so
+/// do the standard streams. It must not write to any of them, or say to the
+/// other side that they are over, and closing a copy does neither.
+priv fn close_all_but(mine: [i32]) needs { internal.Unix, std.sys.Fs } {
+    for place in ["/proc/self/fd", "/dev/fd"] {
+        let open = std.sys.Fs.list(place) ?? []
+        for e in open {
+            let fd = (std.num.parse_u64(e.name) ?? 0).to_i32()
+            if fd > 2 && !mine.any({ m => m == fd }) { close_fds([fd]) }
+        }
+        if !open.is_empty() { return }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The keeper
+
+@derive(Copy) priv enum Started { Worker(RunnerSlot), Runner(RunnerEnds) }
+
+/// Forks a keeper. Returns in the worker, and in each runner that the keeper
+/// forks.
+priv fn start_keeper() -> Started needs { internal.Unix, std.sys.Fs } fails { std.os.Errno } {
+    let pipes: Vec<internal.PipeEnds> = []
+    let opened = try { for _ in 0..4u64 { let p = internal.PipeEnds {}; let _ = internal.Unix.pipe(mut p)?; pipes.push(p) } }
+    if opened is .Err(e) { for p in pipes { close_fds([p.from, p.to]) }; fail e }
+    let (requests, answers, news, orders) = (pipes[0], pipes[1], pipes[2], pipes[3])
+    let pid = internal.Unix.r#fork() catch { e => { for p in pipes { close_fds([p.from, p.to]) }; fail e } }
+    if pid != 0 {
+        close_fds([answers.to, news.to])
+        // A program that an activity starts may outlive the worker. With these
+        // it would keep the keeper from finding out.
+        for fd in [requests.from, requests.to, orders.from, orders.to, answers.from, news.from] { for r in FIOCLEX { if (try internal.Unix.ioctl(fd, r)).is_ok() { break } } }
+        return .Worker(RunnerSlot { keeper: pid, requests, orders, answers: answers.from, news: news.from })
+    }
+    close_all_but([requests.from, answers.to, news.to, orders.from])
+    // A terminal sends Ctrl-C to all of them, and the worker has tasks to finish.
+    for s in [SIGHUP, SIGINT, SIGTERM, SIGPIPE] { let _ = internal.Unix.signal(s, IGNORED) }
+    loop {
+        let end = match (try run_one(requests.from, answers.to, news.to, orders.from)) {
+            .Ok(.Ended(end)) => end,
+            .Ok(.Runner(r)) => return .Runner(r),
+            // The worker drops a keeper that ends.
+            .Ok(.WorkerGone) | .Err(_) => break,
+        }
+        let body: Vec<u8> = []
+        put_i64(mut body, end.0.to_i64())
+        put_str(mut body, end.1)
+        if !write_frame(news.to, 0, body) { break }
+        if !hears_go(orders.from) { break }
+    }
+    internal.Unix.exit(0)
+    .Runner(RunnerEnds { requests: -1, answers: -1 })
+}
+
+/// Waits for the order to go on. False if the worker is gone.
+priv fn hears_go(orders: i32) -> bool needs { internal.Unix } {
+    loop {
+        // An order to end the last runner may have come too late.
+        let got = read_some(orders, 1)
+        if got.is_empty() { return false }
+        if got[0] == ORDER_GO { return true }
+    }
+}
+priv const ORDER_GO: u8 = 'g'
+priv const ORDER_KILL: u8 = 'k'
+
+priv enum RunnerEnd {
+    Runner(RunnerEnds)
+    /// With its status, and the line in which it said where it trapped.
+    Ended((i32, str))
+    WorkerGone
+}
+
+/// Forks a runner and waits for its end. Passes on what it writes to stderr.
+priv fn run_one(requests: i32, answers: i32, news: i32, orders: i32) -> RunnerEnd needs { internal.Unix } fails { std.os.Errno } {
+    let errors = internal.PipeEnds {}
+    let _ = internal.Unix.pipe(mut errors)?
+    let pid = internal.Unix.r#fork()?
+    if pid == 0 {
+        let _ = internal.Unix.dup2(errors.to, 2)?
+        close_fds([errors.from, errors.to, news, orders])
+        return .Runner(RunnerEnds { requests, answers })
+    }
+    close_fds([errors.to])
+    let lines = internal.TrapLine {}
+    let gone = false
+    loop {
+        let fds: Vec<internal.PollFd> = [internal.PollFd { fd: errors.from, events: POLL_IN }, internal.PollFd { fd: orders, events: POLL_IN }]
+        if gone { fds.truncate(1) }
+        let _ = wait_for(mut fds, -1)
+        if !gone && fds[1].revents != 0 {
+            gone = read_some(orders, 1).is_empty()
+            let _ = try internal.Unix.kill(pid, SIGKILL)
+        }
+        if fds[0].revents != 0 {
+            let more = read_some(errors.from, PIPE_PAGE)
+            if more.is_empty() { break }
+            let _ = write_whole(2, more)
+            lines.hear(std.sys.decode_utf8_lossy(more))
+        }
+    }
+    close_fds([errors.from])
+    let status: i32 = 0
+    loop { if (try internal.Unix.waitpid(pid, mut status, 0)) is .Err(e) && e.name() == EINTR { continue }; break }
+    // It ends well once there are no more requests.
+    if gone || status == 0 { .WorkerGone } else { .Ended((status, lines.found ?? "")) }
+}
+
+// ---------------------------------------------------------------------------
+// The worker
+
+/// Tells the keeper that there is nothing more to do, and waits for its end.
+priv fn RunnerSlot.stop(s: RunnerSlot) needs { internal.Unix } {
+    close_fds([s.requests.to, s.requests.from, s.orders.to, s.orders.from, s.answers, s.news])
+    let status: i32 = 0
+    loop { if (try internal.Unix.waitpid(s.keeper, mut status, 0)) is .Err(e) && e.name() == EINTR { continue }; break }
+}
+
+/// Has the runner of `s` run `request`. `.Nobody` if the keeper is gone.
+priv fn RunnerSlot.ask(mut s: RunnerSlot, request: Vec<u8>) -> internal.Tried needs { internal.Unix, std.sys.Clock } {
+    // A runner that ended without having read all of it says nothing of this
+    // request.
+    for _ in 0..3u64 {
+        s.number += 1
+        match s.ask_once(frame(s.number, request)) {
+            .Answered(body) => return .Ran(body),
+            .Unread => {},
+            .Lost(l) => return .Lost(l),
+            .KeeperGone => return .Nobody,
+        }
+    }
+    .Lost(internal.Loss { kind: .Other, told: "its runners end before they begin", why: "its runners end before they begin" })
+}
+
+priv enum Asked { Answered(Vec<u8>), Unread, Lost(internal.Loss), KeeperGone }
+
+priv fn RunnerSlot.ask_once(s: RunnerSlot, request: Vec<u8>) -> Asked needs { internal.Unix, std.sys.Clock } {
+    let sent: u64 = 0
+    let got: Vec<u8> = []
+    let until = std.sys.Clock.now() + LONGEST_ANSWER.ns.to_u64()
+    let silent = false
+    loop {
+        let fds: Vec<internal.PollFd> = [internal.PollFd { fd: s.news, events: POLL_IN }, internal.PollFd { fd: s.answers, events: POLL_IN }]
+        if sent < request.len() && !silent { fds.push(internal.PollFd { fd: s.requests.to, events: POLL_OUT }) }
+        let now = std.sys.Clock.now()
+        if now >= until {
+            if silent { return .KeeperGone }
+            silent = true
+            let _ = write_some(s.orders.to, [ORDER_KILL])
+            until = now + LONGEST_END.ns.to_u64()
+        }
+        let _ = wait_for(mut fds, ((until - std.num.min(now, until)) / 1_000_000 + 1).to_i32())
+        // First the answer: a runner may have ended right after it.
+        if fds[1].revents != 0 {
+            let more = read_some(s.answers, PIPE_CHUNK)
+            got.push_bytes(more)
+            if whole_answer(got, s.number) is .Some(body) { return .Answered(body) }
+        }
+        if fds[0].revents != 0 && (fds[1].revents & POLL_IN) == 0 {
+            let .Some((_, body)) = read_frame(s.news) else { return .KeeperGone }
+            let unread = sent < request.len() || can_read(s.requests.from)
+            while can_read(s.requests.from) { let _ = read_some(s.requests.from, PIPE_CHUNK) }
+            let _ = write_some(s.orders.to, [ORDER_GO])
+            if unread && !silent { return .Unread }
+            return .Lost(loss_of(body, silent))
+        }
+        if fds.len() > 2 && fds[2].revents != 0 { sent += write_some(s.requests.to, request[sent..std.num.min(sent + PIPE_PAGE, request.len())]) }
+    }
+}
+
+/// The answer to request `number`, if `got` has all of it.
+priv fn whole_answer(got: Vec<u8>, number: u64) -> Option<Vec<u8>> {
+    if got.len() < FRAME_HEAD || u64_at(got, 8) != number || got.len() - FRAME_HEAD != u64_at(got, 0) { return .None }
+    .Some(got[FRAME_HEAD..].to_vec())
+}
+
+/// What a keeper's news of a runner's end mean.
+priv fn loss_of(news: Vec<u8>, silent: bool) -> internal.Loss {
+    let r = internal.Reading.of(news.clone())
+    let status = (r.i64() ?? 0).to_i32()
+    let trap = r.str() ?? ""
+    let exit: std.sys.Exit = if status & 127 != 0 { .Signal { number: (status & 127).to_u8() } } else { .Code { code: ((status >> 8) & 255).to_u8() } }
+    if silent { let what = "its runner gave no answer for ${LONGEST_ANSWER.ns / 1_000_000_000} seconds"; return internal.Loss { kind: .Silence, told: what.clone(), why: what } }
+    if exit is .Signal { number } && number == SIGPROF { let what = "it computed for $MOST_CPU_S seconds without an end"; return internal.Loss { kind: .Code, told: what.clone(), why: what } }
+    if trap.contains(LOOP_TRAP) { return internal.Loss { kind: .Endless, told: "it has a loop that catches every wait", why: trap } }
+    if trap.is_empty() && ended_by_code(exit) { let what = "it ran out of stack, or used memory that it doesn't have"; return internal.Loss { kind: .Code, told: what.clone(), why: what } }
+    let end = internal.WorkerEnd { exit, trap: if trap.is_empty() { .None } else { .Some(trap.clone()) } }
+    internal.Loss { kind: if !trap.is_empty() || ended_by_code(exit) { .Code } else { .Other }, told: end.told(), why: end.why() }
+}
+/// The function in which code traps that catches every wait.
+priv const LOOP_TRAP: str = "a_loop_catches_every_wait"
+priv fn ended_by_code(e: std.sys.Exit) -> bool { match e { .Code { code } => code == 101, .Signal { number } => number == SIGSEGV, .Unknown => false } }
