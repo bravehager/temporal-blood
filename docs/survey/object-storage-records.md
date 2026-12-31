@@ -92,17 +92,16 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 The medians are about the same. The 99th percentiles are higher with merging in most pairs, but the rounds differ from each other by as much. Two rounds don't settle it.
 
-**Memory grows with closed history, but not because of records.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run each:
+**Memory hardly grows with closed history.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run:
 
-| Closed workflows | Bytes in runs | Server's memory | The same with Blood's own allocator turned off |
-|---|---|---|---|
-| 7,000 | 71 MB | | 215 MB |
-| 22,000 | 193 MB | | 261 MB |
-| 43,000 | 324 to 352 MB | 1,020 MB | 345 MB |
+| Closed workflows | Bytes in runs | Server's memory |
+|---|---|---|
+| 7,600 | 78 MB | 230 MB |
+| 22,200 | 188 MB | 287 MB |
+| 42,500 | 315 MB | 379 MB, 501 MB at most |
 
-- A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
-- With Blood's allocator each closed workflow adds about 20 KB. Without it, 3 to 4 KB, and that has visibility in it, which is all in memory. So most of the growth is memory that has been freed and isn't used again. Merging makes more of it. Why Blood's allocator does that isn't known yet.
-- Turning it off (`BLOOD_RT_NOCACHE=1`) made no difference to the workflows done in these six minutes. In shorter runs it cost 8%.
+- That is about 4 KB for each closed workflow, and visibility, which is all in memory, is part of it. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
+- At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#10-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
 
 ## A read that isn't in memory
 
@@ -131,7 +130,7 @@ The history of closed runs came from the bucket here, and everything else was in
 - Timers and the tasks between a workflow's parts do the same. One that misses waits, and the others go on.
 - The state of runs leaves memory, open ones too. In the simulation it leaves at random moments.
 
-**What is simulated.** Whole servers on a simulated bucket that is slow, loses answers and stops, with servers that crash and take over: 3,000 worlds, each compared with the store in memory. The simulations of workflows, state machines and worker versions run on records too, 150 worlds each. All 47 scenarios of the conformance tests end the same as in memory.
+**What is simulated.** Whole servers on a simulated bucket that is slow, loses answers and stops, with servers that crash and take over: 3,000 worlds, each compared with the store in memory. The simulations of child workflows, state machines, worker versions, deletions, activities without a workflow and batch operations run on records too, at least 60 worlds each. All 47 scenarios of the conformance tests end the same as in memory.
 
 **Limits.** When memory can't be written out as fast as it fills, at four times its normal size, requests that write get `ResourceExhausted`, which SDKs try again. The same goes for more than 1,000 requests that wait for a read.
 
@@ -166,7 +165,7 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
-**Retention.** One record says that a run is gone, and merging drops its rows. *Reasoned.* The model takes it to be three small rows.
+**Deleting a run.** Each of its records gets a mark that hides the older one until merging drops both. That takes a read of its history first, for the keys. A reset leaves a record of its branch, so that a deletion knows which other runs read the same history, and leaves them their part. *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Runs of more than 64 MB aren't merged further, so what is deleted from those stays in the bucket for now. Retention could delete a run with one mark for its whole history.
 
 **Visibility.** Its records come with history's commit, so it costs no write of its own. Open workflows stay in memory. Closed ones go to columns in groups of 8,192, ordered by close time, with the smallest and largest value of each, as in Husky. Modeled on 1 million rows:
 
