@@ -1,0 +1,161 @@
+/// The requests about batch operations, as Temporal's frontend service checks
+/// and answers them. batches.blood does what they ask.
+namespace temporal.server
+
+/// How many can be open at once (`frontend.MaxConcurrentBatchOperationPerNamespace`).
+priv const OPEN_BATCHES: i64 = 1
+
+/// What the memo and `DescribeBatchOperation` call an operation. `.None` for
+/// what we can't do to one workflow either.
+priv fn batch_type(operation: temporal.api.workflowservice.v1.StartBatchOperationRequest_Operation) -> Option<(str, temporal.api.enums.v1.BatchOperationType)> {
+    match operation {
+        .TerminationOperation(_) => .Some(("terminate", .TerminateWorkflow)),
+        .CancellationOperation(_) => .Some(("cancel", .CancelWorkflow)),
+        .SignalOperation(_) => .Some(("signal", .SignalWorkflow)),
+        .DeletionOperation(_) => .Some(("delete", .DeleteWorkflow)),
+        .ResetOperation(_) => .Some(("reset", .ResetWorkflow)),
+        _ => .None,
+    }
+}
+
+/// The type from what the memo says.
+priv fn named_batch_type(name: str) -> temporal.api.enums.v1.BatchOperationType {
+    match name { "terminate" => .TerminateWorkflow, "cancel" => .CancelWorkflow, "signal" => .SignalWorkflow, "delete" => .DeleteWorkflow, "reset" => .ResetWorkflow, _ => .Unspecified }
+}
+
+priv fn batch_identity(operation: temporal.api.workflowservice.v1.StartBatchOperationRequest_Operation) -> str {
+    match operation {
+        .TerminationOperation(o) => o.identity.clone(),
+        .CancellationOperation(o) => o.identity.clone(),
+        .SignalOperation(o) => o.identity.clone(),
+        .DeletionOperation(o) => o.identity.clone(),
+        .ResetOperation(o) => o.identity.clone(),
+        _ => "",
+    }
+}
+
+/// What Go calls the type of an operation, as Temporal's errors do.
+priv fn go_type(operation: temporal.api.workflowservice.v1.StartBatchOperationRequest_Operation) -> str {
+    let name = match operation {
+        .TerminationOperation(_) => "Termination", .SignalOperation(_) => "Signal", .CancellationOperation(_) => "Cancellation", .DeletionOperation(_) => "Deletion", .ResetOperation(_) => "Reset",
+        .UpdateWorkflowOptionsOperation(_) => "UpdateWorkflowOptions", .UnpauseActivitiesOperation(_) => "UnpauseActivities", .ResetActivitiesOperation(_) => "ResetActivities",
+        .UpdateActivityOptionsOperation(_) => "UpdateActivityOptions", .CancelActivitiesOperation(_) => "CancelActivities", .TerminateActivitiesOperation(_) => "TerminateActivities",
+        .DeleteActivitiesOperation(_) => "DeleteActivities",
+    }
+    "*workflowservice.StartBatchOperationRequest_${name}Operation"
+}
+
+/// `ValidateBatchOperation` in Temporal's service/worker/batcher.
+priv fn check_batch(req: temporal.api.workflowservice.v1.StartBatchOperationRequest) -> temporal.api.workflowservice.v1.StartBatchOperationRequest_Operation fails { temporal.Error } {
+    let given: Vec<str> = [what.clone() for (what, no) in [("query", req.visibility_query.is_empty()), ("executions", req.executions.is_empty()), ("targets", req.target_executions.is_empty())] if !no]
+    let missing = error(.InvalidArgument, "must provide required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR TargetExecutions)")
+    let .Some(operation) = req.operation else { fail missing }
+    if req.reason.is_empty() || given.is_empty() { fail missing }
+    if req.job_id.is_empty() { fail error(.InvalidArgument, "JobId is not set on request.") }
+    if given.len() > 1 { fail error(.InvalidArgument, "visibility query, executions, and target executions are mutually exclusive") }
+    for i in 0..req.target_executions.len() {
+        let is = req.target_executions[i].r#type
+        if is != .Workflow { fail error(.InvalidArgument, "target_executions[$i] has type ${"$is".replace("ExecutionType.", "")}, but operation ${go_type(operation)} requires Workflow") }
+    }
+    match operation {
+        .SignalOperation(o) => if o.signal.is_empty() { fail error(.InvalidArgument, "must provide signal name") },
+        .ResetOperation(o) => check_batch_reset(o)?,
+        _ => {},
+    }
+    operation.clone()
+}
+
+priv fn check_batch_reset(o: temporal.api.batch.v1.BatchOperationReset) fails { temporal.Error } {
+    match o.options {
+        .Some(options) => if options.target.is_none() { fail error(.InvalidArgument, "batch reset missing target") },
+        .None => match o.reset_type {
+            .FirstWorkflowTask | .LastWorkflowTask => {},
+            .Unspecified => fail error(.InvalidArgument, "unknown batch reset type Unspecified"),
+            .Unknown(n) => fail error(.InvalidArgument, "unknown batch reset type $n"),
+        },
+    }
+}
+
+/// A listed target as Go writes it in the memo.
+priv fn target_json(x: temporal.api.common.v1.Execution) -> str {
+    let run = if x.run_id.is_empty() { "" } else { ",\"run_id\":${std.json.encode(x.run_id)}" }
+    "{\"type\":${x.r#type.to_i32()},\"business_id\":${std.json.encode(x.business_id)}$run}"
+}
+
+/// Temporal's `StartBatchOperation`.
+pub fn Queries.start_batch_operation(mut qs: Queries, req: temporal.api.workflowservice.v1.StartBatchOperationRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    // Those for activities without a workflow are refused as on a Temporal server that has these turned off.
+    if req.operation is .Some(o) && o is .TerminateActivitiesOperation(_) | .DeleteActivitiesOperation(_) | .CancelActivitiesOperation(_) { fail error(.InvalidArgument, "The operation type ${go_type(o)} is not supported for this namespace") }
+    let operation = check_batch(req)?
+    // One that can be read, but not understood, makes the operation fail later.
+    if !req.visibility_query.is_empty() { check_query_syntax(req.visibility_query)? }
+    let (open, _) = qs.count_runs(.Workflows, "$DIVISION = '$BATCH_DIVISION' AND ExecutionStatus = 'Running'", now)?
+    if open >= OPEN_BATCHES { fail error(.ResourceExhausted, "Max concurrent batch operations is reached") }
+    let .Some((name, _)) = batch_type(operation) else { fail error(.InvalidArgument, "the temporal-blood server doesn't support the operation type ${go_type(operation)}") }
+    if req.job_id.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "WorkflowId exceeds length limit.") }
+    if system_id(req.job_id) is .Some(why) { fail error(.InvalidArgument, why) }
+    check_blob(req.encoded_len())?
+
+    let b = Batch.new(req)
+    let memo = temporal.api.common.v1.Memo { fields: [memo_entry("batch_operation_type", "\"$name\""), memo_entry("batch_operation_reason", std.json.encode(req.reason))] }
+    if !req.visibility_query.is_empty() { memo.fields.push(memo_entry("batch_operation_visibility_query", std.json.encode(req.visibility_query))) }
+    let targets = b.executions()
+    if !targets.is_empty() { memo.fields.push(memo_entry("batch_operation_executions", "[${std.text.join([target_json(x) for x in targets], ",")}]")) }
+    if check_starting_memo(.Some(memo.clone())) is .Some(why) { fail error(.InvalidArgument, why) }
+    let identity = batch_identity(operation)
+    let _ = qs.start_machine(.Batch(move b), temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: req.job_id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: BATCH_WORKFLOW }), task_queue: temporal.internal.task_queue("temporal-sys-per-ns-tq"),
+        identity: identity.clone(), request_id: new_id()?, memo: .Some(memo),
+        search_attributes: .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [
+            temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: "BatcherUser", value: .Some(temporal.text(identity).to_wire()) },
+            temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: DIVISION, value: .Some(temporal.text(BATCH_DIVISION).to_wire()) },
+        ] }),
+    }, .RejectDuplicate, now)?
+}
+
+/// The run of the batch operation `job_id`, open or closed.
+priv fn batch_run(job_id: str) -> (Batch, temporal.server.persistence.executions.MutableState) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if job_id.is_empty() { fail error(.InvalidArgument, "JobId is not set on request.") }
+    let state = describe_run(job_id)?
+    if !is_batch(state) { fail error(.InvalidArgument, "JobId does not refer to a batch operation.") }
+    let b: Option<Batch> = if state.machine is .Some(m) { Batch.decode(m.state) } else { .None }
+    (b ?? fail error(.Internal, "corrupt record: $job_id is not a batch operation"), state)
+}
+
+/// Temporal's `StopBatchOperation`, which terminates the job's workflow. What it has done stays.
+pub fn Queries.stop_batch_operation(mut qs: Queries, req: temporal.api.workflowservice.v1.StopBatchOperationRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    if req.job_id.is_empty() { fail error(.InvalidArgument, "JobId is not set on request.") }
+    if req.reason.is_empty() { fail error(.InvalidArgument, "Reason is not set on request.") }
+    let (_, state) = batch_run(req.job_id)?
+    qs.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: named_run(state.workflow_id, state.run_id), reason: req.reason.clone(), identity: req.identity.clone() }, now)?
+}
+
+priv fn batch_state(status: temporal.api.enums.v1.WorkflowExecutionStatus) -> temporal.api.enums.v1.BatchOperationState { match status { .Running => .Running, .Completed => .Completed, _ => .Failed } }
+
+/// Temporal's `DescribeBatchOperation`. The counts change when a page is done.
+/// Of one that has completed, the total is what was done, not the estimate.
+pub fn describe_batch_operation(req: temporal.api.workflowservice.v1.DescribeBatchOperationRequest) -> temporal.api.workflowservice.v1.DescribeBatchOperationResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let (b, state) = batch_run(req.job_id)?
+    let p = b.progress
+    let operation = b.request.operation ?? fail error(.Internal, "corrupt record: ${req.job_id} has no operation")
+    temporal.api.workflowservice.v1.DescribeBatchOperationResponse {
+        operation_type: if batch_type(operation) is .Some((_, ty)) { ty } else { .Unspecified }, job_id: state.workflow_id.clone(), state: batch_state(state.status.to_wire()),
+        start_time: .Some(temporal.internal.to_wire_timestamp(state.start_time)), close_time: if state.close_time is .Some(at) { .Some(temporal.internal.to_wire_timestamp(at)) } else { .None },
+        total_operation_count: if state.status == .Completed { (p.succeeded + p.failed).to_i64() } else { p.estimate }, complete_operation_count: p.succeeded.to_i64(), failure_operation_count: p.failed.to_i64(),
+        identity: batch_identity(operation), reason: b.request.reason.clone(), query: b.request.visibility_query.clone(), executions: b.executions(),
+    }
+}
+
+/// Temporal's `ListBatchOperations`: open ones first, then those that closed last.
+pub fn Queries.list_batch_operations(mut qs: Queries, req: temporal.api.workflowservice.v1.ListBatchOperationsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ListBatchOperationsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let (runs, next_page_token) = qs.list_page(.Workflows, "$DIVISION = '$BATCH_DIVISION'", req.page_size, req.next_page_token, now)?
+    let operation_info: Vec<temporal.api.batch.v1.BatchOperationInfo> = []
+    for r in runs {
+        let name = ""
+        if r.memo is .Some(m) { for f in m.fields { if f.key == "batch_operation_type" && f.value is .Some(p) { name = temporal.Payload.from_wire(p).json.replace("\"", "") } } }
+        operation_info.push(temporal.api.batch.v1.BatchOperationInfo {
+            job_id: if r.execution is .Some(e) { e.workflow_id.clone() } else { "" }, state: batch_state(r.status), start_time: r.start_time.clone(), close_time: r.close_time.clone(), operation_type: named_batch_type(name),
+        })
+    }
+    temporal.api.workflowservice.v1.ListBatchOperationsResponse { operation_info, next_page_token }
+}
