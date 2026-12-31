@@ -99,17 +99,13 @@ fn survives_each_fault<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(
     last ?? { fail temporal.Failure.application("no run") }
 }
 
-/// For any workflow and client.
-@inline(always)
-fn with_client<I: std.Json, O, H: temporal.Opens, W, R: temporal.WorkflowSet + std.Portable, T>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, H, W, R>, input: I, client: H -> T fails E) -> T
-    needs { temporal.testing.Simulation, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, E } {
-    temporal.testing.simulate_with_client(mut tape, d, input, { h => client(h)? })?
-}
-
-/// A client for any workflow with a text as its result.
-fn later<W>(h: temporal.WorkflowHandle<str, W>) -> str needs { temporal.testing.Simulation, temporal.Frontend, std.tasks.Tasks } fails { temporal.Error, temporal.Failure, temporal.Canceled } {
-    temporal.testing.sleep_up_to(std.time.seconds(5))?
-    h.result()?
+/// For any workflow, with a client that comes for the result at some time.
+fn with_client<I: std.Json, O: std.Json, W, R: temporal.WorkflowSet + std.Portable>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, temporal.WorkflowHandle<O, W>, W, R>, input: I) -> O
+    needs { temporal.testing.Simulation, temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Error, temporal.Canceled } {
+    temporal.testing.simulate_with_client(mut tape, d, input, { h =>
+        temporal.testing.sleep_up_to(std.time.seconds(5))?
+        h.result()?
+    })?
 }
 
 test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
@@ -117,7 +113,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
         assert survives(mut tape, with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives(mut tape, rolled_out(with_hello(twice_workflow.clone()), twice_workflow), "Ann")? == said()
-        assert with_client(mut tape, hello.hello_world_workflow, "Ann", { h => later(h)? })? == "Hello Ann!"
+        assert with_client(mut tape, hello.hello_world_workflow, "Ann")? == "Hello Ann!"
         assert survives(mut tape, defining(visit_workflow.clone(), Guest {}), "Ann")? == 1
     }
     let orders = temporal.testing.each_order()

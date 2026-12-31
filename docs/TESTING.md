@@ -520,12 +520,12 @@ Each look is a query, and each step takes time to simulate. In the `each_*` func
 ### What a call does
 
 - One that fails on the way is made again, as a real client does. A real one gives up after ten tries or ten seconds, and this one doesn't.
-- A query is answered as by Temporal's server: with the state after all that the workflow has been told, and also once it has closed. While the workflow's tasks keep failing, or no worker is there, Temporal refuses a query. The simulated client then asks again.
+- A query is answered as by Temporal's server: with the state after all that the workflow has been told, and also once it has closed. While the workflow's tasks keep failing, or no worker is there, Temporal refuses a query, and it drops an update if the task fails that has it. The simulated client then asks again.
 - A signal that comes after the workflow has closed fails with `NotFound`. A test in which that can happen has to expect it. If `each_termination` or `each_cancellation` stopped the workflow, a late signal does nothing instead, since your client can't know of that. An update or `result()` still says what happened.
 - `h.handle.send_update(..)` doesn't wait, so several updates can be open at once. Ask its handle for the `result()` later. If the server loses the update, it is sent again.
 - The client can't start, terminate, reset, describe or list workflows.
 
-The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`. One that takes a client as a closure and passes it on needs `@inline(always)`, as the compiler otherwise takes the closure for a task that can't fail.
+The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`. One that takes the client itself as a closure and passes it on doesn't compile, as Blood lets no closure that can fail through a second function here. Write such a client as a function, and call it in the closure: `{ h => follow(h)? }`.
 
 [acting_client_tests.blood](../pkg/testing/acting_client_tests.blood) and [client_tests.blood](../pkg/testing/client_tests.blood) have more.
 
