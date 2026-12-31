@@ -39,7 +39,8 @@ APP = {
     "all-parallel": "The same, with pytest-xdist or `t.Parallel()`",
     "all-own": "The same, with a server for each test",
     "one": "One test, nothing changed",
-    "another": "One that wasn't selected before",
+    "another-same": "Another test of the same workflow, not run alone before",
+    "another-other": "A test of another workflow, not run alone before",
     "workflow-changed": "One test, after a change to its workflow, a plain function",
     "handlers-changed": "One test, after a change to its workflow, which takes updates",
     "activity-changed": "One test, after a change to its activity",
@@ -189,6 +190,8 @@ Five workflows, eleven activities on a store in memory, inputs of a few kilobyte
 The second line of a cell compares it with temporal-blood in the same situation: 2.00× is twice as long, 0.50× half as long.
 
 {table(["Situation", *LANGUAGES.values()], rows)}
+
+In the two rows about tests that weren't run alone before, all tests have run together, then another one alone, and nothing has changed. Blood compiles for each new selection of tests.
 
 In ten of the tests a client cancels, signals or updates the workflow. With temporal-blood that comes as soon as the workflow waits. With Python and Go a signal or a cancellation comes half an hour to a day later, so they also move the clock that far first. The updates come at once, or in Go within two minutes. What the tests check is the same.
 

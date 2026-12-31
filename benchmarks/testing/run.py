@@ -210,9 +210,9 @@ def copy_of(*sources, to):
     return to
 
 
-def restored(kept, cache, project, change):
-    """A new machine in CI that has the compiler cache of the commit before:
-    its files are new, and one line has changed."""
+def restored(kept, cache, project, change=lambda: None):
+    """Puts the compiler's cache back as it was, for a project whose files are
+    new, as on a new machine in CI, and then may have one line changed."""
 
     def prepare():
         if not kept.exists():
@@ -305,7 +305,8 @@ def prepare_python(work, cells, checks):
     cells.append(Cell("app/python-skip/all-parallel", pytest(skip, *parallel), app, env, APP_TESTS))
     cells.append(Cell("app/python-skip/all-own", pytest(skip, "--environment-per=function"), app, env, APP_TESTS, slow=True))
     cells.append(Cell("app/python-skip/one", succeeds, app, env, 1))
-    cells.append(Cell("app/python-skip/another", pytest(skip, f"test_app.py::{YEAR[0]}"), app, env, 1))
+    cells.append(Cell("app/python-skip/another-same", declined, app, env, 1))
+    cells.append(Cell("app/python-skip/another-other", pytest(skip, f"test_app.py::{YEAR[0]}"), app, env, 1))
     cells.append(Cell("app/python-skip/workflow-changed", succeeds, changed, env, 1, prepare=Changed(changed / "workflows.py", Changed.WORKFLOW)))
     cells.append(Cell("app/python-skip/activity-changed", declined, changed, env, 1, slow=True, prepare=Changed(changed / "activities.py", Changed.ACTIVITY)))
     cells.append(Cell("app/python-skip/handlers-changed", nobody, changed, env, 1, slow=True, prepare=Changed(changed / "workflows.py", Changed.HANDLERS)))
@@ -380,7 +381,8 @@ def prepare_go(work, cells, checks):
     cells.append(Cell("app/go/all", test(), app, env, APP_TESTS))
     cells.append(Cell("app/go/all-parallel", test(), app_parallel, env, APP_TESTS))
     cells.append(Cell("app/go/one", only(SUCCEEDS), app, env, 1))
-    cells.append(Cell("app/go/another", only(YEAR), app, env, 1))
+    cells.append(Cell("app/go/another-same", only(DECLINED), app, env, 1))
+    cells.append(Cell("app/go/another-other", only(YEAR), app, env, 1))
     cells.append(Cell("app/go/workflow-changed", only(SUCCEEDS), changed, env, 1, prepare=Changed(changed / "workflows.go", Changed.WORKFLOW)))
     cells.append(Cell("app/go/activity-changed", only(DECLINED), changed, env, 1, slow=True, prepare=Changed(changed / "activities.go", Changed.ACTIVITY)))
     cells.append(Cell("app/go/handlers-changed", only(NOBODY), changed, env, 1, slow=True, prepare=Changed(changed / "workflows.go", Changed.HANDLERS)))
@@ -391,11 +393,11 @@ def prepare_go(work, cells, checks):
         shutil.rmtree(empty, ignore_errors=True)
 
     cells.append(Cell("app/go/first", test(), app, {**env, "GOCACHE": str(empty)}, APP_TESTS, slow=True, prepare=forget))
-    again, cache = project("app-again", "app"), work / "go-cache-again"
-    own = {**env, "GOCACHE": str(cache)}
-    sh(*test(), cwd=again, env=own)
-    for what, change in (("workflow", Changed(again / "workflows.go", Changed.WORKFLOW)), ("activity", Changed(again / "activities.go", Changed.ACTIVITY))):
-        prepare = restored(work / "go-cache-kept", cache, again, change)
+    for what, file, line in (("workflow", "workflows.go", Changed.WORKFLOW), ("activity", "activities.go", Changed.ACTIVITY)):
+        again, cache = project(f"app-again-{what}", "app"), work / f"go-cache-again-{what}"
+        own = {**env, "GOCACHE": str(cache)}
+        sh(*test(), cwd=again, env=own)
+        prepare = restored(work / f"go-cache-again-{what}-kept", cache, again, Changed(again / file, line))
         cells.append(Cell(f"app/go/restored-{what}", test(), again, own, APP_TESTS, slow=True, prepare=prepare))
 
     long = project("long", "long")
@@ -446,8 +448,8 @@ def prepare_blood(work, cells, checks):
         if compiled.exists() and not empty:
             shutil.copytree(compiled, cache, symlinks=True)
         own = {**env, "XDG_CACHE_HOME": str(cache)}
-        for selection in selections:
-            compiling.append(pool.submit(lambda s=selection: [sh(*test(s), cwd=path, env=own) for _ in range(2)]))
+        # In their order: Blood goes on from what it did last in a project.
+        compiling.append(pool.submit(lambda: [sh(*test(s), cwd=path, env=own) for s in selections for _ in range(2)]))
         return path, own, cache
 
     def test_run(output):
@@ -485,10 +487,11 @@ def prepare_blood(work, cells, checks):
     ):
         path, own, _ = project(f"app-{what}", "app", name)
         cells.append(Cell(f"app/blood/{what}-changed", test(name), path, own, 1, slow=what != "workflow", prepare=Changed(path / file, line)))
-    # The cache has everything but the selection of the other test.
-    path, own, cache = project("app-another", "app", SUCCEEDS[2], empty=True)
-    kept = cache.with_name("app-another-kept")
-    cells.append(Cell("app/blood/another", test(YEAR[2]), path, own, 1, prepare=restored(kept, cache, path, lambda: None)))
+    # All tests have run, and then one of them. Nothing has changed since.
+    for what, name in (("same", DECLINED[2]), ("other", YEAR[2])):
+        path, own, cache = project(f"app-another-{what}", "app", "", SUCCEEDS[2], empty=True)
+        prepare = restored(cache.with_name(f"app-another-{what}-kept"), cache, path)
+        cells.append(Cell(f"app/blood/another-{what}", test(name), path, own, 1, prepare=prepare))
     path, own, empty = project("app-first", "app", empty=True)
 
     def forget():

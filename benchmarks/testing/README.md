@@ -42,7 +42,7 @@ Out of stock and card declined need none of that: the activities themselves refu
 
 **What temporal-blood can't test yet.** The client in its tests can neither wait nor query. So five tests that Python and Go can write are in none of the three, and aren't measured: a subscription canceled after its third payment, one whose plan changes after the second payment, the status of one during its trial and after its first payment, and an expense approved after the reminder. In its tests a cancellation, a signal or an update also comes as soon as the workflow waits. In the other two, signals and cancellations come half an hour to a day later.
 
-The app is measured as people use it: all tests, one test, one test after a change to its workflow, to a workflow that takes updates, or to an activity, and the first run on a new machine in CI, with the compiler's cache of the commit before and without one. The change is to a text that no test looks at. The two kinds of workflow are apart because Blood treats them differently: a workflow with handlers and every activity is in a `layer`, and when something in one changes, Blood 0.0.28 checks everything again.
+The app is measured as people use it: all tests, one test, a test that was run before only together with all others, one test after a change to its workflow, to a workflow that takes updates, or to an activity, and the first run on a new machine in CI, with the compiler's cache of the commit before and without one. The change is to a text that no test looks at. The two kinds of workflow are apart because Blood treats them differently: a workflow with handlers and every activity is in a `layer`, and when something in one changes, Blood 0.0.28 checks everything again.
 
 ### The long workflow
 
