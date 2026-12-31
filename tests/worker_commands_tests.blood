@@ -1,0 +1,189 @@
+/// Commands to workers, by which an activity without heartbeats hears that it
+/// is canceled: when our server sends them, and what a worker does with them.
+/// Workers that lose some or get them late are in worker_sim.blood.
+namespace temporal.worker_commands_tests
+
+priv layer Server = { std.sys.Clock.Test, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
+
+priv fn command(command_type: temporal.api.enums.v1.CommandType, attributes: temporal.api.command.v1.Command_Attributes) -> temporal.api.command.v1.Command { temporal.api.command.v1.Command { command_type, attributes: .Some(attributes.clone()) } }
+
+/// Schedules activity `id`, with a minute for each attempt.
+priv fn schedule(id: str, eager: bool = false) -> temporal.api.command.v1.Command {
+    command(.ScheduleActivityTask, .ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+        activity_id: id.clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: "a" }), task_queue: temporal.internal.task_queue("q"),
+        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 60 }), request_eager_execution: eager,
+    }))
+}
+
+priv fn start(run_timeout_s: i64 = 0) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: "w", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: temporal.internal.task_queue("q"), request_id: "start", workflow_run_timeout: .Some(google.protobuf.Duration { seconds: run_timeout_s }),
+    })?
+}
+
+/// Answers the workflow's next task with `commands`, from a worker that takes
+/// commands on `control`.
+priv fn answer(commands: [temporal.api.command.v1.Command], control: str = "") -> Vec<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.Frontend } fails { temporal.Error } {
+    let task = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q") })? ?? fail temporal.Error { kind: .Internal, message: "no workflow task" }
+    temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.to_vec(), worker_control_task_queue: control.clone() })?.activity_tasks
+}
+
+priv fn signal() needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w" }), signal_name: "s", request_id: "s" })?
+}
+
+/// Takes the next activity, for a worker that takes commands on `control`.
+priv fn take(control: str) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), worker_control_task_queue: control.clone() })? ?? fail temporal.Error { kind: .Internal, message: "no activity task" }
+}
+
+priv fn next(control: str) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: .Some(temporal.api.taskqueue.v1.TaskQueue { name: control.clone(), kind: .WorkerCommands }) })?
+}
+
+/// The attempts that `task` cancels, by their tokens.
+priv fn canceled_by(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse) -> Vec<Vec<u8>> needs { std.test.Asserts } fails { proto.Error } {
+    let .Some(request) = task.request else { std.test.fail_msg("no request"); return [] }
+    let .Some(.StartOperation(op)) = request.variant else { std.test.fail_msg("not the start of an operation"); return [] }
+    assert op.r#service == "temporal.api.nexusservices.workerservice.v1.WorkerService" && op.operation == "ExecuteCommands"
+    let .Some(payload) = op.payload else { std.test.fail_msg("no commands"); return [] }
+    let commands = temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest.decode(payload.data.view_of(), proto.Options.standard())?.commands
+    [if c.r#type is .Some(.CancelActivity(x)) { x.task_token.clone() } else { [] } for c in commands]
+}
+
+/// All that `control` has now.
+priv fn sent_to(control: str) -> Vec<Vec<u8>> needs { temporal.Frontend, std.test.Asserts } fails { temporal.Error, proto.Error } {
+    let all: Vec<Vec<u8>> = []
+    while next(control)? is .Some(task) { for t in canceled_by(task)? { all.push(t.clone()) } }
+    all
+}
+
+priv fn pass(s: i64) needs { std.sys.Clock, std.sys.Clock.TestControl, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    std.sys.Clock.Test.advance(std.time.seconds(s))
+    temporal.server.tick(std.sys.Clock.wall())?
+}
+
+/// What can happen while a worker runs an activity.
+@derive(Copy, Eq, Show) priv enum Event { Canceled, Completed, Failed, Ended, ContinuedAsNew, Terminated, RunTimedOut, Reset, CanceledAndCompleted, AttemptTimedOut, AttemptFailed, AttemptCompleted, NothingYet }
+
+/// How many commands follow it on Temporal's server, for the activity it is about.
+priv fn Event.commands(e: Event) -> u64 {
+    match e {
+        .Canceled | .Completed | .Failed | .Ended | .ContinuedAsNew | .Terminated | .RunTimedOut | .Reset => 1,
+        .CanceledAndCompleted => 2,
+        .AttemptTimedOut | .AttemptFailed | .AttemptCompleted | .NothingYet => 0,
+    }
+}
+
+priv fn finish() -> temporal.api.command.v1.Command { command(.CompleteWorkflowExecution, .CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) }
+
+/// The commands that end the workflow, or cancel its activity, whose scheduled
+/// event is the fifth.
+priv fn decided(e: Event) -> Vec<temporal.api.command.v1.Command> {
+    match e {
+        .Canceled => [temporal.tests.cancel_activity(5)],
+        .CanceledAndCompleted => [temporal.tests.cancel_activity(5), finish()],
+        .Completed => [finish()],
+        .Failed => [command(.FailWorkflowExecution, .FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes {}))],
+        .Ended => [temporal.tests.close_canceled()],
+        .ContinuedAsNew => [command(.ContinueAsNewWorkflowExecution, .ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: temporal.internal.task_queue("q") }))],
+        _ => [],
+    }
+}
+
+priv const EVENTS: [Event; 13] = [.Canceled, .Completed, .Failed, .Ended, .ContinuedAsNew, .Terminated, .RunTimedOut, .Reset, .CanceledAndCompleted, .AttemptTimedOut, .AttemptFailed, .AttemptCompleted, .NothingYet]
+
+test "the server sends a command when the workflow cancels an activity or closes, and not for anything else" {
+    for e in EVENTS {
+        provide { Server } {
+            start(if e == .RunTimedOut { 30 } else { 0 })?
+            let _ = answer([schedule("1")])?
+            let running = take("c")?
+            let execution = running.workflow_execution.clone()
+            signal()?
+            if e == .Ended { temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: execution.clone(), request_id: "c" })? }
+            match e {
+                .Terminated => temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: execution })?,
+                .Reset => { let _ = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: execution, workflow_task_finish_event_id: 4, request_id: "r" })? },
+                .RunTimedOut => pass(31)?,
+                .AttemptTimedOut => pass(61)?,
+                .AttemptFailed => temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: running.task_token.clone() })?,
+                .AttemptCompleted => temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: running.task_token.clone() })?,
+                .NothingYet => {},
+                _ => { let _ = answer(decided(e))? },
+            }
+            let sent = sent_to("c")?
+            std.test.assert_eq("commands after $e", sent.len(), e.commands())
+            assert sent.all({ t => t == running.task_token })
+        }
+    }
+}
+
+test "only an attempt that a worker runs is canceled by a command" {
+    provide { Server } {
+        // No worker has the first. The one that has the second takes no commands.
+        start()?
+        let _ = answer([schedule("1"), schedule("2")])?
+        let _ = take("")?
+        // The third's worker failed, and the retry waits.
+        signal()?
+        let _ = answer([schedule("3")])?
+        let _ = take("other")?
+        let third = take("c")?
+        temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: third.task_token.clone() })?
+        temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: third.workflow_execution.clone() })?
+        assert sent_to("c")?.is_empty()
+        assert sent_to("")?.is_empty()
+        assert sent_to("other")?.len() == 1
+    }
+}
+
+test "each worker gets one request, with all of its activities" {
+    provide { Server } {
+        start()?
+        // Two come with the answer, as that worker asked for them.
+        let eager = answer([schedule("1", true), schedule("2", true), schedule("3")], "c")?
+        assert eager.len() == 2
+        let other = take("d")?
+        temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: other.workflow_execution.clone() })?
+        let task = next("c")? ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}
+        assert canceled_by(task)? == [t.task_token.clone() for t in eager]
+        assert next("c")?.is_none()
+        assert sent_to("d")? == [other.task_token.clone()]
+    }
+}
+
+test "a command is dropped after five seconds, and in a restart" {
+    for how in ["in time", "too late", "restarted"] {
+        provide { Server } {
+            start()?
+            let _ = answer([schedule("1")])?
+            let running = take("c")?
+            temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: running.workflow_execution.clone() })?
+            assert temporal.server.has_unstored()
+            if how == "restarted" { temporal.server.restart() }
+            pass(if how == "too late" { 5 } else { 4 })?
+            std.test.assert_eq(how, sent_to("c")?.len(), if how == "in time" { 1 } else { 0 })
+        }
+    }
+}
+
+test "a request is answered once, and in time" {
+    provide { Server } {
+        start()?
+        let _ = answer([schedule("1"), schedule("2")])?
+        let first = take("c")?
+        let _ = take("c2")?
+        temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: first.workflow_execution.clone() })?
+        let one = next("c")? ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}
+        let two = next("c2")? ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}
+        let done = temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: one.task_token.clone() }
+        temporal.Frontend.respond_nexus_task_completed(done)?
+        assert (try temporal.Frontend.respond_nexus_task_completed(done)) is .Err(e) && e.kind == .NotFound
+        pass(5)?
+        assert (try temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: two.task_token.clone() })) is .Err(e) && e.kind == .NotFound
+        assert (try temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest {})) is .Err(e) && e.kind == .InvalidArgument
+        // Any other Nexus queue would need Nexus.
+        assert (try temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("c") })) is .Err(e) && e.kind == .InvalidArgument
+    }
+}
