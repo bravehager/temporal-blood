@@ -1,6 +1,6 @@
 # Bugs found in Blood
 
-Bugs in Blood 0.0.26 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix.
+Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix. The links to Blood's source are to 0.0.26, where we found the first two.
 
 | Bug | What it means for us |
 |---|---|
@@ -20,7 +20,7 @@ Title: [compiler] On `--engine vm`, a value held in a `Mutex` is never reclaimed
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -101,7 +101,7 @@ Title: [compiler] On `--engine vm`, the 1,024 bytes reserved for each fiber are 
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -182,7 +182,7 @@ Title: [compiler] A closure passed straight to a call is refused as "unsupported
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -261,7 +261,7 @@ Title: [compiler] A function clears a temporary for every `match` arm that moves
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -340,7 +340,7 @@ Title: [std] A program can't tell threads on one CPU from forks that take turns
 Labels: `enhancement`, `std`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -393,7 +393,7 @@ Title: [bsqlite] `exec_params` and `query_params` parse and plan the same SQL on
 Labels: `bug`, `performance`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -403,8 +403,8 @@ Linux x86_64
 
 ```blood
 Package {
-    name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Clock, .Fs, .Stdio]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    name: "repro", version: "0.1.0", entry: "repro.main", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
 ```
 
@@ -483,7 +483,7 @@ Title: [bsqlite] After one `Error.Full`, a connection answers `Error.Io` for goo
 Labels: `bug`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64
@@ -493,8 +493,8 @@ Linux x86_64
 
 ```blood
 Package {
-    name: "repro", version: "0.1.0", caps: [.Clock, .Fs, .Stdio]
-    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    name: "repro", version: "0.1.0", caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
 ```
 
@@ -545,7 +545,7 @@ Title: [bproto] A message with a `oneof` is as large as the largest message in i
 Labels: `enhancement`, `performance`
 
 **Version**
-`blood 0.0.26 (#9278c48e, store vintage #33f2e756)`
+`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
 
 **Platform**
 Linux x86_64

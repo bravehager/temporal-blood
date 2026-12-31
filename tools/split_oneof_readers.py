@@ -1,7 +1,7 @@
 """Gives each arm of a oneof's reader a function of its own, in the Blood code
 that bproto wrote (files or folders as arguments, changed in place).
 
-This works around a bug in Blood 0.0.26: a function clears room for every arm
+This works around a bug in Blood: a function clears room for every arm
 of a `match` that moves a payload out of a field, whichever arm runs (finding 4
 in docs/BLOOD_BUGS.md). The reader of a HistoryEvent, with 60 kinds of
 attributes, cleared 182 KB for each event. Remove this step once Blood has the

@@ -940,7 +940,7 @@ branch runs again from its start after each wait
 did to such a variable isn't undone. A branch may push to a list outside of it
 that is read only after `temporal.all`: that has each item once, in item order.
 
-Blood 0.0.26 doesn't accept `temporal.all { .. }` directly in a layer's
+Blood doesn't accept `temporal.all { .. }` directly in a layer's
 operation that returns `str`. It says "unsupported closure". Put the call in a
 function of its own.
 
