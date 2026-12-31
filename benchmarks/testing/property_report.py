@@ -16,7 +16,6 @@ ORDERS = {
     "python-skip-one": ("Python, time-skipping server", "one process"),
     "blood-release": ("temporal-blood, `--release`", "`blood test --seeds`, on all cores"),
     "blood": ("temporal-blood", "the same without `--release`, which is the default"),
-    "blood-steps-release": ("temporal-blood, `--release`", "canceled between any two steps, as `simulate` chooses, not at a random minute"),
 }
 IN_MEMORY = {
     "go": ("Go, no server", "{cores} parallel tests"),
@@ -102,6 +101,7 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
 
 def smaller(searches, limit):
     """What looking for a smaller case took, in one process."""
+    searches = [s for s in searches if s["found"]]
     over = sorted(s["smaller_seconds"] for s in searches if s["over"])
     says = f"{', '.join(number(x) for x in over)} s" if over else ""
     rest = len(searches) - len(over)
@@ -114,6 +114,9 @@ def found(raw, rows):
         starts = raw["found"][key]
         low, middle, high = quartiles([s["cases"] for s in starts])
         line = [name, spread([s["seconds"] for s in starts]), f"**{middle:.0f}** ({low:.0f} to {high:.0f}), at most {max(s['cases'] for s in starts)}"]
+        missed = sum(not s["found"] for s in starts)
+        if missed:
+            line[-1] += f". {missed} of {len(starts)} found nothing in {raw['patience']} s, and count with the cases they ran"
         searches = raw["found"].get(f"{key}-one")
         line.append(smaller(searches, raw["smaller_limit"]) if searches else "doesn't")
         lines.append(line)
@@ -146,7 +149,7 @@ def as_csv(raw):
     for key, sizes in raw["rates"].items():
         lines += [f"rate,{key},{n},{i},{s['seconds']:.3f},{s['cases']}" for n, samples in sizes.items() for i, s in enumerate(samples)]
     for key, starts in raw["found"].items():
-        lines += [f"first_failure,{key},,{i},{s['seconds']:.3f},{s['cases']}" for i, s in enumerate(starts)]
+        lines += [f"{'first_failure' if s['found'] else 'nothing_found'},{key},,{i},{s['seconds']:.3f},{s['cases']}" for i, s in enumerate(starts)]
         lines += [f"smaller_case_{'done' if s['over'] else 'stopped'},{key},,{i},{s['smaller_seconds']:.3f},{s['smaller_cases']}" for i, s in enumerate(starts) if "over" in s]
     return "\n".join(lines) + "\n"
 

@@ -33,7 +33,6 @@ PATIENCE = 180  # seconds for a planted bug
 SHRINKING = 3  # starts, in one process, whose search for a smaller case is waited for
 SMALLER = 120  # seconds for that
 OURS = "an order is never left half done"
-OUR_STEPS = "an order canceled at any step"
 OUR_FAULTS = "whatever fails, no order is left half done"
 OUR_FAMILY = "a delivery never leaves a locker taken"
 
@@ -85,7 +84,8 @@ def all_pass(setup, cases, work):
 def first_failure(setup, work, smaller=False):
     """Seconds and cases until a case fails, counted over all processes. Blood
     ends there by itself. The others go on to look for a `smaller` case, and are
-    stopped, unless that is wanted."""
+    stopped, unless that is wanted. With bad luck no case fails in PATIENCE
+    seconds. Then `found` is false, and the numbers say how far it came."""
     tally = work / "tally"
     with tempfile.TemporaryFile("w+") as out:
         start = time.perf_counter()
@@ -96,7 +96,7 @@ def first_failure(setup, work, smaller=False):
                 break
             time.sleep(0.005)
         took = time.perf_counter() - start
-        if smaller:
+        if smaller and took < PATIENCE:
             try:
                 process.wait(SMALLER)
             except subprocess.TimeoutExpired:
@@ -106,15 +106,17 @@ def first_failure(setup, work, smaller=False):
         out.seek(0)
         output = out.read()
     if setup.blood:
-        found = re.search(r"fail cases=(\d+) ", output)
-        if not found:
-            raise SystemExit(f"no planted bug was found\n{output[-6000:]}")
-        return {"seconds": took, "cases": int(found[1])}
+        failed = re.search(r"fail cases=(\d+) ", output)
+        if not failed:
+            raise SystemExit(f"the planted bug wasn't found\n{output[-6000:]}")
+        return {"found": True, "seconds": took, "cases": int(failed[1])}
     said = tally.read_bytes()
     if b"F" not in said:
-        raise SystemExit(f"no planted bug was found\n{output[-6000:]}")
+        if took < PATIENCE:
+            raise SystemExit(f"the command ended without finding the planted bug\n{output[-6000:]}")
+        return {"found": False, "seconds": took, "cases": len(said)}
     first = said.index(b"F")
-    found = {"seconds": took, "cases": first + 1}
+    found = {"found": True, "seconds": took, "cases": first + 1}
     return {**found, "smaller_seconds": ended - took, "smaller_cases": len(said) - first - 1, "over": over} if smaller else found
 
 
@@ -198,7 +200,7 @@ def prepare(work, seeds):
     checked("property")
     checked("family")
     for how, arguments in (("", []), ("-release", ["--release"])):
-        for name, kind, selection in (("blood", "property", OURS), ("blood-steps", "property", OUR_STEPS), ("blood-faults", "property", OUR_FAULTS), ("blood-family", "family", OUR_FAMILY)):
+        for name, kind, selection in (("blood", "property", OURS), ("blood-faults", "property", OUR_FAULTS), ("blood-family", "family", OUR_FAMILY)):
             if name + how in CASES:
                 setups[name + how] = blood(name + how, kind, selection, *arguments)
         planted[f"blood{how}"] = blood(f"no-recall{how}", "property", OURS, *arguments, without=no_recall)
@@ -217,7 +219,6 @@ CASES = {
     "go-one": (1000,),
     "blood": (100, 1000),
     "blood-release": (100, 1000, 10_000),
-    "blood-steps-release": (1000,),
     "blood-faults": (1000,),
     "blood-faults-release": (100, 1000),
     # 200 at once for each core, so these are one and two examples of Hypothesis.
@@ -282,6 +283,7 @@ def main():
         "seed": seed,
         "rates": rates,
         "found": found,
+        "patience": PATIENCE,
         "smaller_limit": SMALLER,
         "python_parts": PYTHON_PARTS,
         "capabilities": can,
