@@ -307,9 +307,9 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 
 - The activity decides, as in Rust and Go. If it goes on and completes or
   fails, that is what the workflow gets. A failure isn't retried then.
-- What the workflow wants comes with the reply to a heartbeat. So an activity that
-  sends none never hears of it, and the `heartbeat_timeout` decides how soon one
-  does that sends them.
+- What the workflow wants comes with the reply to a heartbeat, and the
+  `heartbeat_timeout` decides how soon. An activity that sends none hears of it
+  only if the server [has commands for workers](#without-heartbeats).
 - Heartbeats go on after the request. Cleanup that takes longer than the
   heartbeat timeout has to send some.
 - `details` reach the workflow. `reason` doesn't: Temporal has no place for it.
@@ -319,7 +319,7 @@ fn import(rows: u64) -> u64 fails { ImportError, temporal.Canceled } {
 
 | `cancel_reason()` | When | What raising `temporal.Canceled` does |
 |---|---|---|
-| `.Requested` | The workflow canceled the activity | The activity ends as canceled |
+| `.Requested` | The workflow canceled the activity. Or it has closed, and a [command](#without-heartbeats) said so | The activity ends as canceled, if its workflow is still open |
 | `.TimedOut` | The worker's own clock says that the attempt has timed out, without a heartbeat too. That is five seconds later than on the server, which goes first | Nothing. Whatever the activity answers is dropped |
 | `.NotFound` | The server no longer knows the attempt: the workflow has closed, or it has timed out or was reset | Nothing, as above |
 | `.WorkerShutdown` | The worker is shutting down, and its [grace period](#stopping-a-worker) is over | The attempt fails with the type `WorkerShutdown`, and is tried again |
@@ -336,6 +336,36 @@ if temporal.Activity.is_worker_shutdown() {
     fail temporal.Canceled {}
 }
 ```
+
+### Without heartbeats
+
+A server can tell a worker by itself that an activity is canceled. Temporal calls
+that a worker command. The worker takes commands if the server has them, so an
+activity that sends no heartbeats hears within a moment that the workflow
+canceled it or has closed.
+
+**Temporal's server v1.33.0 has this turned off by default.** Whoever runs it has
+to turn on two settings:
+
+```sh
+temporal server start-dev \
+  --dynamic-config-value frontend.WorkerCommandsEnabled=true \
+  --dynamic-config-value system.enableCancelActivityWorkerCommand=true
+```
+
+With the first, the namespace says that it has commands, and the worker asks for
+them. With the second, the server sends them. Without the first, a worker does
+nothing that it didn't do before, and an activity has to send heartbeats to hear of
+anything but the time and a shutdown. Our own server always has commands.
+
+- A command can be lost, or come late. So an activity that runs for long and can
+  stop should send heartbeats all the same.
+- `cancel_reason()` is `.Requested` in both cases, since a command doesn't say why
+  it was sent. A heartbeat tells an activity whose workflow has closed that it is
+  `.NotFound`. The first reason stays.
+- Pausing or resetting an activity sends no command, and neither does a timeout.
+- An activity that [finishes later](#finishing-later) has left the worker, so
+  whoever finishes it still has to send heartbeats to hear of a cancellation.
 
 ### Finishing later
 
@@ -1251,7 +1281,7 @@ What happens to everything else is Temporal's doing:
 - A request to cancel is for one run. The next wait raises it, so a workflow
   that continues as new without another wait loses it.
 - Timers and activities end with the run too. A running activity finds out at
-  its next heartbeat.
+  its next heartbeat, or from a [command](#without-heartbeats).
 - The execution timeout counts all runs together, and the run timeout each of
   them.
 - A [cron schedule](#clients) isn't passed on, so the next run is the last. The
