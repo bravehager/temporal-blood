@@ -35,7 +35,7 @@ The versions are those that this repository names elsewhere, or else the latest.
 
 - Everything runs on one machine in one job. There are ten rounds. In each, every setup has its turn, in a new random order, so that a slow moment of the machine doesn't always hit the same one.
 - Before that, every command runs once without being counted.
-- What takes long runs in three of the rounds: the dev server's 100 tests, a time-skipping server for each test without xdist, and first runs.
+- What takes long runs in three of the rounds: the dev server's 100 tests, 100 tests with time skipping v2, a time-skipping server for each test without xdist, and first runs.
 - The report gives the median and the middle half of the rounds. Ratios are computed within each round. If the middle half of a ratio spreads by more than half, or more than one round in ten disagrees on which setup was faster, the report says so instead of giving a number.
 - A run counts only if all its tests passed and none of the results came from a cache. `-count=1` turns Go's cache off, and `BLOOD_NO_VERDICT_CACHE=1` Blood's. Both tools say when they use it anyway, and then the benchmark stops.
 - A workflow that is broken on purpose has to fail its test in every setup, before anything is measured.
