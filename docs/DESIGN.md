@@ -198,6 +198,7 @@ With `tuner` ([DEFINITIONS.md](DEFINITIONS.md#how-many-tasks-at-once)) the three
 - A poll takes its slot first, as with fixed limits. If there is none, it asks again after 10 ms, and then less and less often, up to every 100 ms. The Rust SDK stays at 10 ms.
 - Until `minimum` workflow tasks run, a queue without a poll always gets one. Otherwise the polls at one of a worker's two queues could take every slot, and nobody would ask the other. The Rust SDK does the same by whose tasks have slots, not by polls.
 - **No slot without a thread.** The threads of the tasks and polls stay below what the process has, less what the worker needs for itself (`standing_threads` counts that) and 8 for the program. The minimums that aren't in use yet keep theirs. The Rust SDK's tasks need no threads, so it goes on to 2,000 activities.
+- **A container's memory** is what its programs have allocated, not the files that Linux keeps in memory. Linux says so in `memory.stat`, but there it can be two seconds late. In some runs a tuner that should have stopped at 27 activities took all 45 that there were in that time. So it adds what the sum of all memory, which is always right, has beyond that file. The Rust SDK reads only the file.
 - **A container's processor time** is given out in periods of 100 ms, and many threads use up theirs within a few of them. So one reading can see two bursts and the next none, though the container is as busy as can be. The tuner takes the higher of the last 100 ms and the last second. The Rust SDK takes only the last reading.
 - The Rust SDK also has metrics for what the controllers say. Ours are whole numbers, which can't show those.
 - Without a tuner each kind of task has a semaphore, as before, and nothing is read.
@@ -249,7 +250,7 @@ This differs from Rust:
 
 ### Tasks without a poll
 
-The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities` no higher than its polls gets no activities this way while all of those wait.
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities`, or its tuner's `maximum`, no higher than its polls gets no activities this way while all of those wait.
 
 - A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
 - A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.

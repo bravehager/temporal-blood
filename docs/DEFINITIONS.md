@@ -1821,11 +1821,18 @@ worker.run(
   ([DESIGN.md](DESIGN.md#slots-by-the-machines-load)). It only counts its own
   worker's, so with several workers in a process give each a `maximum`.
 - Which one decides depends on the activities. On a machine with 4 processors and
-  16 GB, activities of 10 seconds that hold 200 MB each stopped at 60 at once, by
+  16 GB, activities of 10 seconds that hold 200 MB each stopped at 58 at once, by
   memory. Those that only wait stopped at 114, by threads. Processors rarely decide,
   since Blood runs only as many tasks at a time as there are processors, and
   the others wait for their turn.
-- In a container with limits, memory and processors are those of the container.
+- In a container with limits, memory and processors are those of the container. A
+  limit that is set elsewhere isn't seen, such as `MemoryMax` of a systemd service.
+  Then choose the target so that it stays below that limit.
+- **The target for memory isn't a hard limit.** Activities that were just taken can
+  still grow, and those that run aren't stopped. So leave room above it, and more if
+  yours take their memory late.
+- A poll that waits has its place already. So up to as many activities as there are
+  polls, five, may still come after the machine has got full.
 - With a tuner the three fixed limits aren't used. The worker doesn't start if one
   of them is set too, and says what to write in the tuner.
 - **It needs `temporal.Host`, on Linux.** Nothing else reads the machine, so without
