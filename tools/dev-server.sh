@@ -5,6 +5,10 @@
 # checks it against the release's SHA-256. The live tests
 # (tests/live_tests.blood, samples/) talk to this server.
 #
+# Two settings are on that this version has off by default: the namespace says
+# that it has commands for workers, and the server sends them
+# (tests/worker_commands_live_tests.blood).
+#
 # usage: tools/dev-server.sh [extra `temporal server start-dev` flags]
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -30,4 +34,6 @@ if [ ! -x "$bin" ]; then
   tar -xzf "$dl/$tarball" -C "$dir" temporal
 fi
 
-exec "$bin" server start-dev --headless --ip 127.0.0.1 --port 7233 --log-level warn "$@"
+exec "$bin" server start-dev --headless --ip 127.0.0.1 --port 7233 --log-level warn \
+  --dynamic-config-value frontend.WorkerCommandsEnabled=true \
+  --dynamic-config-value system.enableCancelActivityWorkerCommand=true "$@"

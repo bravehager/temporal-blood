@@ -187,3 +187,164 @@ test "a request is answered once, and in time" {
         assert (try temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("c") })) is .Err(e) && e.kind == .InvalidArgument
     }
 }
+
+// ---------------------------------------------------------------------------
+// The worker's loop, on virtual time
+
+priv shareable service Diary { fn note(line: str); fn all() -> Vec<str>; }
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Diary.Memory: Diary {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn note(line: str) { lines.with { mut l => if !l.contains(line) { l.push(line.clone()) } } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(std.time.millis(ms))).is_ok() }
+priv fn seconds() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000_000 }
+
+/// How the server behaves, for the worker.
+@derive(Copy, Eq, Show) priv enum Ways {
+    Usual
+    /// It has the feature turned off, as Temporal's has by default.
+    Off
+    /// It can't be reached when the worker starts.
+    Late
+    /// It sends each command twice, and one for another attempt before that.
+    Twice
+    /// It never has any commands.
+    Lost
+}
+
+priv fn count() -> std.sync.Atomic<u64> { std.sync.Atomic.new(0) }
+
+/// The server as a worker sees it. Notes, once each, what the worker asks for.
+priv layer temporal.Frontend.Seen(ways: Ways): temporal.Frontend needs { temporal.Frontend, Diary, std.tasks.Tasks } {
+    let asked: std.sync.Atomic<u64> = count()
+    let held: std.sync.Mutex<Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse>> = std.sync.Mutex.new(.None)
+    fn describe_namespace(req: temporal.api.workflowservice.v1.DescribeNamespaceRequest) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse fails { temporal.Error } {
+        if ways == .Off { return temporal.api.workflowservice.v1.DescribeNamespaceResponse { namespace_info: .Some(temporal.api.namespace.v1.NamespaceInfo { capabilities: .Some(temporal.api.namespace.v1.NamespaceInfo_Capabilities {}) }) } }
+        if ways == .Late && asked.fetch_add(1, .AcqRel) < 3 { fail temporal.Error { kind: .Unavailable, message: "not yet" } }
+        temporal.Frontend.describe_namespace(req)?
+    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
+        Diary.note("polls, commands on [${req.worker_control_task_queue}]")
+        let r = temporal.Frontend.poll_activity_task_queue(req)?
+        if r.is_none() { pause(50) }
+        r
+    }
+    fn poll_nexus_task_queue(req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> fails { temporal.Error } {
+        // With a key, the server would end the poll when the worker stops.
+        assert req.worker_instance_key.is_empty() && req.identity == "w"
+        Diary.note("asks for commands")
+        let again = held.with { mut h => std.mem.replace(mut h, .None) }
+        if again.is_some() { return again }
+        let r = temporal.Frontend.poll_nexus_task_queue(req)?
+        if r.is_none() || ways == .Lost { pause(50); return .None }
+        if ways == .Twice { held.with { mut h => h = r.clone() }; return .Some(for_another_attempt(r ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {})) }
+        r
+    }
+    fn respond_nexus_task_completed(req: temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest) fails { temporal.Error } {
+        Diary.note("carried out ${results_in(req)}")
+        temporal.Frontend.respond_nexus_task_completed(req)?
+    }
+    ..
+}
+
+/// `task`, with a token that no attempt has.
+priv fn for_another_attempt(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse) -> temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {
+    let request = temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest { commands: [temporal.api.worker.v1.WorkerCommand { r#type: .Some(.CancelActivity(temporal.api.worker.v1.CancelActivityCommand { task_token: [1u8] })) }, temporal.api.worker.v1.WorkerCommand {}] }
+    let op = temporal.api.nexus.v1.StartOperationRequest { payload: .Some(temporal.api.common.v1.Payload { data: request.encode() }) }
+    temporal.api.workflowservice.v1.PollNexusTaskQueueResponse { request: .Some(temporal.api.nexus.v1.Request { variant: .Some(.StartOperation(op)) }), ..task.clone() }
+}
+
+/// What the worker says of each command.
+priv fn results_in(req: temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest) -> str {
+    let .Some(response) = req.response else { return "nothing" }
+    let .Some(.StartOperation(started)) = response.variant else { return "something else" }
+    let .Some(.SyncSuccess(done)) = started.variant else { return "without success" }
+    let .Some(payload) = done.payload else { return "nothing" }
+    let all: Option<temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse> = try { temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse.decode(payload.data.view_of(), proto.Options.standard())? }
+    let .Some(r) = all else { return "nonsense" }
+    std.text.join([if x.r#type is .Some(.CancelActivity(_)) { "a cancel" } else { "nothing" } for x in r.results], ", ")
+}
+
+/// An activity that goes on until it is told to stop, for up to twenty seconds.
+priv layer temporal.Activities.Quiet: temporal.Activities needs { temporal.Activity, Diary, std.tasks.Tasks, std.sys.Clock } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled } {
+        let began = seconds()
+        while seconds() - began < 20 {
+            if temporal.Activity.cancel_reason() is .Some(why) { Diary.note("told after ${seconds() - began} s: $why"); fail temporal.Canceled {} }
+            pause(100)
+        }
+        Diary.note("never told")
+        temporal.text("done")
+    }
+}
+
+/// What happens to the worker's activity after five seconds.
+@derive(Copy, Eq, Show) priv enum Story {
+    Canceled
+    /// Its workflow completes.
+    Closed
+    /// It is canceled, two seconds after the worker was told to stop.
+    CanceledLate
+}
+
+priv fn work(ways: Ways, story: Story) -> Vec<str> needs { temporal.Frontend, temporal.Activity, Diary, std.tasks.Tasks, std.sys.Clock, std.Log, temporal.Metrics } fails { temporal.Error } {
+    start()?
+    let _ = answer([schedule("1")])?
+    let stop = std.tasks.CancelSource.new()
+    let began = seconds()
+    let went = scope {
+        let worker = fork {
+            let _ = provide { temporal.Frontend.Seen(ways), temporal.Activities.Quiet } { temporal.internal.poll_activity_tasks("q", "w", stop.token(), temporal.WorkerOptions {}, "key") }
+            Diary.note("returned after ${seconds() - began} s")
+        }
+        pause(3_000)
+        if story == .CanceledLate { stop.cancel() }
+        pause(2_000)
+        let went: Result<(), temporal.Error> = try {
+            signal()?
+            let _ = answer(decided(if story == .Closed { .Completed } else { .Canceled }))?
+        }
+        pause(1_000)
+        stop.cancel()
+        worker.join_ok()
+        went
+    }
+    stop.close()
+    went?
+    Diary.all()
+}
+
+priv layer Around = { temporal.testing.internal.SeededRandom, std.tasks.SimClock, std.tasks.Tasks.Deterministic, Diary.Memory, std.Log.Null, temporal.Metrics.None, temporal.Worker.Live, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess }
+
+priv const NAMED: str = "polls, commands on [temporal-sys/worker-commands/default/key]"
+priv const UNNAMED: str = "polls, commands on []"
+priv const TOLD: str = "told after 5 s: ActivityCancelReason.Requested"
+
+priv fn in_order(lines: Vec<str>) -> Vec<str> { let all = lines.clone(); all.sort(); all }
+priv fn expect(what: str, got: Vec<str>, want: Vec<str>) needs { std.test.Asserts } { std.test.assert_eq("$what, where it was:\n${std.text.join(got, "\n")}\n", in_order(got), in_order(want)) }
+
+test "an activity that sends no heartbeats hears that the workflow canceled it, or closed" {
+    for story in [Story.Canceled, .Closed] {
+        provide { Around } { expect("$story", work(.Usual, story)?, [NAMED, "asks for commands", TOLD, "carried out a cancel", "returned after 6 s"]) }
+    }
+}
+
+test "a worker that stops takes commands until its last activity has ended, and stops at once then" {
+    provide { Around } { expect("stops", work(.Usual, .CanceledLate)?, [NAMED, "asks for commands", TOLD, "carried out a cancel", "returned after 5 s"]) }
+}
+
+test "a worker asks for no commands if the namespace has none" {
+    provide { Around } { expect("off", work(.Off, .Canceled)?, [UNNAMED, "never told", "returned after 20 s"]) }
+}
+
+test "a worker that can't ask at first asks again" {
+    provide { Around } { expect("late", work(.Late, .Canceled)?, [UNNAMED, NAMED, "asks for commands", "never told", "returned after 20 s"]) }
+}
+
+test "commands that come twice, for another attempt or never do no harm" {
+    provide { Around } { expect("twice", work(.Twice, .Canceled)?, [NAMED, "asks for commands", "carried out a cancel, nothing", TOLD, "carried out a cancel", "returned after 6 s"]) }
+    provide { Around } { expect("lost", work(.Lost, .Canceled)?, [NAMED, "asks for commands", "never told", "returned after 20 s"]) }
+}

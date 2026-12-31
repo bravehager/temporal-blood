@@ -1,0 +1,124 @@
+/// Commands to workers over gRPC and on the real clock, on Temporal's server
+/// and on ours. The workflow is the Rust SDK's, from compatibility_tests.blood.
+/// Temporal's server needs the settings that tools/dev-server.sh turns on.
+namespace temporal.worker_commands_live_tests
+
+/// How long the worker took to stop.
+priv fn stopped(from: u64) -> str needs { std.sys.Clock } { if std.sys.Clock.now() - from < 4_000_000_000 { "soon" } else { "late" } }
+
+/// Runs a worker until its workflow has ended, whose activity is canceled and
+/// sends no heartbeats. The result, and whether the worker stopped soon, though
+/// it was waiting for commands.
+priv fn cancel_at(at: temporal.ClientOptions, id: str, disable_eager: bool) -> (str, str)
+    needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Client.Live(at), temporal.compatibility_tests.WaitForCancelActivities.Live, temporal.compatibility_tests.WaitForCancelActivities.Worker } {
+        scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.Worker.new(id).register_workflow(temporal.compatibility_tests.cancel_without_heartbeat_workflow).register_activities(temporal.compatibility_tests.WaitForCancelActivities.activities()).run_until(stop, temporal.compatibility_tests.cancel_worker_options(disable_eager))? }
+            let got = try {
+                let h = temporal.compatibility_tests.start_cancel_without_heartbeat(id)?
+                h.result() catch { temporal.Failure { kind, .. } => "failed: $kind", temporal.Canceled { .. } => "canceled", _ => ? }
+            }
+            let from = std.sys.Clock.now()
+            stop.cancel()
+            let _ = worker.join()?
+            (got?, stopped(from))
+        }
+    }
+}
+
+/// An activity that sends no heartbeats, on a worker that is told to stop
+/// before the workflow is terminated. It has a grace period of a minute.
+@derive(temporal.ActivityDefinitions)
+pub service Waiting { fn wait_long(text: str) -> str fails { temporal.Canceled }; }
+priv shareable service Notes { fn add(line: str); fn all() -> Vec<str>; }
+priv fn no_lines() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Notes.Memory: Notes {
+    let lines: std.sync.Mutex<Vec<str>> = no_lines()
+    fn add(line: str) { lines.with { mut l => l.push(line.clone()) } }
+    fn all() -> Vec<str> { lines.with { l => l.clone() } }
+}
+pub layer Waiting.Live: Waiting needs { Notes, temporal.Activity } {
+    fn wait_long(text: str) -> str fails { temporal.Canceled } {
+        Notes.add("began")
+        // `std.tasks.sleep` wouldn't wait once the worker's scope is canceled.
+        let never = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move never)
+        for _ in 0..200u64 {
+            let _ = never.wait_timeout(100_000_000)
+            if temporal.Activity.cancel_reason() is .Some(why) { Notes.add("told: $why"); fail temporal.Canceled {} }
+        }
+        Notes.add("never told")
+        text.clone()
+    }
+}
+@derive(temporal.WorkflowFunction)
+pub fn waits_long(text: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Waiting.execute_wait_long(text, close_timeouts: .StartToClose(std.time.seconds(60)))? }
+
+priv fn terminate_at(at: temporal.ClientOptions, id: str) -> Vec<str>
+    needs { Notes, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Client.Live(at), Waiting.Live, Waiting.Worker } {
+        let went = scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.Worker.new(id).register_workflow(waits_long_workflow).register_activities(Waiting.activities()).run_until(stop, graceful_shutdown_period: .Some(std.time.seconds(60)))? }
+            let went = terminate_after_stop(id, stop)
+            let from = std.sys.Clock.now()
+            let _ = worker.join()?
+            Notes.add("stopped ${stopped(from)}")
+            went
+        }
+        went?
+    }
+    Notes.all()
+}
+
+/// Starts the workflow, and terminates it a moment after the worker was told to
+/// stop. The calls are in a `defer`, as this scope is canceled by then.
+priv fn terminate_after_stop(id: str, stop: std.tasks.CancelToken) -> Result<(), temporal.Error> needs { Notes, temporal.Frontend, std.tasks.Tasks, std.sys.Random } {
+    let started = try temporal.Client.start_workflow(waits_long_workflow, "x", id: id.clone(), task_queue: id.clone())
+    let went: Result<(), temporal.Error> = .Ok(())
+    let never = std.sync.WaitFlag.new()
+    for _ in 0..100 { if !Notes.all().is_empty() { break }; let _ = never.wait_timeout(100_000_000) }
+    stop.cancel()
+    let _ = never.wait_timeout(1_000_000_000)
+    std.sync.WaitFlag.close(move never)
+    {
+        defer { went = try temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }), reason: "over" }) }
+    }
+    if started is .Err(e) { return .Err(e.clone()) }
+    went
+}
+
+priv fn check(at: temporal.ClientOptions, suffix: str) needs { std.test.Asserts, Notes, std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    for disable_eager in [true, false] { std.test.assert_eq("without eager activities: $disable_eager", cancel_at(at, "told-$disable_eager-$suffix", disable_eager)?, ("done", "soon")) }
+    std.test.assert_eq("told while the worker stops", terminate_at(at, "stops-$suffix")?, ["began", "told: ActivityCancelReason.Requested", "stopped soon"])
+}
+
+priv layer Real = { Notes.Memory, std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }
+
+@tag("live")
+@timeout(ms: 90_000)
+test "an activity that sends no heartbeats is canceled on a real server" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        check(at, std.time.format_rfc3339(std.sys.Clock.wall()))?
+    }
+}
+
+@timeout(ms: 90_000)
+test "an activity that sends no heartbeats is canceled on our server over gRPC" {
+    provide { Real, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let went = try check(at, "ours")
+            stop.cancel()
+            server.join()?
+            if went is .Err(e) { std.test.fail_msg(e.message) }
+        }
+    }
+}

@@ -1,0 +1,113 @@
+/// Commands from the server, by which an activity that sends no heartbeats
+/// hears that it is canceled.
+///
+/// A worker with activities asks once whether its namespace has them. If so,
+/// it polls a queue of its own for them, its control queue, and names that queue
+/// wherever it asks for activities. Temporal calls the poll a Nexus one. The
+/// only command there is says that an activity is canceled, and has the
+/// attempt's task token.
+///
+/// Nothing depends on a command: it can come late, twice or never. The poll
+/// goes on until the last activity has ended, and is cut off then.
+namespace temporal
+
+/// What the names of all control queues begin with, as in the Rust SDK.
+priv const CONTROL_QUEUES: str = "temporal-sys/worker-commands"
+
+/// Whether the namespace sends commands to workers. `.None` if the server
+/// couldn't say, and may later.
+priv fn has_commands() -> Option<bool> needs { Frontend, std.Log } {
+    match try Frontend.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: Frontend.temporal_namespace() }) {
+        .Ok(r) => .Some(r.namespace_info is .Some(n) && n.capabilities is .Some(c) && c.worker_commands),
+        .Err(e) => {
+            std.Log.log(.Debug, WORKER_LOG_TARGET, "Can't ask what the namespace can do", [.Str("error", e.message)])
+            if e.is_transient() { .None } else { .Some(false) }
+        },
+    }
+}
+
+/// Has the worker name its control queue from now on.
+priv fn open_control_queue() needs { internal.ActivityWork, Frontend } { internal.ActivityWork.take_commands("$CONTROL_QUEUES/${Frontend.temporal_namespace()}/${internal.ActivityWork.worker()}") }
+
+/// Asks for commands for the first time, before the worker polls for tasks:
+/// a poll that doesn't name the control queue can wait for a minute, and what it
+/// brings then can't be canceled this way.
+priv fn first_ask() -> Option<bool> needs { internal.ActivityWork, Frontend, std.Log } {
+    if internal.ActivityWork.worker().is_empty() { return .Some(false) }
+    let known = has_commands()
+    if known == .Some(true) { open_control_queue() }
+    known
+}
+
+/// Takes the worker's commands until it has nothing left to run, or this is
+/// canceled. `known` is what `first_ask` found out.
+priv fn hear_commands(identity: str, known: Option<bool>) needs { internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log } {
+    let b = Backoff {}
+    let has = loop (now: Option<bool> = known) {
+        if now is .Some(yes) { break yes }
+        if internal.ActivityWork.is_over() || !wait_longer(mut b) { return }
+        continue(first_ask())
+    }
+    if !has { return }
+    let on = temporal.api.taskqueue.v1.TaskQueue { name: internal.ActivityWork.control_queue(), kind: .WorkerCommands }
+    b = Backoff {}
+    scope {
+        // Of this task: it is canceled when the last activity has ended.
+        let stop = std.tasks.scope_token()
+        while !stop.is_cancelled() && !internal.ActivityWork.is_over() {
+            match try Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: .Some(on.clone()), identity: identity.clone() }) {
+                .Ok(.Some(task)) => { b = Backoff {}; carry_out(task, identity) },
+                .Ok(.None) => b = Backoff {},
+                .Err(e) => {
+                    if stop.is_cancelled() { break }
+                    std.Log.log(if is_fatal(e) { .Warn } else { .Debug }, WORKER_LOG_TARGET, "Polling for commands failed", [.Str("error", e.message)])
+                    // The worker does without, rather than stop.
+                    if is_fatal(e) { internal.ActivityWork.take_commands(""); break }
+                    if !wait_longer(mut b) { break }
+                },
+            }
+        }
+    }
+}
+
+/// The commands in `task`, or `.None` if it has something else.
+priv fn commands_of(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse) -> Option<Vec<temporal.api.worker.v1.WorkerCommand>> {
+    let .Some(request) = task.request else { return .None }
+    let .Some(.StartOperation(start)) = request.variant else { return .None }
+    let .Some(payload) = start.payload else { return .None }
+    let read: Option<Vec<temporal.api.worker.v1.WorkerCommand>> = try { .Some(temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest.decode(payload.data.view_of(), proto.Options.standard())?.commands) } catch { proto.Error { .. } => .None }
+    read
+}
+
+/// The attempts that `task` cancels, by their task tokens.
+pub fn temporal.internal.canceled_by(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse) -> Vec<Vec<u8>> {
+    [x.task_token.clone() for c in commands_of(task) ?? [] if c.r#type is .Some(.CancelActivity(x))]
+}
+
+/// Does what `task` says, and answers it. The answer is sent once, since the
+/// server doesn't act on it.
+priv fn carry_out(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse, identity: str) needs { internal.ActivityWork, Frontend, std.Log } {
+    let .Some(commands) = commands_of(task) else {
+        std.Log.log(.Warn, WORKER_LOG_TARGET, "The server sent a command that the worker doesn't know", [])
+        return
+    }
+    let results: Vec<temporal.api.worker.v1.WorkerCommandResult> = []
+    for c in commands {
+        // One without a type is newer than this SDK. The empty result says that
+        // nothing was done.
+        let done: Option<temporal.api.worker.v1.WorkerCommandResult_Type> = if c.r#type is .Some(.CancelActivity(cancel)) {
+            internal.ActivityWork.tell(.CancelRequested(cancel.task_token.clone()))
+            .Some(.CancelActivity(temporal.api.worker.v1.CancelActivityResult {}))
+        } else { .None }
+        results.push(temporal.api.worker.v1.WorkerCommandResult { r#type: done })
+    }
+    let payload = temporal.api.common.v1.Payload {
+        metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("binary/protobuf") }],
+        data: temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse { results }.encode(),
+    }
+    let started = temporal.api.nexus.v1.StartOperationResponse { variant: .Some(.SyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Sync { payload: .Some(payload) })) }
+    let sent = try Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest {
+        task_token: task.task_token.clone(), identity: identity.clone(), response: .Some(temporal.api.nexus.v1.Response { variant: .Some(.StartOperation(started)) }),
+    })
+    if sent is .Err(e) { std.Log.log(.Debug, WORKER_LOG_TARGET, "The answer to a command was not taken", [.Str("error", e.message)]) }
+}
