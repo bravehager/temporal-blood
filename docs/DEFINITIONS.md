@@ -2109,8 +2109,35 @@ any other goes where the deployment sends new workflows.
 it, by a continue-as-new, a retry or a cron schedule. A child or a run on another
 task queue only keeps the version if a worker of that version polls the queue. A
 start fails if its override names a version that no worker of the task queue has
-had. A workflow keeps the override that it started with: a client can't change it
-later, and our server has no `UpdateWorkflowExecutionOptions`.
+had.
+
+A client can change the override of a workflow that is open. That moves a run to a
+version with a fix, or lets one that is pinned upgrade:
+
+```blood
+trial.update_workflow_execution_options(versioning_override: .Set(.Pinned(version)))?
+trial.update_workflow_execution_options(versioning_override: .Set(.AutoUpgrade))?
+trial.update_workflow_execution_options(versioning_override: .Remove)?
+```
+
+The next workflow task goes to the new version, and so do the activities that no
+worker has yet. A task that a worker has already goes on where it is. The code of
+the new version has to run the history of the old one, so it needs patches
+([Changing a workflow](#changing-a-workflow)), and `simulate` can
+[test that](TESTING.md#moving-open-runs). `.Remove` takes the override away: the
+workflow does what its worker says again. Left out, the override stays as it is,
+and the call only returns the options that the workflow has. The names are the Go
+SDK's, as the Rust SDK has none.
+
+A query of a pinned workflow needs a worker of its version, also once it has
+closed: if none has polled for 20 seconds, the query fails with
+`FailedPrecondition` just before the client would give up, and it fails at once if
+the version has drained and no worker polls the task queue at all.
+
+A change of the override fails with `NotFound` if the workflow has closed, and with
+`FailedPrecondition` if no worker of the version has polled the task queue. The
+priority of an open workflow and the options of a reset can only be changed with
+`temporal.Frontend`, or with the `temporal` command.
 
 ### Names
 
@@ -2594,6 +2621,30 @@ for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
 ```
 
 In `temporal.testing.simulate`, a test can't list or count workflows.
+
+### Many workflows at once
+
+A batch operation does one thing to each workflow that a query finds, or to
+those of a list: it terminates, cancels, signals, deletes or resets them. The
+server does this in the background, no more than 50 a second. The calls are in a
+service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
+provides. As in the Rust SDK they are only the requests themselves:
+
+```blood
+fn stop_old_ones() -> str needs { temporal.BatchOperations } fails { temporal.Error } {
+    temporal.BatchOperations.start_batch_operation(temporal.api.workflowservice.v1.StartBatchOperationRequest {
+        job_id: "stop-old-imports", reason: "replaced", visibility_query: "WorkflowType = 'import'",
+        operation: .Some(.TerminationOperation(temporal.api.batch.v1.BatchOperationTermination {})),
+    })?
+    let job = temporal.BatchOperations.describe_batch_operation(temporal.api.workflowservice.v1.DescribeBatchOperationRequest { job_id: "stop-old-imports" })?
+    "${job.state}: ${job.complete_operation_count} of ${job.total_operation_count}"
+}
+```
+
+`stop_batch_operation` ends a job, and what it has done stays.
+`list_batch_operations` gives all of them. A job ID can be used once, and only
+one job can be open at a time: another fails with `ResourceExhausted`.
+A workflow that has closed or gone by its turn counts as done.
 
 ### Describing a workflow
 
