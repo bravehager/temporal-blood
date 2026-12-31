@@ -747,14 +747,23 @@ priv fn split(events: Vec<temporal.api.history.v1.HistoryEvent>) -> (temporal.ap
     (temporal.api.history.v1.History { events: first }, Pages.keep(events.slice(n, events.len())))
 }
 
+priv fn remote_workflow_poll(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: Option<std.time.Duration>) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.Frontend, Pages, temporal.testing.internal.Chaos, std.tasks.Tasks } fails { temporal.Error } {
+    let .Some(task) = temporal.internal.poll_for_workflow(req, limit)? else { rest(3_000); return .None }
+    let (history, next_page_token) = split((task.history ?? temporal.api.history.v1.History {}).events)
+    .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: .Some(history), next_page_token, ..task.clone() })
+}
+
+priv fn remote_activity_poll(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: Option<std.time.Duration>) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.Frontend, temporal.testing.internal.Chaos, std.tasks.Tasks } fails { temporal.Error } {
+    let r = temporal.internal.poll_for_activity(req, limit)?
+    if r.is_none() { rest(3_000) }
+    r
+}
+
 /// Long polls, histories in small pages, and calls that take time. A poll that finds nothing waits
 /// up to three seconds.
 priv layer temporal.Frontend.Remote: temporal.Frontend needs { temporal.Frontend, Pages, temporal.testing.internal.Chaos, std.tasks.Tasks } {
-    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
-        let .Some(task) = temporal.Frontend.poll_workflow_task_queue(req)? else { rest(3_000); return .None }
-        let (history, next_page_token) = split((task.history ?? temporal.api.history.v1.History {}).events)
-        .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { history: .Some(history), next_page_token, ..task.clone() })
-    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { remote_workflow_poll(req, .None)? }
+    fn poll_workflow_task_queue_within(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { remote_workflow_poll(req, .Some(limit))? }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
         dawdle()
         // A task that comes with an answer has only the events since the last
@@ -771,11 +780,8 @@ priv layer temporal.Frontend.Remote: temporal.Frontend needs { temporal.Frontend
         dawdle()
         temporal.Frontend.respond_query_task_completed(req)?
     }
-    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
-        let r = temporal.Frontend.poll_activity_task_queue(req)?
-        if r.is_none() { rest(3_000) }
-        r
-    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { remote_activity_poll(req, .None)? }
+    fn poll_activity_task_queue_within(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { remote_activity_poll(req, .Some(limit))? }
     fn poll_nexus_task_queue(req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> fails { temporal.Error } {
         let r = temporal.Frontend.poll_nexus_task_queue(req)?
         // A command can be late too, so that a heartbeat is sooner.
@@ -820,29 +826,51 @@ priv fn still_has(token: Vec<u8>) -> bool needs { temporal.server.persistence.ex
     run.workflow_task is .Started { scheduled_id, started_id, attempt, .. } && scheduled_id == t.scheduled_id && started_id == t.started_id && attempt == t.attempt
 }
 
+priv fn watched_workflow_poll(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: Option<std.time.Duration>, id: u64, outage: Outage, mistake: Mistake) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.Frontend, Worlds, std.sys.Clock } fails { temporal.Error } {
+    let at = now()
+    let (on, job): (At, u64) = (if req.task_queue is .Some(q) && q.kind == .Sticky { .Own } else { .Normal }, std.tasks.job_id())
+    Worlds.with { mut w => w.polled(id, at, false, req.worker_control_task_queue); w.opened(id, at, on, job) }
+    let r = try { reach(outage)?; temporal.internal.poll_for_workflow(req, limit)? }
+    let got = now()
+    Worlds.with { mut w =>
+        w.shifts[id].polling -= 1
+        w.settled(id, on, job, r.is_err(), r is .Ok(.Some(_)), if r is .Ok(.Some(task)) { task.poller_scaling_decision.clone() } else { .None })
+        if r is .Ok(.Some(task)) {
+            w.gave_task(id, got, task)
+            w.note(got, "worker $id took ${if task.query.is_some() { "a query" } else { "a workflow task" }}, ${token_text(task.task_token)}")
+        }
+    }
+    match r {
+        .Ok(.Some(task)) => .Some(if mistake == .MixesUpRuns { as_run_of_its_own(task) } else if mistake == .HoldsTooLong { with_more_time(task) } else if mistake == .LosesEvent { without_ends(task) } else { temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { poller_scaling_decision: misheard(mistake, task.poller_scaling_decision), ..task.clone() } }),
+        .Ok(.None) => .None,
+        .Err(e) => fail misread(mistake == .StopsOnError, e, .InvalidArgument),
+    }
+}
+
+priv fn watched_activity_poll(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: Option<std.time.Duration>, id: u64, outage: Outage, mistake: Mistake) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.Frontend, Worlds, std.sys.Clock } fails { temporal.Error } {
+    let at = now()
+    let job = std.tasks.job_id()
+    Worlds.with { mut w => w.polled(id, at, true, req.worker_control_task_queue); w.opened(id, at, .Activities, job) }
+    let r = try { reach(outage)?; temporal.internal.poll_for_activity(req, limit)? }
+    Worlds.with { mut w => w.settled(id, .Activities, job, r.is_err(), r is .Ok(.Some(_)), if r is .Ok(.Some(task)) { task.poller_scaling_decision.clone() } else { .None }) }
+    if r is .Ok(.Some(task)) {
+        let token = task.task_token.clone()
+        let got = now()
+        let name = attempt_name((task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}).run_id, task.activity_id, task.attempt.to_u64())
+        Worlds.with { mut w => w.gave(id, token, name, Timing.of(task, got)); w.note(got, "worker $id took an activity, ${token_text(token)}") }
+    }
+    match r {
+        .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { poller_scaling_decision: misheard(mistake, task.poller_scaling_decision), ..task.clone() }),
+        .Ok(.None) => .None,
+        .Err(e) => fail misread(mistake == .StopsOnError, e, .InvalidArgument),
+    }
+}
+
 /// Everything worker `id` asks of the server, written down. In an outage no
 /// call gets through.
 priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake, keeps: bool): temporal.Frontend needs { temporal.server.persistence.executions.Executions, temporal.Frontend, Worlds, std.sys.Clock } {
-    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } {
-        let at = now()
-        let (on, job): (At, u64) = (if req.task_queue is .Some(q) && q.kind == .Sticky { .Own } else { .Normal }, std.tasks.job_id())
-        Worlds.with { mut w => w.polled(id, at, false, req.worker_control_task_queue); w.opened(id, at, on, job) }
-        let r = try { reach(outage)?; temporal.Frontend.poll_workflow_task_queue(req)? }
-        let got = now()
-        Worlds.with { mut w =>
-            w.shifts[id].polling -= 1
-            w.settled(id, on, job, r.is_err(), r is .Ok(.Some(_)), if r is .Ok(.Some(task)) { task.poller_scaling_decision.clone() } else { .None })
-            if r is .Ok(.Some(task)) {
-                w.gave_task(id, got, task)
-                w.note(got, "worker $id took ${if task.query.is_some() { "a query" } else { "a workflow task" }}, ${token_text(task.task_token)}")
-            }
-        }
-        match r {
-            .Ok(.Some(task)) => .Some(if mistake == .MixesUpRuns { as_run_of_its_own(task) } else if mistake == .HoldsTooLong { with_more_time(task) } else if mistake == .LosesEvent { without_ends(task) } else { temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { poller_scaling_decision: misheard(mistake, task.poller_scaling_decision), ..task.clone() } }),
-            .Ok(.None) => .None,
-            .Err(e) => fail misread(mistake == .StopsOnError, e, .InvalidArgument),
-        }
-    }
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { watched_workflow_poll(req, .None, id, outage, mistake)? }
+    fn poll_workflow_task_queue_within(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { watched_workflow_poll(req, .Some(limit), id, outage, mistake)? }
     fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
         let token: Vec<u8> = []
         let asked = now()
@@ -946,24 +974,8 @@ priv layer temporal.Frontend.Watched(id: u64, outage: Outage, mistake: Mistake, 
         answered(id, req.task_token, error_of(r), "a workflow task it failed")
         r?
     }
-    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } {
-        let at = now()
-        let job = std.tasks.job_id()
-        Worlds.with { mut w => w.polled(id, at, true, req.worker_control_task_queue); w.opened(id, at, .Activities, job) }
-        let r = try { reach(outage)?; temporal.Frontend.poll_activity_task_queue(req)? }
-        Worlds.with { mut w => w.settled(id, .Activities, job, r.is_err(), r is .Ok(.Some(_)), if r is .Ok(.Some(task)) { task.poller_scaling_decision.clone() } else { .None }) }
-        if r is .Ok(.Some(task)) {
-            let token = task.task_token.clone()
-            let got = now()
-            let name = attempt_name((task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}).run_id, task.activity_id, task.attempt.to_u64())
-            Worlds.with { mut w => w.gave(id, token, name, Timing.of(task, got)); w.note(got, "worker $id took an activity, ${token_text(token)}") }
-        }
-        match r {
-            .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { poller_scaling_decision: misheard(mistake, task.poller_scaling_decision), ..task.clone() }),
-            .Ok(.None) => .None,
-            .Err(e) => fail misread(mistake == .StopsOnError, e, .InvalidArgument),
-        }
-    }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { watched_activity_poll(req, .None, id, outage, mistake)? }
+    fn poll_activity_task_queue_within(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { watched_activity_poll(req, .Some(limit), id, outage, mistake)? }
     fn describe_namespace(req: temporal.api.workflowservice.v1.DescribeNamespaceRequest) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse fails { temporal.Error } {
         let r = try { reach(outage)?; temporal.Frontend.describe_namespace(req)? }
         let at = now()
