@@ -195,11 +195,18 @@ def prepare(work, seeds):
     def rust(parts):
         return lambda cases: (["cargo", "test", "--release", "--locked", "--offline", "--test", "orders"], {"CASES": str(cases), "PARTS": str(parts)})
 
-    orders, broken = rust_project("orders"), rust_project("orders-broken", r" *undo\.push\(Undo::Recall\);\n")
-    # They share what they compile, as the SDK takes some minutes.
-    env = {**os.environ, "TEMPORAL_TEST_SERVER": test_server, "CARGO_TARGET_DIR": str(work / "rust" / "target")}
-    for path in (orders, broken):
-        sh("cargo", "test", "--release", "--locked", "--no-run", cwd=path, env=env)
+    env = {**os.environ, "TEMPORAL_TEST_SERVER": test_server}
+    env.pop("CARGO_TARGET_DIR", None)
+    compile_tests = ("cargo", "test", "--release", "--locked", "--no-run")
+    orders = rust_project("orders")
+    sh(*compile_tests, cwd=orders, env=env)
+    # The second starts from a copy of what the first compiled, as the SDK takes
+    # some minutes. It is changed only now, or Cargo would take it for the same.
+    # For that reason they can't share one directory either.
+    broken = rust_project("orders-broken", r" *undo\.push\(Undo::Recall\);\n")
+    shutil.copytree(orders / "target", broken / "target", symlinks=True)
+    (broken / "src" / "lib.rs").touch()
+    sh(*compile_tests, cwd=broken, env=env)
     versions["Rust"] = sh("rustc", "--version").split()[1]
     lock = (orders / "Cargo.lock").read_text()
     for package in ("temporalio-sdk", "proptest"):
@@ -330,6 +337,8 @@ def main():
             log(f"  {all_pass(setup, cases, work)['seconds']:7.2f} s  {name}, {cases} cases, not counted")
         for name, setup in planted.items():
             found = first_failure(setup, work)
+            if not found["found"] and not name.endswith("-one"):
+                raise SystemExit(f"{name} found no planted bug in {PATIENCE} s: is it in the program that ran?")
             log(f"  {found['seconds']:7.2f} s  {name} finds its bug, not counted")
 
         rates = {name: {str(n): [] for n in counts} for name, counts in CASES.items()}
