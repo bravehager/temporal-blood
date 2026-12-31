@@ -63,6 +63,17 @@ print("  The log since the last write to runs comes first in any case: at most 1
 for objects in (50, 500, 2000):
     line(f"that log in {objects} objects, 64 at a time", [(64, 16 / objects)] * math.ceil(objects / 64))
 
+print("\nTimers after a takeover, with timeouts of an hour and pieces of 5 minutes (100 runs in records.py)")
+print(f"  a directory of the pieces in the manifest: 100 runs of 12 pieces, 24 bytes each: {100 * 12 * 24 / 1e3:.0f} KB more in each manifest")
+line("the piece that is due, merged already", [(1, 0.016)])
+line("it wasn't merged yet: one piece of each of 100 runs", [(64, 0.1), (36, 0.1)])
+line("without the directory: 100 footers first", [(64, 0.004), (36, 0.004), (64, 0.1), (36, 0.1)])
+
+print("\nThe state of a run that isn't in memory, as runs pile up behind the compactor")
+for r in (6, 20, 40, 60, 120):
+    line(f"{r} runs, filters in the bucket: ask each", [(min(r, 64), 0.03)] + ([(r - 64, 0.03)] if r > 64 else []) + [(1, 0.016)])
+print("  with filters in memory it stays at 1 GET, and 1% more for each run: 120 runs, 2.2 GETs")
+
 # ---------------------------------------------------------------------------
 # Visibility
 N = 1_000_000
