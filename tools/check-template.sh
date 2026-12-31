@@ -138,6 +138,42 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
 fn said() -> str { "Hello Ann! Hello Ann! false" }
 BLOOD
 
+# The two forms of a random test, just as docs/TESTING.md shows them.
+{
+  cat <<'BLOOD'
+namespace hello.random_tests
+
+@derive(temporal.ActivityDefinitions)
+pub service Payments { fn charge(order: str, cents: u64) -> str; }
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(3600))?
+    Payments.execute_charge(order, 500, close_timeouts: .StartToClose(std.time.seconds(10)))?
+}
+
+pub service Ledger { fn add(order: str); fn charges(order: str) -> u64; }
+
+pub layer Ledger.Memory: Ledger {
+    let made: std.sync.Mutex<Vec<str>> = no_charges()
+    fn add(order: str) { made.with { mut m => m.push(order.clone()) } }
+    fn charges(order: str) -> u64 { made.with { m => m.count { o => o == order } } }
+}
+
+fn no_charges() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+
+pub layer Payments.Live: Payments needs { Ledger } {
+    fn charge(order: str, cents: u64) -> str {
+        if Ledger.charges(order) == 0 { Ledger.add(order) }
+        "charged $order"
+    }
+}
+
+BLOOD
+  awk '/^### /{ on = /^### (The same test in both ways|More about `check`)$/ } on && /^```/{ code = $0 == "```blood"; next } on && code' "$root/docs/TESTING.md"
+} > random_tests.blood
+[ "$(grep -c '^test ' random_tests.blood)" = 3 ]
+
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$work/cache}"
 blood pkg lock
 blood check
@@ -145,6 +181,16 @@ blood lint
 blood test
 blood build hello.worker.main -o worker
 blood build hello.starter.main -o starter
+
+# The tests of the benchmark, which run each week in projects like this one.
+mkdir "$work/bench"
+sed '/^ *entry: /d' package.blood > "$work/bench.package"
+for app in "$root"/benchmarks/testing/blood/*; do
+  rm -f "$work"/bench/*.blood
+  cp "$app"/*.blood "$work/bench"
+  cp "$work/bench.package" "$work/bench/package.blood"
+  (cd "$work/bench" && blood pkg lock && blood check)
+done
 
 # The worker again, with runners. They are in a package that calls C functions,
 # and nobody has to allow that who doesn't use it.
