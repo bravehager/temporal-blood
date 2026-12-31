@@ -168,7 +168,7 @@ A definition has one input type, and a last type parameter that says how many ar
 
 ## The worker
 
-`Worker.run` runs five pollers for workflow tasks and one for activity tasks, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
+`Worker.run` keeps five polls for workflow tasks and five for activities, or only one kind if only workflows or only activities are registered. They all use the client that is provided.
 
 Workflow tasks and activities run at once, up to these limits:
 
@@ -180,14 +180,14 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 |---|---|---|
 | `max_outstanding_workflow_tasks` | 100 | Rust's core |
 | `workflow_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
-| `activity_task_poller_behavior` | `.SimpleMaximum(1)` | Rust |
+| `activity_task_poller_behavior` | `.SimpleMaximum(5)` | Rust |
 | `max_concurrent_activities` | 100 | Python and .NET |
 | `max_outstanding_local_activities` | 100 | Rust's core |
 | `max_eager_activity_reservations_per_workflow_task` | 3 | Rust's core |
 | `max_cached_workflows` | 1,000 | Rust's core |
 | `max_cached_bytes` | 64 MiB | ours |
 
-The defaults are Rust's, but Rust has 5 polls for activities. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
+The defaults are Rust's. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
 ### Workflow tasks at once
 
@@ -236,7 +236,7 @@ This differs from Rust:
 
 ### Tasks without a poll
 
-The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold.
+The answer to a workflow task can carry activities that the task scheduled, and the answer to a start the workflow's first task ([`eager.blood`](../pkg/temporal/eager.blood)). Either way, whoever asks for a task takes a free slot first, so the limits hold. A poll that waits has a slot too, as in Rust. So a worker with `max_concurrent_activities` no higher than its polls gets no activities this way while all of those wait.
 
 - A worker asks for the activities on its own task queue, up to `max_eager_activity_reservations_per_workflow_task` for each workflow task. It doesn't if it has no activities, or is stopping.
 - A worker leaves a way in for first tasks with its client while it polls. A start with `enable_eager_workflow_start` finds a worker of the same client on the workflow's queue that has a slot. Its two kinds of tasks come through channels, each read by one more task beside the pollers.
