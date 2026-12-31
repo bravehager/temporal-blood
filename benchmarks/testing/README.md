@@ -7,7 +7,7 @@ A property test runs a workflow again and again with random input and random fai
 1. **One workflow, the same in each language.** An order reserves stock, charges, waits an hour and ships. It undoes its steps if it fails or the customer cancels. Each case has a random order, activities that fail up to three times or for good, and in half of the cases a cancellation at a random minute. The test checks that no order is left half done.
 2. **Each language uses its own SDK, its usual library for random tests, and Temporal's dev server with time skipping.** The libraries are Hypothesis, rapid and proptest. temporal-blood uses `temporal.testing.check` and its own server, which is in the test's process.
 3. **Everything is compiled first. Then the whole test command is timed,** start-up included, for a number of cases that takes about a minute. The result is the cases divided by the time.
-4. **Five rounds on one GitHub machine with 4 cores.** In each round, every setup has its turn, in random order. The median counts, with the lowest and the highest.
+4. **Five rounds on a GitHub machine with 4 cores.** In each round, every setup has its turn, in random order. The median counts, with the lowest and the highest. GitHub hands out different processors, so for numbers that we quote we run it on three machines, and take all of them from the one where temporal-blood's lead over Python is the middle one.
 5. **Each setup has the settings that were fastest for it.** They are in its folder, in [run.py](run.py) and in [dev-server.sh](dev-server.sh): one dev server for each core, with 40 to 80 orders at once on each.
 
 The code: [Python](python), [Go](go), [Rust](rust), [Blood](blood). The versions: [versions.json](versions.json) and [Cargo.lock](rust/Cargo.lock).
