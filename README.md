@@ -155,7 +155,7 @@ blood pkg lock
 
 `package.lock` keeps the commit you got. `blood pkg update` moves to a newer one.
 
-The `grants` are long because Blood asks you to approve what each package below ours may use. In a workspace they go in `workspace.blood`. If you only need the SDK, leave out `temporal.testing` and the three grants that start with it.
+The `grants` are long because Blood asks you to approve what each package below ours may use, and ignores what we approve. In a workspace they go in `workspace.blood`. If you only need the SDK, leave out `temporal.testing` and the three grants that start with it.
 
 ## Development
 
