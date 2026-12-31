@@ -22,6 +22,10 @@
 /// one can't save anything: it would need that number. Then the next one
 /// replaces the manifest, if it is unchanged. Neither looks at a clock.
 ///
+/// Four runs of a table that are about as large are merged into one, so there
+/// are only a few to look in (`State.next_merge`). That goes on beside
+/// everything else, and what was deleted or replaced goes with it.
+///
 /// What nobody needs any more is deleted once the manifest says so, but never a
 /// log's first seal: the former server may still be about to write that number,
 /// however long it has been paused.
@@ -58,12 +62,22 @@ namespace temporal.server.persistence.records
     DeletedComesBack
     /// While runs are written, their records are in neither memory nor a run.
     WritingUnseen
+    /// Merging forgets that a record was deleted, though an older run has it.
+    MergeForgetsDeleted
+    /// When merging, the older of two records stays.
+    MergeKeepsOld
+    /// Merged runs are deleted before the manifest names the new one.
+    MergeDeletesEarly
+    /// The merged run counts as newer than those written meanwhile.
+    MergedIsNewest
 }
 
 @derive(Copy) pub struct Options {
     /// Changes are written out as runs after so many bytes, or a cut for each
     /// 16 KB of that.
     pub memory_bytes: u64 = 16_777_216
+    /// The most bytes that a merge puts together. It has them in memory.
+    pub merge_bytes: u64 = 268_435_456
     /// How much memory blocks of runs may take.
     pub cache_bytes: u64 = 268_435_456
     /// How many objects of the log can be on their way at once.
@@ -135,6 +149,7 @@ pub shareable service Records {
     pub run_bytes: u64
     /// How often changes were written out as runs.
     pub flushes: u64
+    pub merges: u64
     pub cached_bytes: u64
     pub index_bytes: u64
     /// Blocks and indexes that were read from the bucket.
@@ -148,6 +163,7 @@ pub shareable service Records {
 pub enum Job {
     priv Log { number: u64, data: Vec<u8> }
     priv Flush(Snapshot)
+    priv Merge(Merging)
     priv Sweep
     priv Fetch(Vec<Want>)
 }
@@ -175,9 +191,15 @@ priv struct Snapshot {
     priv log_from: u64
     /// The number of the first run.
     priv first: u64
-    /// The manifest before.
-    priv manifest: Manifest
-    priv etag: str
+}
+
+/// Runs to merge, the oldest first.
+priv struct Merging {
+    priv runs: Vec<RunRef>
+    /// No older run has the same table.
+    priv has_oldest: bool
+    /// The object that they go to.
+    priv id: ObjectId
 }
 
 /// A block of a run, or its index.
@@ -227,6 +249,10 @@ struct State {
     priv snapshot: Option<Snapshot> = .None
     priv in_flush: bool = false
     priv flushes: u64 = 0
+    priv in_merge: bool = false
+    priv merges: u64 = 0
+    /// Someone is replacing the manifest.
+    priv is_replacing: bool = false
     /// Bytes put in the log since the last snapshot.
     priv since_snapshot: u64 = 0
     /// The present log's objects before this are deleted.
@@ -813,7 +839,7 @@ priv fn State.take_snapshot(mut s: State, last: u64, options: Options) {
     s.queue[last].closed = true
     s.writing = .Some(std.mem.replace(mut s.active, Sorted {}))
     let log_from = s.next + s.queue.len() + (if options.bug == .RunsTooNew { 1 } else { 0 })
-    s.snapshot = .Some(Snapshot { log_from, first: s.next_object, manifest: s.manifest.clone(), etag: s.etag.clone() })
+    s.snapshot = .Some(Snapshot { log_from, first: s.next_object })
     // One for each table at most.
     s.next_object += 256
     s.since_snapshot = 0
@@ -843,6 +869,7 @@ priv fn State.next_job(mut s: State, kind: JobKind, options: Options) -> Option<
         return .Some(.Flush(std.mem.replace(mut s.snapshot, .None)?))
     }
     if s.unswept { s.unswept = false; return .Some(.Sweep) }
+    if !s.in_merge && s.next_merge(options) is .Some(m) { s.in_merge = true; return .Some(.Merge(m)) }
     .None
 }
 
@@ -914,9 +941,34 @@ priv fn write_run(state: std.sync.Mutex<State>, move w: RunWriter, id: ObjectId,
     run
 }
 
+/// Has the manifest replaced by what `change` makes of it. One at a time, as
+/// each has to know what the last one wrote.
+priv fn change_manifest(state: std.sync.Mutex<State>, options: Options, change: (mut Manifest) -> ()) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    while state.with({ mut s => std.mem.replace(mut s.is_replacing, true) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+    defer state.with { mut s => { s.is_replacing = false } }
+    let (m, etag) = state.with { s => (s.manifest.clone(), s.etag.clone()) }
+    m.swept = state.with { s => s.swept }
+    change(mut m)
+    let .Some(new_etag) = replace_manifest(m, .Some(etag), options)? else { fail taken() }
+    state.with { mut s => s.now_has(m, new_etag) }
+}
+
+/// The manifest is `m` now. What was in memory of runs that it doesn't name
+/// goes, and `writing` does if runs have it.
+priv fn State.now_has(mut s: State, m: Manifest, etag: str) {
+    if m.logs != s.manifest.logs { s.writing = .None; s.flushes += 1 }
+    let gone = [r.id for r in s.manifest.runs if !m.runs.any({ x => x.id == r.id })]
+    s.manifest = m.clone()
+    s.etag = etag.clone()
+    if gone.is_empty() { return }
+    for id in gone { let _ = s.indexes.remove(id) }
+    for w in s.blocks.keys() { if gone.contains(w.run) && s.blocks.remove(w) is .Some(k) { s.cached_bytes -= k.bytes } }
+}
+
 priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
-    let old = snapshot.manifest.clone()
-    let runs = old.runs.clone()
+    // Only this changes which logs the manifest names.
+    let (epoch, logs) = state.with { s => (s.epoch, s.manifest.logs.clone()) }
+    let runs: Vec<RunRef> = []
     let w = RunWriter.new()
     let table: Option<u8> = .None
     let number = snapshot.first
@@ -928,7 +980,7 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         piece += 1
         for r in records {
             if table is .Some(t) && t != r.key[0] {
-                runs.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), ObjectId { epoch: old.epoch, number }, t, options)?)
+                runs.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), ObjectId { epoch, number }, t, options)?)
                 number += 1
             }
             table = .Some(r.key[0])
@@ -936,27 +988,147 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         }
         continue
     }
-    if table is .Some(t) { runs.push(write_run(state, move w, ObjectId { epoch: old.epoch, number }, t, options)?) }
+    if table is .Some(t) { runs.push(write_run(state, move w, ObjectId { epoch, number }, t, options)?) }
     let garbage: Vec<str> = []
-    for p in old.logs { if p.upto is .Some(upto) { for n in p.from..upto + (if options.bug == .SealDeleted { 1 } else { 0 }) { garbage.push(log_key(p.epoch, n)) } } }
+    for p in logs { if p.upto is .Some(upto) { for n in p.from..upto + (if options.bug == .SealDeleted { 1 } else { 0 }) { garbage.push(log_key(p.epoch, n)) } } }
     if options.bug == .DeletesEarly { delete(garbage) }
-    let m = Manifest { epoch: old.epoch, nonce: old.nonce, owner: old.owner, swept: state.with { s => s.swept }, runs, logs: [LogPart { epoch: old.epoch, from: snapshot.log_from, upto: .None }] }
-    let .Some(new_etag) = replace_manifest(m, .Some(snapshot.etag.clone()), options)? else { fail taken() }
-    let (from, upto) = state.with { mut s => s.flushed(m, new_etag, snapshot.log_from) }
-    for n in from..upto { garbage.push(log_key(old.epoch, n)) }
+    change_manifest(state, options, { mut m =>
+        for x in runs { m.runs.push(x) }
+        m.logs = [LogPart { epoch, from: snapshot.log_from, upto: .None }]
+    })?
+    let (from, upto) = state.with { mut s => s.trim_log(snapshot.log_from) }
+    for n in from..upto { garbage.push(log_key(epoch, n)) }
     delete(garbage)
 }
 
-/// The manifest has the new runs. Which objects of the present log are of no
+/// Runs have all before `log_from`. Which objects of the present log are of no
 /// more use. Those that are still on their way are left for the next time.
-priv fn State.flushed(mut s: State, m: Manifest, etag: str, log_from: u64) -> (u64, u64) {
-    s.manifest = m.clone()
-    s.etag = etag.clone()
-    s.writing = .None
-    s.flushes += 1
+priv fn State.trim_log(mut s: State, log_from: u64) -> (u64, u64) {
     let from = s.trimmed
     s.trimmed = std.num.max(from, std.num.min(log_from, s.complete))
     (from, s.trimmed)
+}
+
+// ---------------------------------------------------------------------------
+// Merging
+
+/// How many runs become one.
+priv const TOGETHER: u64 = 4
+
+/// Which size a run is of: each is four times the one before.
+priv fn tier(bytes: u64, options: Options) -> u64 {
+    loop (tier: u64 = 0, most: u64 = std.num.max(options.memory_bytes / 4, 1)) {
+        if bytes <= most || tier == 20 { break tier }
+        continue(tier + 1, most * TOGETHER)
+    }
+}
+
+/// The next runs to merge: four of a table, one written after the other, that
+/// are about as large. A small one before larger ones counts as one of those, or
+/// it would never be merged.
+priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
+    let tables: Vec<u8> = []
+    for r in s.manifest.runs { if !tables.contains(r.table) { tables.push(r.table) } }
+    for table in tables {
+        let runs = [r for r in s.manifest.runs if r.table == table]
+        // From the newest on, how many there are of its size.
+        let largest: u64 = 0
+        let first = runs.len()
+        let end = runs.len()
+        while first > 0 {
+            let t = tier(runs[first - 1].bytes, options)
+            if t > largest { largest = t; end = first }
+            first -= 1
+            if end - first < TOGETHER { continue }
+            let chosen = [runs[i] for i in first..end]
+            if chosen.fold(0u64, { n, r => n + r.bytes }) > options.merge_bytes { break }
+            s.next_object += 1
+            return .Some(Merging { runs: chosen, has_oldest: first == 0, id: ObjectId { epoch: s.epoch, number: s.next_object - 1 } })
+        }
+    }
+    .None
+}
+
+/// How many blocks of a run to read at once.
+priv const MERGE_BLOCKS: u64 = 64
+
+/// Goes through the records of a run.
+priv struct Cursor {
+    priv run: RunRef
+    priv blocks: Vec<BlockAt>
+    /// The next block to read.
+    priv next: u64 = 0
+    priv records: Vec<Record> = []
+    priv at: u64 = 0
+}
+
+/// Whether `c` is at a record. It reads more if it has none.
+priv fn Cursor.has(mut c: Cursor, options: Options) -> bool needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    if c.at < c.records.len() { return true }
+    if c.next == c.blocks.len() { return false }
+    let first = c.next
+    c.next = std.num.min(first + MERGE_BLOCKS, c.blocks.len())
+    let from = c.blocks[first].at
+    let len = c.blocks[c.next - 1].at + c.blocks[c.next - 1].len - from
+    let key = run_key(c.run.id)
+    let data = read_range(key, from, len, options)? ?? fail Lost { message: "$key is missing", taken: false }
+    if data.len() != len { fail corrupt(Corrupt { what: key }) }
+    c.records = []
+    c.at = 0
+    for i in first..c.next {
+        let b = c.blocks[i]
+        for r in move records_in(data.slice(b.at - from, b.at - from + b.len), key) catch { e => fail corrupt(e) } { c.records.push(move r) }
+    }
+    true
+}
+
+priv fn merge(state: std.sync.Mutex<State>, m: Merging, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
+    let went = try merge_now(state, m, options)
+    state.with { mut s => {
+        s.in_merge = false
+        if went is .Ok(_) { s.merges += 1 }
+        if went is .Err(e) && s.lost.is_none() { s.lost = .Some(e.clone()) }
+    } }
+}
+
+priv fn merge_now(state: std.sync.Mutex<State>, m: Merging, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    let cursors: Vec<Cursor> = []
+    for r in m.runs {
+        let key = run_key(r.id)
+        let data = read_range(key, r.index_at, r.bytes - r.index_at, options)? ?? fail Lost { message: "$key is missing", taken: false }
+        let index = RunIndex.decode(data, key) catch { c => fail corrupt(c) }
+        cursors.push(Cursor { run: r, blocks: index.blocks })
+    }
+    let w = RunWriter.new()
+    loop {
+        // The first key, and the newest run that has it.
+        let best: Option<u64> = .None
+        for i in 0..cursors.len() {
+            if !cursors[i].has(options)? { continue }
+            let .Some(b) = best else { best = .Some(i); continue }
+            match cursors[i].records[cursors[i].at].key.view_of().cmp(cursors[b].records[cursors[b].at].key.view_of()) {
+                .Less => best = .Some(i),
+                .Equal => if options.bug == .MergeKeepsOld { cursors[i].at += 1 } else { cursors[b].at += 1; best = .Some(i) },
+                .Greater => {},
+            }
+        }
+        let .Some(b) = best else { break }
+        let r = cursors[b].records[cursors[b].at].clone()
+        cursors[b].at += 1
+        // Something deleted has to stay so where an older run has it.
+        if r.value.is_some() || !(m.has_oldest || options.bug == .MergeForgetsDeleted) { w.add(r) }
+        continue
+    }
+    let dead = [run_key(r.id) for r in m.runs]
+    // Everything in them may have been deleted.
+    let made: Option<RunRef> = if w.records == 0 { .None } else { .Some(write_run(state, move w, m.id, m.runs[0].table, options)?) }
+    if options.bug == .MergeDeletesEarly { delete(dead) }
+    change_manifest(state, options, { mut x =>
+        let at = x.runs.find_index({ r => r.id == m.runs[0].id }) ?? 0
+        x.runs.retain { r => !m.runs.any({ y => y.id == r.id }) }
+        if made is .Some(run) { if options.bug == .MergedIsNewest { x.runs.push(run) } else { let _ = try x.runs.insert(at, run) } }
+    })?
+    delete(dead)
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,7 +1177,7 @@ priv fn State.usage(s: State) -> RecordsUsage {
     for x in s.indexes.values_view() { index_bytes += x.size() }
     // Runs can have what isn't in the log yet.
     let from = s.manifest.logs[s.manifest.logs.len() - 1].from
-    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, log_objects: std.num.max(s.next, from) - from }
+    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, log_objects: std.num.max(s.next, from) - from }
 }
 
 /// Cuts, and wakes whoever waits for a job.
@@ -1019,6 +1191,7 @@ priv fn do_job(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Share
     match job {
         .Log { number, data } => write_log(state, bell, number, data, options),
         .Flush(snapshot) => flush(state, snapshot, options),
+        .Merge(m) => merge(state, m, options),
         .Fetch(wants) => fetch(state, bell, wants, options),
         // If the bucket gives no answer, the log says so too.
         .Sweep => { let _ = try sweep(state, options) },
