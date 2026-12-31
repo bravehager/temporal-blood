@@ -62,6 +62,10 @@ priv const ITIMER_PROF: i32 = 2
 priv const MOST_CPU_S: i64 = 2
 /// How long the worker waits for a runner though its task is about to time out.
 priv const LEAST_WAIT: std.time.Duration = std.time.seconds(1)
+/// How long a task waits for the runner that has its run, before it goes to
+/// another with the whole history, which takes a millisecond or so.
+priv const KEPT_WAITS: u64 = 10
+priv const KEPT_WAIT_NS: u64 = 100_000
 /// How long a keeper may take to end a runner.
 priv const LONGEST_END: std.time.Duration = std.time.seconds(5)
 
@@ -89,6 +93,12 @@ priv struct Runners {
     /// Whether this process is a runner.
     own: Option<RunnerEnds> = .None
 }
+/// Takes one that is free, or `by` if that is. The one that has been free for
+/// longest goes first, so that each gets as many runs to keep as the others.
+priv fn Runners.take(mut r: Runners, by: Option<internal.KeptBy>) -> Option<internal.RunnerSlot> {
+    let .Some(k) = by else { return r.free.try_remove(0) }
+    if r.free.find_index({ s => s.keeper == k.keeper }) is .Some(i) { r.free.try_remove(i) } else { .None }
+}
 priv fn no_runners() -> std.sync.Mutex<Runners> { std.sync.Mutex.new(Runners {}) }
 priv fn no_permits() -> std.sync.Semaphore { std.sync.Semaphore.new(0) }
 
@@ -114,11 +124,15 @@ pub shareable service temporal.internal.CodeRunners {
     fn start(count: u64) -> bool fails { Error };
     /// How many can still be had. `.None` before `start`.
     fn count() -> Option<u64>;
-    fn run(request: Vec<u8>, within: std.time.Duration) -> internal.Tried;
+    /// Has a runner do `request`, and gives up on it after this time. If `by` is
+    /// given, that runner or none: it has the events that the request leaves out.
+    /// Also gives who did it and has them all now. If that is `.None` after
+    /// `.Ran`, nobody did it, as that runner is busy or no longer has the events.
+    fn run(request: Vec<u8>, within: std.time.Duration, by: Option<internal.KeptBy>) -> (internal.Tried, Option<internal.KeptBy>);
     fn stop();
-    /// In a runner: waits for the next request, and answers it. If the worker is
+    /// In a runner: waits for the next request, which has a number, and answers it. If the worker is
     /// gone, the runner ends.
-    fn next_request() -> Option<Vec<u8>>;
+    fn next_request() -> Option<(u64, Vec<u8>)>;
     fn answer(run: Vec<u8>);
 }
 
@@ -127,9 +141,9 @@ pub shareable service temporal.internal.CodeRunners {
 pub layer Activity.WithRunners: Activity needs { Activity, internal.CodeRunners } {
     fn start_runners(count: u64) -> bool fails { Error } { internal.CodeRunners.start(count)? }
     fn runner_count() -> Option<u64> { internal.CodeRunners.count() }
-    fn run_apart(request: Vec<u8>, within: std.time.Duration) -> internal.Tried { internal.CodeRunners.run(request, within) }
+    fn run_apart(request: Vec<u8>, within: std.time.Duration, by: Option<internal.KeptBy>) -> (internal.Tried, Option<internal.KeptBy>) { internal.CodeRunners.run(request, within, by) }
     fn stop_runners() { internal.CodeRunners.stop() }
-    fn next_request() -> Option<Vec<u8>> { internal.CodeRunners.next_request() }
+    fn next_request() -> Option<(u64, Vec<u8>)> { internal.CodeRunners.next_request() }
     fn answer(run: Vec<u8>) { internal.CodeRunners.answer(run) }
 
     // `..` passes on only what is public. Without these an activity would have
@@ -172,37 +186,48 @@ pub layer temporal.internal.CodeRunners.Forked: internal.CodeRunners needs { int
         false
     }
     fn count() -> Option<u64> { runners.with { r => r.alive } }
-    fn run(request: Vec<u8>, within: std.time.Duration) -> internal.Tried {
+    fn run(request: Vec<u8>, within: std.time.Duration, by: Option<internal.KeptBy>) -> (internal.Tried, Option<internal.KeptBy>) {
         let until = std.sys.Clock.now() + std.num.max(within.ns, LEAST_WAIT.ns).to_u64()
         // A keeper that is gone says nothing of the task, so another gets it.
         loop {
+            // With a permit there is a free one, though maybe not this one.
             permits.acquire(1)
-            let slot = runners.with { mut r => (try r.free.pop()).ok() }
-            // None is left. The next who waits is to find that too.
-            let .Some(s) = slot else { permits.release(1); return .Nobody }
+            let slot = runners.with { mut r => r.take(by) }
+            if slot.is_none() && by.is_some() {
+                let pause = std.sync.WaitFlag.new()
+                for _ in 0..KEPT_WAITS { if slot.is_none() { let _ = pause.wait_timeout(KEPT_WAIT_NS); slot = runners.with { mut r => r.take(by) } } }
+                std.sync.WaitFlag.close(move pause)
+            }
+            let .Some(s) = slot else {
+                permits.release(1)
+                // If none is left, the next who waits is to find that too.
+                return (if by.is_some() { .Ran([]) } else { .Nobody }, .None)
+            }
             let tried = s.ask(request, until)
             if tried is .Nobody {
                 s.stop()
                 let left = runners.with { mut r => let n = (r.alive ?? 1) - 1; r.alive = .Some(n); n }
                 std.Log.log(.Error, WORKER_LOG_TARGET, "A process that starts runners for workflow code is gone", [.Uint("left", left)])
                 if left == 0 { permits.release(1) }
+                if by.is_some() { return (.Ran([]), .None) }
                 continue
             }
             runners.with { mut r => r.free.push(s) }
             permits.release(1)
-            return tried
+            let has = tried is .Ran(b) && b != internal.lacks_events()
+            return (tried, if has { .Some(internal.KeptBy { keeper: s.keeper, number: s.number }) } else { .None })
         }
     }
     fn stop() {
         let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
         for s in slots { let _ = permits.try_acquire_one(); s.stop() }
     }
-    fn next_request() -> Option<Vec<u8>> {
+    fn next_request() -> Option<(u64, Vec<u8>)> {
         let r = runners.with { mut r => r.own } ?? RunnerEnds { requests: -1, answers: -1 }
         let .Some((number, request)) = read_frame(r.requests) else { internal.Unix.exit(0); return .None }
         runners.with { mut all => all.own = .Some(RunnerEnds { number, ..r }) }
         limit_cpu(MOST_CPU_S)
-        .Some(request)
+        .Some((number, request))
     }
     fn answer(run: Vec<u8>) {
         limit_cpu(0)
@@ -215,16 +240,31 @@ pub layer temporal.internal.CodeRunners.Forked: internal.CodeRunners needs { int
 /// a runner, which runs the code for one request after the other.
 priv fn start_runners<W: WorkflowSet + Registrable>(w: Worker<W>, options: WorkerOptions) needs { Activity, std.tasks.Tasks } fails { Error } {
     if w.workflows.names().is_empty() { return }
-    if !Activity.start_runners(std.num.max(std.num.min(std.tasks.Tasks.width(), options.max_outstanding_workflow_tasks), 1))? { return }
+    let count = std.num.max(std.num.min(std.tasks.Tasks.width(), options.max_outstanding_workflow_tasks), 1)
+    if !Activity.start_runners(count)? { return }
+    let kept = internal.KeptHistories.new(options.max_cached_workflows, options.max_cached_bytes / count)
     // One that can't read a request answers with nothing, which counts as lost.
-    while Activity.next_request() is .Some(bytes) { Activity.answer((try internal.run_request(w.workflows, move bytes)).ok() ?? []) }
+    while Activity.next_request() is .Some((number, bytes)) { Activity.answer((try internal.run_request(w.workflows, number, move bytes, mut kept)).ok() ?? []) }
 }
 
-/// What a runner does with a request.
-pub fn temporal.internal.run_request<W: WorkflowSet>(w: W, move request: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+/// What a runner does with a request, its `number`th. It has `kept` histories.
+pub fn temporal.internal.run_request<W: WorkflowSet>(w: W, number: u64, move request: Vec<u8>, mut kept: internal.KeptHistories) -> Vec<u8> fails { std.Malformed } {
     let q = internal.CodeRequest.from_bytes(move request)?
+    let run_id = run_of(q.task)
+    let before = kept.take(run_id)
     let past: Option<internal.Past> = .None
-    handle_settled(w, q.task, q.identity, q.settled.view_of(), .None, q.log_from, q.by, mut past).to_bytes()
+    if q.since != 0 {
+        let more = (std.mem.replace(mut q.task.history, .None) ?? temporal.api.history.v1.History {}).events
+        let follows = more.is_empty() || more[0].event_id == before.events.len().to_i64() + 1
+        if !follows || !(before.by is .Some(k) && k.number == q.since) { return internal.lacks_events() }
+        let internal.KeptRun { events, past: known, .. } = before
+        past = known
+        events.append_move(move more)
+        q.task.history = .Some(temporal.api.history.v1.History { events })
+    }
+    let run = handle_settled(w, q.task, q.identity, q.settled.view_of(), .None, q.log_from, q.by, mut past)
+    if std.mem.replace(mut q.task.history, .None) is .Some(h) { kept.put(run_id, internal.KeptRun { events: h.events, past, by: .Some(internal.KeptBy { keeper: 0, number }) }) }
+    run.to_bytes()
 }
 
 /// How many threads this process has, or 1 if the system doesn't say.

@@ -23,7 +23,7 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 97 | 0 | 36 | 8 |
+| Features | 141 | 98 | 0 | 35 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
 | Rust tests, in groups | 129 | 104 | 1 | 21 | 3 |
 | Rust tests, one by one | 285 | 242 | 1 | 39 | 3 |
@@ -36,11 +36,11 @@ What is missing, by how many features and samples need it. "Only" counts those t
 |---|---|---|---|---|---|---|
 | Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK. Beside the suites, `UpdateWorkflowExecutionOptions`, a reset that moves a workflow to another version, and the failure of a query to a pinned workflow without workers, which waits here | 6 | 6 | 1 | 1 |
-| worker execution and options | SDK | Catching a panic without losing the worker, and a hook for when a worker stops | 1 | 1 | 5 | 4 |
 | deletion | both | Deleting a run | 1 | 1 | 0 | 0 |
 | standalone activities | both | Activities a client starts without a workflow | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
+| worker execution and options | SDK | Catching an activity's panic without losing the worker, and a hook for when a worker stops | 0 | 0 | 5 | 4 |
 | patch activation | SDK | A callback on the worker that says whether a new patch may be written yet. Experimental in the Rust SDK | 0 | 0 | 3 | 3 |
 
 ## Features
@@ -183,7 +183,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | update/deduplication | works | "async_accepted, deduplication: a slow update is accepted first, and asked for by ID"; "one ID is one update" |
 | update/non_durable_reject | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
 | update/self | works | "update/self: an activity updates the workflow that runs it", with a client of its own |
-| update/task_failure | blocked | worker execution and options |
+| update/task_failure | works | `tools/check-runners.sh`, with `WorkflowRunners.Forked`: a validator that traps rejects the update, and a handler that does fails the workflow task. The workflow goes on, and takes that update, once its code is put right |
 | update/validation_replay | works | "non_durable_reject, validation_replay: only what was accepted is in history, and a replay doesn't validate" |
 | update/worker_restart | works | "update/worker_restart: another worker finishes the update" |
 | worker_shutdown/poll_complete_on_shutdown | works | "activities are told to stop on a real server" |
@@ -277,7 +277,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | determinism.rs: A changed activity ID or type | works | "a changed activity ID isn't deterministic"; "every kind of code change is caught on replay"; "code that no longer matches its history is told" | `activity_id_or_type_change_is_nondeterministic` |
 | determinism.rs: A changed child ID or type | works | "code that starts another child than history has isn't deterministic" | `child_wf_id_or_type_change_is_nondeterministic` |
 | determinism.rs: Deterministic random in workflows | works | "a workflow draws the same numbers when it runs again, in branches and handlers too"; "a workflow draws the same numbers on a real server" | `random_workflow_replays` |
-| determinism.rs: A panicking workflow fails the task | works | `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
+| determinism.rs: A panicking workflow fails the task | works | `tools/check-runners.sh`: with `WorkflowRunners.Forked`, and the worker goes on. `tools/check-restarts.sh`: with `with_restarts`, in a new worker process | `test_panic_wf_task_rejected_properly` |
 | determinism.rs: The replaying flag after a panic | blocked | worker execution and options | `task_fail_causes_replay_unset_too_soon` |
 | determinism.rs: A nondeterministic future in a workflow | works | The compiler refuses a workflow that reads the real clock or draws real random numbers: `tools/check-refusals.sh` | `nondeterministic_future_detection_fails_wft` |
 | eager.rs: Eager workflow start | works | "a worker gets tasks without a poll on our server"; "a worker gets tasks without a poll on a real server" | `eager_wf_start`, `eager_wf_start_different_clients` |

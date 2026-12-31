@@ -3,7 +3,8 @@
 # a program of its own (tests/runners.blood):
 #
 # - Workflows, queries, validators and handlers trap, and workflows never end.
-#   Only their own tasks fail, and the workflows beside them go on.
+#   Only their own tasks fail, and the workflows beside them go on. They do too
+#   once the program starts anew with their code put right.
 # - A runner is killed or stopped, and so is the keeper that starts them.
 # - SIGTERM stops the worker and all of its processes, and Ctrl-C as well.
 # - SIGKILL ends the worker alone, and the others follow at once.
@@ -44,6 +45,10 @@ queue="runners-$$"
 echo "== Code traps in every place"
 begin work "$queue"
 all=$(processes work | wc -l)
+# None but the worker has its connection to the server, or its other files.
+for p in $(processes work); do
+  [ "$p" = "$worker" ] || [ "$(ls -l "/proc/$p/fd" | grep -v ' [012] -> ' | grep -c -- '->' | tr -d ' ')" = "$(ls -l "/proc/$p/fd" | grep -v ' [012] -> ' | grep -c 'pipe:')" ] || fail "process $p has more than its pipes open"
+done
 timeout 60 "$program" check "$queue" 2>&1 | tee "$work/checks"
 ! grep -q FAIL "$work/checks" || fail "not all went well"
 [ "$(grep -c '^ok' "$work/checks")" = 19 ] || fail "it didn't check everything"
@@ -75,12 +80,14 @@ hear 1 "worker: all processes that start runners for workflow code are gone"
 # One may be at the workflow that never ends, with nobody to end it but itself.
 within 4 none_left work || fail "processes are left"
 
-echo "== SIGTERM"
-begin work "$queue"
+echo "== A new worker has the code put right, and stops at SIGTERM"
+begin mend "$queue"
 ends "$queue-d" Sum 1000
+timeout 60 "$program" mended "$queue" 2>&1 | tee "$work/checks"
+[ "$(grep -c '^ok' "$work/checks")" = 3 ] || fail "not all went well"
 kill -TERM "$worker"; ended
 [ "$status" = 0 ] || fail "exit code $status after SIGTERM"
-within 2 none_left work || fail "processes are left"
+within 2 none_left mend || fail "processes are left"
 
 echo "== Ctrl-C, which a terminal sends to all of them"
 begin work "$queue-int"
