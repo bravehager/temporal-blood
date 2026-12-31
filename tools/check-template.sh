@@ -144,9 +144,9 @@ blood build hello.starter.main -o starter
 
 # The worker again, with runners. They are in a package that calls C functions,
 # and nobody has to allow that who doesn't use it.
-cp package.blood without.blood
+cp package.blood without-runners
 runners="Dep { name: \"temporal.runners\", source: .Git { url: \"file://$work/temporal-blood.git\", branch: \"main\", path: \"pkg/runners\" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
-add_runners() { awk -v dep="        $runners$1 }" '{ print } /^    deps: \[/ { print dep }' without.blood > package.blood; }
+add_runners() { awk -v dep="        $runners$1 }" '{ print } /^    deps: \[/ { print dep }' without-runners > package.blood; }
 sed -i.bak 's/provide { temporal.Host,/provide { temporal.Host, temporal.runners.Forked,/' worker.blood
 rm worker.blood.bak
 add_runners ""
