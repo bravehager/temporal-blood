@@ -5,6 +5,7 @@ What we know about keeping all of a Temporal server's state natively in object s
 Each statement below is one of these:
 
 - **measured**: a running server or program did it.
+- **simulated**: whole servers did it on a simulated bucket and clock, against the store in memory.
 - **modeled**: `harness/bucket/records.py` or `cold.py` counted it. No bytes went to a bucket.
 - **read**: it is in a source that we read ourselves.
 - **reported**: we only saw it in summaries of a search. WarpStream's and turbopuffer's sites are blocked on this machine.
@@ -27,6 +28,8 @@ request -> server's memory -> one record group for everything that it changed
                                         time or number    and an index
 ```
 
+Built so far: the log, and executions, history and tasks as records. Tasks for workers are saved as records too, but all of them stay in memory. Visibility is only in memory, so a new server doesn't have it.
+
 There is one bucket, one log for each server, one fence, one manifest and one garbage collection. Only the layouts for reading differ.
 
 What can't follow it (reasoned): a change that concerns two units of ownership, such as a signal to another workflow or the start of a child, when another server has that one. It stays two writes with a task between them, as in Temporal. While one server has everything, the task that history gives to matching can be in the same write, and then no crash can leave one without the other. The recovery for that stays for the stores in memory and SQLite.
@@ -38,15 +41,19 @@ For a workflow with 10 activities in turn:
 | | Records | SQLite's file in the bucket |
 |---|---|---|
 | Rows that change | 44 KB, measured | the same |
-| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 65 KB, modeled | 642 KB, measured |
-| The same with a bucket close by, so that hardly any commits share an object | the log's part is the same, its small overhead for each object aside | 1,359 KB, measured |
+| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 71 KB, measured. The model said 65 KB | 642 KB, measured |
+| The same without merging | 53 KB, measured | |
+| PUTs, the same load | 7.1, measured | 6.9, measured |
+| GETs and bytes read, the same load | 1.0 and 38 KB, measured. All of it is merging | |
+| Sent with a bucket close by, so that hardly any commits share an object | 89 KB in 26 PUTs, measured | 1,359 KB in 32 PUTs, measured |
+| As fast as it goes, 20 at a time, a bucket close by | 111 workflows a second, 63 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
-| Of that in the background | 36 KB | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
+| Of that in the background | 36 KB, modeled | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
 | Start with a database of 115 MB, after a quiet time | manifest, log and indexes: under a second, modeled | 0.2 s, measured |
 | The same right after a load | the same, reasoned | 9 s, measured |
 | Move a part of the work to another server | a group of runs, reasoned | only the whole database |
 
-At the same load records send about a tenth of the bytes. One side of that is a model and the other a measurement. PUTs don't favor records: they depend on how many commits share an object, which is the same for both.
+At the same load records send about a ninth of the bytes. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. Visibility isn't in the measured bytes, since it isn't in records yet. The model has it at a few KB a workflow.
 
 **What a start waits for** (measured on a local MinIO, one run each):
 
@@ -74,11 +81,34 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 **Bytes cost little at S3.** Sending data in is free, and 700 KB is some 8 ms of a PUT. What the difference buys is less to replay, less to merge, and far less traffic for a busy server: at 1,000 of these workflows a second, 82 MB/s against some 750 MB/s.
 
+**Merging in the background leaves the usual times as they are.** Measured with 6,000 closed workflows, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Median and 99th percentile in ms, two rounds:
+
+| | Start | Update | Cold histories | Runs at the end |
+|---|---|---|---|---|
+| merging, no cold reads | 52 / 222 and 54 / 176 | 136 / 364 and 137 / 280 | | 27 |
+| no merging, no cold reads | 56 / 176 and 56 / 189 | 144 / 333 and 136 / 302 | | 201 |
+| merging, 50 cold histories a second | 58 / 193 and 61 / 237 | 143 / 386 and 154 / 592 | 112 / 317 and 115 / 479 | 27 |
+| no merging, 50 cold histories a second | 58 / 165 and 62 / 223 | 136 / 315 and 147 / 301 | 126 / 280 and 129 / 301 | 201 |
+
+The medians are about the same. The 99th percentiles are higher with merging in most pairs, but the rounds differ from each other by as much. Two rounds don't settle it.
+
+**Memory grows with closed history, but not because of records.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run each:
+
+| Closed workflows | Bytes in runs | Server's memory | The same with Blood's own allocator turned off |
+|---|---|---|---|
+| 7,000 | 71 MB | | 215 MB |
+| 22,000 | 193 MB | | 261 MB |
+| 43,000 | 324 to 352 MB | 1,020 MB | 345 MB |
+
+- A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
+- With Blood's allocator each closed workflow adds about 20 KB. Without it, 3 to 4 KB, and that has visibility in it, which is all in memory. So most of the growth is memory that has been freed and isn't used again. Merging makes more of it. Why Blood's allocator does that isn't known yet.
+- Turning it off (`BLOOD_RT_NOCACHE=1`) made no difference to the workflows done in these six minutes. In shorter runs it cost 8%.
+
 ## A read that isn't in memory
 
 One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read. `Records` (`pkg/server/persistence/records`) never waits: a read that needs a block it doesn't have fails, and the block is asked for. `serve_grpc` sets such a request aside, serves the others, and does it again once the block is there.
 
-**It works** for `GetWorkflowExecutionHistory`, the only request that can be set aside so far. Measured with 6,000 closed workflows of 10 activities, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Their times are the median and the 99th percentile in ms, over 25 seconds, two rounds:
+**It works.** The first request that could be set aside was `GetWorkflowExecutionHistory`. Measured with 6,000 closed workflows of 10 activities, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Their times are the median and the 99th percentile in ms, over 25 seconds, two rounds:
 
 | Cold histories asked for | A miss | Start | Update | Workflows done | Histories a second |
 |---|---|---|---|---|---|
@@ -94,7 +124,16 @@ One task serves everything, so a read that waits for the bucket stops everyone. 
 
 The history of closed runs came from the bucket here, and everything else was in memory.
 
-**What is still open.** Doing a request again from the start is only right if it has changed nothing before it misses. Requests that write have to know first that the run's state is in memory. Two places read a history while they give out a task: a query to a closed workflow, and a workflow task for a worker that doesn't keep the run. Those have to miss before the task is taken.
+**Requests that write read first.** Doing a request again from the start is only right if it has changed nothing before it misses. So every request has two parts. The first asks for all that it may need and may miss. The second works on what is there: its calls to the store can't fail with a miss, and the compiler refuses code that lets one through. If the first part forgot something, the second part still finds it, by stopping the server until it is read, and says so. In tests that is a failure. Measured in all the loads above: it never happened.
+
+- What a request saw before it was set aside is old when it is done again, so it checks everything again. A planted mistake that keeps the first look is found.
+- A poll looks for a task and reads its run before it takes the task. So queries to closed workflows and workers that don't keep the run miss before anything has changed.
+- Timers and the tasks between a workflow's parts do the same. One that misses waits, and the others go on.
+- The state of runs leaves memory, open ones too. In the simulation it leaves at random moments.
+
+**What is simulated.** Whole servers on a simulated bucket that is slow, loses answers and stops, with servers that crash and take over: 3,000 worlds, each compared with the store in memory. The simulations of workflows, state machines and worker versions run on records too, 150 worlds each. All 47 scenarios of the conformance tests end the same as in memory.
+
+**Limits.** When memory can't be written out as fast as it fills, at four times its normal size, requests that write get `ResourceExhausted`, which SDKs try again. The same goes for more than 1,000 requests that wait for a read.
 
 ## Piece by piece
 
@@ -117,11 +156,11 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **Reads need no write of their own** (read). Temporal answers `DescribeWorkflowExecution`, histories and queries from the host's cache. It checks that it still has the shard only when a task token's clock is ahead ([consistency_checker.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/consistency_checker.go)). So a host that has lost its shard without knowing can give an old answer. An answer still waits until what it shows is saved. Tasks for workers always need the write.
 
-**Memory not yet in runs.** The newest rows, by key. Written out at 16 MB, *and* after some hundred objects of the log: after a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
+**Memory not yet in runs.** The newest rows, by key. Written out at 16 MB, *and* it should be after some hundred objects of the log: after a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
 
 **The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss doesn't stop the server: see above.
 
-**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It can run in the same process. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
+**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A merge holds its output in memory until it is written, so runs of more than 64 MB aren't merged further. A closed history of many GB is therefore in many runs of that size. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
 **Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one number, so no task leaves a tombstone, and most are done before memory is written out: 0 to 1.2 KB a workflow (modeled). Tasks that live long do cost. Timers cut into pieces of 5 minutes by due time, each merged once just before it is due, take 5.6 KB with timeouts of an hour, against 44 KB when all are merged together. That leaves about 100 small runs. With their pieces listed in the manifest, 29 KB more of it, a takeover needs one GET for the piece that is due, or 100 GETs and 0.2 s if that wasn't merged yet.
 
@@ -141,7 +180,7 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 So column files are enough up to about a million workflows. Beyond that, attributes with many values need an inverted index, as turbopuffer has (reported), about 12 MB for a million rows. A query also has to look at what isn't in runs yet, or it misses the newest. *Not looked at*: `STARTS_WITH`, `GROUP BY`, stable pages, a record that changes while it is in two runs, and building the index again from history.
 
-**Backpressure.** Commits don't slow down when the compactor is behind. Reads and space do: three times the load for 5 minutes left 60 runs when the compactor had hardly more than it needed, and nothing to see when it had three times that. Reads hardly notice: 126 ms at 60 runs without filters in memory, 230 ms at 120. SlateDB stops new writes at [16 runs that aren't merged](https://github.com/slatedb/slatedb/blob/main/rfcs/0002-compaction.md) (read). *Reasoned*, for ours: from 16 on, the next write to runs waits for the compactor. Memory then fills. At twice its size, commits wait, and clients see slow answers, and after some seconds `ResourceExhausted`, which SDKs try again. Nothing is lost, since nothing was answered.
+**Backpressure.** Modeled: commits don't slow down when the compactor is behind. Reads and space do: three times the load for 5 minutes left 60 runs when the compactor had hardly more than it needed, and nothing to see when it had three times that. Reads hardly notice: 126 ms at 60 runs without filters in memory, 230 ms at 120. SlateDB stops new writes at [16 runs that aren't merged](https://github.com/slatedb/slatedb/blob/main/rfcs/0002-compaction.md) (read). Ours has no such bound yet. It only refuses requests when memory is full, see above.
 
 **When S3 is slow.** Passes that wait for a free write share the next object, so there are fewer and larger ones. *Proven* in the simulation with outages: after 30 seconds without an answer the server starts again.
 
@@ -160,11 +199,10 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 - **More code.** SQLite gives transactions, indexes and queries. Records need a memory table, four layouts, merging, a cache with misses set aside, and a query planner for visibility.
 - **More risk.** Every one of these can lose or resurrect a row. Against that stand the stores in memory and SQLite, which every test can be compared with.
-- **The order by risk:** requests that write and miss, then executions and history in runs under the simulation, then tasks by due time, then visibility.
 
 ## Verdict so far
 
-Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket is much less code and works today. For a small server with one database it is good enough. It needs memory for all pages in use, though: at 1 GB with 256 MB for them it does a fifth of the work.
+Records are the better fit, for reasons that don't depend on the exact factor: work that can move in parts, history that is written once and hardly touched again, and a start that has nothing to do again. SQLite's file starts as fast once it isn't checked page by page. SQLite's file in the bucket was much less code. For a small server with one database it is good enough. It needs memory for all pages in use, though: at 1 GB with 256 MB for them it does a fifth of the work.
 
 With records such a read stops nobody.
 
