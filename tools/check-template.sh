@@ -99,9 +99,13 @@ fn survives_each_fault<I: std.Json, O: std.Json, H, W, R: temporal.WorkflowSet>(
     last ?? { fail temporal.Failure.application("no run") }
 }
 
-fn with_client<I: std.Json, O, H: temporal.Opens, W, R: temporal.WorkflowSet>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, H, W, R>, input: I) -> H
-    needs { temporal.Activities, temporal.Activity, temporal.testing.Recorder, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure } {
-    temporal.testing.simulate_with_client(mut tape, d, input, { _ => () })?
+/// For any workflow, with a client that comes for the result at some time.
+fn with_client<I: std.Json, O: std.Json, W, R: temporal.WorkflowSet + std.Portable>(mut tape: std.Tape, d: temporal.WorkflowDef<I, O, temporal.WorkflowHandle<O, W>, W, R>, input: I) -> O
+    needs { temporal.testing.Simulation, temporal.Frontend, temporal.Activities, temporal.Activity, std.tasks.Tasks, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.sys.Stdio } fails { temporal.Failure, temporal.Error, temporal.Canceled } {
+    temporal.testing.simulate_with_client(mut tape, d, input, { h =>
+        temporal.testing.sleep_up_to(std.time.seconds(5))?
+        h.result()?
+    })?
 }
 
 test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
@@ -109,7 +113,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
         assert survives(mut tape, with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives_each_fault(with_hello(twice_workflow.clone()), "Ann")? == said()
         assert survives(mut tape, rolled_out(with_hello(twice_workflow.clone()), twice_workflow), "Ann")? == said()
-        let _ = with_client(mut tape, hello.hello_world_workflow, "Ann")?
+        assert with_client(mut tape, hello.hello_world_workflow, "Ann")? == "Hello Ann!"
         assert survives(mut tape, defining(visit_workflow.clone(), Guest {}), "Ann")? == 1
     }
     let orders = temporal.testing.each_order()
