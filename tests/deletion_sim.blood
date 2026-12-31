@@ -1,0 +1,444 @@
+/// A simulation of deleting workflows (docs/TESTING.md#deleting-workflows):
+/// workflows that take a while, continue as new or have a child, and a client
+/// that starts, signals, resets, terminates and deletes them. What a workflow
+/// does is a function from its history to commands, so this needs no SDK.
+namespace temporal.tests.deletion
+
+@derive(Copy, Eq, Show) pub enum Invariant {
+    /// Calls fail only as they should.
+    NoUnexpectedErrors
+    /// Every workflow that is left closes once the faults are over. So a parent
+    /// hears of the end of a child that is deleted.
+    Liveness
+    /// A run that the server took a request to delete goes.
+    DeletedRunsGo
+    /// No other run goes.
+    OthersStay
+    /// A run that is there has all its events, whoever it shares them with.
+    HistoriesStayWhole
+    /// The current run of a workflow ID is there. It is the last one, unless
+    /// that is deleted.
+    CurrentRunIsThere
+    /// When no visibility task waits, visibility has the runs that are there.
+    RecordsMatchRuns
+    /// Once every run is deleted and time has passed, no store has anything.
+    NothingLeft
+}
+
+/// What happened, to see that the invariants had something to check.
+@derive(Copy, Eq, Hash, Show) pub enum Coverage {
+    OpenDeleted, ClosedDeleted
+    /// The last run of a workflow, and one before it.
+    CurrentDeleted, OlderDeleted
+    ParentDeleted, ChildDeleted
+    /// A run that a reset had made another of, and one that a reset had made.
+    BaseDeleted, ForkDeleted
+    /// A reset made a workflow ID a current run again.
+    ResetWithoutCurrent
+    /// The workflow ID had no current run, and an earlier run was still there.
+    WithoutCurrent
+    /// A worker had a workflow task of the run.
+    DeletedWithTask
+    /// The run was still there, and visibility no longer had it.
+    UnlistedFirst
+    HistoryRestarted
+    /// The server started again halfway through a deletion.
+    RestartedHalfway
+}
+
+pub fn all_coverage() -> [Coverage; 14] {
+    [.OpenDeleted, .ClosedDeleted, .CurrentDeleted, .OlderDeleted, .ParentDeleted, .ChildDeleted, .BaseDeleted, .ForkDeleted, .ResetWithoutCurrent, .WithoutCurrent, .DeletedWithTask, .UnlistedFirst, .HistoryRestarted, .RestartedHalfway]
+}
+
+pub struct Violation { pub invariant: Invariant, pub detail: str }
+
+pub struct Report {
+    pub faults: str
+    pub steps: u64
+    pub violations: Vec<Violation>
+    pub covered: Set<Coverage>
+    pub log: Vec<str>
+}
+
+pub fn Report.violated(r: Report, inv: Invariant) -> bool { r.violations.any { v => v.invariant == inv } }
+
+pub fn Report.show(r: Report) -> str {
+    let s = "faults [${r.faults}] steps ${r.steps}\n"
+    for v in r.violations { s.push("  FAIL ${v.invariant}: ${v.detail}\n") }
+    if r.violations.is_empty() { return s }
+    s.push("  last events:\n")
+    for i in (if r.log.len() > 80 { r.log.len() - 80 } else { 0 })..r.log.len() { s.push("    ${r.log[i]}\n") }
+    s
+}
+
+/// Something that happens at a time.
+enum Delivery {
+    /// A worker answers the workflow task it holds.
+    Answer(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest)
+    /// A client does something to one of the workflows.
+    Start, Signal, Terminate, Reset, Delete
+}
+
+priv struct Pending { due: std.time.Timestamp, what: Delivery }
+
+/// A run as it was last seen.
+priv struct Seen {
+    run: Run
+    /// In the order the runs came up.
+    number: u64
+}
+
+priv struct Sim {
+    step: u64 = 0
+    calls: u64 = 0
+    pending: Vec<Pending> = []
+    violations: Vec<Violation> = []
+    covered: Set<Coverage> = Set.new()
+    log: Vec<str> = []
+    /// By run ID, those that are gone too.
+    seen: Map<str, Seen> = Map.new()
+    /// The runs a client asked to delete, and whether the server said yes.
+    asked: Map<str, bool> = Map.new()
+}
+
+priv struct Run {
+    run_id: str
+    state: temporal.server.persistence.executions.MutableState
+    events: Vec<temporal.api.history.v1.HistoryEvent>
+}
+
+priv fn Run.name(r: Run) -> str { "${r.state.workflow_id} ${r.run_id}" }
+priv fn Run.is_open(r: Run) -> bool { r.state.status == .Running }
+/// Whether a reset made the run.
+priv fn Run.is_fork(r: Run) -> bool { r.state.original_execution_run_id != r.run_id }
+
+priv fn now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+priv fn Sim.note(mut s: Sim, msg: str) needs { std.sys.Clock } { s.log.push("[${s.step} @${temporal.testing.internal.seconds_text(std.time.between(temporal.internal.epoch(), now()))}] $msg") }
+
+priv fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } {
+    s.note("FAIL $inv: $detail")
+    s.violations.push(Violation { invariant: inv, detail: detail.clone() })
+}
+
+priv fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
+
+/// Every run, or `.None` if a fault hides one.
+priv fn all_runs() -> Option<Vec<Run>> needs { temporal.server.persistence.executions.Executions } {
+    let read: Result<Vec<Run>, temporal.server.persistence.executions.Executions.Error> = try {
+        let out: Vec<Run> = []
+        for run_id in temporal.server.persistence.executions.Executions.runs()? {
+            out.push(Run { run_id: run_id.clone(), state: temporal.server.persistence.executions.Executions.load(run_id)?, events: temporal.server.persistence.executions.Executions.history(run_id)? })
+        }
+        out
+    }
+    read.ok()
+}
+
+// ---------------------------------------------------------------------------
+// The workflows
+
+priv const IDS: [str; 3] = ["a", "b", "c"]
+
+priv fn soon(lo_ms: u64, span_ms: u64) -> std.time.Timestamp needs { temporal.testing.internal.Chaos, std.sys.Clock } { temporal.internal.later(now(), std.time.millis((lo_ms + temporal.testing.internal.Chaos.pick(span_ms)).to_i64())) }
+
+priv fn wait(seconds: i64) -> Option<google.protobuf.Duration> { .Some(google.protobuf.Duration { seconds }) }
+
+priv fn complete() -> temporal.api.command.v1.Command { temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) } }
+
+/// The workflow's child, which waits until it is stopped or times out if it is
+/// `stuck`.
+priv fn child(id: str, name: str) -> temporal.api.command.v1.Command {
+    let policy: temporal.api.enums.v1.ParentClosePolicy = match last_letter(id, name) % 3 { 0 => .Terminate, 1 => .RequestCancel, _ => .Abandon }
+    temporal.api.command.v1.Command { command_type: .StartChildWorkflowExecution, attributes: .Some(.StartChildWorkflowExecutionCommandAttributes(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
+        workflow_id: "$id/kid", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: if name.ends_with("stuck") { "stuck" } else { "slow" } }), parent_close_policy: policy, workflow_run_timeout: wait(20),
+    })) }
+}
+
+priv fn last_letter(id: str, name: str) -> u8 { id.byte(id.len() - 1) + name.byte(name.len() - 1) % 7 }
+
+/// What the workflow `id` of type `name` does next.
+priv fn decide(id: str, name: str, events: [temporal.api.history.v1.HistoryEvent]) -> Vec<temporal.api.command.v1.Command> {
+    if has(events, .WorkflowExecutionCancelRequested) { return [complete()] }
+    match name {
+        "chain" if !continues(events) => [temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }],
+        "slow" | "chain" => if has(events, .TimerFired) { [complete()] } else if has(events, .TimerStarted) { [] } else {
+            [temporal.api.command.v1.Command { command_type: .StartTimer, attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "t", start_to_fire_timeout: wait(5) })) }]
+        },
+        "mother" | "mother stuck" => {
+            if !has(events, .StartChildWorkflowExecutionInitiated) { return [child(id, name)] }
+            let over = has(events, .StartChildWorkflowExecutionFailed) || has(events, .ChildWorkflowExecutionCompleted) || has(events, .ChildWorkflowExecutionTerminated) || has(events, .ChildWorkflowExecutionTimedOut)
+            if over { [complete()] } else { [] }
+        },
+        _ => [],
+    }
+}
+
+priv fn has(events: [temporal.api.history.v1.HistoryEvent], ty: temporal.api.enums.v1.EventType) -> bool { events.any { e => e.event_type == ty } }
+
+priv fn continues(events: [temporal.api.history.v1.HistoryEvent]) -> bool { events[0].attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) && !a.continued_execution_run_id.is_empty() }
+
+// ---------------------------------------------------------------------------
+// Workers and the client
+
+/// How often a client tries a call.
+priv const MAX_TRIES: u64 = 200
+
+/// True if the call is worth another try.
+priv fn Sim.again(mut s: Sim, what: str, e: temporal.Error) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.internal.Chaos } {
+    s.note("$what: ${e.kind}: ${e.message}")
+    match e.kind {
+        .Unavailable => { temporal.tests.moves.time_passes(); true },
+        .NotFound | .AlreadyExists => false,
+        .ResourceExhausted if e.message.ends_with("because workflow is closing") => false,
+        .InvalidArgument if temporal.internal.Error.is_unhandled_command(e) => false,
+        _ => { s.violate(.NoUnexpectedErrors, "$what: ${e.kind}: ${e.message}"); false },
+    }
+}
+
+/// Makes a call until it goes well or can't. True if it went well, and whether
+/// that was the first try.
+priv fn Sim.call(mut s: Sim, what: str, f: () -> Result<(), temporal.Error>) -> bool needs { std.sys.Clock, temporal.server.Memory, temporal.testing.internal.Chaos } {
+    s.calls += 1
+    for _ in 0..MAX_TRIES {
+        match f() {
+            .Ok(_) => { s.note(what); return true },
+            .Err(e) => if !s.again(what, e) { return false },
+        }
+    }
+    false
+}
+
+priv fn Sim.start(mut s: Sim) needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let id = IDS[temporal.testing.internal.Chaos.pick(IDS.len())]
+    let name = ["slow", "slow", "chain", "mother", "mother stuck"][temporal.testing.internal.Chaos.pick(5)]
+    let request_id = "start-${s.calls}"
+    let _ = s.call("start $id as $name") { => try { let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: name.clone() }), task_queue: temporal.internal.task_queue("q"), request_id: request_id.clone() })? } }
+}
+
+/// The client does `what` to one of the runs that are there, which it names, or
+/// to the current run of a workflow.
+priv fn Sim.disturb(mut s: Sim, what: Delivery) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
+    if what is .Start { return s.start() }
+    let runs = all_runs() ?? return
+    if runs.is_empty() { return }
+    // A fault may have hidden some of them until now.
+    s.remember(runs.view_of())
+    let r = runs[temporal.testing.internal.Chaos.pick(runs.len())]
+    let ex = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: r.state.workflow_id.clone(), run_id: r.run_id.clone() })
+    let request_id = "call-${s.calls}"
+    match what {
+        .Signal => { let _ = s.call("signal ${r.name()}") { => try temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: ex.clone(), signal_name: "poke", request_id: request_id.clone() }) } },
+        .Terminate => { let _ = s.call("terminate ${r.name()}") { => try temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: ex.clone() }) } },
+        .Delete => s.delete(r, runs.view_of()),
+        .Reset => {
+            // One that shares a child, or waits for one, may go on waiting for good (tests/family_sim.blood).
+            if r.state.parent.is_some() || r.state.workflow_type.starts_with("mother") { return }
+            let ends = [e.event_id for e in r.events if e.event_type is .WorkflowTaskCompleted]
+            if ends.is_empty() { return }
+            let to = ends[temporal.testing.internal.Chaos.pick(ends.len())]
+            let headless = (try temporal.server.persistence.executions.Executions.current_run(r.state.workflow_id)) is .Ok(.None)
+            let went = s.call("reset ${r.name()} to $to") { => try { let _ = temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { workflow_execution: ex.clone(), workflow_task_finish_event_id: to, request_id: request_id.clone() })? } }
+            if went && headless { s.cover(.ResetWithoutCurrent) }
+        },
+        .Start | .Answer(_) => {},
+    }
+}
+
+priv fn Sim.delete(mut s: Sim, r: Run, runs: [Run]) needs { temporal.Frontend, temporal.server.persistence.executions.Executions, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let ex = Option.Some(temporal.api.common.v1.WorkflowExecution { workflow_id: r.state.workflow_id.clone(), run_id: r.run_id.clone() })
+    if !s.asked.contains(r.run_id) { s.asked.insert(r.run_id.clone(), false) }
+    let is_current = (try temporal.server.persistence.executions.Executions.current_run(r.state.workflow_id)) == .Ok(.Some(r.run_id.clone()))
+    let went = s.call("delete ${r.name()}") { => try temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: ex.clone() }) }
+    if !went { return }
+    s.asked.insert(r.run_id.clone(), true)
+    s.cover(if r.is_open() { .OpenDeleted } else { .ClosedDeleted })
+    s.cover(if is_current { .CurrentDeleted } else { .OlderDeleted })
+    if r.state.parent.is_some() { s.cover(.ChildDeleted) }
+    if !r.state.children.is_empty() { s.cover(.ParentDeleted) }
+    if r.is_fork() { s.cover(.ForkDeleted) }
+    if runs.any({ x => x.run_id != r.run_id && x.state.original_execution_run_id == r.state.original_execution_run_id && x.is_fork() }) { s.cover(.BaseDeleted) }
+    if r.state.workflow_task is .Started { .. } { s.cover(.DeletedWithTask) }
+}
+
+priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let task = match try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q"), identity: "worker" }) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => { let _ = s.again("poll", e); return false },
+    }
+    let full = match try temporal.internal.with_full_history(task) { .Ok(t) => t, .Err(e) => { let _ = s.again("history", e); return true } }
+    let (.Some(ex), .Some(name), .Some(h)) = (full.workflow_execution.clone(), full.workflow_type.clone(), full.history.clone()) else { return true }
+    if temporal.testing.internal.Chaos.strikes(.WorkerCrashWorkflowTask) { s.note("a worker crashed with the task of ${ex.run_id}"); return true }
+    let answer = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: full.task_token.clone(), commands: decide(ex.workflow_id, name.name, h.events.view_of()) }
+    if temporal.testing.internal.Chaos.strikes(.WorkerSlowWorkflowTask) || temporal.testing.internal.Chaos.pick(3) == 0 { s.pending.push(Pending { due: soon(0, 12_000), what: .Answer(answer) }) } else { s.answer(answer) }
+    true
+}
+
+priv fn Sim.answer(mut s: Sim, move r: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest) needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    if (try temporal.Frontend.respond_workflow_task_completed(r)) is .Err(e) && s.again("answer", e) { s.pending.push(Pending { due: soon(100, 2_000), what: .Answer(r) }) }
+}
+
+priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, std.sys.Clock, temporal.server.Memory } {
+    let t = now()
+    let .Some(i) = s.pending.find_index { p => p.due <= t } else { return false }
+    let .Some(p) = s.pending.try_remove(i) else { return false }
+    match move p.what { .Answer(r) => s.answer(r), what => s.disturb(what) }
+    true
+}
+
+/// Moves the clock to the next thing that can happen, maybe late, and has the
+/// server do what is due. False if nothing is.
+priv fn Sim.advance(mut s: Sim) -> bool needs { temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.scheduler.TimeZones } {
+    let target: Option<std.time.Timestamp> = (try temporal.server.next_wakeup()).ok() ?? .None
+    for p in s.pending { target = .Some(if target is .Some(x) { std.num.min(x, p.due) } else { p.due }) }
+    let .Some(target) = target else { return false }
+    let late = if temporal.testing.internal.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.internal.Chaos.pick(15_000).to_i64()) } else { std.time.seconds(0) }
+    std.sys.Clock.Test.advance(std.time.between(now(), temporal.internal.later(std.num.max(now(), target), late)))
+    s.tick()
+    true
+}
+
+priv fn Sim.tick(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, temporal.server.scheduler.TimeZones } {
+    if (try temporal.server.tick(now())) is .Err(e) && e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
+}
+
+priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.Memory, std.sys.Clock } {
+    let done = temporal.server.finished_tasks()
+    if !(temporal.server.has_unstored() || done.timers || done.transfers || done.visibility || done.queued) || !temporal.testing.internal.Chaos.strikes(.ServerRestart) { return }
+    let what = temporal.testing.internal.Chaos.pick(3)
+    match what { 0 => temporal.server.restart(), 1 => temporal.server.restart_history(), _ => temporal.server.restart_matching() }
+    s.note(["the server restarted", "history restarted", "matching restarted"][what])
+    if what == 2 { return }
+    s.cover(.HistoryRestarted)
+    // It has lost its current run, or is about to, and is still there.
+    for r in all_runs() ?? [] { if s.asked.get_cloned(r.run_id) == .Some(true) && !r.is_open() { s.cover(.RestartedHalfway) } }
+}
+
+// ---------------------------------------------------------------------------
+// Checks
+
+priv fn Sim.remember(mut s: Sim, runs: [Run]) {
+    for r in runs {
+        let number = if s.seen.get_view(r.run_id) is .Some(x) { x.number } else { s.seen.len() }
+        s.seen.insert(r.run_id.clone(), Seen { run: r.clone(), number })
+    }
+}
+
+/// Compares the runs that are there with those seen before.
+priv fn Sim.look(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, std.sys.Clock } {
+    let runs = all_runs() ?? return
+    for (run_id, before) in s.seen.entries() {
+        let .Some(i) = runs.find_index { r => r.run_id == run_id } else {
+            if !s.asked.contains(run_id) { s.violate(.OthersStay, "${before.run.name()} is gone") }
+            continue
+        }
+        let all = runs[i].events
+        let kept = all.len() >= before.run.events.len()
+        for j in 0..before.run.events.len() { if kept && (all[j].event_type != before.run.events[j].event_type || all[j].event_time != before.run.events[j].event_time) { kept = false } }
+        if !kept { s.violate(.HistoriesStayWhole, "${before.run.name()} had ${before.run.events.len()} events, and has ${all.len()}") }
+    }
+    for r in runs {
+        if r.events.len() + 1 != r.state.next_event_id { s.violate(.HistoriesStayWhole, "${r.name()} has ${r.events.len()} events of ${r.state.next_event_id - 1}") }
+    }
+    s.remember(runs.view_of())
+    s.check_current(runs.view_of())
+    s.check_records(runs.view_of())
+}
+
+priv fn Sim.check_current(mut s: Sim, runs: [Run]) needs { temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    let ids: Set<str> = Set.new()
+    for (_, x) in s.seen.entries() { let _ = ids.insert(x.run.state.workflow_id.clone()) }
+    for id in ids.items_view() {
+        let .Ok(current) = try temporal.server.persistence.executions.Executions.current_run(id) else { return }
+        // The last that came up is the current one, unless a client asked for it to go.
+        let last: Option<Seen> = .None
+        for (_, x) in s.seen.entries() { if x.run.state.workflow_id == id && (if last is .Some(l) { l.number < x.number } else { true }) { last = .Some(x.clone()) } }
+        match current {
+            .Some(run_id) => if !(runs.any { r => r.run_id == run_id }) { s.violate(.CurrentRunIsThere, "the current run of $id is $run_id, which is gone") },
+            .None => {
+                if last is .Some(l) && !s.asked.contains(l.run.run_id) { s.violate(.CurrentRunIsThere, "$id has no current run, and ${l.run.name()} should be") }
+                if runs.any({ r => r.state.workflow_id == id }) { s.cover(.WithoutCurrent) }
+            },
+        }
+    }
+}
+
+priv fn Sim.check_records(mut s: Sim, runs: [Run]) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, std.sys.Clock } {
+    let .Ok(records) = try temporal.server.persistence.visibility.Visibility.list(.None, 10_000) else { return }
+    let behind = (try temporal.server.has_unrecorded()).ok() ?? true
+    for r in runs {
+        if records.any({ x => x.run_id == r.run_id }) { continue }
+        if s.asked.contains(r.run_id) { if !r.is_open() { s.cover(.UnlistedFirst) } } else if !behind { s.violate(.RecordsMatchRuns, "${r.name()} has no record") }
+    }
+    if behind { return }
+    for x in records {
+        let .Some(i) = runs.find_index { r => r.run_id == x.run_id } else { s.violate(.RecordsMatchRuns, "${x.workflow_id} ${x.run_id} is listed, and isn't there"); continue }
+        if x.status != runs[i].state.status.to_wire() && !s.asked.contains(x.run_id) { s.violate(.RecordsMatchRuns, "${runs[i].name()} is listed as ${x.status}") }
+    }
+}
+
+/// Whether the run has nothing more to do: it has closed, or nobody will ever
+/// give it its first workflow task, as its parent closed before it knew of it.
+priv fn is_done(r: Run) -> bool { !r.is_open() || r.state.parent.is_some() && r.state.waits_for_first_task() && r.state.workflow_run_expiration_time.is_none() }
+
+/// Lets the server do everything that is left, for as long as timers may run.
+priv fn Sim.settle(mut s: Sim) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.scheduler.TimeZones } {
+    for i in 0..200u64 {
+        // As in tests/visibility_sim.blood.
+        if i == 100 { temporal.server.restart_history() }
+        for host in temporal.server.hosts_behind() { temporal.server.tell_host(host) }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        s.tick()
+    }
+    s.look()
+}
+
+/// What history's store still has of any workflow.
+priv fn leftovers(shards: u64) -> Vec<str> needs { temporal.server.persistence.executions.Executions } fails { temporal.server.persistence.executions.Executions.Error } {
+    let out: Vec<str> = []
+    for run_id in temporal.server.persistence.executions.Executions.runs()? { out.push("run $run_id") }
+    for id in IDS { for w in [id.clone(), "$id/kid"] { if temporal.server.persistence.executions.Executions.current_run(w)? is .Some(run_id) { out.push("current run $run_id of $w") } } }
+    for shard in 1..=shards {
+        for t in temporal.server.persistence.executions.Executions.timer_tasks(shard, temporal.server.persistence.executions.TimerKey {}, std.time.Timestamp { ns: i64.MAX }, 1_000)? { out.push("timer task $t") }
+        for t in temporal.server.persistence.executions.Executions.transfer_tasks(shard, 0, 1_000)? { out.push("transfer task $t") }
+        for t in temporal.server.persistence.executions.Executions.visibility_tasks(shard, 0, 1_000)? { out.push("visibility task $t") }
+    }
+    out
+}
+
+/// One simulation, with faults for `chaos_steps` steps.
+pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.scheduler.TimeZones } {
+    let s = Sim {}
+    let faults = temporal.testing.internal.Chaos.describe()
+    let moves = temporal.tests.moves.begin()
+    s.start()
+    for _ in 0..6 + temporal.testing.internal.Chaos.pick(20) {
+        let what: Delivery = match temporal.testing.internal.Chaos.pick(10) { 0 | 1 | 2 => .Start, 3 => .Signal, 4 => .Terminate, 5 | 6 => .Reset, _ => .Delete }
+        s.pending.push(Pending { due: temporal.internal.later(temporal.internal.epoch(), std.time.millis(temporal.testing.internal.Chaos.pick(40_000).to_i64())), what })
+    }
+    loop (idle: u64 = 0) {
+        if s.step >= max_steps { s.violate(.Liveness, "work remains after $max_steps steps"); break }
+        if s.step == chaos_steps { temporal.testing.internal.Chaos.heal(); s.note("faults healed") }
+        s.step += 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+        s.may_restart()
+        if moves.step(s.step > chaos_steps) is .Some(what) { s.note(what) }
+        s.look()
+        if temporal.testing.internal.Chaos.pick(2) == 0 { if s.poll() || s.deliver_due() { continue(0) } } else if s.deliver_due() || s.poll() { continue(0) }
+        if s.pending.is_empty() && all_runs() is .Some(runs) && runs.all({ r => is_done(r) }) { break }
+        if s.advance() { continue(0) }
+        if idle > 200 && s.step > chaos_steps { s.violate(.Liveness, "stuck: ${std.text.join([r.name() for r in all_runs() ?? [] if r.is_open()], ", ")} open, and nothing scheduled"); break }
+        continue(idle + 1)
+    }
+    temporal.testing.internal.Chaos.heal()
+    s.settle()
+    for (run_id, yes) in s.asked.entries() { if yes && (try temporal.server.persistence.executions.Executions.load(run_id)).is_ok() { s.violate(.DeletedRunsGo, "$run_id is still there") } }
+    if !s.violations.is_empty() { for r in all_runs() ?? [] { s.note("${r.name()} (${r.state.status}): ${std.text.join(["${e.event_type}".replace("EventType.", "") for e in r.events], " ")}") } }
+    // Now everything else goes too.
+    for r in all_runs() ?? [] { s.delete(r, []) }
+    s.settle()
+    for x in temporal.server.persistence.visibility.Visibility.list(.None, 1_000) ?? [] { s.violate(.NothingLeft, "the record of ${x.run_id}") }
+    match try leftovers(moves.shards) { .Ok(left) => if !left.is_empty() { s.violate(.NothingLeft, std.text.join(left, "; ")) }, .Err(e) => s.violate(.NothingLeft, "a store can't be read: $e") }
+    Report { faults, steps: s.step, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() }
+}

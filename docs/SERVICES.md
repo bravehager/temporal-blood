@@ -47,6 +47,9 @@ Persistence is a separate interface for each owner, as in [Temporal's](https://g
 | `load`, `current_run` | Reads a run's state, or the current run of a workflow ID | `GetWorkflowExecution`, `GetCurrentExecution` |
 | `append_events`, `read_events` | Writes and reads events | `AppendHistoryNodes`, `ReadHistoryBranch` |
 | `fork_events` | Starts a new history from part of an old one, for a reset | `ForkHistoryBranch` |
+| `delete_current` | Leaves a workflow ID without a current run, if that is the given one | `DeleteCurrentWorkflowExecution` |
+| `delete` | Deletes a run, with the events that no other run has | `DeleteWorkflowExecution`, `DeleteHistoryBranch` |
+| `add_tasks` | Writes tasks alone, without a change to a run | `AddHistoryTasks` |
 | `tasks`, `complete_tasks` | Reads the tasks due in one queue of a shard, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
 | `shard`, `update_shard` | Reads what is stored of a [shard](#shards), and replaces it | `GetOrCreateShard`, `UpdateShard` |
 
@@ -58,11 +61,11 @@ A write names the version of the run it expects, and fails if the stored one dif
 
 The tasks are in queues by kind:
 
-- **Transfer:** to be done at once. Give a workflow or activity task to matching, start a child, signal or cancel another workflow, and tell the parent that this run closed.
+- **Transfer:** to be done at once. Give a workflow or activity task to matching, start a child, signal or cancel another workflow, tell the parent that this run closed, and delete a run.
 - **Timer:** to be done at a set time. Fire a timer, time out a workflow task, an activity or a run, and start an activity's next attempt.
-- **Visibility:** copy the run's start, changes or close to visibility.
+- **Visibility:** copy the run's start, changes or close to visibility, or delete its record there.
 
-A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. The shard's record also says how far each queue has got.
+A task holds only what it is about: the run, the event and the attempt. Whoever does it loads the run and checks that it still matters. If not, or if the run was deleted, it drops the task. So doing a task twice has to be safe, and it does happen: finished tasks aren't deleted one by one, but [in ranges](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/queues/queue_base.go#L376), about every 30 seconds. After a crash, the tasks finished since then are done again. The shard's record also says how far each queue has got.
 
 A task that no longer matters usually stays until its turn comes. Temporal deletes the timeouts of a finished workflow task early [when it can](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/workflow/workflow_task_state_machine.go#L1027), but nothing depends on it.
 
