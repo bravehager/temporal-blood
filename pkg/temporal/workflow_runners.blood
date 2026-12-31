@@ -60,10 +60,8 @@ priv const ITIMER_PROF: i32 = 2
 /// after two. This counts only the time that the processor is at it, so a busy
 /// machine makes no difference.
 priv const MOST_CPU_S: i64 = 2
-/// How long the worker waits for a runner, which can only take that long if the
-/// machine doesn't let it run. Then there are two seconds left of the server's
-/// default timeout for a workflow task, in which to tell it.
-priv const LONGEST_ANSWER: std.time.Duration = std.time.seconds(8)
+/// How long the worker waits for a runner though its task is about to time out.
+priv const LEAST_WAIT: std.time.Duration = std.time.seconds(1)
 /// How long a keeper may take to end a runner.
 priv const LONGEST_END: std.time.Duration = std.time.seconds(5)
 
@@ -106,67 +104,33 @@ priv fn no_permits() -> std.sync.Semaphore { std.sync.Semaphore.new(0) }
 /// starts tasks of its own. Activities still run in the worker: see
 /// `with_restarts` for those. docs/DEFINITIONS.md, "When a worker crashes", says
 /// when to use which.
-pub bundle WorkflowRunners.Forked = { internal.Unix, WorkflowRunners.OfActivity }
+pub bundle WorkflowRunners.Forked = { internal.Unix, internal.CodeRunners.Forked, Activity.WithRunners }
 
-/// `Activity`, with runners: it is a service that every worker has.
-layer WorkflowRunners.OfActivity: Activity needs { Activity, internal.Unix, std.sys.Fs, std.sys.Clock, std.Log } {
-    let runners: std.sync.Mutex<Runners> = no_runners()
-    let permits: std.sync.Semaphore = no_permits()
+/// Who runs the code of workflows for a worker, in requests and answers of
+/// crossing.blood.
+pub shareable service temporal.internal.CodeRunners {
+    /// Starts `count` of them. Returns once in the worker, and in each runner
+    /// with true.
+    fn start(count: u64) -> bool fails { Error };
+    /// How many can still be had. `.None` before `start`.
+    fn count() -> Option<u64>;
+    fn run(request: Vec<u8>, within: std.time.Duration) -> internal.Tried;
+    fn stop();
+    /// In a runner: waits for the next request, and answers it. If the worker is
+    /// gone, the runner ends.
+    fn next_request() -> Option<Vec<u8>>;
+    fn answer(run: Vec<u8>);
+}
 
-    fn start_runners(count: u64) -> bool fails { Error } {
-        if runners.with({ r => r.alive.is_some() }) { fail error(.FailedPrecondition, "WorkflowRunners.Forked is for one worker at a time, and another runs already") }
-        if thread_count() > 1 { fail error(.FailedPrecondition, "WorkflowRunners.Forked copies the program, which can't be done once it has threads: call Worker.run before the program starts tasks, and before a layer that has a thread of its own") }
-        for _ in 0..count {
-            match (try start_keeper()) {
-                .Ok(.Worker(slot)) => runners.with { mut r => r.free.push(slot); r.alive = .Some((r.alive ?? 0) + 1) },
-                .Ok(.Runner(ends)) => { runners.with { mut r => r.own = .Some(ends) }; return true },
-                .Err(e) => {
-                    let why = e.message()
-                    let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
-                    for s in slots { s.stop() }
-                    fail error(.FailedPrecondition, "can't start the processes of WorkflowRunners.Forked: $why")
-                },
-            }
-        }
-        permits.release(count)
-        false
-    }
-    fn runner_count() -> Option<u64> { runners.with { r => r.alive } }
-    fn run_apart(request: Vec<u8>) -> internal.Tried {
-        // A keeper that is gone says nothing of the task, so another gets it.
-        loop {
-            permits.acquire(1)
-            let slot = runners.with { mut r => (try r.free.pop()).ok() }
-            // None is left. The next who waits is to find that too.
-            let .Some(s) = slot else { permits.release(1); return .Nobody }
-            let tried = s.ask(request)
-            if tried is .Nobody {
-                s.stop()
-                let left = runners.with { mut r => let n = (r.alive ?? 1) - 1; r.alive = .Some(n); n }
-                std.Log.log(.Error, WORKER_LOG_TARGET, "A process that starts runners for workflow code is gone", [.Uint("left", left)])
-                if left == 0 { permits.release(1) }
-                continue
-            }
-            runners.with { mut r => r.free.push(s) }
-            permits.release(1)
-            return tried
-        }
-    }
-    fn stop_runners() {
-        let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
-        for s in slots { let _ = permits.try_acquire_one(); s.stop() }
-    }
-    fn next_request() -> Option<Vec<u8>> {
-        let r = runners.with { mut r => r.own } ?? RunnerEnds { requests: -1, answers: -1 }
-        let .Some((number, request)) = read_frame(r.requests) else { internal.Unix.exit(0); return .None }
-        runners.with { mut all => all.own = .Some(RunnerEnds { number, ..r }) }
-        limit_cpu(MOST_CPU_S)
-        .Some(request)
-    }
-    fn answer(run: Vec<u8>) {
-        limit_cpu(0)
-        if runners.with({ r => r.own }) is .Some(r) && !write_frame(r.answers, r.number, run) { internal.Unix.exit(0) }
-    }
+/// `Activity`, with runners: a worker finds them there, as it needs that service
+/// in any case. So nothing that runs a worker has to name another.
+pub layer Activity.WithRunners: Activity needs { Activity, internal.CodeRunners } {
+    fn start_runners(count: u64) -> bool fails { Error } { internal.CodeRunners.start(count)? }
+    fn runner_count() -> Option<u64> { internal.CodeRunners.count() }
+    fn run_apart(request: Vec<u8>, within: std.time.Duration) -> internal.Tried { internal.CodeRunners.run(request, within) }
+    fn stop_runners() { internal.CodeRunners.stop() }
+    fn next_request() -> Option<Vec<u8>> { internal.CodeRunners.next_request() }
+    fn answer(run: Vec<u8>) { internal.CodeRunners.answer(run) }
 
     // `..` passes on only what is public. Without these an activity would have
     // no attempt to ask about.
@@ -185,19 +149,82 @@ layer WorkflowRunners.OfActivity: Activity needs { Activity, internal.Unix, std.
     ..
 }
 
+pub layer temporal.internal.CodeRunners.Forked: internal.CodeRunners needs { internal.Unix, std.sys.Fs, std.sys.Clock, std.Log } {
+    let runners: std.sync.Mutex<Runners> = no_runners()
+    let permits: std.sync.Semaphore = no_permits()
+
+    fn start(count: u64) -> bool fails { Error } {
+        if runners.with({ r => r.alive.is_some() }) { fail error(.FailedPrecondition, "WorkflowRunners.Forked is for one worker at a time, and another runs already") }
+        if thread_count() > 1 { fail error(.FailedPrecondition, "WorkflowRunners.Forked copies the program, which can't be done once it has threads: call Worker.run before the program starts tasks, and before a layer that has a thread of its own") }
+        for _ in 0..count {
+            match (try start_keeper()) {
+                .Ok(.Worker(slot)) => runners.with { mut r => r.free.push(slot); r.alive = .Some((r.alive ?? 0) + 1) },
+                .Ok(.Runner(ends)) => { runners.with { mut r => r.own = .Some(ends) }; return true },
+                .Err(e) => {
+                    let why = e.message()
+                    let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
+                    for s in slots { s.stop() }
+                    fail error(.FailedPrecondition, "can't start the processes of WorkflowRunners.Forked: $why")
+                },
+            }
+        }
+        permits.release(count)
+        false
+    }
+    fn count() -> Option<u64> { runners.with { r => r.alive } }
+    fn run(request: Vec<u8>, within: std.time.Duration) -> internal.Tried {
+        let until = std.sys.Clock.now() + std.num.max(within.ns, LEAST_WAIT.ns).to_u64()
+        // A keeper that is gone says nothing of the task, so another gets it.
+        loop {
+            permits.acquire(1)
+            let slot = runners.with { mut r => (try r.free.pop()).ok() }
+            // None is left. The next who waits is to find that too.
+            let .Some(s) = slot else { permits.release(1); return .Nobody }
+            let tried = s.ask(request, until)
+            if tried is .Nobody {
+                s.stop()
+                let left = runners.with { mut r => let n = (r.alive ?? 1) - 1; r.alive = .Some(n); n }
+                std.Log.log(.Error, WORKER_LOG_TARGET, "A process that starts runners for workflow code is gone", [.Uint("left", left)])
+                if left == 0 { permits.release(1) }
+                continue
+            }
+            runners.with { mut r => r.free.push(s) }
+            permits.release(1)
+            return tried
+        }
+    }
+    fn stop() {
+        let slots = runners.with { mut r => r.alive = .None; std.mem.take(mut r.free) }
+        for s in slots { let _ = permits.try_acquire_one(); s.stop() }
+    }
+    fn next_request() -> Option<Vec<u8>> {
+        let r = runners.with { mut r => r.own } ?? RunnerEnds { requests: -1, answers: -1 }
+        let .Some((number, request)) = read_frame(r.requests) else { internal.Unix.exit(0); return .None }
+        runners.with { mut all => all.own = .Some(RunnerEnds { number, ..r }) }
+        limit_cpu(MOST_CPU_S)
+        .Some(request)
+    }
+    fn answer(run: Vec<u8>) {
+        limit_cpu(0)
+        if runners.with({ r => r.own }) is .Some(r) && !write_frame(r.answers, r.number, run) { internal.Unix.exit(0) }
+    }
+}
+
 /// Starts the runners of worker `w`, if it is to have any: one for each
 /// processor, and no more than it does workflow tasks at once. Doesn't return in
 /// a runner, which runs the code for one request after the other.
 priv fn start_runners<W: WorkflowSet + Registrable>(w: Worker<W>, options: WorkerOptions) needs { Activity, std.tasks.Tasks } fails { Error } {
     if w.workflows.names().is_empty() { return }
     if !Activity.start_runners(std.num.max(std.num.min(std.tasks.Tasks.width(), options.max_outstanding_workflow_tasks), 1))? { return }
-    while Activity.next_request() is .Some(bytes) {
-        // The worker doesn't get to see why, as only another version of this
-        // program would write what it can't read.
-        let q = internal.CodeRequest.from_bytes(bytes) catch { std.Malformed { .. } => { Activity.answer([]); continue } }
-        let past: Option<internal.Past> = .None
-        Activity.answer(handle_settled(w.workflows, q.task, q.identity, q.settled.view_of(), .None, q.log_from, q.by, mut past).to_bytes())
-    }
+    // One that can't read a request answers with nothing, which counts as lost.
+    while Activity.next_request() is .Some(bytes) { Activity.answer((try internal.run_request(w.workflows, move bytes)).ok() ?? []) }
+}
+
+/// What a runner does with a request.
+pub fn temporal.internal.run_request<W: WorkflowSet>(w: W, move request: Vec<u8>) -> Vec<u8> fails { std.Malformed } {
+    let q = internal.CodeRequest.from_bytes(move request)?
+    let past: Option<internal.Past> = .None
+    handle_settled(w, q.task, q.identity, q.settled.view_of(), .None, q.log_from, q.by, mut past).to_bytes()
 }
 
 /// How many threads this process has, or 1 if the system doesn't say.
@@ -414,13 +441,14 @@ priv fn RunnerSlot.stop(s: RunnerSlot) needs { internal.Unix } {
     loop { if (try internal.Unix.waitpid(s.keeper, mut status, 0)) is .Err(e) && e.name() == EINTR { continue }; break }
 }
 
-/// Has the runner of `s` run `request`. `.Nobody` if the keeper is gone.
-priv fn RunnerSlot.ask(mut s: RunnerSlot, request: Vec<u8>) -> internal.Tried needs { internal.Unix, std.sys.Clock } {
+/// Has the runner of `s` run `request`, and ends the runner if there is no answer
+/// at `until`. `.Nobody` if the keeper is gone.
+priv fn RunnerSlot.ask(mut s: RunnerSlot, request: Vec<u8>, until: u64) -> internal.Tried needs { internal.Unix, std.sys.Clock } {
     // A runner that ended without having read all of it says nothing of this
     // request.
     for _ in 0..3u64 {
         s.number += 1
-        match s.ask_once(frame(s.number, request)) {
+        match s.ask_once(frame(s.number, request), until) {
             .Answered(body) => return .Ran(body),
             .Unread => {},
             .Lost(l) => return .Lost(l),
@@ -432,10 +460,10 @@ priv fn RunnerSlot.ask(mut s: RunnerSlot, request: Vec<u8>) -> internal.Tried ne
 
 priv enum Asked { Answered(Vec<u8>), Unread, Lost(internal.Loss), KeeperGone }
 
-priv fn RunnerSlot.ask_once(s: RunnerSlot, request: Vec<u8>) -> Asked needs { internal.Unix, std.sys.Clock } {
+priv fn RunnerSlot.ask_once(s: RunnerSlot, request: Vec<u8>, until: u64) -> Asked needs { internal.Unix, std.sys.Clock } {
     let sent: u64 = 0
     let got: Vec<u8> = []
-    let until = std.sys.Clock.now() + LONGEST_ANSWER.ns.to_u64()
+    let until = until
     let silent = false
     loop {
         let fds: Vec<internal.PollFd> = [internal.PollFd { fd: s.news, events: POLL_IN }, internal.PollFd { fd: s.answers, events: POLL_IN }]
@@ -478,7 +506,7 @@ priv fn loss_of(news: Vec<u8>, silent: bool) -> internal.Loss {
     let status = (r.i64() ?? 0).to_i32()
     let trap = r.str() ?? ""
     let exit: std.sys.Exit = if status & 127 != 0 { .Signal { number: (status & 127).to_u8() } } else { .Code { code: ((status >> 8) & 255).to_u8() } }
-    if silent { let what = "its runner gave no answer for ${LONGEST_ANSWER.ns / 1_000_000_000} seconds"; return internal.Loss { kind: .Silence, told: what.clone(), why: what } }
+    if silent { let what = "its runner gave no answer before the task was about to time out"; return internal.Loss { kind: .Silence, told: what.clone(), why: what } }
     if exit is .Signal { number } && number == SIGPROF { let what = "it computed for $MOST_CPU_S seconds without an end"; return internal.Loss { kind: .Code, told: what.clone(), why: what } }
     if trap.contains(LOOP_TRAP) { return internal.Loss { kind: .Endless, told: "it has a loop that catches every wait", why: trap } }
     if trap.is_empty() && ended_by_code(exit) { let what = "it ran out of stack, or used memory that it doesn't have"; return internal.Loss { kind: .Code, told: what.clone(), why: what } }
