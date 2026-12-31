@@ -588,7 +588,7 @@ Local activities that run at once also end in every order, and calls come betwee
 
 ## How long a test takes
 
-[A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
+[A benchmark](../benchmarks/testing/README.md) measures the whole test command for a small app and for tiny workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
 
 ## Which test to write
 
