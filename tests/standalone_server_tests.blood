@@ -1,0 +1,160 @@
+/// The scenarios of standalone_scenarios.blood on a real Temporal server and on
+/// ours, and activities without a workflow over a restart.
+namespace temporal.tests
+
+priv const STANDALONE_DIR: str = "tests/fixtures/standalone_activities"
+
+/// Where `ours` differs from what was recorded for scenario `name`.
+priv fn differences(name: str, ours: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = [l.clone() for l in std.text.from_utf8_lossy(std.sys.Fs.read("$STANDALONE_DIR/$name.txt")?.view_of()).lines()]
+    let diff = line_diff(real, ours, 8)
+    [if i == 0 { "$name (- is Temporal, + is ours)\n${diff[i]}" } else { diff[i].clone() } for i in 0..diff.len()]
+}
+
+priv fn play_on_ours(name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { std.sys.IoError, temporal.Error, proto.Error } {
+    std.sys.Clock.Test.reset()
+    let s = Schema.load(schema_path())?
+    provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Idle.InProcess } { play_standalone(s, name, "standalone-0")? }
+}
+
+test "our server runs activities without a workflow as the recorded real one did" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, temporal.testing.internal.SeededRandom } {
+        let diffs: Vec<str> = []
+        for name in standalone_names() { for l in differences(name, play_on_ours(name)?)? { diffs.push(l.clone()) } }
+        if !diffs.is_empty() { std.test.fail_msg(std.text.join(diffs, "\n")) }
+    }
+}
+
+test "activities without a workflow come out the same from sqlite" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, temporal.testing.internal.SeededRandom } {
+        let s = Schema.load(schema_path())?
+        for name in standalone_names() {
+            let memory = play_on_ours(name)?
+            std.sys.Clock.Test.reset()
+            let sqlite = provide { std.sys.MemFs, temporal.testing.internal.SeededRandom, temporal.server.persistence.sqlite.Connection.File("/$name.db"), temporal.server.Persistence.Sqlite, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Idle.InProcess } { play_standalone(s, name, "standalone-0")? }
+            std.test.assert_eq(name, sqlite, memory)
+        }
+    }
+}
+
+/// Over gRPC, where a call for the outcome waits for it.
+@timeout(ms: 60_000)
+test "activities without a workflow come out the same over gRPC" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = Schema.load(schema_path())?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}", identity: .Some("") }
+        let diffs: Vec<str> = []
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let ran = try { provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real } { [(name.clone(), play_standalone(s, name, "g-$name")?) for name in ["checks", "life", "attached", "ended_early", "failures", "lists"]] } }
+            stop.cancel()
+            server.join()?
+            for (name, ours) in ran? { for l in differences(name, ours)? { diffs.push(l.clone()) } }
+        }
+        if !diffs.is_empty() { std.test.fail_msg(std.text.join(diffs, "\n")) }
+    }
+}
+
+/// The state of activity `id` as describing it shows it: its status, attempt,
+/// heartbeat details and result.
+priv fn state_of(id: str) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let d = temporal.Frontend.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { activity_id: id.clone(), include_outcome: true, include_heartbeat_details: true })?
+    let i = d.info ?? temporal.api.activity.v1.ActivityExecutionInfo {}
+    let said = [p.json.clone() for p in temporal.internal.from_wire_args(i.heartbeat_details)]
+    let result = if d.outcome is .Some(o) && o.value is .Some(.Result(r)) { [p.json.clone() for p in temporal.internal.from_wire_args(.Some(r))] } else { [] }
+    "${i.status}, ${i.run_state}, attempt ${i.attempt}, $said, $result".replace("ActivityExecutionStatus.", "").replace("PendingActivityState.", "")
+}
+
+priv fn start_alone(id: str, delay: std.time.Duration = std.time.seconds(0)) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_activity_execution(temporal.api.workflowservice.v1.StartActivityExecutionRequest {
+        activity_id: id.clone(), activity_type: .Some(temporal.api.common.v1.ActivityType { name: "charge" }), task_queue: temporal.internal.task_queue(id), request_id: "one",
+        start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 5 }), start_delay: .Some(temporal.internal.to_wire_duration(delay)),
+    })?
+}
+
+/// A worker takes the next attempt from the queue `id`.
+priv fn take_alone(id: str) -> Vec<u8> needs { temporal.Frontend } fails { temporal.Error } {
+    let .Some(task) = temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(id) })? else { fail temporal.Error { kind: .NotFound, message: "no task in $id" } }
+    task.task_token.clone()
+}
+
+test "a server that starts on the file of one that stopped goes on with its activities" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, temporal.testing.internal.SeededRandom } {
+        let held: Vec<u8> = []
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), OnFile } {
+            for id in ["done", "held", "lost", "waits"] { start_alone(id)? }
+            temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: take_alone("done")?, result: temporal.internal.to_wire_args([temporal.text("receipt")]) })?
+            held = take_alone("held")?
+            let _ = temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: held.clone(), details: temporal.internal.to_wire_args([temporal.text("half")]) })?
+            let _ = take_alone("lost")?
+        }
+        provide { temporal.server.persistence.sqlite.Connection.File("/temporal.db"), OnFile } {
+            std.test.assert_eq("done", state_of("done")?, "Completed, Unspecified, attempt 1, [], [\"receipt\"]")
+            std.test.assert_eq("held", state_of("held")?, "Running, Started, attempt 1, [\"half\"], []")
+            // The worker that has it doesn't notice.
+            temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: held.clone(), result: temporal.internal.to_wire_args([temporal.text("late")]) })?
+            std.test.assert_eq("held", state_of("held")?, "Completed, Unspecified, attempt 1, [\"half\"], [\"late\"]")
+            // This one's time ran out while no server ran.
+            go_to(60)?
+            go_to(62)?
+            let _ = take_alone("lost")?
+            std.test.assert_eq("lost", state_of("lost")?, "Running, Started, attempt 2, [], []")
+            std.test.assert_eq("waits", state_of("waits")?, "Running, Scheduled, attempt 1, [], []")
+            let _ = take_alone("waits")?
+        }
+    }
+}
+
+/// A worker that waits for the activity `a`.
+priv fn take_when_due(at: temporal.ClientOptions) needs { std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    provide { temporal.Metrics.None, temporal.Client.Live(at) } { let _ = take_alone("a")? }
+}
+
+test "describing an activity waits for the next change if it is asked to" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { serve_on(listener, stop)? }
+            let worker = fork { take_when_due(at)? }
+            let got: Option<i32> = try {
+                provide { temporal.Metrics.None, temporal.Client.Live(at) } {
+                    start_alone("a", std.time.millis(300))?
+                    let now = temporal.Frontend.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { activity_id: "a" })?
+                    let next = temporal.Frontend.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { activity_id: "a", run_id: now.run_id.clone(), long_poll_token: now.long_poll_token.clone() })?
+                    (next.info ?? temporal.api.activity.v1.ActivityExecutionInfo {}).run_state.to_i32()
+                }
+            }
+            let took = worker.join()
+            stop.cancel()
+            server.join()?
+            took?
+            std.test.assert_eq("state", got, .Some(temporal.api.enums.v1.PendingActivityState.Started.to_i32()))
+        }
+    }
+}
+
+/// Records the answers of the real server at 127.0.0.1:7233. Review the
+/// changes in the fixtures.
+@tag("record")
+@tag("live")
+@timeout(ms: 180_000)
+test "record how the real server runs activities without a workflow" {
+    provide { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions { identity: .Some("") }
+        if !reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let s = Schema.load(schema_path())?
+        std.sys.Fs.make_dir_all(STANDALONE_DIR)?
+        provide { temporal.Metrics.None, temporal.Client.Live(at), Idle.Real } {
+            for name in standalone_names() {
+                let answers = play_standalone(s, name, "standalone-$name-${std.sys.Clock.wall().ns}") catch { e => { std.test.fail_msg("$name: ${e.message}"); return } }
+                std.sys.Fs.write("$STANDALONE_DIR/$name.txt", std.bytes.of_str("${std.text.join(answers, "\n")}\n"))?
+            }
+        }
+    }
+}
