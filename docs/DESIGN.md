@@ -333,7 +333,7 @@ With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) th
 | Memory at the start | 6 MB | 7 MB |
 | Memory after all of these | 180 MB | 290 MB |
 
-The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing. A trap and the task after it take 0.7 ms.
+The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing.
 
 `tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
 
