@@ -1,0 +1,199 @@
+/// A bucket of objects, and all that we rely on it for. Whatever this doesn't
+/// promise, `Objects.Simulated` (simulated.blood) breaks. The suite in
+/// conformance.blood checks the promises, on that and on real servers.
+///
+/// Where a promise comes from:
+///
+/// 1. A read or a list that starts after a write has succeeded sees it, also
+///    after an overwrite and a delete
+///    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel).
+/// 2. A write is seen whole or not at all (the same page).
+/// 3. `If-None-Match: *` writes only if there is no such object, and of several
+///    such writes at once one succeeds
+///    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+/// 4. `If-Match` writes only over the object with that ETag (the same page).
+/// 5. A list has the keys in the order of their UTF-8 bytes, at most 1000 at a
+///    time, and says whether there are more
+///    (https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html).
+/// 6. Deleting an object that isn't there succeeds
+///    (https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html).
+/// 7. What was written stays until it is deleted or overwritten
+///    (https://docs.aws.amazon.com/AmazonS3/latest/userguide/DataDurability.html).
+///
+/// What we don't rely on:
+///
+/// - That a request that failed did nothing. After a timeout, a lost
+///   connection or a 5xx, a write or delete may have been made, or may still be
+///   made at any later time.
+/// - That a refused condition is somebody else's doing. An earlier try of one's
+///   own can be the reason.
+/// - That ETags mean anything, or that they differ: the same bytes can have the
+///   same one again.
+/// - That a list has 1000 keys if there are more, or that two pages of it are of
+///   the same moment.
+/// - Anything about two objects at once, or about how long a request takes.
+namespace temporal.server.persistence.objects
+
+/// When to write an object.
+@derive(Eq, Show) pub enum Condition {
+    Always
+    /// If there is none by that key: `If-None-Match: *`.
+    Absent
+    /// If the one there has this ETag: `If-Match`.
+    Matches(str)
+}
+
+@derive(Eq, Show) pub struct Object {
+    pub etag: str
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show) pub struct Page {
+    pub keys: Vec<str>
+    /// There are more after the last of `keys`.
+    pub more: bool
+}
+
+@derive(Eq, Show) pub enum Objects.Error {
+    /// There is no such object. A write that needs one with an ETag can fail so
+    /// too.
+    NotFound
+    /// 412: the condition didn't hold.
+    PreconditionFailed
+    /// 409: another write to the key was in progress. This one wasn't made.
+    Conflict
+    /// 503 SlowDown: too many requests. This one wasn't done.
+    SlowDown
+    /// Anything else. A write or a delete may have been made, or may still be.
+    Unclear { message: str }
+}
+
+pub shareable service Objects {
+    fn get(key: str) -> Object fails { Objects.Error };
+    /// `len` bytes of the object from byte `from`, or as many as it has.
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error };
+    /// Writes an object, and gives its ETag.
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error };
+    /// Keys that start with `prefix` and come after `after`, in order.
+    fn list(prefix: str, after: str) -> Page fails { Objects.Error };
+    fn delete(key: str) fails { Objects.Error };
+}
+
+/// The most keys that a page has.
+pub const PAGE_LIMIT: u64 = 1_000
+
+/// Every key that starts with `prefix`, page by page.
+pub fn list_all(prefix: str) -> Vec<str> needs { Objects } fails { Objects.Error } {
+    let out: Vec<str> = []
+    let after: str = ""
+    loop {
+        let page = Objects.list(prefix, after)?
+        for k in page.keys { out.push(k.clone()) }
+        if !page.more || page.keys.is_empty() { break out }
+        after = page.keys[page.keys.len() - 1].clone()
+        continue
+    }
+}
+
+// ---------------------------------------------------------------------------
+// In memory
+
+struct Bucket {
+    objects: Map<str, Vec<u8>>
+}
+
+/// As S3 has it for a simple upload: a hash of the bytes. So an object that is
+/// what it was before has the ETag that it had before.
+fn etag_of(data: Vec<u8>) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data.view_of())
+    "\"${std.text.to_hex(h.finish()[0..16].to_vec())}\""
+}
+
+fn Bucket.put(mut b: Bucket, key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } {
+    match condition {
+        .Always => {},
+        .Absent => if b.objects.contains(key) { fail .PreconditionFailed },
+        .Matches(etag) => {
+            let .Some(now) = b.objects.get_view(key) else { fail .NotFound }
+            if etag_of(now) != etag { fail .PreconditionFailed }
+        },
+    }
+    b.objects.insert(key.clone(), data.clone())
+    etag_of(data)
+}
+
+fn Bucket.get(b: Bucket, key: str) -> Object fails { Objects.Error } {
+    let .Some(data) = b.objects.get_view(key) else { fail .NotFound }
+    Object { etag: etag_of(data), data: data.to_owned() }
+}
+
+fn Bucket.get_range(b: Bucket, key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } {
+    let .Some(data) = b.objects.get_view(key) else { fail .NotFound }
+    let end = std.num.min(from + len, data.len())
+    if from >= end { return [] }
+    data.slice(from, end)
+}
+
+fn Bucket.list(b: Bucket, prefix: str, after: str, limit: u64) -> Page {
+    let keys: Vec<str> = []
+    for k in b.objects.keys_view() { if k.starts_with(prefix) && k > after { keys.push(k.clone()) } }
+    keys.sort()
+    let more = keys.len() > limit
+    keys.truncate(limit)
+    Page { keys, more }
+}
+
+/// A bucket without faults.
+pub layer Objects.Memory: Objects {
+    let st: std.sync.Mutex<Bucket> = std.sync.Mutex.new(Bucket { objects: Map.new() })
+    fn get(key: str) -> Object fails { Objects.Error } { st.with { b => b.get(key)? } }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } { st.with { b => b.get_range(key, from, len)? } }
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } { st.with { mut b => b.put(key, data, condition)? } }
+    fn list(prefix: str, after: str) -> Page fails { Objects.Error } { st.with { b => b.list(prefix, after, PAGE_LIMIT) } }
+    fn delete(key: str) fails { Objects.Error } { st.with { mut b => { let _ = b.objects.remove(key) } } }
+}
+
+// ---------------------------------------------------------------------------
+// What the calls add up to
+
+@derive(Copy, Eq, Show) pub struct Usage {
+    pub puts: u64 = 0
+    pub lists: u64 = 0
+    pub gets: u64 = 0
+    pub deletes: u64 = 0
+    pub bytes_in: u64 = 0
+    pub bytes_out: u64 = 0
+}
+
+pub shareable service Meter {
+    fn usage() -> Usage;
+}
+
+/// Counts the requests.
+pub layer Objects.Metered: Objects, Meter needs { Objects } {
+    let st: std.sync.Mutex<Usage> = std.sync.Mutex.new(Usage {})
+    fn usage() -> Usage { st.with { u => u } }
+    fn get(key: str) -> Object fails { Objects.Error } {
+        st.with { mut u => { u.gets += 1 } }
+        let o = Objects.get(key)?
+        st.with { mut u => { u.bytes_out += o.data.len() } }
+        o
+    }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { Objects.Error } {
+        st.with { mut u => { u.gets += 1; u.bytes_out += len } }
+        Objects.get_range(key, from, len)?
+    }
+    fn put(key: str, data: Vec<u8>, condition: Condition) -> str fails { Objects.Error } {
+        st.with { mut u => { u.puts += 1; u.bytes_in += data.len() } }
+        Objects.put(key, data, condition)?
+    }
+    fn list(prefix: str, after: str) -> Page fails { Objects.Error } {
+        st.with { mut u => { u.lists += 1 } }
+        Objects.list(prefix, after)?
+    }
+    fn delete(key: str) fails { Objects.Error } {
+        st.with { mut u => { u.deletes += 1 } }
+        Objects.delete(key)?
+    }
+}
