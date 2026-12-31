@@ -93,8 +93,12 @@ priv fn cell_blob(r: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> {
     }
 }
 
+/// Undoes everything since `SAVEPOINT w`. The stores use savepoints and not
+/// `BEGIN`, so that a write is a transaction of its own or a part of the one
+/// around it (`temporal.server.Commits`).
 priv fn rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
-    let _ = try db.exec("ROLLBACK")
+    let _ = try db.exec("ROLLBACK TO w")
+    let _ = try db.exec("RELEASE w")
 }
 
 priv fn blob(b: Vec<u8>) -> bsqlite.OwnedVal { bsqlite.OwnedVal.blob(b.view_of()) }
@@ -155,11 +159,11 @@ priv fn lock_shard(mut db: bsqlite.Database, shard: ShardRef) needs { std.sys.Fs
 }
 
 priv fn sqlite_update_shard(mut db: bsqlite.Database, info: ShardInfo, range_id: u64) needs { std.sys.Fs } fails { Executions.Error } {
-    let _ = exec(mut db, "BEGIN", [])?
+    let _ = exec(mut db, "SAVEPOINT w", [])?
     errdefer rollback(mut db)
     lock_shard(mut db, ShardRef { id: info.id, range_id })?
     let _ = exec(mut db, "INSERT OR REPLACE INTO shards (shard_id, range_id, data, data_encoding) VALUES (?, ?, ?, ?)", [int(info.id.to_i64()), int(info.range_id.to_i64()), blob(info.to_record().encode()), txt(ENCODING)])?
-    let _ = exec(mut db, "COMMIT", [])?
+    let _ = exec(mut db, "RELEASE w", [])?
 }
 
 // ---------------------------------------------------------------------------
@@ -232,9 +236,9 @@ priv fn sqlite_history(mut db: bsqlite.Database, run_id: str) -> Vec<temporal.ap
 // ---------------------------------------------------------------------------
 // Runs
 
-priv fn sqlite_create(mut db: bsqlite.Database, at: ShardRef, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
+priv fn sqlite_create(mut db: bsqlite.Database, mut kept: KeptRuns, at: ShardRef, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
     let state = run.state.clone()
-    let _ = exec(mut db, "BEGIN", [])?
+    let _ = exec(mut db, "SAVEPOINT w", [])?
     errdefer rollback(mut db)
     lock_shard(mut db, at)?
     let shard = at.id
@@ -244,7 +248,8 @@ priv fn sqlite_create(mut db: bsqlite.Database, at: ShardRef, move run: RunWrite
         fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: cell_text(cur, 0, 0) }
     }
     insert_run(mut db, shard, move run)?
-    let _ = exec(mut db, "COMMIT", [])?
+    let _ = exec(mut db, "RELEASE w", [])?
+    kept.keep(state)
 }
 
 /// Adds a run and makes it the current one.
@@ -390,33 +395,38 @@ priv fn write_parts(mut db: bsqlite.Database, shard: u64, state: MutableState, o
     }
 }
 
-priv fn sqlite_update_with_new(mut db: bsqlite.Database, at: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
-    let _ = exec(mut db, "BEGIN", [])?
+priv fn sqlite_update_with_new(mut db: bsqlite.Database, mut kept: KeptRuns, at: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
+    let _ = exec(mut db, "SAVEPOINT w", [])?
     errdefer rollback(mut db)
     lock_shard(mut db, at)?
     let shard = at.id
     check_new(run.state, updates, sqlite_current(mut db, run.state.workflow_id)?)?
-    for w in updates { update_run(mut db, shard, w.clone())? }
+    for w in updates { update_run(mut db, mut kept, shard, w.clone())? }
     let branch = run.state.history_branch()
     let p: Vec<bsqlite.OwnedVal> = [int(shard.to_i64()), txt(branch.tree_id), txt(branch.branch_id)]
     if !begins_history(run.events) && query(mut db, "SELECT 1 FROM history_tree WHERE shard_id = ? AND tree_id = ? AND branch_id = ?", move p)?.len() == 0 { fail .NotFound { run_id: run.state.run_id.clone() } }
+    let state = run.state.clone()
     insert_run(mut db, shard, move run)?
-    let _ = exec(mut db, "COMMIT", [])?
+    let _ = exec(mut db, "RELEASE w", [])?
+    for w in updates { kept.keep(w.state) }
+    kept.keep(state)
 }
 
-priv fn sqlite_update(mut db: bsqlite.Database, at: ShardRef, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
-    let _ = exec(mut db, "BEGIN", [])?
+priv fn sqlite_update(mut db: bsqlite.Database, mut kept: KeptRuns, at: ShardRef, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
+    let _ = exec(mut db, "SAVEPOINT w", [])?
     errdefer rollback(mut db)
     lock_shard(mut db, at)?
     let shard = at.id
-    update_run(mut db, shard, move run)?
-    let _ = exec(mut db, "COMMIT", [])?
+    let state = run.state.clone()
+    update_run(mut db, mut kept, shard, move run)?
+    let _ = exec(mut db, "RELEASE w", [])?
+    kept.keep(state)
 }
 
 /// `sqlite_update`, inside a transaction.
-priv fn update_run(mut db: bsqlite.Database, shard: u64, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
+priv fn update_run(mut db: bsqlite.Database, mut kept: KeptRuns, shard: u64, move run: RunWrite) needs { std.sys.Fs } fails { Executions.Error } {
     let RunWrite { state, events, tasks, transfers, visibility } = run
-    let stored = sqlite_load(mut db, state.run_id)?
+    let stored = kept.take(mut db, state.run_id)?
     check_update(stored, state, events)?
     let r = state.to_record()
     // The guard Temporal's SQL backends use: the update only lands if nobody
@@ -425,11 +435,13 @@ priv fn update_run(mut db: bsqlite.Database, shard: u64, move run: RunWrite) nee
     for v in move of_run(shard, state.workflow_id, state.run_id, [int(stored.db_version.to_i64())]) { p.push(move v) }
     let changed = exec(mut db, "UPDATE executions SET next_event_id = ?, data = ?, state = ?, db_record_version = ? WHERE $RUN AND db_record_version = ?", move p)?
     if changed != 1 { fail .ConditionFailed { message: "db_record_version moved under us" } }
-    write_parts(mut db, shard, state, stored.to_record(), r)?
+    let old = stored.to_record()
+    write_parts(mut db, shard, state, old, r)?
     insert_tasks(mut db, shard, tasks)?
     insert_transfers(mut db, shard, transfers)?
     if visibility is .Some(t) { insert_visibility(mut db, shard, t)? }
-    if sqlite_current(mut db, state.workflow_id)? == .Some(state.run_id.clone()) { set_current(mut db, shard, state, r)? }
+    // Its row has nothing else of the run.
+    if r.state != old.state && sqlite_current(mut db, state.workflow_id)? == .Some(state.run_id.clone()) { set_current(mut db, shard, state, r)? }
     append_events(mut db, shard, state, move events)?
 }
 
@@ -492,6 +504,35 @@ priv fn sqlite_load(mut db: bsqlite.Database, run_id: str) -> MutableState needs
     MutableState.from_record(r)?
 }
 
+/// The open runs that were read or written lately, as they are in the file. No
+/// one else writes to it, since the connection has a lock on it. Temporal's
+/// history service keeps them too (service/history/workflow/cache/cache.go).
+priv struct KeptRuns { runs: Map<str, MutableState> }
+
+/// The most runs kept. Beyond that, all of them leave.
+priv const MAX_KEPT: u64 = 1_000
+
+priv fn no_runs() -> std.sync.Mutex<KeptRuns> { std.sync.Mutex.new(KeptRuns { runs: Map.new() }) }
+
+/// `state` is in the file now.
+priv fn KeptRuns.keep(mut k: KeptRuns, state: MutableState) {
+    if state.status != .Running { return }
+    if k.runs.len() >= MAX_KEPT { k.runs.clear() }
+    k.runs.insert(state.run_id.clone(), state.clone())
+}
+
+/// The run as the file has it, before a write to it. It is kept again once the
+/// transaction is over.
+priv fn KeptRuns.take(mut k: KeptRuns, mut db: bsqlite.Database, run_id: str) -> MutableState needs { std.sys.Fs } fails { Executions.Error } {
+    k.runs.remove(run_id) ?? sqlite_load(mut db, run_id)?
+}
+
+priv fn KeptRuns.load(mut k: KeptRuns, mut db: bsqlite.Database, run_id: str) -> MutableState needs { std.sys.Fs } fails { Executions.Error } {
+    let state = k.take(mut db, run_id)?
+    k.keep(state)
+    state
+}
+
 priv fn sqlite_current(mut db: bsqlite.Database, workflow_id: str) -> Option<str> needs { std.sys.Fs } fails { Executions.Error } {
     let p: Vec<bsqlite.OwnedVal> = [txt(NAMESPACE_ID), txt(workflow_id)]
     let rows = query(mut db, "SELECT run_id FROM current_executions WHERE namespace_id = ? AND workflow_id = ?", move p)?
@@ -513,17 +554,18 @@ priv fn opened() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { te
 pub layer Executions.Sqlite: Executions needs { temporal.server.persistence.sqlite.Connection, std.sys.Fs } fails { Executions.Error } {
     let db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = opened()?
     defer temporal.server.persistence.sqlite.release(move db)
+    let kept: std.sync.Mutex<KeptRuns> = no_runs()
     fn namespace_record() -> NamespaceRecord fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_namespace(mut d)? } }
     fn update_namespace(record: NamespaceRecord) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_update_namespace(mut d, record)? } }
     fn shard_count() -> u64 fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => decided_shard_count(mut d, 1)? } }
     fn set_shard_count(count: u64) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => let _ = decided_shard_count(mut d, count)? } }
     fn shard(id: u64) -> ShardInfo fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_shard(mut d, id)? } }
     fn update_shard(info: ShardInfo, range_id: u64) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_update_shard(mut d, info, range_id)? } }
-    fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_create(mut d, shard, move run)? } }
-    fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_update(mut d, shard, move run)? } }
-    fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_update_with_new(mut d, shard, updates, move run)? } }
+    fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => kept.with { mut k => sqlite_create(mut d, mut k, shard, move run)? } } }
+    fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => kept.with { mut k => sqlite_update(mut d, mut k, shard, move run)? } } }
+    fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => kept.with { mut k => sqlite_update_with_new(mut d, mut k, shard, updates, move run)? } } }
     fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_fork_events(mut d, run_id, fork_id, new_run_id)? } }
-    fn load(run_id: str) -> MutableState fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_load(mut d, run_id)? } }
+    fn load(run_id: str) -> MutableState fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => kept.with { mut k => k.load(mut d, run_id)? } } }
     fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_history(mut d, run_id)? } }
     fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_history_by_batch(mut d, run_id)? } }
     fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { std.sync.Shared.with_mutex(db) { mut d => joined(read_batches(mut d, branch, from.to_i64(), upto.to_i64())?) } }

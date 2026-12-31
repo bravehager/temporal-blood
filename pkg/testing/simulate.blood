@@ -43,6 +43,10 @@ priv layer FaultyServer = { temporal.server.Persistence.Memory, temporal.testing
     /// whose own code crashes the worker twice (`crash`) is set aside until a new
     /// version comes.
     pub with_restarts: bool = false
+    /// Whether the server has commands for workers, which Temporal's has off by
+    /// default. An attempt that hangs may then hear that the workflow has
+    /// canceled it or has closed, in half of the cases.
+    pub worker_commands: bool = false
 }
 
 /// Runs workflow `def` with `input` to completion on an in-memory server
@@ -137,6 +141,7 @@ priv fn simulate_on_tape<W: temporal.WorkflowSet>(mut tape: std.Tape, w: W, name
         log.fleet = internal.Fleet.of(w, .Rolling)
         log.fleet.draw()
         let r = provide { internal.Chaos.During(options.during, log.fleet.is_versioned()), FaultyServer } {
+            temporal.server.set_worker_commands(options.worker_commands)
             try history_of_run(w, name, input, calls, mut log)
         }
         let (used, token) = std.sim.TapeCtrl.take_tape()
@@ -275,7 +280,7 @@ priv fn send_as_version(move reply: LateReply, mut late: Vec<Late>, mut log: int
     loop {
         let sent: Option<temporal.Error> = match reply {
             .Task(_, _) => .None,
-            .Workflow(.Completed(r)) => match try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { return_new_workflow_task: true, ..r.clone() }) {
+            .Workflow(.Completed(r)) => match try temporal.Frontend.respond_workflow_task_completed(temporal.internal.asking_for_next(r)) {
                 .Ok(resp) => {
                     log.keeping.heard(r, true)
                     if resp.workflow_task is .Some(next) { late.push(Late { due: std.sys.Clock.wall(), reply: .Task(next.clone(), internal.version_of(r.identity)) }) }
@@ -351,6 +356,7 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, name: str, input: Vec<tempor
             fail temporal.Failure.from_kind("WorkflowStuck", "a child that workflow $name left had not finished $MAX_STEPS_ALONE steps later: if it never ends, give the test a fake, .hanging()${log.family.still_open()}")
         }
         log.watch_children()
+        log.hear_commands()
         let open = !log.family.left_alone && match try temporal.server.describe_run("simulated") { .Ok(m) => { log.run_id = m.run_id.clone(); m.status == .Running }, .Err(_) => { log.run_id = ""; true } }
         if !open && !log.family.has_children {
             internal.Chaos.heal()
@@ -469,14 +475,16 @@ priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, version: u64, mut 
     }
     if task.query.is_none() && log.parents.has_set_aside(run_id_of(task), version) { return true }
     // Losing a page is losing the task: it times out and is handed out again.
-    let before = log.keeping.take(version, task)
+    let temporal.internal.KeptRun { events: before, past } = log.keeping.take(version, task)
     let had_some = !before.is_empty()
     let .Ok(full) = try temporal.internal.with_history_after(task, before) { req => temporal.Frontend.get_workflow_execution_history(req)? } else { log.unavailable("reading a page of history", temporal.Error { kind: .Unavailable, message: "injected" }); return true }
+    if temporal.internal.is_forgotten(full) { log.fault("the server no longer had a workflow task${child_suffix(full.workflow_execution)}"); return true }
     if had_some && misremembers(full) is .Some(why) { fail temporal.Failure.from_kind("KeptHistoryDiffers", "what the worker kept of a run isn't its history: $why. That is a bug in this SDK or its test server, not in your workflow") }
+    if temporal.internal.misread(mut past, full, temporal.internal.TaskWorker { code_version: version }) is .Some(what) { fail temporal.Failure.from_kind("KeptReadingDiffers", "what the worker kept of a run's state isn't what its history gives: $what. That is a bug in this SDK, not in your workflow") }
     log.takes(full, version)
     // One that has never heard of the workflow fails the task, too.
     if log.fleet.excused is .None { check_known(w, version, full)? }
-    holder.take(w, full, internal.worker_name(version), with_answer, std.sys.Clock.wall(), .Some(.Debug), version)
+    holder.take(w, full, internal.worker_name(version), with_answer, std.sys.Clock.wall(), .Some(.Debug), version, past)
     log.logged(holder.take_logs(), holder.child_suffix())
     simulate_held_task(w, version, mut holder, mut late, mut log)?
 }
@@ -501,11 +509,12 @@ priv fn temporal.testing.internal.Story.poll_each(mut log: internal.Story, versi
 /// `reply`, which asks for the run's next task on the worker's own queue if it
 /// keeps the history.
 priv fn temporal.testing.internal.Story.keeps_after(mut log: internal.Story, reply: temporal.internal.WorkflowReply, version: u64, mut holder: internal.Holder) -> temporal.internal.WorkflowReply {
-    let .Some(task) = holder.answered() else { return reply.clone() }
-    if log.keeping.most == 0 { return reply.clone() }
+    let .Some((task, past)) = holder.answered() else { return reply.clone() }
+    // One that shuts down isn't there for the next task.
+    if log.keeping.most == 0 || holder.is_shut_down() { return reply.clone() }
     let queue = if task.workflow_execution_task_queue is .Some(q) { q.name.clone() } else { "" }
     let own = internal.own_queue(version, log.keeping.life_of(version), queue)
-    log.keeping.answers(version, task)
+    log.keeping.answers(version, task, past)
     reply.stay_on(own)
 }
 
@@ -577,7 +586,10 @@ priv fn simulate_local_attempt(version: u64, mut holder: internal.Holder, which:
     let slow = !crashes && fails == .Never && internal.Chaos.strikes(.WorkerSlowActivity)
     if slow && internal.Chaos.detail(2) == 0 { log.hang_local(move a, holder.life(), name); return }
     if fails != .Before { log.ran.push((a.info.activity_type.clone(), a.info.activity_id.clone())) }
-    let end = provide { temporal.testing.internal.Activities.MadeToFail(fails) } { temporal.internal.run_local_attempt(a) }
+    // An activity that never asks whether to stop doesn't notice.
+    let shuts_down: Option<u64> = if !crashes && fails == .Never && !slow && internal.Chaos.strikes(.WorkerShutsDown) { .Some(1 + internal.Chaos.detail(LATEST_LOOK)) } else { .None }
+    let (end, looks, shut_down) = provide { temporal.testing.internal.Activities.MadeToFail(fails) } { temporal.internal.run_local_during_shutdown(a, shuts_down) }
+    if looks > 0 && !crashes && fails == .Never && !slow { internal.Chaos.asked(looks) }
     let now = std.sys.Clock.wall()
     let traps = end is .Failed(f) && f.kind == CRASH
     if crashes || traps {
@@ -598,6 +610,11 @@ priv fn simulate_local_attempt(version: u64, mut holder: internal.Holder, which:
         let took = std.time.millis(internal.Chaos.detail(std.num.max(timeout.ns.to_u64() / 500_000, 1)).to_i64())
         log.fault("the worker ran $name, which took ${internal.seconds_text(took)}")
         holder.ended(a.id, end, temporal.internal.later(now, took))
+    } else if shut_down {
+        log.fault("the worker shut down while it ran $name${if end is .Completed(_) { ", which went on to its end" } else { ", which stopped" }}")
+        holder.shut_down()
+        log.keeping.crashed(version)
+        holder.ended(a.id, end, now)
     } else {
         log.say("the worker ran $name")
         holder.ended(a.id, end, now)
@@ -609,7 +626,7 @@ priv fn simulate_activity_task(mut late: Vec<Late>, mut log: internal.Story) -> 
     needs { temporal.Activities, temporal.Activity, temporal.Frontend, internal.Chaos, internal.Stops, temporal.server.persistence.executions.Executions, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     // Without worker versioning, any worker will do.
     let worker = internal.worker_name(if log.fleet.is_versioned() { log.next_version(.None) } else { 1 })
-    let polled = provide { temporal.internal.Frontend.OfVersion(log.fleet.options_of(worker)) } { try log.family.polled { queue => temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: worker.clone() })? } }
+    let polled = provide { temporal.internal.Frontend.OfVersion(log.fleet.options_of(worker)) } { try log.family.polled { queue => temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { worker_control_task_queue: CONTROL_QUEUE, task_queue: temporal.internal.task_queue(queue), identity: worker.clone() })? } }
     let (task, queue) = match polled {
         .Ok(.Some(found)) => found,
         .Ok(.None) => return false,

@@ -215,9 +215,8 @@ scope, so its first wait raises.
 sequences of steps side by side. Canceling the workflow reaches each branch
 at its own wait, and the others can go on cleaning up meanwhile.
 
-A branch can't cancel another. Our engine runs one branch as far as it gets
-before it starts the next, so it would learn of the cancel after the other
-branch had run. The other SDKs allow it, because their branches take turns.
+A branch can cancel what another one waits for, as in the other SDKs, because
+branches take turns in the order of time.
 
 The scope comes from `provide`, not from a current scope kept in the engine.
 A kept one would be shared by branches that take turns. effect-temporal met

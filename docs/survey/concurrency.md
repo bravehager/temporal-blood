@@ -73,7 +73,9 @@ Checked with Blood 0.0.26.
   from reading a clock. Pure code can't provide `PoolTasks`.
 - **A helper can't catch what a closure it was given raises.** But a `defer`
   in the helper runs however the closure leaves, and it can call the next
-  closure. That is enough for `temporal.all` to go on to the next branch.
+  closure. That is enough for `temporal.all` to go on to the next branch, and to
+  run one again. But the failure still goes up in the end, so the code around
+  the group has to run again too.
 - **`fork` doesn't help.** A callback's failures can't leave it, and its body
   can raise only one type.
 - **A layer can't be generic.** Handlers have to be a service, with a layer
@@ -98,11 +100,11 @@ Checked with Blood 0.0.26.
 1. **When one branch fails, the rest still finish**, and then the first
    failure in item order is raised. Python's `gather` raises at once. Stopping
    the others needs [cancellation](cancellation.md).
-2. **A branch can't use the workflow's state or receive a signal**, and the
-   workflow task fails with a message that says what to do. One branch runs
-   as far as it can before the next, so it would see changes too early. The
-   other SDKs allow it. The compiler can't refuse it, and a list outside that
-   branches push to has the same problem and isn't detected.
+2. **A branch can use the workflow's state and receive signals**, as in the
+   other SDKs. For that, branches take turns in the order of time, and each runs
+   again from its start after a wait. A variable outside of the branches is no
+   way to share: what a branch did to it isn't undone when it runs again. The
+   compiler can't refuse that.
 3. **A workflow with handlers is a service and a layer.**
    [handlers.md](handlers.md) has the reasons.
 4. **Handlers still running when the main function returns are dropped**, as
