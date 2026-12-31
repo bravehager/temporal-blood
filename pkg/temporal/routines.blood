@@ -1,0 +1,418 @@
+/// The pieces of a workflow's code that take turns: the main function and the
+/// handlers, which are routines, and the branches of `temporal.all` in them.
+///
+/// Blood can't pause a function. So code that has to wait stops, and later runs
+/// again from its start. `internal.Branch.did` makes that come out the same: it
+/// has what the code got the first time. The main function outside of branches
+/// needn't stop: it goes on to the step in which its wait ends.
+///
+/// Nobody runs ahead. In each step the handlers run in the order they began,
+/// then the main function with its branches in item order, and all of them again
+/// until none gets any further. The Rust SDK polls in the same order.
+namespace temporal
+
+/// Something that code did and that has to give the same result when it runs
+/// again.
+@derive(Copy) priv enum Did {
+    Started(Handle)
+    Now(std.time.Timestamp)
+    Suggested(bool)
+    /// Asked whether all handlers have finished.
+    Finished(bool)
+    /// Set the current details, or read them: what it got, by its number.
+    SetDetails
+    ReadDetails(u64)
+    /// Asked for a number that changes while the run goes on.
+    Told(u64)
+    /// Drew these random bits.
+    Drew(u64, u64)
+    /// Used version N of the state.
+    Used(u64)
+    /// `wait_any` gave this index.
+    Picked(u64)
+    /// Received this one of `internal.Past.signals`.
+    Received(u64)
+    /// Got past a `State.wait_until`.
+    Past
+    /// Got past a wait with a time limit, in time or not.
+    InTime(bool)
+    /// Got past a wait for a timer or activity.
+    Waited
+    /// Got `Canceled`: this one of `internal.Context.cancellations`.
+    Canceled(u64)
+    /// Canceled something.
+    Stopped
+    /// Made this scope.
+    Scoped(u64)
+    /// Began this one of `internal.Routine.groups`.
+    Group(u64)
+    /// Got this answer from `patched`.
+    Patched(bool)
+    /// Got this one of `internal.MemoState.reads`.
+    ReadMemo(u64)
+    ChangedMemo
+    /// Got this one of `internal.AttributeState.reads`.
+    ReadAttributes(u64)
+    ChangedAttributes
+    /// Answered a query.
+    Replied
+}
+
+/// The main function, or a handler.
+struct temporal.internal.Routine {
+    /// The handler, in `internal.Context.handlers`. `.None` is the main function.
+    priv handler: Option<u64> = .None
+    /// Its own code, then the branches of its groups.
+    priv branches: Vec<internal.Branch> = [internal.Branch {}]
+    /// The one of `branches` that the code is in.
+    priv at: u64 = 0
+    /// The groups it has begun.
+    priv groups: Vec<internal.Group> = []
+    /// The groups that the code is in, outermost first.
+    priv open: Vec<internal.OpenGroup> = []
+    /// The activity failures it has been given in this run, in order.
+    priv delivered: Vec<Failure> = []
+    /// It has stopped, in this run.
+    priv stopped: bool = false
+    /// It stopped only to run again at once: see `internal.Context.run_again`.
+    priv again: bool = false
+    priv done: bool = false
+}
+
+/// A sequence of calls: a routine's own code, or a branch.
+struct temporal.internal.Branch {
+    /// Where in the code it is. Empty for a routine's own code.
+    priv place: str = ""
+    priv did: Vec<Did> = []
+    /// How much of `did` this run has repeated.
+    priv at: u64 = 0
+    /// What it has stopped for. `.None`: it can run.
+    priv pause: Option<internal.Pause> = .None
+    priv sleep: Option<internal.Sleep> = .None
+    priv done: bool = false
+    priv logging: internal.Logging = internal.Logging {}
+}
+
+/// What stopped code waits for.
+enum temporal.internal.Pause {
+    /// Something, as code of this scope.
+    For(Awaited, Option<u64>)
+    /// The branches of this group.
+    Branches(u64)
+}
+
+/// How long stopped code can't go on, so that it needn't be asked in each step.
+@derive(Copy) struct temporal.internal.Sleep {
+    /// `.None`: for as long as history goes.
+    priv until: Option<u64>
+    /// This holds while `internal.Context.cancels` is the same.
+    priv cancels: u64
+}
+
+/// A group of branches.
+struct temporal.internal.Group {
+    /// In item order, in `internal.Routine.branches`.
+    priv branches: Vec<u64>
+    /// How many haven't ended.
+    priv left: u64
+}
+
+/// A group that the code is in.
+struct temporal.internal.OpenGroup {
+    /// Which one of `internal.Routine.groups`.
+    priv id: u64
+    /// The branch that began it.
+    priv from: u64
+    /// The place of the branch that runs, and the next one to look at.
+    priv running: Option<u64> = .None
+    priv next: u64 = 0
+    /// In this round, some branches weren't run.
+    priv skipped: bool = false
+    /// A branch has stopped since the group was entered.
+    priv stopped: bool = false
+    /// How many times it ran a branch.
+    priv runs: u64 = 0
+}
+
+/// How `internal.Context.next_in_round` goes on.
+@derive(Copy) enum temporal.internal.Round {
+    /// With this branch.
+    Runs(u64)
+    /// Every branch has run to its end.
+    Ended
+    /// Each branch got as far as it can for now. Whether that may let others go
+    /// on.
+    Over(bool)
+}
+
+/// How often a group runs a branch before the main function starts over. Each
+/// run is on the stack until then.
+priv const MAX_NESTED_RUNS: u64 = 1_000
+
+/// The handler that runs, or `.None` in the main function.
+fn temporal.internal.Context.handler(c: internal.Context) -> Option<u64> { c.routines[c.running].handler }
+
+/// Whether the code running now has stopped to wait.
+fn temporal.internal.Context.has_stopped(c: internal.Context) -> bool { c.routines[c.running].stopped }
+
+fn temporal.internal.Context.in_branch(c: internal.Context) -> bool { !c.routines[c.running].open.is_empty() }
+
+/// Whether the code runs again, and hasn't got to where it was.
+fn temporal.internal.Context.repeats(c: internal.Context) -> bool {
+    let r = c.running
+    let b = c.routines[r].at
+    c.routines[r].branches[b].at < c.routines[r].branches[b].did.len()
+}
+
+/// Whether the code may go on to a later step: the main function, unless a
+/// branch of it runs or it only repeats what it did.
+fn temporal.internal.Context.may_advance(c: internal.Context) -> bool { c.running == 0 && !c.has_stopped() && !c.in_branch() && !c.repeats() }
+
+/// Whether what the code does leaves no trace: it has stopped, or may only look.
+priv fn temporal.internal.Context.leaves_no_trace(c: internal.Context) -> bool { c.has_stopped() || c.looks > 0 || c.answering.is_some() || c.validating.is_some() }
+
+/// The next thing that the code did, if it did it before.
+fn temporal.internal.Context.recall(mut c: internal.Context) -> Option<Did> {
+    if c.leaves_no_trace() || !c.repeats() { return .None }
+    let r = c.running
+    let b = c.routines[r].at
+    let i = c.routines[r].branches[b].at
+    c.routines[r].branches[b].at = i + 1
+    .Some(c.routines[r].branches[b].did[i])
+}
+
+/// The same, without going past it.
+fn temporal.internal.Context.next_did(c: internal.Context) -> Option<Did> {
+    if c.leaves_no_trace() || !c.repeats() { return .None }
+    let r = c.running
+    let b = c.routines[r].at
+    .Some(c.routines[r].branches[b].did[c.routines[r].branches[b].at])
+}
+
+/// Notes what the code did, the first time.
+fn temporal.internal.Context.record(mut c: internal.Context, d: Did) {
+    if c.leaves_no_trace() { return }
+    let r = c.running
+    let b = c.routines[r].at
+    c.routines[r].branches[b].did.push(d)
+    c.routines[r].branches[b].at += 1
+}
+
+/// Stops the code. It runs again once `pause` is over.
+fn temporal.internal.Context.stop_for(mut c: internal.Context, move pause: internal.Pause) fails { Suspend } {
+    let r = c.running
+    let b = c.routines[r].at
+    c.routines[r].branches[b].pause = .Some(pause)
+    c.routines[r].stopped = true
+    fail Suspend { reason: "waits" }
+}
+
+/// Stops the code, which can't go on without `what`.
+fn temporal.internal.Context.stop_until(mut c: internal.Context, what: Awaited) fails { Suspend } {
+    let pause = internal.Pause.For(what.clone(), c.scope)
+    if c.may_advance() { c.block(move pause)? } else { c.stop_for(move pause)? }
+}
+
+/// Stops the code, to run it again at once. A stop is on its way through it, or
+/// too many are on the stack, and only a new run gets rid of them.
+priv fn temporal.internal.Context.run_again(mut c: internal.Context) fails { Suspend } {
+    let r = c.running
+    let b = c.routines[r].at
+    c.routines[r].branches[b].pause = .None
+    c.routines[r].stopped = true
+    // If this is in a branch, the group around it runs that again.
+    c.routines[r].again = c.routines[r].open.is_empty()
+    fail Suspend { reason: "again" }
+}
+
+/// Makes routine `r` ready to run from its start.
+fn temporal.internal.Context.start_over(mut c: internal.Context, r: u64) {
+    c.running = r
+    c.routines[r].open = []
+    c.routines[r].delivered = []
+    c.routines[r].again = false
+    c.scope = .Some(0)
+    c.entered = 0
+    c.enter_branch(0)
+}
+
+/// Whether the routine that ran is to run again at once. Then it is ready.
+fn temporal.internal.Engine.starts_over(e: internal.Engine) -> bool {
+    e.ctx.with { c => {
+        let r = c.running
+        if !c.routines[r].again || c.error.is_some() { return false }
+        c.start_over(r)
+        true
+    } }
+}
+
+/// Begins branch `b` of the running routine from its start.
+priv fn temporal.internal.Context.enter_branch(mut c: internal.Context, b: u64) {
+    let r = c.running
+    c.routines[r].at = b
+    c.routines[r].stopped = false
+    c.routines[r].branches[b].at = 0
+    c.routines[r].branches[b].pause = .None
+    c.routines[r].branches[b].sleep = .None
+    c.routines[r].branches[b].logging.lines = 0
+    c.runs += 1
+    c.void_calls = 0
+}
+
+// ---------------------------------------------------------------------------
+// Whether stopped code can go on
+
+/// The step in which branch `b` of routine `r` can go on, as far as history has
+/// it, and at the earliest now. Its condition can look at anything, so only a
+/// run tells whether that is true.
+priv fn temporal.internal.Context.wakes_in(mut c: internal.Context, r: u64, b: u64) -> Option<u64> {
+    if c.routines[r].branches[b].done { return .None }
+    if c.routines[r].branches[b].sleep is .Some(s) && s.cancels == c.cancels && !(s.until is .Some(t) && t <= c.horizon) { return s.until }
+    let until: Option<u64> = match c.routines[r].branches[b].pause {
+        .None | .Some(.For(.Step, _)) => return .Some(c.horizon),
+        .Some(.For(what, scope)) => match c.turn(what, scope) { .GoesOn(next) => next, _ => return .Some(c.horizon) },
+        .Some(.Branches(g)) => return c.first_wakes_in(r, g),
+    }
+    c.routines[r].branches[b].sleep = .Some(internal.Sleep { until, cancels: c.cancels })
+    until
+}
+priv fn temporal.internal.Context.first_wakes_in(mut c: internal.Context, r: u64, g: u64) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..c.routines[r].groups[g].branches.len() { first = sooner(first, c.wakes_in(r, c.routines[r].groups[g].branches[i])) }
+    first
+}
+/// Whether branch `b` of routine `r` can go on now.
+fn temporal.internal.Context.can_go_on(mut c: internal.Context, r: u64, b: u64) -> bool { c.wakes_in(r, b) is .Some(t) && t <= c.horizon }
+
+// ---------------------------------------------------------------------------
+// Groups of branches
+//
+// A group goes in rounds: each runs the branches that can go on, in item order.
+// In the main function, handlers and time get their turn between two rounds. In
+// a handler or in a branch there is one round, and then the code around it stops
+// too.
+//
+// `temporal.all` can't catch what a branch raises, so once a branch has stopped,
+// the code around the group is on its way out, whatever comes of the branches
+// later. When all have ended it runs again from its start, and so do they, to
+// give their results.
+
+/// Begins a group of `n` branches, or comes to it again.
+fn temporal.internal.Context.begin_group(mut c: internal.Context, n: u64) fails { Suspend } {
+    c.halted()?
+    let r = c.running
+    let from = c.routines[r].at
+    let id = if c.recall() is .Some(.Group(g)) { g } else {
+        let place = "${c.routines[r].branches[from].place}/${c.routines[r].branches[from].at}"
+        let first = c.routines[r].branches.len()
+        for i in 0..n { c.routines[r].branches.push(internal.Branch { place: "$place.$i" }) }
+        c.routines[r].groups.push(internal.Group { branches: [first + i for i in 0..n], left: n })
+        let g = c.routines[r].groups.len() - 1
+        c.record(.Group(g))
+        g
+    }
+    c.routines[r].open.push(internal.OpenGroup { id, from })
+}
+
+/// Begins the next round of the main function's group.
+fn temporal.internal.Context.begin_round(mut c: internal.Context) fails { Suspend } {
+    let r = c.running
+    let last = c.routines[r].open.len() - 1
+    if c.routines[r].open[last].runs >= MAX_NESTED_RUNS { let _ = c.close_group(); c.run_again()? }
+    c.routines[r].open[last].next = 0
+    c.routines[r].open[last].skipped = false
+    c.moved = false
+}
+
+/// Leaves the innermost group, and gives which one it is.
+priv fn temporal.internal.Context.close_group(mut c: internal.Context) -> u64 {
+    let r = c.running
+    let last = c.routines[r].open.len() - 1
+    let (id, from) = (c.routines[r].open[last].id, c.routines[r].open[last].from)
+    c.routines[r].open.truncate(last)
+    c.routines[r].at = from
+    id
+}
+
+/// The branch that ran has left, one way or another.
+priv fn temporal.internal.Context.leave_branch(mut c: internal.Context) {
+    let r = c.running
+    let last = c.routines[r].open.len() - 1
+    let .Some(i) = c.routines[r].open[last].running else { return }
+    let b = c.routines[r].at
+    c.routines[r].open[last].running = .None
+    let (stopped, had_ended) = (c.routines[r].stopped, c.routines[r].branches[b].done)
+    c.routines[r].stopped = false
+    if !stopped {
+        c.routines[r].branches[b].done = true
+        if !had_ended { c.routines[r].groups[c.routines[r].open[last].id].left -= 1 }
+        return
+    }
+    if had_ended { c.broken("a branch of temporal.all went another way when it ran again: let branches share the workflow's state, and not a variable outside of them") }
+    c.routines[r].open[last].stopped = true
+    // One that is to run again at once does so before the others.
+    if c.routines[r].branches[b].pause.is_none() { c.routines[r].open[last].next = i }
+}
+
+/// What comes next in the innermost group.
+fn temporal.internal.Context.next_in_round(mut c: internal.Context) -> internal.Round fails { Suspend } {
+    let r = c.running
+    if c.routines[r].open.is_empty() { return .Ended }
+    c.leave_branch()
+    if c.error.is_some() { let _ = c.close_group(); fail Suspend { reason: "error" } }
+    let last = c.routines[r].open.len() - 1
+    let g = c.routines[r].open[last].id
+    let n = c.routines[r].groups[g].branches.len()
+    let all_ended = c.routines[r].groups[g].left == 0
+    while c.routines[r].open[last].next < n {
+        let i = c.routines[r].open[last].next
+        let b = c.routines[r].groups[g].branches[i]
+        c.routines[r].open[last].next = i + 1
+        // Once all have ended, each gives its result.
+        let runs = if all_ended { !c.routines[r].open[last].stopped } else { c.can_go_on(r, b) }
+        if !runs { c.routines[r].open[last].skipped = true; continue }
+        c.routines[r].open[last].running = .Some(i)
+        c.routines[r].open[last].runs += 1
+        c.enter_branch(b)
+        return .Runs(i)
+    }
+    let (skipped, stopped) = (c.routines[r].open[last].skipped, c.routines[r].open[last].stopped)
+    if !skipped && !stopped { let _ = c.close_group(); return .Ended }
+    if c.routines[r].groups[g].left == 0 { let _ = c.close_group(); c.run_again()? }
+    if r == 0 && last == 0 { return .Over(c.moved) }
+    let id = c.close_group()
+    c.stop_for(.Branches(id))?
+    .Ended
+}
+
+/// The next step in which a branch of the main function's group may be able to
+/// go on, when none can now.
+fn temporal.internal.Context.next_change(mut c: internal.Context) -> Option<u64> {
+    let g = c.routines[0].open[0].id
+    // One that waits for a condition looks again in each step.
+    if c.first_wakes_in(0, g) is .Some(t) { .Some(std.num.max(t, c.horizon + 1)) } else { .None }
+}
+
+/// History has nothing more for the main function's group.
+fn temporal.internal.Context.block_group(mut c: internal.Context) fails { Suspend } {
+    let id = c.close_group()
+    c.block(.Branches(id))?
+}
+
+/// Goes to the next step in which a branch may be able to go on, when no
+/// handlers run.
+priv fn temporal.internal.Context.pass_time(mut c: internal.Context) fails { Suspend } {
+    if c.next_change() is .Some(to) && to <= c.past.tasks.len() { c.advance(to)? } else { c.block_group()? }
+}
+
+/// The branch to run next, by its place in the group. `.None` once each has
+/// run to its end.
+fn temporal.internal.Context.next_branch(mut c: internal.Context) -> Option<u64> fails { Suspend } {
+    loop {
+        match c.next_in_round()? {
+            .Runs(i) => return .Some(i),
+            .Ended => return .None,
+            .Over(moved) => { if !moved { c.pass_time()? }; c.begin_round()? },
+        }
+    }
+}
