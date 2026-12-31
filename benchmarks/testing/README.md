@@ -14,6 +14,14 @@ The code: [Python](python), [Go](go), [Rust](rust), [Blood](blood). The versions
 
 ## The result
 
+[TESTING.md](../../docs/TESTING.md#random-tests) has the numbers that we quote. All three machines, in tests a minute:
+
+| Processor | Python | Go | Rust | temporal-blood |
+|---|---|---|---|---|
+| AMD EPYC 7763 | 1,700 | 2,300 | 2,300 | 160,000 |
+| **AMD EPYC 9V74** | **2,100** | **2,900** | **3,100** | **220,000** |
+| AMD EPYC 9V45 | 2,100 | 3,200 | 3,300 | 350,000 |
+
 GitHub measures it every week and shows the table in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml).
 
 ## What it doesn't show
