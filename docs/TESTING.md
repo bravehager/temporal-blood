@@ -859,17 +859,18 @@ The tests that need nothing run in four parts (`tools/test-part.sh`), since comp
 | Tag | Needs |
 |---|---|
 | none | Nothing. Time is simulated |
-| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for one test another on port 7234 that has [commands for workers](#a-server-with-commands-for-workers); skipped without them |
+| `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for two tests another on port 7234 that has [other settings](#the-second-server); skipped without them |
 | `docker` | Docker, and a Temporal server; skipped without them |
 | `slow` | Nothing, but uses the real clock: it waits, or measures how much longer something takes (`tests/speed_tests.blood`) |
 | `record` | A Temporal server; rewrites the fixtures |
 
-### A server with commands for workers
+### The second server
 
-Temporal has [these](DEFINITIONS.md#without-heartbeats) off by default, so the live test that needs them has a server of its own:
+Two live tests need a server with other settings. One is about [commands for workers](DEFINITIONS.md#without-heartbeats), which Temporal has off by default. The other lists workflows until the server turns it away, which would happen to other tests too:
 
 ```sh
 tools/dev-server.sh --port 7234 \
   --dynamic-config-value frontend.WorkerCommandsEnabled=true \
-  --dynamic-config-value system.enableCancelActivityWorkerCommand=true
+  --dynamic-config-value system.enableCancelActivityWorkerCommand=true \
+  --dynamic-config-value frontend.namespaceRPS.visibility=100
 ```
