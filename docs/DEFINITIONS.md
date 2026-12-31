@@ -1753,8 +1753,8 @@ as Go's test environment does, where a worker would retry it.
 
 ### How many polls
 
-A worker keeps five polls for workflow tasks waiting at the server, and one for
-activities. Each brings one task at a time, so with a server that takes long to
+A worker keeps five polls for workflow tasks waiting at the server, and five
+for activities. Each brings one task at a time, so with a server that takes long to
 answer, they limit how much a busy worker gets to do. More of them cost threads
 and connections, also while there is nothing to do. The server can say how many it
 takes:
