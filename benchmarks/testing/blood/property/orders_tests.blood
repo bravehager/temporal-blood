@@ -1,0 +1,123 @@
+namespace bench
+
+/// What goes wrong with an activity: its first `attempts` attempts fail, either
+/// before they do anything or after their work, when only the reply is lost. If
+/// it is `refused`, it fails for good, before it does anything.
+@derive(Copy, Eq, Show) struct Trouble { attempts: u64 = 0, after_work: bool = false, refused: bool = false }
+@derive(Copy, Eq, Show) struct Troubles { reserve: Trouble, charge: Trouble, ship: Trouble, release: Trouble, refund: Trouble, recall: Trouble }
+
+/// The store, the payment provider and the carrier of one order. Every
+/// operation can be repeated. One that is undone can't be done afterward.
+struct Kept {
+    stock: Vec<u64>
+    reserved: Option<Vec<Line>> = .None
+    charges: Vec<u64> = []
+    refunded: u64 = 0
+    shipments: u64 = 0
+    recalled: u64 = 0
+    emails: u64 = 0
+    no_more_reserving: bool = false
+    no_more_charging: bool = false
+    no_more_shipping: bool = false
+}
+fn full() -> std.sync.Mutex<Kept> { std.sync.Mutex.new(Kept { stock: Vec.filled(20, 100u64) }) }
+
+service Shop {
+    fn reserve(order: Order);
+    fn release();
+    fn charge(cents: u64);
+    fn refund();
+    fn ship();
+    fn recall();
+    fn email();
+    fn kept() -> Kept;
+}
+layer Shop.Memory: Shop {
+    let shop: std.sync.Mutex<Kept> = full()
+    fn reserve(order: Order) {
+        shop.with { mut s => if !s.no_more_reserving && s.reserved.is_none() {
+            for line in order.lines { s.stock[line.sku] -= line.quantity }
+            s.reserved = .Some(order.lines.clone())
+        } }
+    }
+    fn release() {
+        shop.with { mut s =>
+            s.no_more_reserving = true
+            for line in s.reserved ?? [] { s.stock[line.sku] += line.quantity }
+            s.reserved = .None
+        }
+    }
+    fn charge(cents: u64) { shop.with { mut s => if !s.no_more_charging && s.charges.is_empty() { s.charges.push(cents) } } }
+    fn refund() { shop.with { mut s => s.no_more_charging = true; s.refunded = sum(s.charges) } }
+    fn ship() { shop.with { mut s => if !s.no_more_shipping && s.shipments == 0 { s.shipments += 1 } } }
+    fn recall() { shop.with { mut s => s.no_more_shipping = true; s.recalled = s.shipments } }
+    fn email() { shop.with { mut s => s.emails += 1 } }
+    fn kept() -> Kept { shop.with { s => s.clone() } }
+}
+fn sum(xs: Vec<u64>) -> u64 { let n: u64 = 0; for x in xs { n += x }; n }
+
+fn meet(t: Trouble, work: () -> ()) needs { temporal.Activity } fails { temporal.Failure } {
+    if t.refused { fail temporal.Failure { non_retryable: true, ..temporal.Failure.from_kind("Refused", "it was refused") } }
+    let fails = temporal.Activity.info().attempt <= t.attempts
+    if !fails || t.after_work { work() }
+    if fails { fail temporal.Failure.application("it failed") }
+}
+layer Work.Troubled(t: Troubles): Work needs { Shop, temporal.Activity } {
+    fn reserve_stock(order: Order) fails { temporal.Failure } { meet(t.reserve) { => Shop.reserve(order) }? }
+    fn release_stock(order_id: str) fails { temporal.Failure } { meet(t.release) { => Shop.release() }? }
+    fn charge_card(charge: Charge) fails { temporal.Failure } { meet(t.charge) { => Shop.charge(charge.cents) }? }
+    fn refund_card(order_id: str) fails { temporal.Failure } { meet(t.refund) { => Shop.refund() }? }
+    fn ship_parcel(order_id: str) fails { temporal.Failure } { meet(t.ship) { => Shop.ship() }? }
+    fn recall_parcel(order_id: str) fails { temporal.Failure } { meet(t.recall) { => Shop.recall() }? }
+    fn send_email(order_id: str) fails { temporal.Failure } { Shop.email() }
+}
+
+// ---------------------------------------------------------------------------
+// Random cases
+
+fn an_order(mut t: std.Tape) -> Order {
+    Order { id: "order-1", lines: [Line { sku: t.pick(20), quantity: t.uint_span(1, 5), cents: t.uint_span(1, 10_000) } for _ in 0..t.uint_span(1, 20)] }
+}
+fn trouble(mut t: std.Tape, can_refuse: bool) -> Trouble {
+    // One in eight is refused.
+    Trouble { attempts: t.pick(4), after_work: t.bool(), refused: can_refuse && t.pick(8) == 7 }
+}
+fn troubles(mut t: std.Tape) -> Troubles {
+    Troubles { reserve: trouble(mut t, true), charge: trouble(mut t, true), ship: trouble(mut t, true), release: trouble(mut t, false), refund: trouble(mut t, false), recall: trouble(mut t, false) }
+}
+
+/// An order, what goes wrong with its activities, and whether the customer
+/// cancels it, at a random moment.
+struct Case { order: Order, troubles: Troubles, is_canceled: bool }
+fn a_case(mut t: std.Tape) -> Case { Case { order: an_order(mut t), troubles: troubles(mut t), is_canceled: t.bool() } }
+
+fn check(order: Order, shop: Kept, end: str) needs { std.test.Asserts } {
+    let total: u64 = 0
+    for line in order.lines { total += line.quantity * line.cents }
+    assert shop.charges.len() <= 1 && shop.shipments <= 1
+    if end == "shipped" {
+        assert shop.shipments == 1 && shop.recalled == 0
+        assert sum(shop.charges) == total && shop.refunded == 0
+        assert shop.reserved == .Some(order.lines.clone())
+    } else {
+        assert shop.shipments == shop.recalled
+        assert sum(shop.charges) == shop.refunded
+        assert shop.stock.all { n => n == 100 }
+    }
+}
+
+test "an order is never left half done" (seed: u64, mut tape: std.Tape) {
+    let case = a_case(mut tape)
+    provide { temporal.testing.Simulated, Shop.Memory, Work.Troubled(case.troubles), Work.Worker } {
+        let h = temporal.testing.simulate_with_client(mut tape, fulfill_order_workflow, case.order, { h => if case.is_canceled { h.cancel("changed my mind")? } }, during: temporal.testing.Conditions {})?
+        check(case.order, Shop.kept(), h.result()?)
+    }
+}
+
+test "an order is never left half done, whatever fails" (seed: u64, mut tape: std.Tape) {
+    let case = a_case(mut tape)
+    provide { temporal.testing.Simulated, Shop.Memory, Work.Troubled(case.troubles), Work.Worker } {
+        let h = temporal.testing.simulate_with_client(mut tape, fulfill_order_workflow, case.order, { h => if case.is_canceled { h.cancel("changed my mind")? } })?
+        check(case.order, Shop.kept(), h.result()?)
+    }
+}
