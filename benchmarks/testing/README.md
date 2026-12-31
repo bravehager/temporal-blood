@@ -64,7 +64,7 @@ A failed test prints a small case with Hypothesis and rapid, and a way to run it
 
 Users have met [the missing list](https://community.temporal.io/t/inability-to-list-workflow-executions-with-test-environment/7471) and [the clock that stands still after an abandoned child](https://community.temporal.io/t/how-can-i-start-and-abandon-a-child-workflow-but-still-make-it-a-skip-time-in-unit-tests/11007) too. Most apps need none of this in a test of a workflow.
 
-So a second, smaller comparison is a delivery whose child workflow keeps a locker until the delivery is over, which only works if the parent close policy does ([Python](python/family), [Blood](blood/family)). There Python needs Temporal's dev server, which waits in real time. The waits in the workflow are short, and 100 deliveries run at once, as that server has no trouble with it. Don't compare it with the order: nobody has to use the dev server for that one.
+So a second, smaller comparison is a delivery whose child workflow keeps a locker until the delivery is over, which only works if the parent close policy does ([Python](python/family), [Blood](blood/family)). There Python needs Temporal's dev server, which waits in real time. The waits in the workflow are short. That server runs many workflows at once without trouble, so there is one for each core, with 200 deliveries at once. That was the quickest of what we tried, and over a hundred times as quick as one delivery after another. Don't compare it with the order: nobody has to use the dev server for that one.
 
 ### Two problems with the time-skipping server
 

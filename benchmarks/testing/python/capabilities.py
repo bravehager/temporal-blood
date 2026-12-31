@@ -192,13 +192,13 @@ class Trials:
     async def clock_after_child(self):
         """Skipping time while a child outlives its parent"""
         if not self.skips:
-            return "real time", "real time"
+            return "", ""
         await self.after_parent("ABANDON")
         try:
             await asyncio.wait_for(self.env.sleep(600), PATIENCE / 2)
         except asyncio.TimeoutError:
-            return "it waits in real time", "time is skipped"
-        return "time is skipped", "time is skipped"
+            return "in real time", "skipped"
+        return "skipped", "skipped"
 
     async def continue_as_new(self):
         """Continue-as-new"""

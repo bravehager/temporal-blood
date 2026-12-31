@@ -18,6 +18,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import property_report
@@ -29,7 +30,8 @@ CORES = os.cpu_count()
 PYTHON_PARTS = 2 * CORES
 FIRST_BUG = 100_000  # more cases than any setup needs to find a planted bug
 PATIENCE = 180  # seconds for a planted bug
-SHRINKING = 3  # starts in which the whole command is waited for
+SHRINKING = 3  # starts, in one process, whose search for a smaller case is waited for
+SMALLER = 120  # seconds for that
 OURS = "an order is never left half done"
 OUR_STEPS = "an order canceled at any step"
 OUR_FAULTS = "whatever fails, no order is left half done"
@@ -80,25 +82,29 @@ def all_pass(setup, cases, work):
     return {"seconds": seconds, "cases": ran}
 
 
-def first_failure(setup, work, whole=False):
+def first_failure(setup, work, smaller=False):
     """Seconds and cases until a case fails, counted over all processes. Blood
-    ends there by itself. The others go on to look for a smaller case, and are
-    stopped, unless the `whole` command is wanted."""
+    ends there by itself. The others go on to look for a `smaller` case, and are
+    stopped, unless that is wanted."""
     tally = work / "tally"
     with tempfile.TemporaryFile("w+") as out:
         start = time.perf_counter()
         process = setup.start(FIRST_BUG, tally, out)
         while process.poll() is None:
             took = time.perf_counter() - start
-            if took > PATIENCE or not setup.blood and not whole and b"F" in tally.read_bytes():
+            if took > PATIENCE or not setup.blood and b"F" in tally.read_bytes():
                 break
             time.sleep(0.005)
-        took, over = time.perf_counter() - start, process.poll() is not None
+        took = time.perf_counter() - start
+        if smaller:
+            try:
+                process.wait(SMALLER)
+            except subprocess.TimeoutExpired:
+                pass
+        ended, over = time.perf_counter() - start, process.poll() is not None
         stop(process)
         out.seek(0)
         output = out.read()
-    if whole:
-        return {"seconds": took, "over": over}
     if setup.blood:
         found = re.search(r"fail cases=(\d+) ", output)
         if not found:
@@ -107,7 +113,9 @@ def first_failure(setup, work, whole=False):
     said = tally.read_bytes()
     if b"F" not in said:
         raise SystemExit(f"no planted bug was found\n{output[-6000:]}")
-    return {"seconds": took, "cases": said.index(b"F") + 1}
+    first = said.index(b"F")
+    found = {"seconds": took, "cases": first + 1}
+    return {**found, "smaller_seconds": ended - took, "smaller_cases": len(said) - first - 1, "over": over} if smaller else found
 
 
 def prepare(work, seeds):
@@ -131,8 +139,9 @@ def prepare(work, seeds):
     broken = python_project("orders-broken", "property")
     change_first(broken / "orders.py", r" *undo\.append\(Activities\.recall_parcel\)\n", "")
     planted["python-skip"] = Setup(broken, env, pytest(PYTHON_PARTS))
+    planted["python-skip-one"] = Setup(broken, env, pytest(1))
     deliveries = python_project("deliveries", "family")
-    setups["python-local"] = Setup(deliveries, env, pytest(1, "local", at_once=100))
+    setups["python-local"] = Setup(deliveries, env, pytest(CORES, "local", at_once=200))
     setups["python-local-one"] = Setup(deliveries, env, pytest(1, "local"))
 
     env = bench.go_env(work)
@@ -153,7 +162,7 @@ def prepare(work, seeds):
     setups["go"], setups["go-one"] = Setup(orders, env, go(CORES)), Setup(orders, env, go(1))
     broken = go_project("orders-broken")
     change_first(broken / "orders.go", r".*undo = append\(undo, shop\.RecallParcel\)\n", "")
-    planted["go"] = Setup(broken, env, go(CORES))
+    planted["go"], planted["go-one"] = Setup(broken, env, go(CORES)), Setup(broken, env, go(1))
     late = go_project("orders-late")
     change_first(late / "orders.go", r'.*s\.closed\["charge"\] = true\n', "")
     setups["go-late-charge"] = Setup(late, env, go(CORES))
@@ -178,8 +187,12 @@ def prepare(work, seeds):
         def command(cases):
             return ["blood", "test", "-k", selection, *arguments, "--seeds", f"{seeds.randrange(1 << 40)}:{cases}"], {}
 
-        return Setup(path, {**env, "XDG_CACHE_HOME": str(cache)}, command, blood=True)
+        own = {**env, "XDG_CACHE_HOME": str(cache)}
+        # Compiles it. A planted bug may show already.
+        compiling.append(pool.submit(bench.run, command(1)[0], path, own))
+        return Setup(path, own, command, blood=True)
 
+    pool, compiling = ThreadPoolExecutor(3), []
     no_recall = ("orders.blood", r".*Work\.execute_recall_parcel.*\n")
     late_charge = ("orders_tests.blood", r"s\.no_more_charging = true; ")
     checked("property")
@@ -191,6 +204,8 @@ def prepare(work, seeds):
         planted[f"blood{how}"] = blood(f"no-recall{how}", "property", OURS, *arguments, without=no_recall)
     planted["blood-faults-release"] = blood("late-charge", "property", OUR_FAULTS, "--release", without=late_charge)
     setups["blood-late-charge"] = blood("late-charge-plain", "property", OURS, "--release", without=late_charge)
+    for compiled in compiling:
+        compiled.result()
     return setups, planted, versions
 
 
@@ -204,10 +219,11 @@ CASES = {
     "blood-release": (100, 1000, 10_000),
     "blood-steps-release": (1000,),
     "blood-faults": (1000,),
-    "blood-faults-release": (100, 1000, 10_000),
-    "python-local": (100, 300),
-    "blood-family": (100, 300),
-    "blood-family-release": (100, 300),
+    "blood-faults-release": (100, 1000),
+    # 200 at once for each core, so these are one and two examples of Hypothesis.
+    "python-local": (200 * CORES, 400 * CORES),
+    "blood-family": (200 * CORES, 400 * CORES),
+    "blood-family-release": (200 * CORES, 400 * CORES),
 }
 
 
@@ -228,7 +244,7 @@ def main():
         setups, planted, versions = prepare(work, random.Random(seed))
         # Compiles, and warms up. The late charge has to go unnoticed without faults.
         for name, setup in setups.items():
-            cases = 5 if name.endswith("local-one") else 100 if name.startswith("python") else 1000
+            cases = 5 if name == "python-local-one" else CASES[name][0] if name in CASES else 1000
             log(f"  {all_pass(setup, cases, work)['seconds']:7.2f} s  {name}, {cases} cases, not counted")
         for name, setup in planted.items():
             found = first_failure(setup, work)
@@ -244,15 +260,13 @@ def main():
         # In real time, one after another: once is enough to see it.
         rates["python-local-one"] = {"20": [all_pass(setups["python-local-one"], 20, work)]}
 
-        found, whole = {name: [] for name in planted}, {name: [] for name in planted if not planted[name].blood}
+        found = {name: [] for name in planted}
         for number in range(options.starts):
             log(f"Start {number + 1} of {options.starts}")
-            turn = list(planted)
+            turn = [name for name in planted if number < SHRINKING or not name.endswith("-one")]
             order.shuffle(turn)
             for name in turn:
-                found[name].append(first_failure(planted[name], work))
-                if name in whole and number < SHRINKING:
-                    whole[name].append(first_failure(planted[name], work, whole=True))
+                found[name].append(first_failure(planted[name], work, smaller=name.endswith("-one")))
         log("Trying what the time-skipping server can do")
         python, env = Path(setups["python-skip"].command(1)[0][0]), setups["python-skip"].env
         can = json.loads(sh(python, HERE / "python" / "capabilities.py", env=env).splitlines()[-1])
@@ -268,8 +282,7 @@ def main():
         "seed": seed,
         "rates": rates,
         "found": found,
-        "whole": whole,
-        "patience": PATIENCE,
+        "smaller_limit": SMALLER,
         "python_parts": PYTHON_PARTS,
         "capabilities": can,
         "total_seconds": time.monotonic() - bench.BEGAN,

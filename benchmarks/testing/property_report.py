@@ -27,7 +27,7 @@ FAULTS = {
     "blood-faults": ("temporal-blood", "the same without `--release`"),
 }
 DELIVERIES = {
-    "python-local": ("Python, dev server in real time", "100 deliveries at once"),
+    "python-local": ("Python, dev server in real time", "{cores} processes, each with a server of its own and 200 deliveries at once"),
     "python-local-one": ("Python, dev server in real time", "one after another"),
     "blood-family-release": ("temporal-blood, `--release`", "`blood test --seeds`, on all cores"),
     "blood-family": ("temporal-blood", "the same without `--release`"),
@@ -91,10 +91,21 @@ def rates(raw, rows, sizes=(100, 1000, 10_000)):
         measured = raw["rates"][key]
         line = [name, how.format(parts=raw["python_parts"], cores=raw["machine"]["cores"]), f"**{rounded(per_minute(measured))}**" + ("*" if len(measured) == 1 else "")]
         for cases in sizes:
+            if cases < min(map(int, measured)):
+                line.append("-")
+                continue
             took, is_calculated = seconds_for(measured, cases)
             line.append(f"({time_of(took)})" if is_calculated else one_or_spread(seconds(measured[str(cases)])))
         lines.append(line)
     return table(["Setup", "How", "Cases per minute", *(f"{n:,} cases" for n in sizes)], lines)
+
+
+def smaller(searches, limit):
+    """What looking for a smaller case took, in one process."""
+    over = sorted(s["smaller_seconds"] for s in searches if s["over"])
+    says = f"{', '.join(number(x) for x in over)} s" if over else ""
+    rest = len(searches) - len(over)
+    return says + (", " if over and rest else "") + (f"{rest} of {len(searches)} not over after {limit} s" if rest else "")
 
 
 def found(raw, rows):
@@ -103,14 +114,10 @@ def found(raw, rows):
         starts = raw["found"][key]
         low, middle, high = quartiles([s["cases"] for s in starts])
         line = [name, spread([s["seconds"] for s in starts]), f"**{middle:.0f}** ({low:.0f} to {high:.0f}), at most {max(s['cases'] for s in starts)}"]
-        if key in raw["whole"]:
-            over = [s["seconds"] for s in raw["whole"][key] if s["over"]]
-            all_starts = len(raw["whole"][key])
-            line.append((f"{len(over)} of {all_starts} were over within {raw['patience']} s" + (f", after {', '.join(number(s) for s in sorted(over))} s" if over else "")))
-        else:
-            line.append("ends at the first failure")
+        searches = raw["found"].get(f"{key}-one")
+        line.append(smaller(searches, raw["smaller_limit"]) if searches else "doesn't")
         lines.append(line)
-    return table(["Setup", "Until a case fails", "Cases until then", "Then looking for a smaller case"], lines)
+    return table(["Setup", "Until a case fails", "Cases until then", "Then looking for a smaller case, in one process"], lines)
 
 
 def short(raw):
@@ -124,7 +131,7 @@ def short(raw):
 - **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {number(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["blood-release"], 10_000)[0])}.
 - **Go's test environment** tries about {rounded(go)} a minute. It has no server and no history, so it checks less, and it is the quickest.
 - **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["blood-release"][0])} s and {bug["blood-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
-- **Where a full server is needed**, Python with the dev server tries about {rounded(dev)} deliveries a minute, 100 at once, and temporal-blood {rounded(family)}."""
+- **Where a full server is needed**, Python with the dev server tries about {rounded(dev)} deliveries a minute, {200 * raw["machine"]["cores"]} at once, and temporal-blood {rounded(family)}."""
 
 
 def capabilities(raw):
@@ -135,13 +142,12 @@ def capabilities(raw):
 
 
 def as_csv(raw):
-    lines = ["part,setup,cases,sample,seconds,cases_until_failure"]
+    lines = ["part,setup,cases,sample,seconds,cases_that_ran"]
     for key, sizes in raw["rates"].items():
-        lines += [f"rate,{key},{n},{i},{s['seconds']:.3f}," for n, samples in sizes.items() for i, s in enumerate(samples)]
+        lines += [f"rate,{key},{n},{i},{s['seconds']:.3f},{s['cases']}" for n, samples in sizes.items() for i, s in enumerate(samples)]
     for key, starts in raw["found"].items():
         lines += [f"first_failure,{key},,{i},{s['seconds']:.3f},{s['cases']}" for i, s in enumerate(starts)]
-    for key, starts in raw["whole"].items():
-        lines += [f"smaller_case_{'done' if s['over'] else 'stopped'},{key},,{i},{s['seconds']:.3f}," for i, s in enumerate(starts)]
+        lines += [f"smaller_case_{'done' if s['over'] else 'stopped'},{key},,{i},{s['smaller_seconds']:.3f},{s['smaller_cases']}" for i, s in enumerate(starts) if "over" in s]
     return "\n".join(lines) + "\n"
 
 
@@ -188,7 +194,7 @@ A second bug is in an activity: a refund doesn't stop a charge that comes after 
 
 A delivery whose child workflow keeps a locker, and frees it once the delivery is over. That is the child's `parent_close_policy`, which the time-skipping server ignores. So Python needs the dev server, which waits in real time. The waits are short: up to half a second, and up to two retries that it rounds up to about a second.
 
-{rates(raw, DELIVERIES, sizes=(100, 300, 1000))}
+{rates(raw, DELIVERIES, sizes=tuple(sorted(map(int, raw["rates"]["python-local"]))))}
 
 ## What the time-skipping server can do
 
