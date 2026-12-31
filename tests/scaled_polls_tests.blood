@@ -1,0 +1,338 @@
+/// Workers whose number of polls changes: their real loops, on virtual time,
+/// against a stand-in for the server that advises them.
+namespace temporal.scaled_polls_tests
+
+/// The polls that wait and the tasks that aren't answered, seen from the server.
+@derive(Eq, Show) priv struct Desk {
+    pub given: u64 = 0
+    pub answered: u64 = 0
+    pub polls: u64 = 0
+    pub most_polls: u64 = 0
+    /// The same for the worker's own queue.
+    pub own_polls: u64 = 0
+    pub most_own_polls: u64 = 0
+    /// Polls that came with no slot left for what they might bring.
+    pub polls_when_full: u64 = 0
+    /// The most polls that the worker said it wanted at one queue.
+    pub most_wanted: i32 = 0
+    /// Polls that were to come back sooner than others.
+    pub short_polls: u64 = 0
+    /// It has said that it stops, and polls that came after that.
+    pub stopped: bool = false
+    pub polls_after: u64 = 0
+}
+
+priv service Desks { fn with(change: |mut Desk| -> ()); fn seen() -> Desk; }
+priv fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk {}) }
+priv layer Desks.Memory: Desks {
+    let desk: std.sync.Mutex<Desk> = new_desk()
+    fn with(change: |mut Desk| -> ()) { desk.with { mut d => change(mut d) } }
+    fn seen() -> Desk { desk.with { d => d.clone() } }
+}
+
+/// What the server does.
+@derive(Copy, Eq, Show) priv struct Plan {
+    /// There are tasks for this long, as fast as polls come.
+    pub busy: std.time.Duration
+    /// Then, for this long, it refuses polls as it has too much to do.
+    pub refuses: std.time.Duration = std.time.seconds(0)
+    /// The tasks come with the advice to poll more.
+    pub advises: bool = true
+    /// The namespace says that it gives advice.
+    pub says_so: bool = true
+    /// How long the worker takes for a task, and how many it may have.
+    pub work: std.time.Duration = std.time.seconds(0)
+    pub slots: u64 = 100
+}
+
+priv fn pause(d: std.time.Duration) needs { std.tasks.Tasks } { let _ = (try std.tasks.sleep(d)).is_ok() }
+
+/// The advice for a poll, or `.None` if it finds nothing. One that finds a task
+/// takes 50 ms, and one that doesn't 10 seconds, or `limit`. `began` is when the first came.
+priv fn answer_poll(plan: Plan, began: std.time.Timestamp, own: bool, wanted: i32, limit: Option<std.time.Duration>) -> Option<Option<temporal.api.taskqueue.v1.PollerScalingDecision>> needs { Desks, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    Desks.with { mut d =>
+        if d.given - d.answered + d.polls >= plan.slots { d.polls_when_full += 1 }
+        if d.stopped { d.polls_after += 1 }
+        if limit.is_some() { d.short_polls += 1 }
+        d.polls += 1
+        d.most_polls = std.num.max(d.most_polls, d.polls)
+        if own { d.own_polls += 1; d.most_own_polls = std.num.max(d.most_own_polls, d.own_polls) }
+        d.most_wanted = std.num.max(d.most_wanted, wanted)
+    }
+    defer Desks.with { mut d => d.polls -= 1; if own { d.own_polls -= 1 } }
+    pause(std.time.millis(50))
+    let at = std.time.between(began, std.sys.Clock.wall())
+    if at < plan.busy && !Desks.seen().stopped {
+        Desks.with { mut d => d.given += 1 }
+        return .Some(if plan.advises { .Some(temporal.api.taskqueue.v1.PollerScalingDecision { poll_request_delta_suggestion: 1 }) } else { .None })
+    }
+    if at.ns < plan.busy.ns + plan.refuses.ns { fail temporal.Error { kind: .ResourceExhausted, message: "too many" } }
+    pause(if limit is .Some(l) { l } else { std.time.seconds(10) })
+    .None
+}
+
+priv fn advised_workflow_poll(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: Option<std.time.Duration>, plan: Plan, began: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Desks, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let own = req.task_queue is .Some(q) && q.kind == .Sticky
+    let .Some(advice) = answer_poll(plan, began, own, (req.poller_pool_info ?? temporal.api.taskqueue.v1.PollerPoolInfo {}).target_pollers, limit)? else { return .None }
+    let run = "run-${Desks.seen().given}-$own-${std.sys.Clock.now()}-${std.tasks.job_id()}"
+    // The rest of the history takes the worker as long as its work.
+    .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
+        task_token: std.bytes.of_str(run), attempt: 1, started_event_id: 1, next_page_token: std.bytes.of_str("more"), poller_scaling_decision: advice,
+        workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: run.clone(), run_id: run }),
+    })
+}
+
+priv fn advised_activity_poll(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: Option<std.time.Duration>, plan: Plan, began: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { Desks, std.tasks.Tasks, std.sys.Clock } fails { temporal.Error } {
+    let .Some(advice) = answer_poll(plan, began, false, (req.poller_pool_info ?? temporal.api.taskqueue.v1.PollerPoolInfo {}).target_pollers, limit)? else { return .None }
+    .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: std.bytes.of_str("${Desks.seen().given}"), activity_type: .Some(temporal.api.common.v1.ActivityType { name: "work" }), attempt: 1, poller_scaling_decision: advice })
+}
+
+priv layer temporal.Frontend.Advising(plan: Plan): temporal.Frontend needs { temporal.Frontend, Desks, std.tasks.Tasks, std.sys.Clock } {
+    let began: std.time.Timestamp = clock_now()
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { advised_workflow_poll(req, .None, plan, began)? }
+    fn poll_workflow_task_queue_within(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { advised_workflow_poll(req, .Some(limit), plan, began)? }
+    fn get_workflow_execution_history(req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse fails { temporal.Error } {
+        pause(plan.work)
+        temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events: [temporal.api.history.v1.HistoryEvent { event_id: 1, event_type: .WorkflowTaskStarted }] }) }
+    }
+    // The tasks are of no workflow the worker knows, so it fails them.
+    fn respond_workflow_task_failed(req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest) fails { temporal.Error } { Desks.with { mut d => d.answered += 1 } }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { advised_activity_poll(req, .None, plan, began)? }
+    fn poll_activity_task_queue_within(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { advised_activity_poll(req, .Some(limit), plan, began)? }
+    fn respond_activity_task_completed(req: temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest) fails { temporal.Error } { Desks.with { mut d => d.answered += 1 } }
+    fn describe_namespace(req: temporal.api.workflowservice.v1.DescribeNamespaceRequest) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse fails { temporal.Error } {
+        temporal.api.workflowservice.v1.DescribeNamespaceResponse { namespace_info: .Some(temporal.api.namespace.v1.NamespaceInfo { capabilities: .Some(temporal.api.namespace.v1.NamespaceInfo_Capabilities { poller_autoscaling: plan.says_so }) }) }
+    }
+    fn shutdown_worker(req: temporal.api.workflowservice.v1.ShutdownWorkerRequest) fails { temporal.Error } { Desks.with { mut d => d.stopped = true } }
+    ..
+}
+priv fn clock_now() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
+priv layer temporal.Activities.Working(work: std.time.Duration): temporal.Activities needs { std.tasks.Tasks } {
+    fn execute(activity_type: str, args: Vec<temporal.Payload>, attempt: u64) -> temporal.Payload fails { temporal.Failure, temporal.Canceled, temporal.WillCompleteAsync } { pause(work); temporal.text("done") }
+}
+
+/// Forks take turns here. A worker has a queue of its own only where they run
+/// beside each other, which this says they do.
+priv layer std.tasks.Tasks.SideBySide: std.tasks.Tasks needs { std.tasks.Tasks } { fn width() -> u64 { 2 } .. }
+
+@derive(Copy, Eq, Show) priv enum Kind { WorkflowTasks, Activities }
+
+/// Runs a worker with these polls for `run_for`, and then until it has stopped.
+/// Gives how many polls there were after each of `looks`, and the server's desk
+/// in the end.
+priv fn polls_after(kind: Kind, polls: temporal.PollerBehavior, plan: Plan, looks: [std.time.Duration], run_for: std.time.Duration) -> (Vec<u64>, Desk) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    provide { std.Log.Null, temporal.Metrics.None, Desks.Memory, temporal.Activity.Live, temporal.Activities.Working(plan.work), temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.Frontend.Advising(plan) } {
+        let stop = std.tasks.CancelSource.new()
+        let options = temporal.WorkerOptions { max_outstanding_workflow_tasks: plan.slots, max_concurrent_activities: plan.slots, workflow_task_poller_behavior: polls, activity_task_poller_behavior: polls }
+        let seen: Vec<u64> = []
+        let report = scope {
+            let worker = fork { match kind {
+                .WorkflowTasks => temporal.internal.poll_workflow_tasks(temporal.NoWorkflows {}, "q", "w", stop.token(), options, "key"),
+                .Activities => temporal.internal.poll_activity_tasks("q", "w", stop.token(), options, "key"),
+            } }
+            let past = std.time.seconds(0)
+            for at in looks { pause(std.time.nanos((at.ns - past.ns).to_u64())); past = at; seen.push(Desks.seen().polls) }
+            pause(std.time.nanos((run_for.ns - past.ns).to_u64()))
+            stop.cancel()
+            worker.join_ok()
+        }
+        stop.close()
+        let d = Desks.seen()
+        std.test.assert_eq("tasks it reports", report.tasks, d.given)
+        std.test.assert_eq("tasks it answered", d.answered, d.given)
+        std.test.assert_eq("errors", report.errors.len(), 0u64)
+        std.test.assert_eq("polls left", d.polls, 0u64)
+        std.test.assert_eq("polls without a slot", d.polls_when_full, 0u64)
+        std.test.assert_eq("polls after it stopped", d.polls_after, 0u64)
+        (seen, d)
+    }
+}
+
+priv const WIDE: temporal.PollerBehavior = .Autoscaling { minimum: 2, maximum: 20, initial: 4 }
+
+test "polls grow under load, up to the maximum, and shrink to the minimum when idle" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.internal.SeededRandom } { for kind in [Kind.WorkflowTasks, Kind.Activities] {
+        let (seen, d) = polls_after(kind, WIDE, Plan { busy: std.time.millis(600) }, [std.time.millis(10), std.time.seconds(35)], std.time.seconds(36))
+        std.test.assert_eq("at first", seen[0], 4u64)
+        std.test.assert_eq("under load", d.most_polls, 20u64)
+        std.test.assert_eq("wanted under load", d.most_wanted, 20i32)
+        std.test.assert_eq("idle", seen[1], 2u64)
+        assert d.short_polls > 0
+    } }
+}
+
+test "a worker with a queue of its own scales the polls of both" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.tasks.Tasks.SideBySide, temporal.testing.internal.SeededRandom } {
+        let (seen, d) = polls_after(.WorkflowTasks, WIDE, Plan { busy: std.time.millis(600) }, [std.time.millis(10), std.time.seconds(35)], std.time.seconds(36))
+        std.test.assert_eq("at first, and idle", seen, [8, 4])
+        std.test.assert_eq("under load, at its own", d.most_own_polls, 20u64)
+        std.test.assert_eq("under load, at both", d.most_polls, 40u64)
+    }
+}
+
+test "however many polls are wanted, each has a slot" (seed: u64) {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.tasks.Tasks.SideBySide, temporal.testing.internal.SeededRandom } {
+        std.tasks.fiber_seed(seed)
+        for kind in [Kind.WorkflowTasks, Kind.Activities] {
+            let (_, d) = polls_after(kind, .Autoscaling { minimum: 5, maximum: 20, initial: 10 }, Plan { busy: std.time.seconds(3), work: std.time.millis(300), slots: 3 }, [], std.time.seconds(20))
+            std.test.assert_eq("$kind: polls", d.most_polls, 3u64)
+            assert d.given > 10
+            // The last slot is kept for the queue without a poll.
+            if kind == .WorkflowTasks { assert d.most_own_polls >= 1 && d.most_own_polls < 3 }
+        }
+    }
+}
+
+test "a worker stops cleanly while its polls grow" (seed: u64) {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.tasks.Tasks.SideBySide, temporal.testing.internal.SeededRandom } {
+        std.tasks.fiber_seed(seed)
+        for kind in [Kind.WorkflowTasks, Kind.Activities] {
+            let ms = [0i64, 1, 60, 90, 130, 170, 260, 400][seed % 8]
+            let _ = polls_after(kind, WIDE, Plan { busy: std.time.seconds(5), work: std.time.millis(70) }, [], std.time.millis(ms))
+        }
+    }
+}
+
+test "a server that is overloaded gets fewer polls" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.internal.SeededRandom } { for kind in [Kind.WorkflowTasks, Kind.Activities] {
+        let (seen, d) = polls_after(kind, WIDE, Plan { busy: std.time.millis(600), refuses: std.time.seconds(30) }, [std.time.seconds(29)], std.time.seconds(40))
+        std.test.assert_eq("under load", d.most_polls, 20u64)
+        // Each of the two waits for some seconds between its polls.
+        assert seen[0] <= 2
+    } }
+}
+
+test "polls stay where no server says that it gives advice" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.internal.SeededRandom } {
+        let (seen, _) = polls_after(.WorkflowTasks, WIDE, Plan { busy: std.time.millis(200), advises: false, says_so: false }, [std.time.seconds(45)], std.time.seconds(46))
+        std.test.assert_eq("idle", seen, [4])
+        // One that only does so with a task counts from then on.
+        let (later, _) = polls_after(.WorkflowTasks, WIDE, Plan { busy: std.time.millis(200), says_so: false }, [std.time.seconds(75)], std.time.seconds(76))
+        std.test.assert_eq("idle after advice", later, [2])
+    }
+}
+
+test "a fixed number of polls for activities stays fixed" {
+    provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.internal.SeededRandom } {
+        for n in [1u64, 3] {
+            let (seen, d) = polls_after(.Activities, .SimpleMaximum(n), Plan { busy: std.time.seconds(1) }, [std.time.seconds(30)], std.time.seconds(31))
+            std.test.assert_eq("idle, and at most", [seen[0], d.most_polls], [n, n])
+        }
+    }
+}
+
+/// Refuses every poll for good, a while after it came.
+priv layer temporal.Frontend.RefusingAll: temporal.Frontend needs { temporal.Frontend, std.tasks.Tasks } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { pause(std.time.seconds(1)); fail temporal.Error { kind: .NotFound, message: "no such namespace" } }
+    fn poll_workflow_task_queue_within(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { pause(std.time.seconds(1)); fail temporal.Error { kind: .NotFound, message: "no such namespace" } }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { pause(std.time.seconds(1)); fail temporal.Error { kind: .NotFound, message: "no such namespace" } }
+    fn poll_activity_task_queue_within(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { pause(std.time.seconds(1)); fail temporal.Error { kind: .NotFound, message: "no such namespace" } }
+    ..
+}
+
+test "a poll that is refused for good stops all of them, with one error" {
+    provide { std.Log.Null, std.tasks.SimClock, std.tasks.Tasks.Deterministic, temporal.testing.internal.SeededRandom, temporal.Worker.Live, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.Frontend.RefusingAll } {
+        for kind in [Kind.WorkflowTasks, Kind.Activities] {
+            let options = temporal.WorkerOptions { workflow_task_poller_behavior: WIDE, activity_task_poller_behavior: WIDE }
+            let report = scope {
+                let stop = std.tasks.scope_token()
+                match kind {
+                    .WorkflowTasks => temporal.internal.poll_workflow_tasks(temporal.NoWorkflows {}, "q", "w", stop, options),
+                    .Activities => temporal.internal.poll_activity_tasks("q", "w", stop, options),
+                }
+            }
+            assert report.stopped
+            std.test.assert_eq("$kind", [e.message.clone() for e in report.errors], ["no such namespace"])
+        }
+    }
+}
+
+test "a worker's heartbeats say how many polls it should have" {
+    provide { std.Log.Null, temporal.Metrics.None, std.tasks.SimClock, std.tasks.Tasks.Deterministic, std.tasks.Tasks.SideBySide, temporal.testing.internal.SeededRandom, Desks.Memory, temporal.Activity.Live, temporal.Activities.Working(std.time.seconds(0)), temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, temporal.Frontend.Advising(Plan { busy: std.time.millis(600) }), temporal.internal.Frontend.WithHeartbeats(std.time.seconds(5), "g") } {
+        let stop = std.tasks.CancelSource.new()
+        let seen: Vec<str> = []
+        scope {
+            let worker = fork { temporal.internal.poll_workflow_tasks(temporal.NoWorkflows {}, "q", "w", stop.token(), temporal.WorkerOptions { workflow_task_poller_behavior: WIDE }, "key") }
+            for ms in [10u64, 590, 35_000] {
+                pause(std.time.nanos(ms * 1_000_000))
+                temporal.Frontend.worker_heartbeats { mut h => if h.tally("key") is .Some(t) { seen.push("${t.workflow_polls.most} ${t.sticky_polls.most} ${t.sticky_polls.is_autoscaling} ${t.activity_polls.is_autoscaling}") } }
+            }
+            stop.cancel()
+            let _ = worker.join_ok()
+        }
+        stop.close()
+        std.test.assert_eq("at first, under load, and idle", seen, ["4 4 true false", "20 20 true false", "2 2 true false"])
+    }
+}
+
+/// Gives a task to each poll, and notes its limit.
+priv layer temporal.Frontend.Giving: temporal.Frontend needs { temporal.Frontend, Limits } {
+    fn poll_workflow_task_queue(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { given_workflow_task(req, .None) }
+    fn poll_workflow_task_queue_within(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> fails { temporal.Error } { given_workflow_task(req, .Some(limit)) }
+    fn poll_activity_task_queue(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { given_activity(req, .None) }
+    fn poll_activity_task_queue_within(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: std.time.Duration) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> fails { temporal.Error } { given_activity(req, .Some(limit)) }
+    ..
+}
+priv fn given_workflow_task(req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, limit: Option<std.time.Duration>) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { Limits } {
+    Limits.add("${req.deployment_options.is_some()} ${in_seconds(limit)}")
+    .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse { task_token: [1], workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w", run_id: "r" }) })
+}
+priv fn given_activity(req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, limit: Option<std.time.Duration>) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { Limits } {
+    Limits.add("${req.deployment_options.is_some()} ${in_seconds(limit)}")
+    .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse { task_token: [2], activity_id: "a", input: .Some(temporal.api.common.v1.Payloads { payloads: [temporal.api.common.v1.Payload { data: [1] }] }) })
+}
+priv fn in_seconds(limit: Option<std.time.Duration>) -> str { if limit is .Some(l) { "${l.ns / 1_000_000_000} s" } else { "no limit" } }
+
+/// What the layers did, in order.
+priv shareable service Limits { fn add(what: str); fn all() -> Vec<str>; }
+priv fn nothing_done() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+priv layer Limits.Memory: Limits {
+    let done: std.sync.Mutex<Vec<str>> = nothing_done()
+    fn add(what: str) { done.with { mut d => d.push(what.clone()) } }
+    fn all() -> Vec<str> { done.with { d => d.clone() } }
+}
+priv layer temporal.internal.CrashNotes.Heard: temporal.internal.CrashNotes needs { Limits } {
+    fn server(s: temporal.internal.NotedServer) {}
+    fn worker(w: temporal.internal.NotedWorker) {}
+    fn add(t: temporal.internal.NotedTask) { Limits.add("noted") }
+    fn done(token: Vec<u8>) {}
+}
+priv layer temporal.PayloadCodec.Heard: temporal.PayloadCodec needs { Limits } {
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { payloads.clone() }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } { Limits.add("decoded"); payloads.clone() }
+}
+priv layer temporal.testing.internal.Chaos.Counting: temporal.testing.internal.Chaos needs { Limits } {
+    fn strikes(f: temporal.testing.internal.Fault) -> bool { Limits.add("could fail"); false }
+    fn pick(n: u64) -> u64 { 0 }
+    fn detail(n: u64) -> u64 { 0 }
+    fn workers_leave() -> bool { false }
+    fn heal() {}
+    fn records_runs() -> bool { false }
+    fn describe() -> str { "" }
+    fn down_until(who: temporal.testing.internal.Party) -> Option<std.time.Timestamp> { .None }
+    fn down_before(who: temporal.testing.internal.Party, next: std.time.Timestamp) -> Option<std.time.Timestamp> { .None }
+}
+
+test "a poll with a limit passes through each layer as one without does" {
+    let version = temporal.WorkerDeploymentOptions { version: temporal.WorkerDeploymentVersion { deployment_name: "d", build_id: "b" }, use_worker_versioning: true, default_versioning_behavior: .Some(.Pinned) }
+    provide {
+        std.Log.Null, std.sys.Clock.Test, temporal.Activity.Live, temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess, Limits.Memory,
+        temporal.internal.CrashNotes.Heard, temporal.PayloadCodec.Heard, temporal.testing.internal.Chaos.Counting, temporal.Frontend.Giving, temporal.testing.internal.Frontend.Faulty, temporal.internal.Frontend.Noted([]), temporal.Frontend.Encoded, temporal.internal.Frontend.OfVersion(.Some(version))
+    } {
+        let flow = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q") }
+        let act = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue("q") }
+        let limit = std.time.seconds(11)
+        let _ = temporal.Frontend.poll_workflow_task_queue(flow)?
+        let flows = Limits.all().len()
+        let _ = temporal.Frontend.poll_activity_task_queue(act)?
+        let plain = Limits.all()
+        std.test.assert_eq("without a limit", plain.filter({ d => d.starts_with("true") }), ["true no limit", "true no limit"])
+        std.test.assert_eq("noted", plain.filter({ d => d == "noted" }).len(), 2u64)
+        assert plain.contains("decoded") && plain.contains("could fail") && flows > 1
+        let _ = temporal.Frontend.poll_workflow_task_queue_within(flow, limit)?
+        let _ = temporal.Frontend.poll_activity_task_queue_within(act, limit)?
+        let all = Limits.all()
+        std.test.assert_eq("with one", all.slice(plain.len(), all.len()), [if d == "true no limit" { "true 11 s" } else { d.clone() } for d in plain])
+    }
+}

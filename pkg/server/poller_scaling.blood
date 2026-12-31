@@ -1,0 +1,151 @@
+/// What matching tells a worker with each task: whether one poll more or less
+/// would be better. As in Temporal v1.33.0 (`MakePollerScalingDecision` in
+/// service/matching/physical_task_queue_manager.go, and task_tracker.go), with
+/// the default settings, among them `matching.useSignalsV2ForPollerScaling`.
+///
+/// - One less if the poll waited for 5 seconds, until the task came.
+/// - One more if the task has waited for over 200 ms, or if over 1.05 times as
+///   many tasks came in the last 30 seconds as found a poll that waited. Only
+///   the root of a task queue looks at that, as the other partitions don't see
+///   all of its tasks.
+/// - Otherwise nothing. Nor is there advice for more polls more often than 10
+///   times a second for each worker that polls.
+///
+/// Each lane of a partition counts for itself, in memory only.
+namespace temporal.server
+
+/// `matching.pollerScalingWaitTime`.
+priv const IDLE_POLL: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+
+/// `matching.pollerScalingMinimumBacklog`.
+priv const LONG_WAIT: std.time.Duration = std.time.Duration { ns: 200_000_000 }
+
+/// `matching.pollerScalingTaskAddToDispatchRatio`.
+priv const MANY_ADDED: f64 = 1.05
+
+/// `matching.pollerScalingDecisionsPerSecond`, each worth a million, as a worker
+/// among several only uses up a share of one.
+priv const ADVICE_PER_SECOND: u64 = 10_000_000
+priv const ONE_ADVICE: u64 = 1_000_000
+
+/// `matching.PollerHistoryTTL`: how long a worker counts after its last poll.
+priv const POLLER_TTL: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+/// How finely tasks are counted over `RATE_WINDOW`.
+priv const BUCKET_NS: i64 = 5_000_000_000
+priv const BUCKETS: u64 = 7
+priv fn no_counts() -> Vec<u64> { [0 for _ in 0..BUCKETS] }
+
+/// How many tasks of one priority came lately, and how many of them went to a
+/// poll that waited. Both are counted from the same moment.
+@derive(Eq, Show) priv struct Counted {
+    level: u64
+    since: std.time.Timestamp
+    /// When the newest bucket began, which is the last one.
+    bucket_since: std.time.Timestamp
+    added: Vec<u64> = no_counts()
+    matched: Vec<u64> = no_counts()
+}
+
+priv fn Counted.advance(mut c: Counted, now: std.time.Timestamp) {
+    let over = std.num.max((now.ns - c.bucket_since.ns) / BUCKET_NS, 0)
+    c.bucket_since = std.time.Timestamp { ns: c.bucket_since.ns + over * BUCKET_NS }
+    for _ in 0..std.num.min(over.to_u64(), BUCKETS) {
+        let _ = c.added.try_remove(0)
+        let _ = c.matched.try_remove(0)
+        c.added.push(0)
+        c.matched.push(0)
+    }
+}
+
+/// How many came in a second, and how many found a poll.
+priv fn Counted.rates(mut c: Counted, now: std.time.Timestamp) -> (f64, f64) {
+    c.advance(now)
+    let ns = std.num.min(now.ns - c.bucket_since.ns + RATE_WINDOW.ns, now.ns - c.since.ns)
+    if ns <= 0 { return (0.0, 0.0) }
+    let seconds = ns.to_f64() / 1_000_000_000.0
+    (c.added.fold(0, { n, x => n + x }).to_f64() / seconds, c.matched.fold(0, { n, x => n + x }).to_f64() / seconds)
+}
+
+/// A worker that has polled, by its identity.
+@derive(Eq, Show) priv struct SeenPoller { identity: str, at: std.time.Timestamp }
+
+/// What a lane knows for its advice.
+@derive(Eq, Show) struct PollAdvice {
+    priv counted: Vec<Counted> = []
+    priv pollers: Vec<SeenPoller> = []
+    /// What is left of `ADVICE_PER_SECOND`, and since when.
+    priv left: u64 = ADVICE_PER_SECOND
+    priv left_at: Option<std.time.Timestamp> = .None
+}
+
+priv fn PollAdvice.of_level(mut a: PollAdvice, level: u64, now: std.time.Timestamp) -> u64 {
+    if a.counted.find_index({ c => c.level == level }) is .Some(i) { a.counted[i].advance(now); return i }
+    a.counted.push(Counted { level, since: now, bucket_since: now })
+    a.counted.len() - 1
+}
+
+/// A task has come.
+fn PollAdvice.added(mut a: PollAdvice, level: u64, now: std.time.Timestamp) {
+    let i = a.of_level(level, now)
+    a.counted[i].added[BUCKETS - 1] += 1
+}
+
+/// A task went to a poll that waited for it.
+fn PollAdvice.matched(mut a: PollAdvice, level: u64, now: std.time.Timestamp) {
+    let i = a.of_level(level, now)
+    a.counted[i].matched[BUCKETS - 1] += 1
+}
+
+/// The worker `identity` polls.
+fn PollAdvice.polled(mut a: PollAdvice, identity: str, now: std.time.Timestamp) {
+    if identity.is_empty() { return }
+    if a.pollers.find_index({ p => p.identity == identity }) is .Some(i) { a.pollers[i].at = now } else { a.pollers.push(SeenPoller { identity: identity.clone(), at: now }) }
+}
+
+/// The worker `identity` has stopped.
+fn PollAdvice.stopped(mut a: PollAdvice, identity: str) { a.pollers.retain { p => p.identity != identity } }
+
+/// Whether advice for more polls isn't too much by now, and counts it.
+priv fn PollAdvice.may_advise(mut a: PollAdvice, now: std.time.Timestamp) -> bool {
+    a.pollers.retain { p => now < temporal.internal.later(p.at, POLLER_TTL) }
+    let passed = std.num.max(now.ns - (a.left_at ?? now).ns, 0).to_u64()
+    // One more for each 100 ns.
+    a.left = std.num.min(a.left + std.num.min(passed / 100, ADVICE_PER_SECOND), ADVICE_PER_SECOND)
+    a.left_at = .Some(now)
+    let cost = ONE_ADVICE / std.num.max(a.pollers.len(), 1)
+    if a.left < cost { return false }
+    a.left -= cost
+    true
+}
+
+/// A task that a poll gets.
+@derive(Copy, Eq, Show) struct Matched {
+    /// When the poll came, and when the task did.
+    polled_at: std.time.Timestamp
+    created_at: std.time.Timestamp
+    /// It isn't one that matching kept until a poll came: a poll waited for it, or
+    /// it is a query, which is never kept.
+    at_once: bool
+    /// The partition is its queue's root.
+    is_root: bool
+}
+
+/// The advice for the worker that gets the task `m`.
+fn PollAdvice.decide(mut a: PollAdvice, m: Matched, now: std.time.Timestamp) -> Option<temporal.api.taskqueue.v1.PollerScalingDecision> {
+    if m.at_once && std.time.between(m.polled_at, now) >= IDLE_POLL { return .Some(temporal.api.taskqueue.v1.PollerScalingDecision { poll_request_delta_suggestion: -1 }) }
+    if !a.may_advise(now) { return .None }
+    let more = std.time.between(m.created_at, now) > LONG_WAIT || (m.is_root && a.is_behind(now))
+    if more { .Some(temporal.api.taskqueue.v1.PollerScalingDecision { poll_request_delta_suggestion: 1 }) } else { .None }
+}
+
+/// Whether more tasks come than find a poll that waits.
+priv fn PollAdvice.is_behind(mut a: PollAdvice, now: std.time.Timestamp) -> bool {
+    let (added, matched) = (0.0f64, 0.0f64)
+    for i in 0..a.counted.len() {
+        let (x, y) = a.counted[i].rates(now)
+        added += x
+        matched += y
+    }
+    added > matched * MANY_ADDED
+}
