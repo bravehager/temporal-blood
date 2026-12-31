@@ -1,0 +1,534 @@
+/// `Executions` on a store of records in a bucket (persistence/records).
+///
+/// What a run is changes a little with each write, so it is in parts, each a
+/// record: the run itself, and each of its activities, timers and so on. A write
+/// has only those that changed. All of a run's are beside each other, and so are
+/// the batches of a history branch.
+///
+/// Reads have to be made `ahead`. What is read then stays at hand until
+/// `let_go`, and every other call looks only there. The states of runs may stay
+/// longer, and count for more than what the store has: each write changes both.
+namespace temporal.server.persistence.executions
+
+/// Tables. 0 is the store's own.
+priv const RUNS: u8 = 1
+priv const HISTORY: u8 = 2
+priv const CURRENT: u8 = 3
+priv const TIMERS: u8 = 4
+priv const TRANSFERS: u8 = 5
+priv const VISIBILITY: u8 = 6
+priv const SHARDS: u8 = 7
+/// The runs of machines.
+priv const MACHINES: u8 = 8
+
+/// Parts of a run, in the order that `load` wants them in.
+priv const PART_RUN: u8 = 1
+priv const PART_ACTIVITY: u8 = 2
+priv const PART_TIMER: u8 = 3
+priv const PART_CHILD: u8 = 4
+priv const PART_CANCEL: u8 = 5
+priv const PART_SIGNAL: u8 = 6
+priv const PART_REQUEST_ID: u8 = 7
+priv const PART_BUFFERED: u8 = 8
+priv const PART_MACHINE: u8 = 9
+
+priv fn bytes_of(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn number(n: u64) -> Vec<u8> { temporal.server.persistence.records.in_order(n) }
+
+/// A workflow ID can be longer than a group.
+priv fn digest(s: str) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes_of(s).view_of())
+    h.finish()[0..16].to_vec()
+}
+
+priv fn current_key(workflow_id: str) -> Vec<u8> { temporal.server.persistence.records.key_of(CURRENT, digest(workflow_id).view_of(), b"") }
+priv fn node_key(branch_id: str, node: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(HISTORY, bytes_of(branch_id).view_of(), number(node).view_of()) }
+priv fn part_key(run_id: str, part: Vec<u8>) -> Vec<u8> { temporal.server.persistence.records.key_of(RUNS, bytes_of(run_id).view_of(), part.view_of()) }
+priv fn task_key(table: u8, shard_id: u64, id: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(table, number(shard_id).view_of(), number(id).view_of()) }
+
+/// Times before 1970 come before those after it.
+priv fn timer_key(shard_id: u64, k: TimerKey) -> Vec<u8> {
+    let rest = number(if k.due.ns < 0 { (k.due.ns - i64.MIN).to_u64() } else { k.due.ns.to_u64() + (1 << 63) })
+    for b in number(k.id) { rest.push(b) }
+    temporal.server.persistence.records.key_of(TIMERS, number(shard_id).view_of(), rest.view_of())
+}
+
+priv fn part(kind: u8, id: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    for b in id { out.push(b) }
+    out
+}
+
+/// The records of a run, by their part of the key.
+priv fn parts_of(r: RunRecord) -> Map<Vec<u8>, Vec<u8>> {
+    let out: Map<Vec<u8>, Vec<u8>> = Map.new()
+    let main = temporal.server.api.persistence.v1.WorkflowMutableState { execution_info: .Some(r.info.clone()), execution_state: .Some(r.state.clone()), next_event_id: r.next_event_id }.encode()
+    let whole = number(r.db_record_version.to_u64())
+    for b in main { whole.push(b) }
+    out.insert([PART_RUN], whole)
+    for a in r.activities { out.insert(part(PART_ACTIVITY, number(a.scheduled_event_id.to_u64())), a.encode()) }
+    // By event, which is their order. IDs can be anything.
+    for t in r.timers { out.insert(part(PART_TIMER, number(t.started_event_id.to_u64())), t.encode()) }
+    for c in r.children { out.insert(part(PART_CHILD, number(c.initiated_event_id.to_u64())), c.encode()) }
+    for c in r.request_cancels { out.insert(part(PART_CANCEL, number(c.initiated_event_id.to_u64())), c.encode()) }
+    for c in r.signals { out.insert(part(PART_SIGNAL, number(c.initiated_event_id.to_u64())), c.encode()) }
+    if !r.signal_requested_ids.is_empty() { out.insert([PART_REQUEST_ID], temporal.server.api.persistence.v1.WorkflowMutableState { signal_requested_ids: r.signal_requested_ids.clone() }.encode()) }
+    if !r.buffered_events.is_empty() { out.insert([PART_BUFFERED], temporal.api.history.v1.History { events: r.buffered_events.clone() }.encode()) }
+    if r.machine is .Some(n) { out.insert([PART_MACHINE], n.encode()) }
+    out
+}
+
+/// The run that has these parts, which are in the order of their keys.
+priv fn run_of(parts: [(Vec<u8>, Vec<u8>)]) -> MutableState fails { Executions.Error } {
+    let options = proto.Options {}
+    let out: Option<RunRecord> = .None
+    for (key, data) in parts {
+        let d = data.view_of()
+        if key[0] == PART_RUN {
+            if d.len < 8 { fail corrupt("a run") }
+            let main = temporal.server.api.persistence.v1.WorkflowMutableState.decode(d[8..], options) catch { proto.Error { .. } => fail corrupt("undecodable run") }
+            out = .Some(RunRecord { info: main.execution_info.clone() ?? fail corrupt("a run without its info"), state: main.execution_state.clone() ?? fail corrupt("a run without its state"), next_event_id: main.next_event_id, db_record_version: std.bytes.load_u64_be(d, 0).to_i64() })
+            continue
+        }
+        let .Some(r) = out else { fail corrupt("parts of a run that isn't there") }
+        match key[0] {
+            PART_ACTIVITY => r.activities.push(temporal.server.api.persistence.v1.ActivityInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable activity") }),
+            PART_TIMER => r.timers.push(temporal.server.api.persistence.v1.TimerInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable timer") }),
+            PART_CHILD => r.children.push(temporal.server.api.persistence.v1.ChildExecutionInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable child") }),
+            PART_CANCEL => r.request_cancels.push(temporal.server.api.persistence.v1.RequestCancelInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable request to cancel") }),
+            PART_SIGNAL => r.signals.push(temporal.server.api.persistence.v1.SignalInfo.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable signal") }),
+            PART_REQUEST_ID => r.signal_requested_ids = (temporal.server.api.persistence.v1.WorkflowMutableState.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable request IDs") }).signal_requested_ids.clone(),
+            PART_BUFFERED => r.buffered_events = (temporal.api.history.v1.History.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable buffered events") }).events.clone(),
+            PART_MACHINE => r.machine = .Some(temporal.server.api.persistence.v1.ChasmNode.decode(d, options) catch { proto.Error { .. } => fail corrupt("undecodable machine") }),
+            _ => fail corrupt("an unknown part of a run"),
+        }
+        out = .Some(r)
+    }
+    MutableState.from_record(out ?? fail corrupt("a run without itself"))?
+}
+
+// ---------------------------------------------------------------------------
+// At hand
+
+priv struct Held {
+    priv state: MutableState
+    /// As the store has it.
+    priv parts: Map<Vec<u8>, Vec<u8>>
+}
+
+/// The batches of one branch, without those of its ancestors.
+priv struct HeldBranch {
+    priv batches: Map<u64, Vec<temporal.api.history.v1.HistoryEvent>>
+    /// Between which nodes that is all there is.
+    priv known: Vec<(u64, u64)> = []
+}
+
+@derive(Eq) priv enum Page {
+    Timers(Vec<TimerTask>)
+    Transfers(Vec<TransferTask>)
+    Visibility(Vec<VisibilityTask>)
+}
+
+priv struct AtHand {
+    /// `.None`: there is no such run.
+    priv runs: Map<str, Option<Held>>
+    /// Those that were read since the last `let_go` that had to choose.
+    priv used: Map<str, bool>
+    /// By workflow ID.
+    priv current: Map<str, Option<str>>
+    priv branches: Map<str, HeldBranch>
+    priv pages: Vec<(Ask, Page)> = []
+    priv shards: Map<u64, ShardInfo>
+    priv shard_count: Option<u64> = .None
+    priv temporal_namespace: NamespaceRecord = NamespaceRecord {}
+    priv unprepared: u64 = 0
+    /// Something that was read couldn't be understood.
+    priv damage: Option<Executions.Error> = .None
+}
+
+priv fn new_at_hand() -> AtHand { AtHand { runs: Map.new(), used: Map.new(), current: Map.new(), branches: Map.new(), shards: Map.new() } }
+
+/// The error of a read that wasn't made ahead.
+priv fn AtHand.unprepared(mut a: AtHand, what: str) -> Executions.Error {
+    if a.damage is .Some(e) { return e.clone() }
+    a.unprepared += 1
+    Executions.Error.Unavailable { message: "$what isn't at hand" }
+}
+
+priv fn AtHand.load(mut a: AtHand, run_id: str) -> MutableState fails { Executions.Error } {
+    let .Some(i) = a.runs.index_of_opt(run_id) else { fail a.unprepared("run $run_id") }
+    a.used.insert(run_id.clone(), true)
+    if a.runs.values_view()[i] is .Some(h) { h.state.clone() } else { fail .NotFound { run_id: run_id.clone() } }
+}
+
+priv fn AtHand.current_run(mut a: AtHand, workflow_id: str) -> Option<str> fails { Executions.Error } {
+    if a.current.get_cloned(workflow_id) is .Some(c) { c } else { fail a.unprepared("the current run of $workflow_id") }
+}
+
+priv fn HeldBranch.knows(b: HeldBranch, from: u64, upto: u64) -> bool { from >= upto || b.known.any { k => k.0 <= from && upto <= k.1 } }
+
+/// All there is from `from` on and before `upto` is there now.
+priv fn HeldBranch.learns(mut b: HeldBranch, from: u64, upto: u64) {
+    let (lo, hi) = (from, upto)
+    for k in b.known { if k.0 <= hi && lo <= k.1 { lo = std.num.min(lo, k.0); hi = std.num.max(hi, k.1) } }
+    b.known.retain { k => k.0 > hi || k.1 < lo }
+    b.known.push((lo, hi))
+}
+
+/// The batches of `branch` that begin at `from` or later and before `upto`.
+priv fn AtHand.batches(mut a: AtHand, branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } {
+    let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
+    for r in branch_ranges(branch) {
+        let lo = std.num.max(from, r.begin_node_id.to_u64())
+        let hi = std.num.min(upto, r.end_node_id.to_u64())
+        if lo >= hi { continue }
+        let known = if a.branches.get_view(r.branch_id) is .Some(b) { b.knows(lo, hi) } else { false }
+        if !known { fail a.unprepared("the history of ${r.branch_id} from $lo to $hi") }
+        let .Some(b) = a.branches.get_view(r.branch_id) else { continue }
+        let nodes = [n for n in b.batches.keys_view() if n >= lo && n < hi]
+        nodes.sort()
+        for n in nodes { if b.batches.get_cloned(n) is .Some(batch) { out.push(batch) } }
+    }
+    out
+}
+
+priv fn AtHand.page(mut a: AtHand, ask: Ask) -> Page fails { Executions.Error } {
+    let .Some(i) = a.pages.find_index({ p => p.0 == ask }) else { fail a.unprepared("$ask") }
+    a.pages[i].1.clone()
+}
+
+/// Forgets what was only for this pass, and runs beyond `most` that nobody has
+/// used lately. Those of machines always stay.
+priv fn AtHand.let_go(mut a: AtHand, most: u64) {
+    a.pages.clear()
+    a.branches = Map.new()
+    if a.runs.len() <= most { return }
+    let gone: Vec<str> = []
+    for i in 0..a.runs.len() {
+        let stays = if a.runs.values_view()[i] is .Some(h) { h.state.machine.is_some() || (most > 0 && a.used.contains(h.state.run_id)) } else { false }
+        if !stays { gone.push(a.runs.keys_view()[i].clone()) }
+    }
+    for id in gone { if a.runs.remove(id) is .Some(.Some(h)) { let _ = a.current.remove(h.state.workflow_id) } }
+    a.used = Map.new()
+    // Those of workflows without a run, and of runs that aren't at hand.
+    let kept = [w.clone() for w in a.current.keys_view() if a.current.get_cloned(w) is .Some(.Some(id)) && a.runs.contains(id)]
+    let current: Map<str, Option<str>> = Map.new()
+    for w in kept { if a.current.get_cloned(w) is .Some(c) { current.insert(w.clone(), c) } }
+    a.current = current
+}
+
+// ---------------------------------------------------------------------------
+// Reading ahead
+
+priv fn events_in(data: Vec<u8>) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } {
+    (temporal.api.history.v1.History.decode(data.view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable events") }).events.clone()
+}
+
+/// More than any run or branch has.
+priv const ALL: u64 = 1_000_000_000
+
+/// The rest of the key of every record in `found`, after the group.
+priv fn rest_of(key: Vec<u8>) -> Vec<u8> { key.slice(2 + key[1].to_u64(), key.len()) }
+
+priv fn read_run(hand: std.sync.Mutex<AtHand>, run_id: str) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    if hand.with({ a => a.runs.contains(run_id) }) { return }
+    let found = temporal.server.persistence.records.Records.scan(part_key(run_id, []), part_key(run_id, [255]), ALL) catch { _ => fail Missing {} }
+    hand.with { mut a => a.takes_run(run_id, found) }
+}
+
+/// The store has `found` of the run.
+priv fn AtHand.takes_run(mut a: AtHand, run_id: str, found: [temporal.server.persistence.records.Record]) {
+    if found.is_empty() { a.runs.insert(run_id.clone(), .None); return }
+    let parts = [(rest_of(r.key), value_of(r)) for r in found]
+    match try run_of(parts.view_of()) {
+        .Ok(state) => {
+            let m: Map<Vec<u8>, Vec<u8>> = Map.new()
+            for (k, v) in parts { m.insert(k.clone(), v.clone()) }
+            a.used.insert(run_id.clone(), true)
+            a.runs.insert(run_id.clone(), .Some(Held { state, parts: m }))
+        },
+        .Err(e) => a.damage = .Some(e),
+    }
+}
+
+priv fn read_current(hand: std.sync.Mutex<AtHand>, workflow_id: str) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    if hand.with({ a => a.current.contains(workflow_id) }) { return }
+    let found = temporal.server.persistence.records.Records.get(current_key(workflow_id)) catch { _ => fail Missing {} }
+    let id: Option<str> = if found is .Some(b) { (try std.text.from_utf8_slice(b.view_of())).ok() } else { .None }
+    hand.with { mut a => a.current.insert(workflow_id.clone(), id) }
+}
+
+priv fn read_branch(hand: std.sync.Mutex<AtHand>, branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    let misses = false
+    for r in branch_ranges(branch) {
+        let lo = std.num.max(from, r.begin_node_id.to_u64())
+        let hi = std.num.min(upto, r.end_node_id.to_u64())
+        if hand.with({ a => if a.branches.get_view(r.branch_id) is .Some(b) { b.knows(lo, hi) } else { lo >= hi } }) { continue }
+        let .Ok(found) = try temporal.server.persistence.records.Records.scan(node_key(r.branch_id, lo), node_key(r.branch_id, hi), ALL) else { misses = true; continue }
+        hand.with { mut a =>
+            let b = a.branches.remove(r.branch_id) ?? HeldBranch { batches: Map.new() }
+            for x in found {
+                match try events_in(value_of(x)) {
+                    .Ok(events) => b.batches.insert(std.bytes.load_u64_be(x.key.view_of(), x.key.len() - 8), events),
+                    .Err(e) => a.damage = .Some(e),
+                }
+            }
+            b.learns(lo, hi)
+            a.branches.insert(r.branch_id.clone(), b)
+        }
+    }
+    if misses { fail Missing {} }
+}
+
+/// Has the page that `ask` names at hand.
+priv fn read_page(hand: std.sync.Mutex<AtHand>, ask: Ask, from: Vec<u8>, upto: Vec<u8>, limit: u64) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    let found = temporal.server.persistence.records.Records.scan(from, upto, limit) catch { _ => fail Missing {} }
+    let page: Result<Page, Executions.Error> = try {
+        match ask {
+            .TimerTasks { .. } => .Timers([timer_in(r)? for r in found]),
+            .TransferTasks { .. } => .Transfers([transfer_in(r)? for r in found]),
+            _ => .Visibility([visibility_in(r)? for r in found]),
+        }
+    }
+    hand.with { mut a => match page {
+        .Ok(p) => { a.pages.retain { x => x.0 != ask }; a.pages.push((ask.clone(), p.clone())) },
+        .Err(e) => a.damage = .Some(e.clone()),
+    } }
+}
+
+priv fn value_of(r: temporal.server.persistence.records.Record) -> Vec<u8> { if r.value is .Some(v) { v.clone() } else { [] } }
+
+priv fn id_in(r: temporal.server.persistence.records.Record) -> u64 { std.bytes.load_u64_be(r.key.view_of(), r.key.len() - 8) }
+
+priv fn timer_in(r: temporal.server.persistence.records.Record) -> TimerTask fails { Executions.Error } {
+    let t = temporal.server.api.persistence.v1.TimerTaskInfo.decode((value_of(r)).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable timer task") }
+    TimerTask { id: id_in(r), ..TimerTask.from_record(t)? }
+}
+
+priv fn transfer_in(r: temporal.server.persistence.records.Record) -> TransferTask fails { Executions.Error } {
+    let t = temporal.server.api.persistence.v1.TransferTaskInfo.decode((value_of(r)).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable transfer task") }
+    TransferTask { id: id_in(r), ..TransferTask.from_record(t)? }
+}
+
+priv fn visibility_in(r: temporal.server.persistence.records.Record) -> VisibilityTask fails { Executions.Error } {
+    let t = temporal.server.api.persistence.v1.VisibilityTaskInfo.decode((value_of(r)).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable visibility task") }
+    VisibilityTask { id: id_in(r), ..VisibilityTask.from_record(t)? }
+}
+
+priv fn after(key: Vec<u8>) -> Vec<u8> { let k = key.clone(); k.push(0); k }
+
+priv fn read_ahead(hand: std.sync.Mutex<AtHand>, ask: Ask) needs { temporal.server.persistence.records.Records } fails { Missing } {
+    match ask {
+        .Current { workflow_id } => read_current(hand, workflow_id)?,
+        .Run { run_id } => read_run(hand, run_id)?,
+        .Events { branch, from, upto } => read_branch(hand, branch, from, upto)?,
+        .TimerTasks { shard_id, after: k, upto, limit } => read_page(hand, ask, after(timer_key(shard_id, k)), after(timer_key(shard_id, TimerKey { due: upto, id: std.u64.MAX })), limit)?,
+        .TransferTasks { shard_id, after: k, limit } => read_page(hand, ask, after(task_key(TRANSFERS, shard_id, k)), after(task_key(TRANSFERS, shard_id, std.u64.MAX)), limit)?,
+        .VisibilityTasks { shard_id, after: k, limit } => read_page(hand, ask, after(task_key(VISIBILITY, shard_id, k)), after(task_key(VISIBILITY, shard_id, std.u64.MAX)), limit)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writing. Everything is checked against what is at hand before anything is put.
+
+priv fn AtHand.held(mut a: AtHand, shard: ShardRef) fails { Executions.Error } { check_shard(if a.shards.get_view(shard.id) is .Some(s) { s.range_id } else { 0 }, shard)? }
+
+priv fn put_run(mut a: AtHand, state: MutableState) needs { temporal.server.persistence.records.Records } {
+    let parts = parts_of(state.to_record())
+    let old = if a.runs.remove(state.run_id) is .Some(.Some(h)) { h.parts } else { Map.new() }
+    for k in parts.keys_view() { if parts.get_cloned(k) is .Some(v) && old.get_cloned(k) != .Some(v.clone()) { temporal.server.persistence.records.Records.put(part_key(state.run_id, k), v.clone()) } }
+    for k in old.keys_view() { if !parts.contains(k) { temporal.server.persistence.records.Records.delete(part_key(state.run_id, k)) } }
+    a.runs.insert(state.run_id.clone(), .Some(Held { state: state.clone(), parts }))
+}
+
+priv fn put_rest(mut a: AtHand, shard_id: u64, state: MutableState, events: Vec<temporal.api.history.v1.HistoryEvent>, tasks: Vec<TimerTask>, transfers: Vec<TransferTask>, visibility: Option<VisibilityTask>) needs { temporal.server.persistence.records.Records } {
+    for t in tasks { temporal.server.persistence.records.Records.put(timer_key(shard_id, t.key()), t.to_record().encode()) }
+    for t in transfers { temporal.server.persistence.records.Records.put(task_key(TRANSFERS, shard_id, t.id), t.to_record().encode()) }
+    if visibility is .Some(t) { temporal.server.persistence.records.Records.put(task_key(VISIBILITY, shard_id, t.id), t.to_record().encode()) }
+    if events.is_empty() { return }
+    let id = state.history_branch().branch_id
+    let b = a.branches.remove(id) ?? HeldBranch { batches: Map.new() }
+    let first = events[0].event_id.to_u64()
+    for batch in cut_batches(events.clone()) {
+        let node = batch[0].event_id.to_u64()
+        temporal.server.persistence.records.Records.put(node_key(id, node), temporal.api.history.v1.History { events: batch.clone() }.encode())
+        b.batches.insert(node, batch.clone())
+    }
+    // Nothing is written after what is newest.
+    b.learns(first, i64.MAX.to_u64())
+    a.branches.insert(id, b)
+}
+
+priv fn add_run(mut a: AtHand, shard_id: u64, run: RunWrite) needs { temporal.server.persistence.records.Records } {
+    put_run(mut a, run.state)
+    if run.state.machine.is_some() { temporal.server.persistence.records.Records.put(temporal.server.persistence.records.key_of(MACHINES, b"", bytes_of(run.state.run_id).view_of()), bytes_of(run.state.workflow_id)) }
+    a.current.insert(run.state.workflow_id.clone(), .Some(run.state.run_id.clone()))
+    temporal.server.persistence.records.Records.put(current_key(run.state.workflow_id), bytes_of(run.state.run_id))
+    put_rest(mut a, shard_id, run.state, run.events, run.tasks, run.transfers, run.visibility)
+}
+
+priv fn create_run(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run: RunWrite) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        a.held(shard)?
+        if a.current_run(run.state.workflow_id)? is .Some(id) {
+            if a.load(id)?.status == .Running { fail .AlreadyExists { workflow_id: run.state.workflow_id.clone(), run_id: id.clone() } }
+        }
+        add_run(mut a, shard.id, run)
+    }
+}
+
+priv fn update_run_of(mut a: AtHand, shard_id: u64, run: RunWrite) needs { temporal.server.persistence.records.Records } {
+    put_run(mut a, run.state)
+    put_rest(mut a, shard_id, run.state, run.events, run.tasks, run.transfers, run.visibility)
+}
+
+priv fn update_run_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run: RunWrite) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        a.held(shard)?
+        check_update(a.load(run.state.run_id)?, run.state, run.events.view_of())?
+        update_run_of(mut a, shard.id, run)
+    }
+}
+
+priv fn update_runs_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, updates: Vec<RunWrite>, run: RunWrite) needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    hand.with { mut a =>
+        a.held(shard)?
+        check_new(run.state, updates, a.current_run(run.state.workflow_id)?)?
+        for w in updates { check_update(a.load(w.state.run_id)?, w.state, w.events.view_of())? }
+        for w in updates { update_run_of(mut a, shard.id, w) }
+        add_run(mut a, shard.id, run)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The layer
+
+priv const NAMESPACE_KEY: str = "namespace"
+priv const COUNT_KEY: str = "count"
+
+priv fn setting_key(name: str) -> Vec<u8> { temporal.server.persistence.records.key_of(SHARDS, bytes_of(name).view_of(), b"") }
+priv fn shard_key(id: u64) -> Vec<u8> { temporal.server.persistence.records.key_of(SHARDS, b"shard", number(id).view_of()) }
+
+/// Waits until what a read has missed is in memory. Only for the start, when
+/// nobody waits for anything else.
+priv fn wait_for_missed(mut misses: Vec<u64>) needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Executions.Error } {
+    let .Some(missed) = temporal.server.persistence.records.Records.missed() else { fail .Unavailable { message: "a read misses nothing" } }
+    misses.push(missed)
+    while !temporal.server.persistence.records.Records.is_here(missed) {
+        let _ = temporal.server.persistence.records.Records.saved() catch { e => fail .Unavailable { message: e.message.clone() } }
+        if !temporal.server.persistence.records.work(.Read) { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn forget_all(misses: Vec<u64>) needs { temporal.server.persistence.records.Records } { for m in misses { temporal.server.persistence.records.Records.forget(m) } }
+
+priv fn get_now(key: Vec<u8>) -> Option<Vec<u8>> needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Executions.Error } {
+    let misses: Vec<u64> = []
+    loop {
+        if (try temporal.server.persistence.records.Records.get(key)) is .Ok(found) { forget_all(misses); break found.clone() }
+        wait_for_missed(mut misses)?
+        continue
+    }
+}
+
+priv fn scan_now(from: Vec<u8>, upto: Vec<u8>) -> Vec<temporal.server.persistence.records.Record> needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Executions.Error } {
+    let misses: Vec<u64> = []
+    loop {
+        if (try temporal.server.persistence.records.Records.scan(from, upto, ALL)) is .Ok(found) { forget_all(misses); break found.clone() }
+        wait_for_missed(mut misses)?
+        continue
+    }
+}
+
+/// What is always at hand: the shards, the namespace and the runs of machines.
+priv fn opened_records() -> std.sync.Mutex<AtHand> needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Executions.Error } {
+    let a = new_at_hand()
+    if get_now(setting_key(COUNT_KEY))? is .Some(b) { a.shard_count = .Some(std.bytes.load_u64_be(b.view_of(), 0)) }
+    if get_now(setting_key(NAMESPACE_KEY))? is .Some(b) {
+        let config = temporal.api.namespace.v1.NamespaceConfig.decode(b.view_of()[8..], proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable namespace") }
+        a.temporal_namespace = NamespaceRecord { version: std.bytes.load_u64_be(b.view_of(), 0), search_attributes: [SearchAttributeAlias { column: x.key.clone(), alias: x.value.clone() } for x in config.custom_search_attribute_aliases] }
+    }
+    for r in scan_now(shard_key(0), shard_key(std.u64.MAX))? {
+        a.shards.insert(id_in(r), ShardInfo.from_record(temporal.server.api.persistence.v1.ShardInfo.decode((value_of(r)).view_of(), proto.Options {}) catch { proto.Error { .. } => fail corrupt("undecodable shard") })?)
+    }
+    let machines = scan_now(temporal.server.persistence.records.key_of(MACHINES, b"", b""), temporal.server.persistence.records.key_of(MACHINES, b"", [255u8]))?
+    for m in machines {
+        let run_id = std.text.from_utf8_slice(rest_of(m.key).view_of()) ?? ""
+        let workflow_id = std.text.from_utf8_slice((value_of(m)).view_of()) ?? ""
+        a.takes_run(run_id, scan_now(part_key(run_id, []), part_key(run_id, [255]))?)
+        a.current.insert(workflow_id.clone(), if get_now(current_key(workflow_id))? is .Some(b) { (try std.text.from_utf8_slice(b.view_of())).ok() } else { .None })
+    }
+    std.sync.Mutex.new(move a)
+}
+
+/// `Executions` in `Records`. The states of `most_runs` runs may stay at hand
+/// for longer than a pass.
+pub layer Executions.Records(most_runs: u64): Executions needs { temporal.server.persistence.records.Records, std.sys.Clock } fails { Executions.Error } {
+    let hand: std.sync.Mutex<AtHand> = opened_records()?
+    fn reads_ahead() -> bool { true }
+    fn ahead(ask: Ask) fails { Missing } { read_ahead(hand, ask)? }
+    fn let_go() { hand.with { mut a => a.let_go(most_runs) } }
+    fn unprepared() -> u64 { hand.with { a => a.unprepared } }
+    fn namespace_record() -> NamespaceRecord { hand.with { a => a.temporal_namespace.clone() } }
+    fn update_namespace(record: NamespaceRecord) fails { Executions.Error } {
+        hand.with { mut a => { check_namespace(a.temporal_namespace.version, record.version)?; a.temporal_namespace = record.clone() } }
+        let config = temporal.api.namespace.v1.NamespaceConfig {
+            custom_search_attribute_aliases: [temporal.api.namespace.v1.NamespaceConfig_CustomSearchAttributeAliasesEntry { key: x.column.clone(), value: x.alias.clone() } for x in record.search_attributes],
+        }
+        let data = number(record.version)
+        for b in config.encode() { data.push(b) }
+        temporal.server.persistence.records.Records.put(setting_key(NAMESPACE_KEY), data)
+    }
+    fn shard_count() -> u64 { decide_shards(hand, 1) }
+    fn set_shard_count(count: u64) { let _ = decide_shards(hand, count) }
+    fn shard(id: u64) -> ShardInfo { hand.with { a => a.shards.get_cloned(id) ?? ShardInfo { id } } }
+    fn update_shard(info: ShardInfo, range_id: u64) fails { Executions.Error } {
+        hand.with { mut a => { a.held(ShardRef { id: info.id, range_id })?; a.shards.insert(info.id, info.clone()) } }
+        temporal.server.persistence.records.Records.put(shard_key(info.id), info.to_record().encode())
+    }
+    fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { create_run(hand, shard, run)? }
+    fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error } { update_run_in(hand, shard, run)? }
+    fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error } { update_runs_in(hand, shard, updates, run)? }
+    /// There is nothing to write: the new run's state says where its branch
+    /// begins.
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error } { hand.with { mut a => forked(a.load(run_id)?.history_branch(), fork_id.to_i64(), new_run_id) } }
+    fn load(run_id: str) -> MutableState fails { Executions.Error } { hand.with { mut a => a.load(run_id)? } }
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { hand.with { mut a => let b = a.load(run_id)?.history_branch(); together(a.batches(b, 1, i64.MAX.to_u64())?) } }
+    fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error } { hand.with { mut a => let b = a.load(run_id)?.history_branch(); a.batches(b, 1, i64.MAX.to_u64())? } }
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error } { hand.with { mut a => together(a.batches(branch, from, upto)?) } }
+    fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error } { hand.with { mut a => a.current_run(workflow_id)? } }
+    fn runs() -> Vec<str> fails { Executions.Error } { every_run()? }
+    fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error } { if hand.with({ mut a => a.page(.TimerTasks { shard_id, after, upto, limit })? }) is .Timers(t) { t.clone() } else { [] } }
+    fn complete_timer_tasks(shard_id: u64, last: TimerKey) { temporal.server.persistence.records.Records.delete_before(after(timer_key(shard_id, last))) }
+    fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error } { if hand.with({ mut a => a.page(.TransferTasks { shard_id, after, limit })? }) is .Transfers(t) { t.clone() } else { [] } }
+    fn complete_transfer_tasks(shard_id: u64, last: u64) { temporal.server.persistence.records.Records.delete_before(after(task_key(TRANSFERS, shard_id, last))) }
+    fn visibility_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<VisibilityTask> fails { Executions.Error } { if hand.with({ mut a => a.page(.VisibilityTasks { shard_id, after, limit })? }) is .Visibility(t) { t.clone() } else { [] } }
+    fn complete_visibility_tasks(shard_id: u64, last: u64) { temporal.server.persistence.records.Records.delete_before(after(task_key(VISIBILITY, shard_id, last))) }
+}
+
+priv fn together(batches: Vec<Vec<temporal.api.history.v1.HistoryEvent>>) -> Vec<temporal.api.history.v1.HistoryEvent> {
+    let out: Vec<temporal.api.history.v1.HistoryEvent> = []
+    for b in batches { for e in b { out.push(e.clone()) } }
+    out
+}
+
+priv fn decide_shards(hand: std.sync.Mutex<AtHand>, wanted: u64) -> u64 needs { temporal.server.persistence.records.Records } {
+    let (count, is_new) = hand.with { mut a => if a.shard_count is .Some(n) { (n, false) } else { a.shard_count = .Some(wanted); (wanted, true) } }
+    if is_new { temporal.server.persistence.records.Records.put(setting_key(COUNT_KEY), number(count)) }
+    count
+}
+
+/// Every run, by when it started. Only tests ask for that.
+priv fn every_run() -> Vec<str> needs { temporal.server.persistence.records.Records } fails { Executions.Error } {
+    let found = temporal.server.persistence.records.Records.scan([RUNS], [RUNS + 1], ALL) catch { _ => fail .Unavailable { message: "not every run is in memory" } }
+    let out: Vec<(i64, str)> = []
+    for r in found {
+        if rest_of(r.key) != [PART_RUN] { continue }
+        let state = run_of([([PART_RUN], value_of(r))])?
+        out.push((state.start_time.ns, state.run_id.clone()))
+    }
+    out.sort_by { (a: (i64, str), b: (i64, str)) -> Ordering => a.0.cmp(b.0) }
+    [x.1.clone() for x in out]
+}
