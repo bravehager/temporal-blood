@@ -1858,7 +1858,7 @@ a program can use both:
 | **Helps if** | a workflow, a handler, a validator or a query traps or never ends | anything on the worker traps |
 | **What is lost** | only that workflow task, update or query | the worker, with an attempt of each activity it ran |
 | **How** | workflow code runs in processes of its own | the whole worker does, and a new one is started |
-| **Costs** | [0.3 to 0.9 ms](DESIGN.md#workflow-code-in-runners) for each workflow task, and memory | nothing until there is a crash |
+| **Costs** | [0.2 to 1.4 ms](DESIGN.md#workflow-code-in-runners) for each workflow task, and memory | nothing until there is a crash |
 | **Needs** | the package `temporal.runners`, with `allow_ffi: true` | a directory to write to |
 
 Without either, use a supervisor that starts the program again.

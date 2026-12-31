@@ -348,12 +348,12 @@ With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) th
 
 | Load | In the worker | In runners |
 |---|---|---|
-| One workflow, 100 activities one after the other | 0.7 ms a workflow task | 1.0 ms |
-| 50 workflows at once, 10 activities each | 4,100 workflow tasks a second, 1.4 ms | 3,300, 2.1 ms |
-| 20 workflows at once, 100 activities each | 4,000 workflow tasks a second, 1.4 ms | 2,800, 2.2 ms |
-| 4 workflows at once, 500 activities each (3,000 events) | 1,500 workflow tasks a second, 1.5 ms | 1,300, 1.9 ms |
+| One workflow, 100 activities one after the other | 0.5 ms a workflow task | 0.7 ms |
+| 50 workflows at once, 10 activities each | 5,600 workflow tasks a second, 0.8 ms | 4,200, 2.2 ms |
+| 20 workflows at once, 100 activities each | 5,000 workflow tasks a second, 1.1 ms | 3,600, 2.5 ms |
+| 4 workflows at once, 500 activities each (3,000 events) | 1,600 workflow tasks a second, 1.3 ms | 1,600, 1.5 ms |
 | Memory at the start | 6 MB | 7 MB |
-| Memory after all of these | 180 MB | 290 MB |
+| Memory after all of these | 117 MB | 150 MB |
 
 The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing.
 
