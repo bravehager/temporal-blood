@@ -164,14 +164,7 @@ A request to cancel a child is a command of its own, with an answer of its own. 
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.
 
-A worker that serves several workflows can declare their inputs as one enum and derive the dispatch:
-
-```blood
-@derive(temporal.WorkflowInput)
-enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
-```
-
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
+A definition has one input type, and a last type parameter that says how many arguments that is: `temporal.OneArg`, the default, or `temporal.Args2` to `temporal.Args6`, whose input is a tuple. Each implements `temporal.Arguments<T>`, which writes and reads the payloads ([`arguments.blood`](../pkg/temporal/arguments.blood)). So one `start_workflow` does for any number, and so does each other call. The tuples can't implement a trait of their own beside every other type: Blood refuses overlapping implementations. The derives write the parameter, so only definitions written by hand name it.
 
 ## The worker
 
@@ -334,7 +327,7 @@ Each shard has one queue of each kind ([SERVICES.md](SERVICES.md#shards)). There
 
 A write names the version of the run it expects, and fails if the stored one differs. That check is the same in memory and in SQLite, so both refuse the same writes.
 
-There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do. The file has a write-ahead log, and only one server can have it open.
+There are three stores: `Executions` for history (`pkg/server/persistence/executions`), `Tasks` for matching (`pkg/server/persistence/tasks`), with its tasks and what it knows of each task queue, and `Visibility` for lists (`pkg/server/persistence/visibility`). Each can be in memory or in SQLite. No write covers two of them, and none uses another. They are part of the server's package, because a project that uses ours has to approve each package below it by name. In SQLite they share one file and its connection, `temporal.server.persistence.sqlite.Connection`, as Temporal's stores do. The file has a write-ahead log, and only one server can have it open.
 
 **When a write is safe.** `serve_grpc` works in passes. Each takes what has come in on every connection, does it, commits all of it at once, and only then answers. `pass` in `pkg/server/commits.blood` is the one place that lets answers out. With 20 clients at a time, a workflow with one activity so takes 0.6 waits for the disk, where a commit for each write took 11.
 
@@ -348,7 +341,7 @@ Temporal commits each write by itself: every request has a goroutine and a trans
 
 `Executions` also has what the namespace defines, which is its search attributes. As on Temporal's SQL stores, each is a name for one of a fixed number of columns, such as `Int01` (`pkg/server/custom_attributes.blood`). Everything stored has the column's name, and requests and answers are translated where they enter and leave. So a removed attribute disappears from every answer at once, and a new one that gets its column shows the values that are still there.
 
-The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` in each package turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
+The tables are those of Temporal's SQL persistence, with Temporal's own records in them (`proto/temporal/server/api/persistence/v1`). `record.blood` beside each store turns what we keep into those records and back. It only writes the rows that changed. The store in SQLite keeps up to 1000 open runs in memory as they are in the file, so that a run isn't read again for every step.
 
 History is stored in batches, each a node of a branch. A reset forks a branch: the new run reads the events before that point from the old run's branch, and writes its own after them. A workflow can only be reset to the end of a batch. SQLite here is written in Blood, so tests can run it on a simulated disk.
 
