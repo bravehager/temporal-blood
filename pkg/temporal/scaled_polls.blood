@@ -14,11 +14,11 @@ priv const SHORT_POLL: std.time.Duration = std.time.seconds(11)
 /// What the polls of one kind of task share, with the Blood task that starts
 /// them.
 service temporal.internal.PollDesk {
-    /// Whether there may be one more poll.
-    fn has_room() -> bool;
-    /// Counts one more, for a slot that the worker has now. False if there may
-    /// be none after all.
-    fn begin() -> bool;
+    /// Where one more poll would go, if there may be one.
+    fn next() -> Option<internal.PollQueue>;
+    /// Counts one more there, for a slot that the worker has now. False if none
+    /// goes there after all.
+    fn begin(at: internal.PollQueue) -> bool;
     /// Where the next of those that were counted goes.
     fn take_turn() -> internal.PollQueue;
     /// Waits until a poll is over. False if it is canceled meanwhile.
@@ -68,9 +68,10 @@ layer temporal.internal.PollDesk.Of(behavior: PollerBehavior, slots: u64, has_ow
     let ends: std.sync.Channel<bool> = no_ends()
     defer close_poll_ends(move ends)
 
-    fn has_room() -> bool { polls.with { p => p.plan.next().is_some() } }
-    fn begin() -> bool {
+    fn next() -> Option<internal.PollQueue> { polls.with { p => p.plan.next() } }
+    fn begin(at: internal.PollQueue) -> bool {
         polls.with { mut p =>
+            if p.plan.next() != .Some(at) { return false }
             let on = p.plan.begin()
             if on is .Some(q) { p.turns.push(q) }
             on.is_some()
@@ -100,19 +101,20 @@ layer temporal.internal.PollDesk.Of(behavior: PollerBehavior, slots: u64, has_ow
     fn report() -> PollerReport { polls.with { p => PollerReport { tasks: p.tasks, ..joined(p.reports, []) } } }
 }
 
-/// Waits until another poll may start. False once `stop` or `quit` is canceled.
+/// Waits until another poll may start, and says where. `.None` once `stop` or
+/// `quit` is canceled.
 /// While there is no room a poll is out, and tells when it is over.
-priv fn wait_for_room(stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks } {
+priv fn wait_for_room(stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<internal.PollQueue> needs { internal.PollDesk, std.tasks.Tasks } {
     loop {
-        if stop.is_cancelled() || quit.is_cancelled() { break false }
-        if internal.PollDesk.has_room() { break true }
-        if !internal.PollDesk.wait_for_end() { break false }
+        if stop.is_cancelled() || quit.is_cancelled() { break .None }
+        if internal.PollDesk.next() is .Some(at) { break .Some(at) }
+        if !internal.PollDesk.wait_for_end() { break .None }
     }
 }
 
 /// Whether the poll can still start once the worker has a slot for it, which may
 /// have taken long.
-priv fn may_start(stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks } { !stop.is_cancelled() && !quit.is_cancelled() && internal.PollDesk.begin() }
+priv fn may_start(at: internal.PollQueue, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> bool needs { internal.PollDesk, std.tasks.Tasks } { !stop.is_cancelled() && !quit.is_cancelled() && internal.PollDesk.begin(at) }
 
 /// `internal.PollDesk.heard`, which the worker's heartbeats hear of too.
 priv fn poll_ended_with(kind: PollKind, on: internal.PollQueue, end: internal.PollEnd) -> u64 needs { internal.PollDesk, internal.ActivityWork, Frontend } {
@@ -159,12 +161,12 @@ priv fn without_ended(move all: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> V
 /// `workflow_poller`, for all polls of a worker whose number changes. Its client
 /// knows the worker by `number`.
 priv fn scaled_workflow_polls<W: WorkflowSet>(number: u64, w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken, options: WorkerOptions) needs { internal.WorkflowWork, internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
-    provide { internal.PollDesk.Of(options.workflow_task_poller_behavior, options.max_outstanding_workflow_tasks, own.is_some()) } {
+    provide { internal.PollDesk.Of(options.workflow_task_poller_behavior, most_of(options, .WorkflowTask), own.is_some()) } {
         scope {
             let polls: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            while wait_for_room(stop, quit) {
-                internal.WorkflowWork.take_slot()
-                if !may_start(stop, quit) { internal.WorkflowWork.free_slot(); continue }
+            while wait_for_room(stop, quit) is .Some(at) {
+                wait_for_workflow_slot(at)
+                if !may_start(at, stop, quit) { internal.WorkflowWork.poll_over(at); internal.WorkflowWork.free_slot(); continue }
                 polls = without_ended(move polls)
                 polls.push(fork { scaled_workflow_poll(w, queue, own, identity, stop, quit) })
             }
@@ -180,6 +182,7 @@ priv fn scaled_workflow_poll<W: WorkflowSet>(w: W, queue: str, own: Option<tempo
     let on = internal.PollDesk.take_turn()
     let mine: Option<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)> = .None
     let got = poll_for_workflow_task(on, if on is .Own { own.clone() } else { internal.task_queue(queue) }, queue, identity, stop, quit)
+    internal.WorkflowWork.poll_over(on)
     match move got {
         .None => internal.WorkflowWork.free_slot(),
         .Some(task) => {
@@ -218,14 +221,14 @@ priv fn poll_for_workflow_task(on: internal.PollQueue, at: Option<temporal.api.t
 /// `activity_poller`, for a worker that has more than one poll for activities.
 priv fn scaled_activity_polls(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     let unsent = no_errors()
-    let report = provide { internal.PollDesk.Of(options.activity_task_poller_behavior, options.max_concurrent_activities, false) } {
+    let report = provide { internal.PollDesk.Of(options.activity_task_poller_behavior, most_of(options, .Activity), false) } {
         scope {
             let quit = std.tasks.scope_token()
             scope {
                 let polls: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-                while wait_for_room(stop, quit) {
-                    internal.ActivityWork.take_slot()
-                    if !may_start(stop, quit) { internal.ActivityWork.free_slot(); continue }
+                while wait_for_room(stop, quit) is .Some(at) {
+                    wait_for_activity_slot()
+                    if !may_start(at, stop, quit) { internal.ActivityWork.free_slot(); continue }
                     polls = without_ended(move polls)
                     polls.push(fork {
                         let on = internal.PollDesk.take_turn()

@@ -1770,12 +1770,75 @@ worker.run(workflow_task_poller_behavior: polls, activity_task_poller_behavior: 
 - For workflow tasks the numbers count twice, as in Rust: once for the task queue,
   and once for the worker's own queue, where the next tasks of the workflows come
   that it keeps in memory. With `max_cached_workflows: 0` there is only the first.
-- A poll also needs a free slot, so `max_outstanding_workflow_tasks` and
-  `max_concurrent_activities` are limits too.
+- A poll also needs room for the task that it may bring, so the
+  [limits on tasks](#how-many-tasks-at-once) are limits on polls too. While a tuner
+  finds the machine full, there are fewer.
 - Each poll takes a thread, of which a process has about 250
   ([DESIGN.md](DESIGN.md#threads)). Keep `maximum` well below that.
 - `.SimpleMaximum(n)` has the same number of polls all the time. For workflow tasks
   both queues share it.
+
+### How many tasks at once
+
+A worker runs up to 100 workflow tasks, 100 activities and 100 local activities at
+once. `max_outstanding_workflow_tasks`, `max_concurrent_activities` and
+`max_outstanding_local_activities` change that. If you can't say how many the
+machine can take, let the worker find out:
+
+```blood
+worker.run(tuner: .Some(temporal.ResourceBasedTuner { target_memory_usage: 0.8, target_cpu_usage: 0.9 }))?
+```
+
+It then takes more tasks while memory and processors are used less than that, and
+no more once they are used as much. What already runs goes on. Each kind of task can have
+its own rules, or a fixed number:
+
+```blood
+worker.run(
+    tuner: .Some(temporal.ResourceBasedTuner {
+        target_memory_usage: 0.8
+        target_cpu_usage: 0.9
+        workflow_task_slots: .FixedSize(50)
+        activity_task_slots: .ResourceBased { minimum: .Some(2), maximum: .Some(60), ramp_throttle: .Some(std.time.millis(200)) }
+    }),
+    activity_task_poller_behavior: .Autoscaling { minimum: 1, maximum: 20, initial: 5 },
+)?
+```
+
+| | Workflow tasks | Activities, local ones too | |
+|---|---|---|---|
+| `minimum` | 2 | 1 | So many run however busy the machine is |
+| `maximum` | none | none | Never more than this |
+| `ramp_throttle` | 10 ms | 50 ms | The wait before one more is taken, so that the last one's load can show |
+
+- **Many short activities need a shorter `ramp_throttle`.** With 50 ms a worker takes
+  at most 20 activities a second beyond the minimum, as in Rust. If they take a
+  tenth of a second or less, set it to 0 or use a fixed number.
+- A long throttle is for activities that take much memory, but not at once. Until it
+  shows, the worker takes more of them.
+- **There is a third limit: threads.** A process has about 250, and an activity takes
+  two. A tuner takes no task that would have none
+  ([DESIGN.md](DESIGN.md#slots-by-the-machines-load)). It only counts its own
+  worker's, so with several workers in a process give each a `maximum`.
+- Which one decides depends on the activities. On a machine with 4 processors and
+  16 GB, activities of 10 seconds that hold 200 MB each stopped at 58 at once, by
+  memory. Those that only wait stopped at 114, by threads. Processors rarely decide,
+  since Blood runs only as many tasks at a time as there are processors, and
+  the others wait for their turn.
+- In a container with limits, memory and processors are those of the container. A
+  limit that is set elsewhere isn't seen, such as `MemoryMax` of a systemd service.
+  Then choose the target so that it stays below that limit.
+- **The target for memory isn't a hard limit.** Activities that were just taken can
+  still grow, and those that run aren't stopped. So leave room above it, and more if
+  yours take their memory late.
+- A poll that waits has its place already. So up to as many activities as there are
+  polls, five, may still come after the machine has got full.
+- With a tuner the three fixed limits aren't used. The worker doesn't start if one
+  of them is set too, and says what to write in the tuner.
+- **It needs `temporal.Host`, on Linux.** Nothing else reads the machine, so without
+  it the worker doesn't start, unless each kind has a `FixedSize`.
+- The metrics `temporal_resource_slots_mem_usage` and
+  `temporal_resource_slots_cpu_usage` say what the tuner sees, in percent.
 
 ### Stopping a worker
 
