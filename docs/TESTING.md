@@ -89,7 +89,7 @@ The first four are `.Never`, `.Sometimes` or `.Often`. How often exactly differs
 
 Both start at a different moment for each seed, and in some runs the workflow finishes before they would. Use a few hundred seeds. Neither is part of "anything can go wrong", since how long they last decides what a workflow should do about it.
 
-`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
+`Simulated` provides the virtual clock, which your activities share, and `temporal.Worker.Live`. It also prints what happened when a run fails, with what the workflow [logged](DEFINITIONS.md#logs). If your code traps, such as with an index out of bounds, the story ends with the line where it did. To avoid repeating the list, name it: `layer Shop = { temporal.testing.Simulated, Ledger.Memory, ... }`.
 
 ### Workers that keep histories
 
@@ -389,6 +389,26 @@ queue_v1_workflow.upgraded_to(queue_workflow, deploy: .Rainbow, drains_within: .
 
 If that fails, have the workflow continue as new on the new version, or keep the old workers longer.
 
+### Moving open runs
+
+You may still have to move open runs by hand, for example off a version with a bug, with `temporal workflow update-options` or `WorkflowHandle.update_workflow_execution_options` ([DEFINITIONS.md](DEFINITIONS.md#versions)). Then a pinned run does meet other code. With `moves_open_runs`, somebody pins the open runs to the new version some time after it came:
+
+```blood
+checkout_v1_workflow.upgraded_to(checkout_workflow, deploy: .Rainbow, moves_open_runs: true)
+```
+
+This can happen between any two steps, while a worker holds a workflow task or runs an activity, and just before a worker closes the run. Children are moved each by itself. A change that `.Rainbow` lets pass without a patch fails here if a run has gone past it, and the story says when the run was moved:
+
+```text
+60.000s the worker ran ship, attempt 1
+60.000s somebody moved the workflow from version 1 to version 2 just before the worker closed the run, after the worker ran ship, attempt 1
+60.000s the simulation stopped with WorkflowTaskFailed: workflow issued ScheduleActivityTask(2, check) in workflow task 3, but history has ActivityTaskScheduled(2, ship)
+```
+
+A run that was moved stays on that version, and so do the runs that it continues as, even with `.AutoUpgrade`. So in a test with several deploys, set it for the later ones too.
+
+### Mixing ways to deploy
+
 If one deploy of a test is `.Rainbow`, all of them have to be. A workflow that is `.AutoUpgrade` moves with its next task, so test it with `.AllAtOnce`.
 
 ### Several versions
@@ -417,7 +437,7 @@ A query replays a closed run, so if you query those, wait until they are gone to
 
 - Inputs and signals that you don't give it. Replay recorded histories of real runs as well, with `temporal.replay`.
 - Changes to activities. All versions use the ones the test provides.
-- Moving a pinned run by hand, and queries to one whose workers are gone.
+- Queries to a pinned run whose workers are gone, and moving one back or letting it upgrade by hand.
 - A worker deployment with both pinned workflows and ones that upgrade.
 
 `each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/testing/deploys_tests.blood) one for each way to deploy it.
@@ -538,6 +558,10 @@ test "no guest is lost" {
 Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for its `outcome()` after `finish`. [update_orders_tests.blood](../tests/update_orders_tests.blood) crosses updates with signals, a cancel and a termination.
 
 Local activities that run at once also end in every order, and calls come between them. With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
+
+## How long a test takes
+
+[A benchmark](../benchmarks/testing/README.md) measures the whole test command for four small workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
 
 ## Which test to write
 
@@ -677,7 +701,7 @@ It has the same two tests of the checks, with the planted bugs in `batch_bugs`. 
 
 ### Worker deployments
 
-`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. Some starts have an override, and some workflows continue as new or have a child on any of the queues. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
+`tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. Some starts have an override, and some workflows continue as new or have a child on any of the queues. In half of the runs a client also changes the override of open workflows, some of them on their way to another version, and resets some. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
 
 - Once the deployment says that all queues have heard, each queue knows whether a version that polls it is the current or the ramping one.
 - In the end each queue knows all versions that poll it.
@@ -713,6 +737,7 @@ Every run is checked for these:
 - Faults and outages don't stop a worker, and its report counts every task it took.
 - An activity finds out that it should stop once a heartbeat's reply or a command from the server has said so, and not otherwise. One of the activities sends no heartbeats, so it depends on the command. If it then stops, it is reported as canceled, and no other is.
 - A worker that knows that the server has commands says with each poll where it takes them, and asks for them there and nowhere else.
+- One heartbeat speaks for all workers of a client, only for those that run, and only to a server that takes them. The slots that it reports fit what the worker does, and one that fails changes nothing for the tasks.
 - A worker that is told to stop starts no more polls. When it returns, nothing it started is running.
 - Once its grace period is over, a worker starts no local activity. It records nothing of one that stopped for that.
 
@@ -736,7 +761,7 @@ The stores in memory and those in SQLite run the same simulation from the same t
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`) and for deleting workflows (`tests/deletion_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`), for changing the options of an open workflow (`tests/option_scenarios.blood`) and for deleting workflows (`tests/deletion_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 
