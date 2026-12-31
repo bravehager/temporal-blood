@@ -1,0 +1,378 @@
+/// The machine that is a batch operation (machines.blood): one thing done to
+/// each workflow of a query or a list.
+///
+/// On Temporal's server this is a workflow of its own worker
+/// (service/worker/batcher), with one activity that goes on until all is done.
+/// The rules here are that activity's: pages of 1000 targets, five targets at
+/// once, a limit of so many a second, up to 50 retries for a target, and counts
+/// that change when a page is done. If its worker crashes, Temporal starts with
+/// the page again. Ours goes on with the next target, as what is left of the page
+/// is stored.
+///
+/// The machine has one action at a time: to count the targets, to read a page of
+/// them, or to do the next few. Between two it may have to wait for the limit.
+/// Whatever is done to a target can be done again without harm: a signal, a
+/// request to cancel and a reset have a request ID that is made from the job and
+/// the target. A reset is only known by it while the run that it made is the
+/// current one, as on Temporal's server. So if two targets are runs of one workflow,
+/// a crash between the resets and the write that notes them can make one of
+/// them twice.
+namespace temporal.server
+
+/// What Temporal calls the workflow, and where that runs.
+priv const BATCH_WORKFLOW: str = "temporal-sys-batch-workflow-protobuf"
+priv const BATCH_DIVISION: str = "TemporalBatcher"
+
+/// How many targets a page has.
+const BATCH_PAGE: i32 = 1_000
+/// `worker.batcherConcurrency` and `worker.batcherRPS`.
+priv const TARGETS_AT_ONCE: u64 = 5
+priv const MOST_A_SECOND: f64 = 50.0
+priv const TARGET_RETRIES: u64 = 50
+
+/// How long to wait when something can't be reached, in nanoseconds. On Temporal's
+/// server each try takes about as long, as the clients that it calls with try
+/// twice (`CreateFrontendClientRetryPolicy` and `CreateHistoryClientRetryPolicy`
+/// in common/util.go).
+priv const UNREACHED_WAIT: i64 = 300_000_000
+/// How long it may wait to do more than one target, in nanoseconds.
+priv const SHORT_WAIT: i64 = 100_000_000
+
+/// What the actions are. The data of `DO_TARGETS` is the targets, that of
+/// `LIST_TARGETS` the page's token.
+priv const COUNT_TARGETS: u32 = 1
+priv const LIST_TARGETS: u32 = 2
+priv const DO_TARGETS: u32 = 3
+
+/// An action is tried until it can be done.
+priv const NO_END: std.time.Duration = std.time.Duration { ns: 3_153_600_000_000_000_000 }
+
+/// A run, or without a run ID the workflow's current one.
+@derive(Eq, Show, std.Json) struct BatchTarget {
+    workflow_id: str
+    run_id: str
+    /// How often it was tried in vain.
+    failures: u64 = 0
+}
+
+@derive(std.Json) priv struct BatchPage { targets: Vec<BatchTarget>, next: str }
+
+/// How far a batch operation is.
+@derive(std.Json) struct BatchProgress {
+    /// How many targets there were when it began.
+    estimate: i64 = 0
+    /// How many pages are done, and what became of their targets.
+    pages: u64 = 0
+    succeeded: u64 = 0
+    failed: u64 = 0
+    /// What is left of the page, and what became of the rest.
+    targets: Vec<BatchTarget> = []
+    page_succeeded: u64 = 0
+    page_failed: u64 = 0
+    /// The token of the next page. Empty after the last.
+    next_page: str = ""
+    /// When the limit would have allowed all that was done, one by one, in
+    /// nanoseconds. It is ahead of the clock by what was done at once.
+    allowed_at: i64 = 0
+    /// Something couldn't be reached, and it waits until then.
+    retry_at: i64 = 0
+}
+
+struct Batch {
+    request: temporal.api.workflowservice.v1.StartBatchOperationRequest
+    progress: BatchProgress = BatchProgress {}
+}
+
+/// What became of a target.
+@derive(Copy, Eq) enum BatchOutcome { Succeeded, Failed, TryAgain, Unreached }
+
+/// What an action does to its targets.
+struct BatchCall { request: temporal.api.workflowservice.v1.StartBatchOperationRequest, targets: Vec<BatchTarget> }
+
+// ---------------------------------------------------------------------------
+// The record
+
+fn Batch.new(request: temporal.api.workflowservice.v1.StartBatchOperationRequest) -> Batch {
+    let b = Batch { request: request.clone() }
+    b.progress.targets = [BatchTarget { workflow_id: x.business_id.clone(), run_id: x.run_id.clone() } for x in b.executions()]
+    b
+}
+
+/// The request, then the progress as JSON.
+fn Batch.encode(b: Batch) -> Vec<u8> {
+    temporal.api.common.v1.Payloads { payloads: [temporal.api.common.v1.Payload { data: b.request.encode() }, json_payload(std.json.encode(b.progress))] }.encode()
+}
+
+/// `.None` if `data` isn't from `encode`.
+fn Batch.decode(data: Vec<u8>) -> Option<Batch> {
+    try {
+        let all = temporal.api.common.v1.Payloads.decode(data.view_of(), proto.Options {})?.payloads
+        if all.len() != 2 { return .None }
+        let request = temporal.api.workflowservice.v1.StartBatchOperationRequest.decode(all[0].data.view_of(), proto.Options {})?
+        .Some(Batch { request, progress: std.json.decode_bytes<BatchProgress>(all[1].data.view_of())? })
+    } catch { proto.Error { .. } | std.json.Bad { .. } => .None }
+}
+
+/// The targets that the request lists, if it isn't one with a query.
+fn Batch.executions(b: Batch) -> Vec<temporal.api.common.v1.Execution> {
+    if !b.request.target_executions.is_empty() { return b.request.target_executions.clone() }
+    [temporal.api.common.v1.Execution { r#type: .Workflow, business_id: w.workflow_id.clone(), run_id: w.run_id.clone() } for w in b.request.executions]
+}
+
+/// Which of the runs that the query finds it is for. Those that have closed can
+/// only be deleted or reset.
+priv fn Batch.query(b: Batch) -> str {
+    let asked = b.request.visibility_query
+    match b.request.operation {
+        .Some(.DeletionOperation(_) | .ResetOperation(_)) => asked.clone(),
+        _ => "($asked) AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+
+fn step_batch(mut b: Batch, input: MachineInput, now: std.time.Timestamp) -> Step needs { Bugs } {
+    match input {
+        .Began => {
+            if !b.request.visibility_query.is_empty() { return batch_action(COUNT_TARGETS, []) }
+            b.progress.estimate = b.progress.targets.len().to_i64()
+        },
+        .Did { went: .Err(e), .. } => return Step { failure: .Some(batch_failure(e)) },
+        .Did { action, went: .Ok(answer) } => match action.what {
+            COUNT_TARGETS => { b.progress.estimate = std.num.parse_i64(answer) ?? 0; return batch_action(LIST_TARGETS, []) },
+            LIST_TARGETS => {
+                let page = std.json.decode<BatchPage>(answer) catch { std.json.Bad { .. } => return Step { failure: .Some(batch_failure(error(.Internal, "corrupt record: a page of targets"))) } }
+                b.progress.targets = page.targets.clone()
+                b.progress.next_page = page.next.clone()
+            },
+            _ => b.note(answer, now),
+        },
+        .Woken | .Asked(_) | .Closed(_) => {},
+    }
+    b.go_on(now)
+}
+
+priv fn batch_action(what: u32, data: Vec<u8>) -> Step { Step { actions: [Action { what, data: data.clone(), time: NO_END }] } }
+
+/// Notes what became of the first targets. One to try again stays in front.
+/// Each try counts for the limit from now, as it may have had to wait.
+priv fn Batch.note(mut b: Batch, outcomes: str, now: std.time.Timestamp) needs { Bugs } {
+    let left: Vec<BatchTarget> = []
+    let said = std.bytes.of_str(outcomes)
+    let retries = if Bugs.planted(.TargetTriedOnce) { 0 } else { TARGET_RETRIES }
+    for i in 0..b.progress.targets.len() {
+        let t = b.progress.targets[i].clone()
+        match if i < said.len() { BatchOutcome.from_letter(said[i]) } else { left.push(move t); continue } {
+            .Succeeded => b.progress.page_succeeded += 1,
+            .TryAgain | .Unreached if t.failures < retries => { t.failures += 1; left.push(move t) },
+            .Failed | .TryAgain | .Unreached => b.progress.page_failed += 1,
+        }
+    }
+    b.progress.targets = left
+    if outcomes.contains(BatchOutcome.Unreached.letter()) { b.progress.retry_at = now.ns + UNREACHED_WAIT }
+    b.progress.allowed_at = std.num.max(b.progress.allowed_at, now.ns) + said.len().to_i64() * b.interval()
+}
+
+/// What comes next: more targets, another page, or the end.
+priv fn Batch.go_on(mut b: Batch, now: std.time.Timestamp) -> Step needs { Bugs } {
+    if b.progress.targets.is_empty() {
+        b.progress.pages += 1
+        b.progress.succeeded += b.progress.page_succeeded
+        b.progress.failed += b.progress.page_failed
+        b.progress.page_succeeded = 0
+        b.progress.page_failed = 0
+        if b.progress.next_page.is_empty() || Bugs.planted(.OnePageOfTargets) { return b.end() }
+        return batch_action(LIST_TARGETS, std.bytes.of_str(b.progress.next_page))
+    }
+    if now.ns < b.progress.retry_at { return Step { wake: .Some(std.time.Timestamp { ns: b.progress.retry_at }) } }
+    let each = b.interval()
+    let most = std.num.min(b.progress.targets.len(), TARGETS_AT_ONCE)
+    let count = std.num.min(most, b.allowed(each, now))
+    if count == 0 {
+        // Each step is a write, so it waits a little for more than one.
+        let more = std.num.clamp(SHORT_WAIT / each, 1, std.num.min(most.to_i64(), b.burst()))
+        return Step { wake: .Some(std.time.Timestamp { ns: b.progress.allowed_at - (b.burst() - more) * each }) }
+    }
+    let next: Vec<BatchTarget> = [b.progress.targets[i].clone() for i in 0..count]
+    batch_action(DO_TARGETS, std.bytes.of_str(std.json.encode(next)))
+}
+
+/// How many a second. The request can only ask for fewer.
+priv fn Batch.rate(b: Batch) -> f64 {
+    let asked = b.request.max_operations_per_second.to_f64()
+    if asked > 0.0 && asked < MOST_A_SECOND { asked } else { MOST_A_SECOND }
+}
+
+/// The time between two targets, in nanoseconds. No more than some months, which
+/// can still be added to a time.
+priv fn Batch.interval(b: Batch) -> i64 { std.num.min(1_000_000_000.0 / b.rate(), 10_000_000_000_000_000.0).to_i64() }
+
+/// How many it may do at once after a rest: as many as in a second.
+priv fn Batch.burst(b: Batch) -> i64 { std.num.max(b.rate().to_i64(), 1) }
+
+/// How many it may do now.
+priv fn Batch.allowed(b: Batch, each: i64, now: std.time.Timestamp) -> u64 needs { Bugs } {
+    if Bugs.planted(.BatchWithoutLimit) { return TARGETS_AT_ONCE }
+    let ahead = std.num.max(b.progress.allowed_at - now.ns, 0)
+    std.num.max(b.burst() - (ahead + each - 1) / each, 0).to_u64()
+}
+
+/// Every page is done. The memo keeps the counts, as `DescribeBatchOperation`
+/// on Temporal's server reads them there.
+priv fn Batch.end(b: Batch) -> Step {
+    let p = b.progress
+    let pages = if p.succeeded + p.failed == 0 && p.pages == 1 { 0 } else { p.pages }
+    Step {
+        done: true,
+        memo: temporal.api.common.v1.Memo { fields: [memo_entry("batch_operation_stats", "{\"NumSuccess\":${p.succeeded},\"NumFailure\":${p.failed}}")] },
+        result: .Some(temporal.api.common.v1.Payloads { payloads: [json_payload("{\"PageToken\":null,\"CurrentPage\":$pages,\"TotalEstimate\":${p.estimate},\"SuccessCount\":${p.succeeded},\"ErrorCount\":${p.failed}}")] }),
+    }
+}
+
+priv fn memo_entry(key: str, json: str) -> temporal.api.common.v1.Memo_FieldsEntry { temporal.api.common.v1.Memo_FieldsEntry { key: key.clone(), value: .Some(json_payload(json)) } }
+
+/// Why a batch operation ends before its last target, as Temporal's workflow
+/// says it: its activity failed.
+priv fn batch_failure(e: temporal.Error) -> temporal.api.failure.v1.Failure {
+    let cause = temporal.api.failure.v1.Failure {
+        message: e.message.clone(), source: "GoSDK",
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "${e.kind}".replace("Kind.", ""), non_retryable: true })),
+    }
+    temporal.api.failure.v1.Failure {
+        message: "activity error", source: "GoSDK", cause: .Some(std.Box.new(cause)),
+        failure_info: .Some(.ActivityFailureInfo(temporal.api.failure.v1.ActivityFailureInfo {
+            activity_type: .Some(temporal.api.common.v1.ActivityType { name: "BatchActivityWithProtobuf" }), activity_id: "5", retry_state: .NonRetryableFailure,
+        })),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+fn batch_call(b: Batch, a: temporal.server.persistence.executions.MachineAction) -> Option<MachineCall> {
+    match a.what {
+        COUNT_TARGETS => .Some(.CountRuns(b.query())),
+        LIST_TARGETS => .Some(.ListTargets { query: b.query(), page: a.data.clone() }),
+        DO_TARGETS => {
+            let targets = std.json.decode_bytes<Vec<BatchTarget>>(a.data.view_of()) catch { std.json.Bad { .. } => return .None }
+            .Some(.DoTargets(BatchCall { request: b.request.clone(), targets }))
+        },
+        _ => .None,
+    }
+}
+
+/// A page of the runs that `query` finds, for `step_batch`.
+fn Queries.list_targets(mut qs: Queries, query: str, page: Vec<u8>, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let (runs, next) = qs.list_page(.Workflows, query, qs.batch_page, page, now)?
+    let targets: Vec<BatchTarget> = []
+    for r in runs { if r.execution is .Some(e) { targets.push(BatchTarget { workflow_id: e.workflow_id.clone(), run_id: e.run_id.clone() }) } }
+    std.json.encode(BatchPage { targets, next: std.text.from_utf8_slice(next.view_of()) ?? "" })
+}
+
+priv fn BatchOutcome.letter(o: BatchOutcome) -> str { match o { .Succeeded => "s", .Failed => "f", .TryAgain => "a", .Unreached => "u" } }
+priv fn BatchOutcome.from_letter(b: u8) -> BatchOutcome { match b { 115 => .Succeeded, 102 => .Failed, 117 => .Unreached, _ => .TryAgain } }
+
+/// Does the operation to each target, and gives a letter for what became of it.
+fn Queries.do_targets(mut qs: Queries, call: BatchCall, now: std.time.Timestamp) -> str needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch, std.sys.Random } {
+    let out = ""
+    for t in call.targets {
+        let went = try qs.between_runs { mut qs => try qs.do_target(call.request, t, now) }
+        let outcome: BatchOutcome = match went {
+            .Ok(_) => .Succeeded,
+            // It has closed or was deleted, which is as good.
+            .Err(e) if e.kind is .NotFound => .Succeeded,
+            .Err(e) if e.kind is .InvalidArgument => .Failed,
+            .Err(e) if e.kind is .Unavailable => .Unreached,
+            .Err(_) => .TryAgain,
+        }
+        out = "$out${outcome.letter()}"
+    }
+    out
+}
+
+/// Asks as a client would.
+priv fn Queries.do_target(mut qs: Queries, req: temporal.api.workflowservice.v1.StartBatchOperationRequest, t: BatchTarget, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+    let run = named_run(t.workflow_id, t.run_id)
+    match req.operation {
+        .Some(.TerminationOperation(o)) => qs.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: run, reason: req.reason.clone(), details: o.details.clone(), identity: o.identity.clone() }, now)?,
+        .Some(.CancellationOperation(o)) => qs.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest {
+            workflow_execution: run, identity: o.identity.clone(), reason: req.reason.clone(), request_id: batch_request_id("${req.job_id}:cancel:${t.workflow_id}:${t.run_id}"),
+        }, now)?,
+        .Some(.SignalOperation(o)) => qs.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest {
+            workflow_execution: run, signal_name: o.signal.clone(), input: o.input.clone(), header: o.header.clone(), identity: o.identity.clone(),
+            request_id: if Bugs.planted(.BatchSignalsTwice) { new_id()? } else { batch_request_id("${req.job_id}:signal:${t.workflow_id}:${t.run_id}:${o.signal}") },
+        }, now)?,
+        .Some(.DeletionOperation(_)) => qs.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: run }, now)?,
+        .Some(.ResetOperation(o)) => {
+            let to = reset_point(o, t, now)?
+            let options = o.options.clone() ?? temporal.api.common.v1.ResetOptions { reset_reapply_type: o.reset_reapply_type }
+            let _ = qs.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest {
+                workflow_execution: named_run(t.workflow_id, to.run_id), reason: req.reason.clone(), request_id: batch_request_id("${req.job_id}:reset:${t.workflow_id}:${to.run_id}"), workflow_task_finish_event_id: to.event_id,
+                reset_reapply_type: options.reset_reapply_type, reset_reapply_exclude_types: options.reset_reapply_exclude_types.clone(), identity: o.identity.clone(),
+            }, now)?
+        },
+        _ => fail error(.InvalidArgument, "unknown batch type"),
+    }
+}
+
+/// An ID that is the same each time for the same call, as a UUID of version 5
+/// without a namespace.
+priv fn batch_request_id(call: str) -> str {
+    let name = Vec.filled<u8>(16, 0)
+    name.push_bytes(std.bytes.of_str(call).view_of())
+    let sum = std.crypto.sha1(name.view_of())
+    let halves: [u64; 2] = [0, 0]
+    for i in 0..16u64 { halves[i / 8] = (halves[i / 8] << 8) | sum[i].to_u64() }
+    std.Uuid { hi: (halves[0] & 0xffff_ffff_ffff_0fff) | 0x5000, lo: (halves[1] & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000 }.text()
+}
+
+// ---------------------------------------------------------------------------
+// Where a reset goes back to
+
+/// The end of a workflow task, and its run. A build ID may say an earlier run than
+/// the target.
+priv struct ResetPoint { run_id: str, event_id: i64 }
+
+priv fn reset_point(o: temporal.api.batch.v1.BatchOperationReset, t: BatchTarget, now: std.time.Timestamp) -> ResetPoint needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    match o.options {
+        .Some(options) => match options.target {
+            .Some(.FirstWorkflowTask(_)) => ResetPoint { run_id: t.run_id.clone(), event_id: workflow_task_end(t, false)? },
+            .Some(.LastWorkflowTask(_)) => ResetPoint { run_id: t.run_id.clone(), event_id: workflow_task_end(t, true)? },
+            .Some(.WorkflowTaskId(id)) => ResetPoint { run_id: t.run_id.clone(), event_id: id },
+            .Some(.BuildId(build_id)) => build_id_point(t, build_id, options.current_run_only, now)?,
+            .None => fail error(.InvalidArgument, "batch reset missing target"),
+        },
+        .None => ResetPoint { run_id: t.run_id.clone(), event_id: workflow_task_end(t, o.reset_type is .LastWorkflowTask)? },
+    }
+}
+
+/// The end of the target's first or last workflow task. If none has completed,
+/// where the first one could.
+priv fn workflow_task_end(t: BatchTarget, last: bool) -> i64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    // Temporal takes any error here for one that may pass, also that the run is gone.
+    let unread = error(.Internal, if last { "failed to get workflow execution history" } else { "GetWorkflowExecutionHistory failed" })
+    let state = load_named(named_run(t.workflow_id, t.run_id)) catch { temporal.Error { .. } => fail unread }
+    let events = temporal.server.persistence.executions.Executions.read_events(state.history_branch(), 1, state.next_event_id) catch { _ => fail unread }
+    let completed: Option<i64> = .None
+    let scheduled: Option<i64> = .None
+    for e in events {
+        match e.event_type {
+            .WorkflowTaskCompleted => if last || completed.is_none() { completed = .Some(e.event_id) },
+            .WorkflowTaskScheduled => if scheduled.is_none() { scheduled = .Some(e.event_id + 1) },
+            _ => {},
+        }
+    }
+    completed ?? scheduled ?? fail error(.InvalidArgument, "unable to find any scheduled or completed task")
+}
+
+/// The first workflow task that a worker with this build ID completed.
+priv fn build_id_point(t: BatchTarget, build_id: str, current_run_only: bool, now: std.time.Timestamp) -> ResetPoint needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let state = load_named(named_run(t.workflow_id, t.run_id))?
+    let .Some(i) = state.auto_reset_points.find_index({ p => p.build_id == build_id }) else { fail error(.Internal, "Can't find reset point for $build_id") }
+    let p = state.auto_reset_points[i]
+    if !p.resettable { fail error(.Internal, "Reset point for $build_id is not resettable") }
+    if temporal.internal.from_wire_timestamp(p.expire_time) is .Some(at) && at < now { fail error(.Internal, "Reset point for $build_id is expired") }
+    if t.run_id != p.run_id && current_run_only { fail error(.Internal, "Reset point for $build_id points to previous run and CurrentRunOnly is set") }
+    ResetPoint { run_id: p.run_id.clone(), event_id: p.first_workflow_task_completed_id }
+}

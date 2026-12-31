@@ -2507,6 +2507,30 @@ for g in c.groups { std.Log.info("${g.get<str>(0)?}: ${g.count}", []) }
 
 In `temporal.testing.simulate`, a test can't list or count workflows.
 
+### Many workflows at once
+
+A batch operation does one thing to each workflow that a query finds, or to
+those of a list: it terminates, cancels, signals, deletes or resets them. The
+server does this in the background, no more than 50 a second. The calls are in a
+service of their own, `temporal.BatchOperations`, which `temporal.Client.Live`
+provides. As in the Rust SDK they are only the requests themselves:
+
+```blood
+fn stop_old_ones() -> str needs { temporal.BatchOperations } fails { temporal.Error } {
+    temporal.BatchOperations.start_batch_operation(temporal.api.workflowservice.v1.StartBatchOperationRequest {
+        job_id: "stop-old-imports", reason: "replaced", visibility_query: "WorkflowType = 'import'",
+        operation: .Some(.TerminationOperation(temporal.api.batch.v1.BatchOperationTermination {})),
+    })?
+    let job = temporal.BatchOperations.describe_batch_operation(temporal.api.workflowservice.v1.DescribeBatchOperationRequest { job_id: "stop-old-imports" })?
+    "${job.state}: ${job.complete_operation_count} of ${job.total_operation_count}"
+}
+```
+
+`stop_batch_operation` ends a job, and what it has done stays.
+`list_batch_operations` gives all of them. A job ID can be used once, and only
+one job can be open at a time: another fails with `ResourceExhausted`.
+A workflow that has closed or gone by its turn counts as done.
+
 ### Describing a workflow
 
 `describe` asks the server about one workflow, by its handle:

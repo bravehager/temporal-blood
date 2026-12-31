@@ -657,6 +657,24 @@ It has the same two tests of the checks, with the planted bugs in `deletion_bugs
 
 It has the same two tests of the checks, with the planted bugs in `machine_bugs`.
 
+### Batch operations
+
+`tests/batch_sim.blood` has a client start jobs that terminate, cancel, signal, delete or reset workflows, by a query or a list, some of them slowly and with small pages. Meanwhile workers complete some of the workflows, and the client terminates, deletes and starts others, stops a job, or tries a second one beside it. The faults, shards and hosts are those of parents and children. Every run is checked for these:
+
+- Every job ends, and one that completes has done its operation to each workflow that was still there for it.
+- It does so once. Only a reset can be made again after a crash, if the run it made is no longer the current one, as on Temporal's server.
+- It touches no workflow that it isn't for, and nothing after it was stopped.
+- Its counts add up, and a workflow that something could be done to doesn't count as failed.
+- It does no more than its limit allows, over any time.
+- Only one job is open at a time.
+- A list of the jobs shows how each ended.
+
+```sh
+blood test tests -k 'batch operations under faults' --seeds 0:250   # 2000 runs
+```
+
+It has the same two tests of the checks, with the planted bugs in `batch_bugs`. `tests/batch_server_tests.blood` makes the same requests to our server and a real one.
+
 ### Worker deployments
 
 `tests/deployment_sim.blood` runs one worker deployment. Workers of three versions come to poll three task queues, workflows start on these, and a client makes versions the current or the ramping one, sometimes from an older state of the deployment. The workers complete and fail workflow tasks and activities, and pin some of the workflows. Some starts have an override, and some workflows continue as new or have a child on any of the queues. The faults are those of schedules, and in some runs the partitions of the queues are slow to hear of a new routing. Every run is checked for these:
