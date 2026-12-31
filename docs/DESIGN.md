@@ -25,7 +25,7 @@ How the server and the SDK work, and why. For using them, see the [README](../RE
 
 `Frontend` and the two stores, `Executions` and `Tasks`, are Blood services. Callers name the service, and `provide` picks the implementation. That is how a test puts a fault-injecting layer around any of them without the server or the SDK knowing.
 
-Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server, nor the server on `pkg/server/sqlite`, its stores in a file. `pkg/runners` uses the SDK alone, and only `tests` uses it. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
+Dependencies run one way: `tests` uses `pkg/testing`, which uses `pkg/server`, which uses `pkg/temporal`. The SDK doesn't depend on the server, nor the server on `pkg/server/sqlite`, its stores in a file. `pkg/temporal/runners` uses the SDK alone, and only `tests` uses it. `pkg/testing` holds what people use to test their workflows; our own tests are in `tests`.
 
 A package that another project fetches may only declare names under its own. So a layer of `temporal.Frontend` is `temporal.server.Frontend.InProcess` in `pkg/server`, and those of `pkg/testing` begin with `temporal.testing`. Blood doesn't check this in a workspace. `tools/check-template.sh` does, by using the packages from a project of its own.
 
@@ -342,7 +342,7 @@ A layer around `temporal.Frontend` notes the tasks as they come. That a worker i
 
 ### Workflow code in runners
 
-With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) the code of workflows runs in other processes. A trap can't be contained inside a Blood program, but it only ends its own process.
+With `temporal.runners.Forked` ([`pkg/temporal/runners`](../pkg/temporal/runners/forked.blood)) the code of workflows runs in other processes. A trap can't be contained inside a Blood program, but it only ends its own process.
 
 **The processes.** `Worker.run` forks before it opens anything and before it has threads. Each copy is a *keeper*, one for each processor. It forks a *runner*, waits for its end, tells the worker how that was, and forks the next. A keeper runs no code of the user, so it stays what it was at the start. That is why it forks the runners: the worker can't, as it has threads by then. `main` runs once, as a fork copies the program with its registered workflows. A fork without `exec` in a program with threads isn't safe, because a lock that another thread holds stays locked in the copy. So `run` counts the threads first, and fails if there is more than one.
 
@@ -373,7 +373,7 @@ With `temporal.runners.Forked` ([`pkg/runners`](../pkg/runners/forked.blood)) th
 
 The times are medians, from the start of the workflow task to its answer. So runners cost most, up to a third of the throughput, where all processors are busy with tasks that do almost nothing.
 
-`tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
+`tests/worker_sim.blood` runs the worker's loops with runners that are lost before, during and after their answer, or say nothing. `pkg/temporal/runners/forked_tests.blood` does that to the pipes. `tests/crossing_tests.blood` has runners answer every recorded history, and finds out which of several updates and queries traps. `tools/check-runners.sh` has real workers, with traps in each place, endless loops, signals and SIGKILL.
 
 `Greetings.Worker` knows each activity by two names: its name on the wire, and its operation's whole path. A worker looks up a task's name among its registered activities and asks for the path, so an activity can be registered under any name, and one that isn't registered is refused even if its layer is provided. A set of workflows written by hand can be registered too, if it says its `names`. The tests do that.
 

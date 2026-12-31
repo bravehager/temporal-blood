@@ -1946,7 +1946,7 @@ The layer is in a package of its own, as it calls C functions to fork processes.
 that package to the `deps` of your `package.blood`, and allow it to do so:
 
 ```blood
-Dep { name: "temporal.runners", source: .Git { url: "https://github.com/bravehager/temporal-blood", branch: "main", path: "pkg/runners" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+Dep { name: "temporal.runners", source: .Git { url: "https://github.com/bravehager/temporal-blood", branch: "main", path: "pkg/temporal/runners" }, allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 ```
 
 If `allow_ffi` is missing, `blood pkg lock` says "direct dependency 'temporal.runners'
