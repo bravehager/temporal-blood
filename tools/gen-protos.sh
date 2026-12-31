@@ -50,13 +50,13 @@ generate() {
 generate protobuf google/protobuf
 generate api temporal/api
 generate server/api temporal/server
-# check_code: whether the code we have is the same. Shows how it differs.
+# check_code: fails if the code we have is stale, and shows how.
 check_code() {
-  same=0
+  stale=0
   for package in protobuf api server/api; do
-    diff -r --exclude temporal.desc "$out/$package/gen" "$root/pkg/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; same=1; }
+    diff -r --exclude temporal.desc "$out/$package/gen" "$root/pkg/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; stale=1; }
   done
-  return "$same"
+  return "$stale"
 }
 # If bproto's code can't be split any more, the difference says why.
 python3 -I "$root/tools/split_oneof_readers.py" "$out/protobuf/gen" "$out/api/gen" "$out/server/api/gen" || { [ "$mode" != check ] || check_code || true; exit 1; }

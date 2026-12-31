@@ -64,7 +64,7 @@ Their bugs are worth testing for here:
 
 ## What Blood allows
 
-Checked with Blood 0.0.26.
+Checked with Blood 0.0.28.
 
 - **Nothing can pause a function in a native build.** `fork` under
   `Tasks.Deterministic` runs each task to its end before the next. Fibers
