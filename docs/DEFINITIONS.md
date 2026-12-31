@@ -1601,7 +1601,7 @@ worker.run(workflow_task_poller_behavior: polls, activity_task_poller_behavior: 
   `minimum`.
 - For workflow tasks the numbers count twice, as in Rust: once for the task queue,
   and once for the worker's own queue, where the next tasks of the workflows come
-  that it keeps in memory. The second goes with `max_cached_workflows: 0`.
+  that it keeps in memory. With `max_cached_workflows: 0` there is only the first.
 - A poll also needs a free slot, so `max_outstanding_workflow_tasks` and
   `max_concurrent_activities` are limits too.
 - Each poll takes a thread, of which a process has about 250

@@ -194,7 +194,7 @@ worker.run(max_outstanding_workflow_tasks: 20, workflow_task_poller_behavior: .S
 | `max_cached_workflows` | 1,000 | Rust's core |
 | `max_cached_bytes` | 64 MiB | ours |
 
-The defaults are Rust's, except that it has 5 polls for activities. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
+The defaults are Rust's, but Rust has 5 polls for activities. The worker takes a slot before it polls, because a task's timeout runs from the moment the server hands it out.
 
 ### Workflow tasks at once
 
@@ -265,7 +265,7 @@ A process has 254 threads for Blood's tasks on a machine with up to 16 cores, an
 
 - A workflow task takes one, from when it is taken until it is answered.
 - An activity takes two, one of them for its heartbeats. A local activity takes one.
-- Each poll takes one. If their number changes, so does the one task that starts them, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
+- Each poll takes one. With `.Autoscaling`, what starts them takes one too, for each kind of task. The worker takes a few more, among them one for [commands](#commands-from-the-server) if the server has any, one to answer for workflows that never end, two for [stopping](#overseeing-activities) and two for tasks that come without a poll.
 
 Beyond that, a task that was taken waits for a thread while its timeout runs. Nothing fails or gets stuck, as long as the tasks that have threads end. Workflow tasks are short, but many long activities can use up the threads and hold up workflow tasks. So keep twice the activities plus the workflow tasks of all workers in a process below about 240. The two defaults together are above that: lower one if a worker really runs 100 long activities.
 
