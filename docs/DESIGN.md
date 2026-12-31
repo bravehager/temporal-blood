@@ -164,14 +164,7 @@ A request to cancel a child is a command of its own, with an answer of its own. 
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.
 
-A worker that serves several workflows can declare their inputs as one enum and derive the dispatch:
-
-```blood
-@derive(temporal.WorkflowInput)
-enum Inputs { SendInvoice(Invoice, u64), Remind(str) }
-```
-
-Each variant is a workflow type, named exactly as written, and each field is one argument. A variant needs at least one field. For now, running such a workflow takes names from `temporal.internal`.
+A definition has one input type, and a last type parameter that says how many arguments that is: `temporal.OneArg`, the default, or `temporal.Args2` to `temporal.Args6`, whose input is a tuple. Each implements `temporal.Arguments<T>`, which writes and reads the payloads ([`arguments.blood`](../pkg/temporal/arguments.blood)). So one `start_workflow` does for any number, and so does each other call. The tuples can't implement a trait of their own beside every other type: Blood refuses overlapping implementations. The derives write the parameter, so only definitions written by hand name it.
 
 ## The worker
 
