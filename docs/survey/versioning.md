@@ -382,7 +382,7 @@ Replaying recorded histories is the check every SDK offers. It leaves two gaps:
 `temporal.testing.each_upgrade` fills them. It runs the old code once, then once
 for each moment at which the new code could take over, and always to the end.
 
-What it finds, from [upgrades_tests.blood](../../pkg/testing/upgrades_tests.blood).
+What it finds, from [upgrades_tests.blood](../../pkg/temporal/testing/upgrades_tests.blood).
 In all but the last rows, the old workflow charges, sleeps for a minute and ships:
 
 | Change | Runs | Stopped | Replay of the old run |
