@@ -15,6 +15,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30.
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
 | [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | not looked for |
+| [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | not looked for |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | not looked for |
 
@@ -170,6 +171,25 @@ We counted with `temporal server start-dev`, with server and client on one machi
 How often each comes up is a matter of timing, and differs from one machine to the next.
 
 **Cause.** The write that terminates the activity also adds the task that deletes it. It wakes whoever waits, and `pollComponent` (`service/history/chasm_engine.go`) then loads the activity again to see how it ended. If the task was faster, the activity is gone.
+
+## A list of workers hides a mistake in its query
+
+Seen on v1.33.0.
+
+`temporal worker list` finds nothing, and says nothing, if its query asks for a name that isn't there or compares in a way that isn't supported. A list of workflows is refused then. Two workers `a` and `b` are connected here:
+
+```
+Nope = 'x'                              finds nothing
+WorkerInstanceKey IN ('a', 'b')         finds nothing
+WorkerInstanceKey = 'a' OR Nope = 'x'   finds a
+Nope = 'x' OR WorkerInstanceKey = 'a'   finds nothing
+```
+
+Nor does a query find a text with a quote or a backslash in it. For a worker on the task queue `it's`, both `TaskQueue = 'it''s'` and `TaskQueue = 'it\'s'` find nothing.
+
+**Cause.** A query is only parsed before the workers are looked at. The rest is checked for each worker, and `buildQueryPredicate` (`service/matching/workers/registry_impl.go`) takes an error there for a no. The comment above `newWorkerQueryEngine` says that a query that isn't supported is an error. A text is compared as the parser writes it, which is with its escapes (`ExtractStringValue` in `common/sqlquery`).
+
+**How we found it.** By asking a real server the same queries as ours (`tests/workers_tests.blood`).
 
 ## The Rust SDK hides the last worker of an activity
 
