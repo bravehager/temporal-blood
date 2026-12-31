@@ -145,12 +145,14 @@ def short(raw):
     ours, python, go = (per_minute(raw["rates"][k]) for k in ("check-release", "python-skip", "go"))
     skip, calculated = seconds_for(raw["rates"]["python-skip"], 10_000)
     bug = {k: (median([s["seconds"] for s in raw["found"][k]]), median([s["cases"] for s in raw["found"][k]])) for k in raw["found"]}
+    (ours_low, ours_high), (go_low, go_high) = (rate_range(raw["rates"][k]) for k in ("check-release", "go"))
+    beside = "That is more than temporal-blood in every round." if go_low > ours_high else "That is fewer than temporal-blood in every round." if go_high < ours_low else "The rounds of the two overlap, so neither is clearly quicker."
     dev, family = (per_minute(raw["rates"][k]) for k in ("python-local", "blood-family-release"))
     return f"""## In short
 
 - **Python with Temporal's time-skipping server** tries about {rounded(python)} random orders a minute on this machine, in {raw["python_parts"]} processes. 1,000 take {time_of(seconds_for(raw["rates"]["python-skip"], 1000)[0])}, and 10,000 would take about {time_of(skip)}{" (calculated)" if calculated else ""}. So it is slow, but it can be done.
-- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {number(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["check-release"], 10_000)[0])}.
-- **Go's test environment** tries about {rounded(go)} a minute. It has no server and no history, so it checks less, and it is the quickest.
+- **temporal-blood** tries about {rounded(ours)} a minute with `--release`: {rounded(ours / python)} times as many. 10,000 take {time_of(seconds_for(raw["rates"]["check-release"], 10_000)[0])}.
+- **Go's test environment** tries about {rounded(go)} a minute. {beside} It has no server and no history, so it checks less.
 - **A planted bug** shows after {number(bug["python-skip"][0])} s and {bug["python-skip"][1]:.0f} cases with Python, {number(bug["check-release"][0])} s and {bug["check-release"][1]:.0f} cases with temporal-blood, and {number(bug["go"][0])} s and {bug["go"][1]:.0f} cases with Go. These are medians of {len(raw["found"]["go"])} starts.
 - **Where a full server is needed**, Python with the dev server tries about {rounded(dev)} deliveries a minute, {200 * raw["machine"]["cores"]} at once, and temporal-blood {rounded(family)}."""
 

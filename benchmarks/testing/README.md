@@ -14,7 +14,7 @@ benchmarks/testing/property.py
 benchmarks/testing/run.py
 ```
 
-Each takes about half an hour, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
+Each takes up to an hour, as on GitHub. You need Python and Go in the versions of [versions.json](versions.json), or the report names yours, and the Blood version of `workspace.blood`. It measures the last commit, not changes that you haven't committed. Leave the computer alone meanwhile. The reports go to `build/benchmark/property.md` and `report.md`, and the numbers to `property.csv` and `summary.csv` beside them. With fewer `--rounds` it is quicker and less certain.
 
 ## Property tests
 
