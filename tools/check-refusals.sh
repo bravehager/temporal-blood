@@ -51,6 +51,14 @@ fn sends_unmarked(h: temporal.WorkflowHandle<str, ship.Workflow>) needs { tempor
 fn starts_with_one() needs { temporal.Client } fails { temporal.Error } { let _ = temporal.Client.start_workflow(ship_workflow, "tea", id: "s", task_queue: "q")? }
 @derive(temporal.WorkflowFunction)
 pub fn takes_seven(a: str, b: str, c: str, d: str, e: str, f: str, g: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } { a.clone() }
+@derive(temporal.DynamicWorkflow)
+pub fn anything(args: Vec<temporal.Payload>) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend } { args[0].clone() }
+fn starts_dynamic() needs { temporal.Client } fails { temporal.Error } { let _ = temporal.Client.start_workflow(anything_workflow, [], id: "s", task_queue: "q")? }
+fn registers_as_named() { let _ = temporal.Worker.new("q").register_workflow(anything_workflow) }
+@derive(temporal.DynamicWorkflow)
+pub fn takes_text(name: str) -> temporal.Payload needs { temporal.Workflow } fails { temporal.Suspend } { temporal.text(name) }
+@derive(temporal.DynamicWorkflow)
+pub fn gives_text(args: Vec<temporal.Payload>) -> str needs { temporal.Workflow } fails { temporal.Suspend } { "" }
 BLOOD
 
 if said=$(blood check --all-errors 2>&1); then
@@ -72,6 +80,11 @@ refused sends_one type_mismatch 'expected `(str, u64)`, found `str`'
 refused sends_other_type type_mismatch 'expected `(str, u64)`, found `(str, str)`'
 refused sends_unmarked trait_impl 'no impl of `std.Json` for `(str, u64)`'
 refused starts_with_one type_mismatch 'expected `(str, u64)`, found `str`'
-echo "$said" | grep -qF 'takes_seven: it takes at most six arguments; pass more values as a struct' || { echo "check-refusals: takes_seven wasn't refused" >&2; failed=1; }
+refused starts_dynamic type_mismatch temporal.DynamicWorkflowDef
+refused registers_as_named trait_impl temporal.DynamicWorkflowDef
+for why in 'takes_seven: it takes at most six arguments; pass more values as a struct' \
+  'takes_text: a dynamic workflow takes and returns what any workflow might' 'gives_text: a dynamic workflow takes and returns what any workflow might'; do
+  echo "$said" | grep -qF "$why" || { echo "check-refusals: nothing was refused with $why" >&2; failed=1; }
+done
 if echo "$said" | grep -qF temporal.refused.allowed; then echo "check-refusals: allowed was refused" >&2; failed=1; fi
 [ -z "$failed" ] || { echo "$said"; exit 1; }

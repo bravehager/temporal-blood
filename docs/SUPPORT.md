@@ -62,7 +62,7 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Patches: `patched`, `deprecate_patch` | yes | as in the Rust SDK, whose histories replay here and ours there; no activation callback. Go and Java write other markers, which aren't read | in the SDKs |
 | Random numbers, UUIDs and workflow info in workflow code | yes | `pkg/temporal/workflow_random.blood`, `pkg/temporal/workflow_info.blood` ([DEFINITIONS.md](DEFINITIONS.md#random-numbers-and-ids)). | in the SDKs |
 | Unknown workflow type fails the task, not the run | yes | cause `WorkflowWorkerUnhandledFailure` | same cause; SDKs fall back to a dynamic workflow first |
-| Dynamic workflows (one handler for any type) | no | | |
+| Dynamic workflows (one function for any type) | yes | `Worker.register_dynamic_workflow` ([DEFINITIONS.md](DEFINITIONS.md#for-any-type)) | Python, .NET, TypeScript and Go have them, Rust doesn't. Ours have no signal, query or update handlers, only `recv` and `answer` |
 
 ## Workers
 
