@@ -260,7 +260,7 @@ Finding out that a host is dead takes seconds in every case, and is the larger p
 
 ## What Temporal needs of its store
 
-From the code of [v1.33.0](https://github.com/temporalio/temporal/tree/v1.33.0). Our own store has the same split, in `pkg/server/persistence`.
+From the code of [v1.33.0](https://github.com/temporalio/temporal/tree/v1.33.0). Our own store has the same split, in `pkg/temporal/server/persistence`.
 
 - **One write for each change, and it has to be durable before the answer.** Every call above answers only after its write. Visibility, deleted tasks and the queues' positions can lag.
 - **The request already carries events, state and tasks together.** The Cassandra store appends the events first and then runs a [batch with conditions](https://github.com/temporalio/temporal/blob/v1.33.0/common/persistence/cassandra/execution_store.go#L111-L126). A new store could make both one write.

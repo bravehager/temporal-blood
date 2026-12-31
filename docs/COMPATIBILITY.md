@@ -208,7 +208,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | hello_local_activity | works | `samples/hello_local_activity` |
 | hello_mtls | blocked | TLS |
 | hello_parallel_activity | works | demo `parallel` |
-| hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/testing/upgrades_tests.blood` |
+| hello_patch | works | "deprecating a patch", "removing a deprecated patch" and "a new step behind a patch" in `pkg/temporal/testing/upgrades_tests.blood` |
 | hello_query | works | "a signal handler lets the main function go on" asks before the signal and after the workflow has closed |
 | hello_search_attributes | works | "search attributes on a real server, from their definition to a list" |
 | hello_signal | works | "hello_signal: a workflow waits for either of two signals" |

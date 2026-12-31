@@ -128,7 +128,7 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 
 ## A read that isn't in memory
 
-One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read. `Records` (`pkg/server/persistence/records`) never waits: a read that needs a block it doesn't have fails, and the block is asked for. `serve_grpc` sets such a request aside, serves the others, and does it again once the block is there.
+One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read. `Records` (`pkg/temporal/server/persistence/records`) never waits: a read that needs a block it doesn't have fails, and the block is asked for. `serve_grpc` sets such a request aside, serves the others, and does it again once the block is there.
 
 **It works.** The first request that could be set aside was `GetWorkflowExecutionHistory`. Measured with 6,000 closed workflows of 10 activities, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Their times are the median and the 99th percentile in ms, over 25 seconds, two rounds:
 

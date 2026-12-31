@@ -74,7 +74,7 @@ test "an order is charged once" (seed: u64, mut tape: std.Tape) {
 
 `blood test` runs that with 8 seeds, and with `--release --seeds 0:500` with 500.
 
-Random faults can miss a rare case. [`each_fault`](docs/TESTING.md#try-every-single-fault) tries every single fault in every place instead, which takes a few dozen runs for a workflow like this. The full example is in [`simulate_tests.blood`](pkg/testing/simulate_tests.blood).
+Random faults can miss a rare case. [`each_fault`](docs/TESTING.md#try-every-single-fault) tries every single fault in every place instead, which takes a few dozen runs for a workflow like this. The full example is in [`simulate_tests.blood`](pkg/temporal/testing/simulate_tests.blood).
 
 Temporal's own SDKs can mock an activity, skip time and replay a history. None of them injects faults or explores orderings for you:
 
@@ -194,18 +194,18 @@ blood test --tag live --skip-tag record
 | Path | |
 |---|---|
 | [`template`](template) | A project that uses the SDK, to copy |
-| [`pkg/server`](pkg/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
-| [`pkg/sqlite`](pkg/sqlite) | The server's stores in an SQLite file |
 | [`pkg/temporal`](pkg/temporal) | The SDK |
-| [`pkg/testing`](pkg/testing) | The testing library: run and simulate your workflows without a server |
-| [`pkg/runners`](pkg/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
-| [`pkg/api`](pkg/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
-| [`pkg/protobuf`](pkg/protobuf) | Protobuf's own types, such as `google.protobuf.Timestamp`, generated the same way |
+| [`pkg/temporal/runners`](pkg/temporal/runners) | Runs workflow code in processes of its own, so that a trap doesn't end the worker. [Optional](docs/DEFINITIONS.md#when-a-worker-crashes) |
+| [`pkg/temporal/server`](pkg/temporal/server) | The server, with its stores in memory in `persistence` and Temporal's records in `api` |
+| [`pkg/temporal/server/sqlite`](pkg/temporal/server/sqlite) | The server's stores in an SQLite file |
+| [`pkg/temporal/testing`](pkg/temporal/testing) | The testing library: run and simulate your workflows without a server |
+| [`pkg/temporal/api`](pkg/temporal/api) | Types and client generated from Temporal's protos by `tools/gen-protos.sh` |
+| [`pkg/google/protobuf`](pkg/google/protobuf) | Protobuf's own types, such as `google.protobuf.Timestamp`, generated the same way |
 | [`cmd/server`](cmd/server) | The server as a program |
 | [`harness/rust`](harness/rust) | Temporal's Rust SDK, run against the server in Docker to check it |
 | [`samples`](samples) | Temporal's samples, ported |
 | [`tests`](tests) | Our own tests of the server and SDK together: the simulator, and comparisons with Temporal's server and Rust SDK |
-| [`benchmarks/testing`](benchmarks/testing) | How long testing a workflow takes, here and with Temporal's Python and Go SDKs |
+| [`benchmarks/testing`](benchmarks/testing) | How many random tests of a workflow finish in a minute, here and with Temporal's Python, Go and Rust SDKs |
 
 - [Design](docs/DESIGN.md): how the server and the replay engine work
 - [Services](docs/SERVICES.md): how the server is divided, as Temporal's is

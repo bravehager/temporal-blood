@@ -1,0 +1,720 @@
+/// What history stores, modeled on Temporal's execution store: per run, a
+/// mutable-state record plus an append-only history branch, and the tasks
+/// still to do. Every write is conditional (`db_version`, `next_event_id`),
+/// like the SQL and Cassandra backends. `Executions` is a service so backends
+/// plug in with `provide`: `Executions.Memory` (memory.blood) and
+/// `temporal.server.sqlite.Executions` (pkg/temporal/server/sqlite).
+namespace temporal.server.persistence.executions
+
+@derive(Copy, Eq, Show) pub enum RunStatus { Running, Completed, Failed, Terminated, TimedOut, Canceled, ContinuedAsNew }
+
+pub fn RunStatus.to_wire(s: RunStatus) -> temporal.api.enums.v1.WorkflowExecutionStatus {
+    match s { .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Terminated => .Terminated, .TimedOut => .TimedOut, .Canceled => .Canceled, .ContinuedAsNew => .ContinuedAsNew }
+}
+
+/// The run's workflow task: at most one exists at a time.
+///
+/// A retry (`attempt` above 1) is transient, as on Temporal's server: its
+/// scheduled and started events aren't in history until it completes, so a
+/// failing worker doesn't grow the history. Until then `scheduled_id` and
+/// `started_id` are the IDs those events would have.
+@derive(Copy, Eq, Show) pub enum WorkflowTask {
+    Idle
+    /// Waiting for a worker.
+    Scheduled { scheduled_id: u64, attempt: u64, scheduled_at: std.time.Timestamp }
+    Started { scheduled_id: u64, started_id: u64, attempt: u64, scheduled_at: std.time.Timestamp, started_at: std.time.Timestamp, timeout_at: std.time.Timestamp }
+}
+
+@derive(Eq, Show) pub enum PendingActivity.Phase {
+    /// Waiting for a worker. It isn't given to matching before `ready_at`
+    /// (retry backoff).
+    Scheduled { ready_at: std.time.Timestamp }
+    /// `request_id` names this dispatch, as Temporal's matching does.
+    /// `worker_version` is the worker's encoded
+    /// `temporal.api.common.v1.WorkerVersionStamp`, empty if it sent none.
+    /// `control_queue` is where it takes commands, empty if it doesn't.
+    Started { started_at: std.time.Timestamp, timeout_at: std.time.Timestamp, identity: str, request_id: str, worker_version: Vec<u8>, control_queue: str }
+}
+
+@derive(Eq, Show) pub struct PendingActivity {
+    pub activity_id: str
+    pub activity_type: str
+    pub task_queue: str
+    /// Its `ActivityTaskScheduled` event, which has the input, and the first
+    /// event of the batch that is in.
+    pub scheduled_id: u64
+    pub scheduled_batch_id: u64
+    /// How long an attempt may wait for a worker, and how long all attempts
+    /// may take together. Zero: no such timeout.
+    pub schedule_to_start: std.time.Duration = std.time.seconds(0)
+    pub schedule_to_close: std.time.Duration = std.time.seconds(0)
+    pub start_to_close: std.time.Duration
+    pub retry: temporal.RetryPolicy
+    /// What it was given itself. The rest is its workflow's.
+    pub priority: Option<temporal.api.common.v1.Priority> = .None
+    pub attempt: u64 = 1
+    /// How often it was given to matching again while it waited, because its
+    /// workflow had changed. Tasks from before that no longer start it.
+    pub stamp: u64 = 0
+    /// When this attempt could first be handed to a worker.
+    pub scheduled_at: std.time.Timestamp
+    pub phase: PendingActivity.Phase
+    /// The previous attempt's encoded `temporal.api.failure.v1.Failure`,
+    /// empty on the first attempt.
+    pub last_failure: Vec<u8> = []
+    /// When the previous attempt failed. `.None` on the first attempt, and as
+    /// on Temporal's server after one that timed out.
+    pub last_attempt_complete_time: Option<std.time.Timestamp> = .None
+    /// The worker that had the last attempt, and its version if it is of one.
+    pub last_worker_identity: str = ""
+    pub last_deployment_version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = .None
+    /// Zero: the activity isn't expected to heartbeat.
+    pub heartbeat_timeout: std.time.Duration
+    /// When any attempt last sent a heartbeat.
+    pub last_heartbeat_at: Option<std.time.Timestamp> = .None
+    /// That heartbeat's details, encoded `temporal.api.common.v1.Payloads`.
+    pub heartbeat_details: Vec<u8> = []
+    pub first_scheduled_at: std.time.Timestamp
+    /// Which of its timeouts have a task in the timer queue: the sum of
+    /// their `task_bit`s.
+    pub timeout_tasks: u8 = 0
+    /// The `ActivityTaskCancelRequested` event, once the workflow has asked.
+    pub cancel_requested_id: Option<u64> = .None
+}
+
+/// What a task for the activity's attempt has as its `TaskRef.stamp`.
+pub fn PendingActivity.task_stamp(a: PendingActivity) -> u64 { a.attempt + a.stamp }
+
+/// When a started activity misses its heartbeat: the timeout after its
+/// start or its last heartbeat, whichever is later. `.None` if it isn't
+/// started or isn't expected to heartbeat.
+pub fn PendingActivity.heartbeat_due(a: PendingActivity) -> Option<std.time.Timestamp> {
+    if a.heartbeat_timeout <= std.time.seconds(0) { return .None }
+    let .Started { started_at, .. } = a.phase else { return .None }
+    let last = if a.last_heartbeat_at is .Some(at) { std.num.max(at, started_at) } else { started_at }
+    .Some(temporal.internal.later(last, a.heartbeat_timeout))
+}
+
+/// When an activity no worker has must be started: the timeout after this
+/// attempt could first be handed out. `.None` if it is started or has no
+/// such timeout.
+pub fn PendingActivity.start_due(a: PendingActivity) -> Option<std.time.Timestamp> {
+    if a.schedule_to_start <= std.time.seconds(0) { return .None }
+    let .Scheduled { ready_at, .. } = a.phase else { return .None }
+    .Some(temporal.internal.later(ready_at, a.schedule_to_start))
+}
+
+/// When the activity must be over, retries included, if it has such a timeout.
+pub fn PendingActivity.close_due(a: PendingActivity) -> Option<std.time.Timestamp> {
+    if a.schedule_to_close <= std.time.seconds(0) { return .None }
+    .Some(temporal.internal.later(a.first_scheduled_at, a.schedule_to_close))
+}
+
+@derive(Copy, Eq, Show) pub enum RequestKind { Cancel, Signal }
+
+/// A signal to another workflow, or a request to cancel it. The event that
+/// asked for it says the rest. Temporal's `SignalInfo` and `RequestCancelInfo`.
+@derive(Eq, Show) pub struct PendingRequest {
+    pub kind: RequestKind
+    pub initiated_id: u64
+    /// The first event of the batch with that event.
+    pub initiated_batch_id: u64
+    pub request_id: str
+}
+
+@derive(Eq, Show) pub struct PendingTimer {
+    pub timer_id: str
+    pub started_id: u64
+    pub fire_at: std.time.Timestamp
+    /// It has a task in the timer queue.
+    pub has_task: bool = false
+}
+
+/// An event that arrived while a workflow task was in flight. Like Temporal's
+/// history service, we write it to history after `WorkflowTaskCompleted`. Only
+/// then does it get an ID, and an activity's end the ID of its start.
+pub struct BufferedEvent { pub event: temporal.api.history.v1.HistoryEvent }
+
+impl std.Eq for BufferedEvent {
+    fn eq(a: BufferedEvent, b: BufferedEvent) -> bool { a.event.encode() == b.event.encode() }
+}
+
+impl std.Show for BufferedEvent {
+    fn show(b: BufferedEvent, mut s: str) { s = "$s${b.event.event_type}" }
+}
+
+/// How far a stored update has come: the event that says so, and the first
+/// event of its batch where it has to be read again.
+@derive(Copy, Eq, Show) pub enum UpdateStage {
+    /// A reset wrote it to the new run, and no worker has accepted it there.
+    Admitted { admitted_id: u64, batch_id: u64 }
+    Accepted { accepted_id: u64 }
+    Completed { completed_id: u64, batch_id: u64 }
+}
+
+/// What is stored of an update, as in Temporal's `UpdateInfo`. One that a
+/// client sent and no worker has accepted is only in history's memory
+/// (updates.blood).
+@derive(Eq, Show) pub struct UpdateInfo {
+    pub id: str
+    pub stage: UpdateStage
+}
+
+/// One of a run's search attributes. `value` is an encoded
+/// `temporal.api.common.v1.Payload`.
+@derive(Eq, Show) pub struct SearchAttribute {
+    pub name: str
+    pub value: Vec<u8>
+}
+
+/// A child workflow that has not closed, or that the run hasn't heard of
+/// closing. `initiated_id` is the event that asked for it.
+@derive(Eq, Show) pub struct PendingChild {
+    pub workflow_id: str
+    pub workflow_type: str
+    pub temporal_namespace: str
+    pub initiated_id: u64
+    /// The first event of the batch that is in.
+    pub initiated_batch_id: u64
+    /// Goes with every try to start it, so that only one does.
+    pub request_id: str
+    pub close_policy: temporal.api.enums.v1.ParentClosePolicy
+    /// The child's first run. Empty until the parent knows that it started.
+    pub run_id: str = ""
+    /// The event that says so. 0 if there is none, or it is still buffered.
+    pub started_id: u64 = 0
+}
+
+/// Who a child workflow belongs to: the run that started it, by which event,
+/// and the run at the top of the family.
+@derive(Eq, Show) pub struct Parent {
+    pub workflow_id: str
+    pub run_id: str
+    pub initiated_id: u64
+    pub root_workflow_id: str
+    pub root_run_id: str
+}
+
+/// What a machine has decided to do and hasn't done. `what` and `data` mean
+/// what its kind of machine says.
+@derive(Eq, Show) pub struct MachineAction {
+    /// The machine's actions are counted from 1.
+    pub number: u64
+    pub what: u32
+    pub data: Vec<u8>
+    /// How long to go on trying if it fails.
+    pub until: std.time.Timestamp
+}
+
+/// A run whose workflow is part of the server has this instead of workflow
+/// tasks (pkg/temporal/server/machines.blood).
+@derive(Eq, Show) pub struct StoredMachine {
+    pub kind: u32
+    /// Its own state, as its kind encodes it.
+    pub state: Vec<u8> = []
+    pub actions: Vec<MachineAction> = []
+    /// How many actions it has decided on so far.
+    pub action_count: u64 = 0
+    /// When to go on, if nothing happens before.
+    pub wake: Option<std.time.Timestamp> = .None
+}
+
+/// The machine that started a run, and by which of its actions.
+@derive(Eq, Show) pub struct Owner {
+    pub workflow_id: str
+    pub run_id: str
+    pub action: u64
+}
+
+/// A start that found the run open and attached its request ID. `event_id` is
+/// the event that says so, or 0 while that is buffered.
+@derive(Eq, Show) pub struct AttachedRequest {
+    pub request_id: str
+    pub event_id: u64 = 0
+}
+
+/// An activity that a client started, without a workflow. Its run has no
+/// history. The activity itself is the only one of the run's `activities`, and
+/// stays there when the run closes. Its `first_scheduled_at` is when the first
+/// attempt was due, after the start's delay.
+@derive(Eq, Show) pub struct StandaloneActivity {
+    /// The start, with what the server filled in.
+    pub start: temporal.api.workflowservice.v1.StartActivityExecutionRequest
+    /// The first request to cancel it.
+    pub cancel: Option<temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest> = .None
+    /// The request that terminated it.
+    pub terminate_request_id: str = ""
+    /// How it ended, an encoded `temporal.api.activity.v1.ActivityExecutionOutcome`.
+    /// Empty: it hasn't.
+    pub outcome: Vec<u8> = []
+    /// When a worker got the last attempt that one had.
+    pub last_started_at: Option<std.time.Timestamp> = .None
+    pub heartbeat_count: u64 = 0
+    /// The answer to the start had the first attempt.
+    pub started_eagerly: bool = false
+}
+
+@derive(Eq, Show) pub struct MutableState {
+    pub workflow_id: str
+    pub run_id: str
+    pub workflow_type: str
+    pub task_queue: str
+    pub status: RunStatus = .Running
+    pub next_event_id: u64 = 1
+    pub db_version: u64 = 0
+    pub workflow_task_timeout: std.time.Duration = std.time.seconds(10)
+    pub start_request_id: str = ""
+    pub attached_requests: Vec<AttachedRequest> = []
+    pub signal_request_ids: Vec<str> = []
+    pub workflow_task: WorkflowTask = .Idle
+    /// How often a workflow task was given to matching again while it waited, as
+    /// `PendingActivity.stamp`.
+    pub workflow_task_stamp: u64 = 0
+    pub activities: Vec<PendingActivity> = []
+    pub timers: Vec<PendingTimer> = []
+    /// Kept when the run closes: what becomes of them is decided after that.
+    pub children: Vec<PendingChild> = []
+    /// What it asked of other workflows, and waits to hear about.
+    pub requests: Vec<PendingRequest> = []
+    /// `.None`: no workflow started this one.
+    pub parent: Option<Parent> = .None
+    pub buffered: Vec<BufferedEvent> = []
+    /// Bytes of history written so far, as Temporal counts it: each
+    /// batch's encoded size.
+    pub history_size: u64 = 0
+    /// A client has asked for the workflow to be canceled.
+    pub cancel_requested: bool = false
+    pub search_attributes: Vec<SearchAttribute> = []
+    pub memo: temporal.api.common.v1.Memo = temporal.api.common.v1.Memo {}
+    /// The run that the last reset of this one made. Empty if there is none.
+    pub reset_run_id: str = ""
+    pub start_time: std.time.Timestamp = temporal.internal.epoch()
+    /// When the first workflow task is due: `start_time`, or later for a run
+    /// that waits out a backoff first.
+    pub execution_time: std.time.Timestamp = temporal.internal.epoch()
+    /// 0: no workflow task has completed.
+    pub last_completed_workflow_task_started_event_id: u64 = 0
+    /// How long the workflow and this run may take, as the start asked. Zero:
+    /// no such timeout.
+    pub workflow_execution_timeout: std.time.Duration = std.time.seconds(0)
+    pub workflow_run_timeout: std.time.Duration = std.time.seconds(0)
+    /// When the run times out, if it does. Never after
+    /// `workflow_execution_expiration_time`.
+    pub workflow_run_expiration_time: Option<std.time.Timestamp> = .None
+    /// When the workflow times out, counting all its runs, if it does.
+    pub workflow_execution_expiration_time: Option<std.time.Timestamp> = .None
+    /// Which try of the workflow this run is, by its retry policy.
+    pub attempt: u64 = 1
+    /// The run that a client started, which this one continues. Its own ID
+    /// if it continues none.
+    pub first_execution_run_id: str = ""
+    /// The run ID in this run's start event: its own, or for a run that a
+    /// reset made, that of the run it began as.
+    pub original_execution_run_id: str = ""
+    /// The run that continues this one, once it has closed. Empty if there is
+    /// none.
+    pub new_execution_run_id: str = ""
+    /// With its defaults filled in. `.None`: a run that fails isn't retried.
+    pub retry_policy: Option<temporal.api.common.v1.RetryPolicy> = .None
+    /// When the workflow runs again after it completed or failed. Empty: never.
+    pub cron_schedule: str = ""
+    pub priority: Option<temporal.api.common.v1.Priority> = .None
+    /// Where each build of the workers first completed a workflow task, in
+    /// this run or one it continues.
+    pub auto_reset_points: Vec<temporal.api.workflow.v1.ResetPointInfo> = []
+    pub close_time: Option<std.time.Timestamp> = .None
+    /// The first event of the last batch written, and the number of the write
+    /// that it was in. The numbers go up along a branch, as readers need.
+    /// Temporal takes them from the shard.
+    pub last_first_event_id: u64 = 0
+    pub last_first_event_txn_id: u64 = 0
+    /// Where the run's history is. `.None`: in a branch of its own.
+    pub branch: Option<temporal.server.api.persistence.v1.HistoryBranch> = .None
+    /// In the order they were accepted, or written by a reset.
+    pub updates: Vec<UpdateInfo> = []
+    /// The task queue of the worker that keeps the run in memory, and how long
+    /// a workflow task waits there. Empty: none does.
+    pub sticky_task_queue: str = ""
+    pub sticky_timeout: std.time.Duration = std.time.seconds(0)
+    /// Which request started the started workflow task.
+    pub workflow_task_request_id: str = ""
+    /// Why the started workflow task suggests to continue as new.
+    pub suggest_reasons: Vec<temporal.api.enums.v1.SuggestContinueAsNewReason> = []
+    /// Which version of the workers runs it, and to which it is moving
+    /// (pkg/temporal/server/worker_versioning.blood). `.None`: no versioned worker has
+    /// had a workflow task of it. It is large, and most runs have none.
+    pub versioning: Option<std.Box<temporal.api.workflow.v1.WorkflowExecutionVersioningInfo>> = .None
+    /// What the worker that completed the last workflow task said it was.
+    pub most_recent_worker_version_stamp: Option<temporal.api.common.v1.WorkerVersionStamp> = .None
+    pub worker_deployment_name: str = ""
+    /// `.None`: a workflow of a client, which workers run.
+    pub machine: Option<StoredMachine> = .None
+    /// `.None`: no machine started this run or the one it continues.
+    pub owner: Option<Owner> = .None
+    /// `.None`: a workflow. An activity's run has the activity's ID as its
+    /// `workflow_id`, and its type as its `workflow_type`.
+    pub standalone: Option<std.Box<StandaloneActivity>> = .None
+}
+
+/// What a task for attempt `attempt` of the workflow task has as its
+/// `TaskRef.stamp`.
+pub fn MutableState.task_stamp(state: MutableState, attempt: u64) -> u64 { attempt + state.workflow_task_stamp }
+
+/// How long attempt `attempt` of a workflow task may run. From the fourth
+/// attempt on, a task that keeps failing waits longer and longer to time
+/// out, as on Temporal's server (which also adds jitter).
+pub fn MutableState.task_timeout(state: MutableState, attempt: u64) -> std.time.Duration {
+    if attempt <= 3 { return state.workflow_task_timeout }
+    let extra = temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy { initial_interval: std.time.seconds(5), maximum_interval: .Some(std.time.seconds(600)) }, attempt - 3)
+    std.time.nanos((state.workflow_task_timeout.ns + extra.ns).to_u64())
+}
+
+/// One persisted batch's size, as Temporal counts history size. `events` is
+/// `mut` only so it can be lent to a message without a copy.
+pub fn batch_size(mut events: Vec<temporal.api.history.v1.HistoryEvent>) -> u64 {
+    if events.is_empty() { return 0 }
+    let batch = temporal.api.history.v1.History { events: std.mem.take(mut events) }
+    let size = temporal.api.history.v1.History.encoded_len(batch)
+    events = std.mem.take(mut batch.events)
+    size
+}
+
+/// Makes `m` the run's next version, for a write with `events`, which are
+/// `mut` only for `batch_size`.
+pub fn MutableState.advance(mut m: MutableState, mut events: Vec<temporal.api.history.v1.HistoryEvent>) {
+    m.db_version += 1
+    if !(m.workflow_task is .Started { .. }) { m.workflow_task_request_id = "" }
+    if events.is_empty() { return }
+    m.history_size += batch_size(mut events)
+    let batches = batches_of(events)
+    m.last_first_event_id = batches[batches.len() - 1]
+    m.last_first_event_txn_id += 1
+}
+
+/// Whether a start with this request ID attached to the run.
+pub fn MutableState.attached(m: MutableState, request_id: str) -> bool { m.attached_requests.any { a => a.request_id == request_id } }
+
+/// Remembers a start that attached to the run, or the event that says so.
+/// It has no ID if it only changed something else.
+pub fn MutableState.attach(mut m: MutableState, request_id: str, event_id: u64) {
+    if request_id.is_empty() { return }
+    match m.attached_requests.find_index({ a => a.request_id == request_id }) {
+        .Some(i) => m.attached_requests[i].event_id = event_id,
+        .None => m.attached_requests.push(AttachedRequest { request_id: request_id.clone(), event_id }),
+    }
+}
+
+/// Whether the run is waiting for its first workflow task to be due.
+pub fn MutableState.backing_off(m: MutableState) -> bool {
+    m.standalone.is_none() && m.execution_time > m.start_time && m.workflow_task == .Idle && m.last_completed_workflow_task_started_event_id == 0
+}
+
+/// Whether the run is open and has never had a workflow task: it waits for
+/// its first to be due, or for its parent to know that it has started.
+pub fn MutableState.waits_for_first_task(m: MutableState) -> bool {
+    m.status == .Running && m.workflow_task == .Idle && m.last_completed_workflow_task_started_event_id == 0
+}
+
+@derive(Eq, Show) pub enum Executions.Error {
+    NotFound { run_id: str }
+    /// Another writer got there first: `db_version` or `next_event_id` didn't match.
+    ConditionFailed { message: str }
+    /// Someone else has taken the shard since.
+    ShardOwnershipLost { shard_id: u64, message: str }
+    AlreadyExists { workflow_id: str, run_id: str }
+    /// The backend failed. The write may or may not have applied.
+    Unavailable { message: str }
+}
+
+/// What a task in the timer queue is about. It names an event and an attempt, or
+/// a stamp (`TaskRef`), so that whoever does it can tell whether it still matters.
+@derive(Copy, Eq, Show) pub enum TimerWork {
+    /// The run's next timer fires.
+    UserTimer { started_id: u64 }
+    /// The run's next activity timeout.
+    ActivityTimeout { scheduled_id: u64, attempt: u64, timeout_type: temporal.api.enums.v1.TimeoutType }
+    /// The wait before an activity's next attempt ends.
+    ActivityRetry { scheduled_id: u64, stamp: u64 }
+    /// `ScheduleToStart` or `StartToClose`.
+    WorkflowTaskTimeout { scheduled_id: u64, stamp: u64, timeout_type: temporal.api.enums.v1.TimeoutType }
+    /// The run's first workflow task is due.
+    BackoffEnd
+    RunTimeout
+    /// The run's machine is to go on.
+    Machine
+}
+
+/// Something history has to do to a run once it is `due`.
+@derive(Eq, Show) pub struct TimerTask {
+    pub run_id: str
+    pub workflow_id: str
+    pub due: std.time.Timestamp
+    pub work: TimerWork
+    /// Unlike that of any other task of the shard. The shard's owner numbers
+    /// the tasks as it writes them, so later ones have higher numbers.
+    pub id: u64 = 0
+}
+
+/// A task's place in the timer queue: first by time, then by number.
+@derive(Copy, Eq, Show) pub struct TimerKey {
+    pub due: std.time.Timestamp = std.time.Timestamp { ns: i64.MIN }
+    pub id: u64 = 0
+}
+
+pub fn TimerTask.key(t: TimerTask) -> TimerKey { TimerKey { due: t.due, id: t.id } }
+pub fn TimerKey.before(a: TimerKey, b: TimerKey) -> bool { a.due < b.due || (a.due == b.due && a.id < b.id) }
+
+/// What a transfer task is for.
+@derive(Copy, Eq, Show) pub enum TransferKind {
+    /// Give a workflow task to matching.
+    Workflow
+    /// Give an activity's attempt to matching.
+    Activity
+    /// Start the child workflow that event `scheduled_id` asked for.
+    StartChild
+    /// Ask another workflow to cancel, as event `scheduled_id` says.
+    Cancel
+    /// Signal another workflow, as event `scheduled_id` says.
+    Signal
+    /// The run has closed: tell its parent, and see to its children.
+    Close
+    /// The same, and then delete the run. It was closed for that.
+    CloseAndDelete
+    /// Delete the run, which had closed before.
+    Delete
+    /// Do action `scheduled_id` of the run's machine.
+    Machine
+}
+
+/// Something history has to tell matching or another run. `queue` is the
+/// task queue, if it is for matching.
+@derive(Eq, Show) pub struct TransferTask {
+    pub kind: TransferKind
+    pub queue: str
+    pub task: temporal.server.api.TaskRef
+    /// From the same numbers as the timer tasks'.
+    pub id: u64 = 0
+}
+
+/// What a visibility task is for.
+@derive(Copy, Eq, Show) pub enum VisibilityKind {
+    /// The run has started.
+    Start
+    /// Its memo or its search attributes have changed.
+    Change
+    Close
+    /// The run is being deleted.
+    Delete
+}
+
+/// A run whose record visibility has to bring up to date, or delete.
+@derive(Eq, Show) pub struct VisibilityTask {
+    pub kind: VisibilityKind
+    pub workflow_id: str
+    pub run_id: str
+    /// From the same numbers as the timer tasks'.
+    pub id: u64 = 0
+    /// Of a run that is being deleted: when it started and closed, which says
+    /// where its record is.
+    pub start_time: Option<std.time.Timestamp> = .None
+    pub close_time: Option<std.time.Timestamp> = .None
+}
+
+/// A run's next state, and the events and tasks that come with it.
+pub struct RunWrite {
+    pub state: MutableState
+    pub events: Vec<temporal.api.history.v1.HistoryEvent>
+    pub tasks: Vec<TimerTask> = []
+    pub transfers: Vec<TransferTask> = []
+    pub visibility: Option<VisibilityTask> = .None
+}
+
+/// What is stored of the namespace, apart from its runs.
+@derive(Eq, Show) pub struct NamespaceRecord {
+    /// Goes up by one with each write. 0: nothing has been written.
+    pub version: u64 = 0
+    /// The search attributes it defines.
+    pub search_attributes: Vec<SearchAttributeAlias> = []
+}
+
+/// A search attribute's name in the namespace, and the column that has its
+/// values, such as `Int01`. Runs have them under the column's name.
+@derive(Eq, Show) pub struct SearchAttributeAlias { pub column: str, pub alias: str }
+
+/// The check every backend makes before `update_namespace`.
+pub fn check_namespace(stored: u64, version: u64) fails { Executions.Error } {
+    if version != stored + 1 { fail .ConditionFailed { message: "namespace: have version $stored, update wants ${version - 1}" } }
+}
+
+/// The workflow IDs that begin with this are the server's own.
+pub const SYSTEM_PREFIX: str = "temporal-sys-"
+
+/// Something that a write is going to read.
+@derive(Eq, Show) pub enum Ask {
+    /// Which run is the workflow ID's current one.
+    Current { workflow_id: str }
+    /// The same for an activity that a client started.
+    CurrentActivity { activity_id: str }
+    /// The run's state.
+    Run { run_id: str }
+    /// The events of `branch` in the batches that begin at `from` or later and
+    /// before `upto`.
+    Events { branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64 }
+    /// The run, and what `delete` has to know of its history and of the runs
+    /// that share it.
+    Deletion { run_id: str }
+    /// What the call of the same name gives.
+    TimerTasks { shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64 }
+    TransferTasks { shard_id: u64, after: u64, limit: u64 }
+    VisibilityTasks { shard_id: u64, after: u64, limit: u64 }
+}
+
+/// It isn't in memory, and has been asked for.
+@derive(Eq, Show) pub struct Missing {}
+
+/// The stores in memory and in SQLite answer every read at once. `Executions.Records`
+/// can't, as what it has is in a bucket. So whoever is going to change
+/// something first has all that this will read brought to hand (`ahead`), and
+/// only that can miss. No other call can, and none of their callers expects it,
+/// so the compiler refuses a miss once something has changed.
+pub service Executions {
+    /// Whether anything has to be brought to hand first.
+    fn reads_ahead() -> bool;
+    /// Has what `ask` names at hand, until `let_go`. If it can't be there yet, it
+    /// has been asked for.
+    fn ahead(ask: Ask) fails { Missing };
+    /// The run's state, if it is at hand and there is such a run. It says what
+    /// else to bring.
+    fn run_at_hand(run_id: str) -> Option<MutableState>;
+    /// The same for a workflow ID's current run.
+    fn current_at_hand(workflow_id: str) -> Option<str>;
+    /// The same for an activity ID.
+    fn current_activity_at_hand(activity_id: str) -> Option<str>;
+    /// The same for events, as `read_events` gives them.
+    fn events_at_hand(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent>;
+    /// Nothing of what is at hand is needed any more. It may stay.
+    fn let_go();
+    /// The first reads that weren't at hand, if any. Each is a mistake: it failed
+    /// with `Unavailable`.
+    fn unprepared() -> Vec<str>;
+    /// Whether it takes hardly anything to delete the tasks that are done. Then
+    /// that goes with every commit, and a server that starts does nothing again
+    /// that is saved. In Temporal, and in SQLite here, it is a write to the disk,
+    /// so it is done now and then.
+    fn keeps_progress() -> bool { false }
+    /// Temporal's `GetNamespace`. We have one namespace.
+    fn namespace_record() -> NamespaceRecord fails { Executions.Error };
+    /// Replaces it. The `version` must be the stored one + 1. Temporal's
+    /// `UpdateNamespace`.
+    fn update_namespace(record: NamespaceRecord) fails { Executions.Error };
+    /// How many shards the runs are in. It is 1 unless `set_shard_count` says
+    /// otherwise first.
+    fn shard_count() -> u64 fails { Executions.Error };
+    /// Decides how many shards there are. That can't change later, so this does
+    /// nothing if it is decided. Temporal keeps it in its cluster metadata.
+    fn set_shard_count(count: u64) fails { Executions.Error };
+    /// What is stored of a shard. Temporal's `GetOrCreateShard`.
+    fn shard(id: u64) -> ShardInfo fails { Executions.Error };
+    /// Replaces what is stored of a shard, if `range_id` still is its range
+    /// ID. Temporal's `UpdateShard`.
+    fn update_shard(info: ShardInfo, range_id: u64) fails { Executions.Error };
+    /// Creates a run, whose workflow ID belongs to `shard`, and makes it the workflow ID's current run, or the
+    /// activity ID's if it is an activity. A workflow and an activity may have the same ID. Fails
+    /// `AlreadyExists` while the current run is still running.
+    fn create(shard: ShardRef, move run: RunWrite) fails { Executions.Error };
+    /// Replaces the run's mutable state, and adds the events and tasks. The
+    /// state's `db_version` must be the stored version + 1, and the events must
+    /// start at the stored `next_event_id`.
+    fn update(shard: ShardRef, move run: RunWrite) fails { Executions.Error };
+    /// Writes each of `updates` as `update` does, and creates a run, all in
+    /// one transaction. The new run's events start its history, or go on from a
+    /// branch that `fork_events` made for it.
+    /// The new run is then the current one. `updates` must have the run that
+    /// is current until then, and must leave it closed. Temporal's
+    /// `ConflictResolveWorkflowExecution`, or `UpdateWorkflowExecution` with
+    /// a new run when there is one update.
+    fn update_with_new(shard: ShardRef, updates: Vec<RunWrite>, move run: RunWrite) fails { Executions.Error };
+    /// Adds tasks without a change to a run. Temporal's `AddHistoryTasks`.
+    fn add_tasks(shard: ShardRef, transfers: Vec<TransferTask>, visibility: Vec<VisibilityTask>) fails { Executions.Error };
+    /// Leaves the workflow ID without a current run, if that is `run_id`.
+    /// Temporal's `DeleteCurrentWorkflowExecution`.
+    fn delete_current(shard: ShardRef, workflow_id: str, run_id: str) fails { Executions.Error };
+    /// Deletes a run and the part of its history that no other run reads. Does
+    /// nothing if there is no such run. Temporal's `DeleteWorkflowExecution` and
+    /// `DeleteHistoryBranch` are two writes. After a crash between them its
+    /// history scanner finds what is left. We have none, so ours is one write.
+    fn delete(shard: ShardRef, run_id: str) fails { Executions.Error };
+    /// Starts a history branch for a run that doesn't exist yet, with
+    /// `run_id`'s events up to the batch that begins with event `fork_id`.
+    /// The new run's state must name it. Temporal's `ForkHistoryBranch`. A
+    /// branch whose run is then never created is left behind, and nothing can
+    /// see it.
+    fn fork_events(run_id: str, fork_id: u64, new_run_id: str) -> temporal.server.api.persistence.v1.HistoryBranch fails { Executions.Error };
+    fn load(run_id: str) -> MutableState fails { Executions.Error };
+    fn history(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error };
+    /// `history`, in the batches it was written in (see `batches_of`).
+    /// Temporal's `ReadHistoryBranchByBatch`.
+    fn history_by_batch(run_id: str) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> fails { Executions.Error };
+    /// The events of `branch` in the batches that begin at `from` or later and
+    /// before `upto`. Temporal's `ReadHistoryBranch`.
+    fn read_events(branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { Executions.Error };
+    fn current_run(workflow_id: str) -> Option<str> fails { Executions.Error };
+    /// The same for an activity that a client started.
+    fn current_activity(activity_id: str) -> Option<str> fails { Executions.Error };
+    /// Every run ID, in creation order.
+    fn runs() -> Vec<str> fails { Executions.Error };
+    /// The first `limit` tasks of a shard's timer queue after `after` that are due by
+    /// `upto`, in order. Temporal's `GetHistoryTasks`.
+    fn timer_tasks(shard_id: u64, after: TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<TimerTask> fails { Executions.Error };
+    /// Deletes the tasks up to and with `last`, which are done. Temporal's
+    /// `RangeCompleteHistoryTasks`.
+    fn complete_timer_tasks(shard_id: u64, last: TimerKey) fails { Executions.Error };
+    /// The first `limit` tasks of a shard's transfer queue after number `after`, in
+    /// the order they were written.
+    fn transfer_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<TransferTask> fails { Executions.Error };
+    /// Deletes the tasks up to and with number `last`.
+    fn complete_transfer_tasks(shard_id: u64, last: u64) fails { Executions.Error };
+    /// `transfer_tasks` for the shard's visibility queue.
+    fn visibility_tasks(shard_id: u64, after: u64, limit: u64) -> Vec<VisibilityTask> fails { Executions.Error };
+    fn complete_visibility_tasks(shard_id: u64, last: u64) fails { Executions.Error };
+}
+
+/// The IDs of the events that begin a batch, among those of one write. As on
+/// Temporal's server, a write is one batch, except that a workflow task's
+/// started event ends the batch it is in.
+pub fn batches_of(events: [temporal.api.history.v1.HistoryEvent]) -> Vec<u64> {
+    [events[i].event_id.to_u64() for i in 0..events.len() if i == 0 || events[i - 1].event_type == .WorkflowTaskStarted]
+}
+
+/// Whether `events` are a run's first.
+pub fn begins_history(events: [temporal.api.history.v1.HistoryEvent]) -> bool { !events.is_empty() && events[0].event_id == 1 }
+
+/// `events`, one list per batch (see `batches_of`).
+pub fn cut_batches(move events: Vec<temporal.api.history.v1.HistoryEvent>) -> Vec<Vec<temporal.api.history.v1.HistoryEvent>> {
+    let starts = batches_of(events)
+    if starts.len() == 1 { return [events] }
+    let out: Vec<Vec<temporal.api.history.v1.HistoryEvent>> = []
+    for e in move events {
+        if out.is_empty() || starts.contains(e.event_id.to_u64()) { out.push([]) }
+        out[out.len() - 1].push(move e)
+    }
+    out
+}
+
+/// The checks every backend makes before a conditional write.
+pub fn check_update(stored: MutableState, state: MutableState, events: [temporal.api.history.v1.HistoryEvent]) fails { Executions.Error } {
+    if state.db_version != stored.db_version + 1 {
+        fail .ConditionFailed { message: "db_version: have ${stored.db_version}, update wants ${state.db_version - 1}" }
+    }
+    if events.len() > 0 && events[0].event_id.to_u64() != stored.next_event_id {
+        fail .ConditionFailed { message: "next_event_id: have ${stored.next_event_id}, append starts at ${events[0].event_id}" }
+    }
+}
+
+/// The checks every backend makes before `update_with_new`. `current` is the
+/// workflow ID's current run.
+pub fn check_new(state: MutableState, updates: Vec<RunWrite>, current: Option<str>) fails { Executions.Error } {
+    let run_id = current.clone() ?? fail .NotFound { run_id: state.workflow_id.clone() }
+    let .Some(i) = updates.find_index({ w => w.state.run_id == run_id }) else { fail .ConditionFailed { message: "$run_id is now the current run of ${state.workflow_id}" } }
+    if updates[i].state.status == .Running { fail .AlreadyExists { workflow_id: state.workflow_id.clone(), run_id: run_id.clone() } }
+}

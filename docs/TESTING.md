@@ -1,6 +1,11 @@
 # Testing
 
-`temporal.testing` runs workflows on our own server, inside the test. This page covers testing your workflows, then how we test the server and SDK.
+`temporal.testing` runs workflows on our own server, inside the test. That has two benefits:
+
+- **A test can decide what goes wrong, and when.** It can lose a reply, stop a worker at any moment or change the order of tasks, and then repeat a failure exactly.
+- **It is fast.** Nothing goes over a network and no time is spent waiting, so [thousands of random tests](#performance) take a second or so.
+
+This page covers testing your workflows, then how we test the server and SDK.
 
 ## Run a workflow
 
@@ -209,7 +214,7 @@ test "a card is charged once" (seed: u64, mut tape: std.Tape) {
 - With `starts_again`, the client starts it a second time with the same ID, as when it gets a message twice. While the activity is open, that does nothing. Once it is over, it runs again. This finds an activity that goes by its run and not by its ID.
 - A client that gives up on an activity doesn't know whether it did its work. With a schedule-to-close timeout or a limited number of attempts, some runs fail although the card was charged, or is charged after that: an attempt that hung [goes on](#attempts-that-hang) at the end. Catch the failure and assert what must hold then.
 
-[standalone_activities_tests.blood](../pkg/testing/standalone_activities_tests.blood) has an activity for each of these mistakes.
+[standalone_activities_tests.blood](../pkg/temporal/testing/standalone_activities_tests.blood) has an activity for each of these mistakes.
 
 ### When the workers are gone
 
@@ -223,7 +228,7 @@ assert Shop.paid("order-1") == Shop.shipped("order-1")   // however it ended
 if end is .Ok(how) { assert Shop.shipped("order-1") == (how == "shipped") }
 ```
 
-What the workers held is lost, as in a crash, with every attempt that [hangs](#attempts-that-hang) there. An activity that had run but wasn't reported runs again, or hits its schedule-to-start timeout although it did its work. [workers_down_tests.blood](../pkg/testing/workers_down_tests.blood) has a workflow for each of these mistakes, and one that gets it right.
+What the workers held is lost, as in a crash, with every attempt that [hangs](#attempts-that-hang) there. An activity that had run but wasn't reported runs again, or hits its schedule-to-start timeout although it did its work. [workers_down_tests.blood](../pkg/temporal/testing/workers_down_tests.blood) has a workflow for each of these mistakes, and one that gets it right.
 
 Two things aren't covered. Workers are all gone or all there, so you can't test what happens when only some are, such as those for activities. And they always go down as in a crash, while workers that are shut down cleanly first report the work they have finished. A single worker can shut down cleanly: see [the faults](#the-faults).
 
@@ -293,7 +298,7 @@ Then assert what must hold either way. A crash can use up an activity's last att
 
 Give a compensation unlimited attempts, or it can fail for good like the rest. And don't compensate in local activities: if the worker is lost before it answers the workflow task, all of them run again, and the one that failed may work this time. To find that, add `workers_fail: .Often`.
 
-[failing_activities_tests.blood](../pkg/testing/failing_activities_tests.blood) has right and wrong workflows, and how many of 500 seeds catch each mistake.
+[failing_activities_tests.blood](../pkg/temporal/testing/failing_activities_tests.blood) has right and wrong workflows, and how many of 500 seeds catch each mistake.
 
 ### Attempts that hang
 
@@ -306,7 +311,7 @@ A worker can begin an attempt and stand still, because its machine is paused, sa
 18.388s take, attempt 1, went on and finished after the workflow closed
 ```
 
-The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that. This is seed 263 of [hung_tests.blood](../pkg/testing/hung_tests.blood). About one seed in twenty finds the mistake there, so use a few hundred. `each_fault` always finds it.
+The order was refunded, so attempt 1 finds no charge and makes one. An idempotency key that the payment provider remembers prevents that. This is seed 263 of [hung_tests.blood](../pkg/temporal/testing/hung_tests.blood). About one seed in twenty finds the mistake there, so use a few hundred. `each_fault` always finds it.
 
 In `simulate`, half of the attempts that hang outlast the workflow. The others go on within twice their timeout, or between any two steps after it. `each_fault` has each attempt hang until the workflow has closed. If the workflow leaves children behind, that is once they have closed too. Both return only when every attempt has gone on, so your asserts see what it did.
 
@@ -365,7 +370,7 @@ test "a canceled order is refunded, wherever the cancel comes" {
 }
 ```
 
-Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/testing/stops_tests.blood) has workflows that pass and ones that are caught.
+Nothing else goes wrong in either. A failing test prints the run that nothing stopped, then where each run was stopped. [stops_tests.blood](../pkg/temporal/testing/stops_tests.blood) has workflows that pass and ones that are caught.
 
 ## Reset it to every point
 
@@ -389,7 +394,7 @@ If the workflow continues as new, the points are those of all its runs. The runs
 
 A reset takes back the results of local activities that came after the point, so those run again as well. If a test fails, it names them.
 
-Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/testing/resets_tests.blood) has a shop that passes and one that charges twice.
+Signals that came after the point are sent to the new run again, as Temporal does by default. A request to cancel isn't. [resets_tests.blood](../pkg/temporal/testing/resets_tests.blood) has a shop that passes and one that charges twice.
 
 ## Change the code of open runs
 
@@ -530,7 +535,7 @@ A query replays a closed run, so if you query those, wait until they are gone to
 - Queries to a pinned run whose workers are gone, and moving one back or letting it upgrade by hand.
 - A worker deployment with both pinned workflows and ones that upgrade.
 
-`each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/testing/deploys_tests.blood) one for each way to deploy it.
+`each_fault`, `each_termination`, `each_cancellation`, `each_reset` and `execute_locally` run one version, and refuse several. [upgrades_tests.blood](../pkg/temporal/testing/upgrades_tests.blood) has a test for each kind of change, and [deploys_tests.blood](../pkg/temporal/testing/deploys_tests.blood) one for each way to deploy it.
 
 ## With a client
 
@@ -590,7 +595,7 @@ Each look is a query, and each step takes time to simulate. In the `each_*` func
 
 The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`. One that takes the client itself as a closure and passes it on doesn't compile, as Blood lets no closure that can fail through a second function here. Write such a client as a function, and call it in the closure: `{ h => follow(h)? }`.
 
-[acting_client_tests.blood](../pkg/testing/acting_client_tests.blood) and [client_tests.blood](../pkg/testing/client_tests.blood) have more.
+[acting_client_tests.blood](../pkg/temporal/testing/acting_client_tests.blood) and [client_tests.blood](../pkg/temporal/testing/client_tests.blood) have more.
 
 ## With child workflows
 
@@ -629,7 +634,7 @@ The story of a failed run names the child in each line that is about one:
 60.000s the worker crashed before running ship, attempt 1 of child deliver-tea
 ```
 
-[children_tests.blood](../pkg/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
+[children_tests.blood](../pkg/temporal/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
 
 ## With search attributes
 
@@ -676,13 +681,35 @@ Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for 
 
 Local activities that run at once also end in every order, and calls come between them. With two invitations there are 56 orders. The number grows fast with each call and activity. Nothing fails here, and time moves only in `finish`, so timers don't fire between the calls. [handler_orders_tests.blood](../tests/handler_orders_tests.blood) has a workflow that forgets to wait for its handlers, and gives three different results.
 
-## How long a test takes
+## Performance
 
-[A benchmark](../benchmarks/testing/README.md) measures the whole test command for a small app and for tiny workflows, here and with Temporal's Python and Go SDKs. GitHub runs it every week. It compares whole test setups, languages included, not servers, and it counts runs with faults on their own.
+### Random tests
+
+How many random tests of one workflow finish in a minute? [The benchmark](../benchmarks/testing/README.md) runs the same workflow with Temporal's Python, Go and Rust SDKs on Temporal's dev server, and here with `check`. GitHub runs it every week, and shows the numbers in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml).
+
+### What each SDK has for tests
+
+| | Tests that skip time | Where that runs | Dev server | Replays histories |
+|---|---|---|---|---|
+| Go | Simulated, without a server | Inside the test | Yes, also with time skipping (experimental) | Yes |
+| Java | Test server | Inside the test | Yes | Yes |
+| Python | Test server | A separate program | Yes, also with time skipping (experimental) | Yes |
+| TypeScript, .NET, Ruby, PHP | Test server | A separate program | Yes | Yes |
+| Rust | No | | Yes | Yes |
+| temporal-blood | Our server | Inside the test | [`cmd/server`](../cmd/server) | Yes |
+
+Temporal has two servers for tests:
+
+- **The test server** is part of the Java SDK, and other SDKs download it as a program. It is a simpler server than the real one, keeps everything in memory, and has one clock for all workflows. The Python SDK calls it legacy: it gets no new features.
+- **The dev server** is the real server, written in Go, in a version for your computer. It waits in real time, unless the test asks it to skip. The Python and Go SDKs can ask for that, and call it experimental.
+
+Our server isn't Temporal's either. We [compare it](#conformance) with the real one.
+
+### Make your tests faster
 
 Four things make a difference on your side:
 
-- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
+- **Run `blood check` once in each project.** Activities and workflows with handlers are in a `layer`. After a change there, Blood 0.0.28 checks all that the test uses again, unless `blood check` has run before, at any time. In a project of 11 activities a test then takes 5 seconds instead of 14. With another `blood check` right after the change, both together take 4. The same goes for CI: with a restored compiler cache, all tests after such a change take about 5 seconds instead of 14 if the job that saved the cache also ran `blood check`. Blood goes by the project's path, so a cache copied to another path doesn't count as checked. It is [a bug in Blood](BLOOD_BUGS.md#11-an-edit-in-a-layer-has-everything-checked-again).
 - **Keep long activities and handlers in functions.** If the operation in the `layer` only calls a plain function, a test after a change in that function takes 1.6 seconds there, not 5. The price is that the signature is written once more, so it isn't worth it for a few lines. This tip can go once Blood has fixed that bug.
 - **Install lld on Linux.** Blood links each test program, and does it with lld if that is there for the same version as clang (`apt install lld`). Without it, GNU ld takes about 0.2 seconds longer each time you run a test. There is nothing to set. But a script in `BLOOD_CC` that calls clang makes Blood use the default linker.
 - **Use `--release` for hundreds of seeds, or many thousand cases of a property.** `blood test` doesn't optimize unless you ask for it. With `--release`, 500 seeds of a workflow with ten activities take half as long. Compiling after a change takes a second or so longer, so it isn't worth it for a few seeds.
@@ -746,7 +773,7 @@ Every run is checked for these:
 - A worker can go on with every history, unless its code is older than the history.
 - A workflow whose code changed ran either the old steps or the new ones, never some of each.
 
-Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task, or a restart that makes the server do finished tasks again. The other plants bugs in the server (`pkg/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
+Two tests check the checks. One requires a campaign to reach each rare situation at least once, such as a signal landing during a workflow task, or a restart that makes the server do finished tasks again. The other plants bugs in the server (`pkg/temporal/server/bugs.blood`) and requires the simulation to catch every one. A third changes the workflow carelessly, without a patch or with one for each place, and a fourth has the workers lose a timeout or a wait of a local activity, or start it over with each workflow task. Those have to be caught too.
 
 ```sh
 blood test tests -k 'seeded runs' --seeds 0:250   # 2000 runs
