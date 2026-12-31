@@ -159,7 +159,7 @@ The `grants` are long because Blood asks you to approve what each package below 
 
 ## Development
 
-You need Blood 0.0.26, which `workspace.blood` pins.
+You need Blood 0.0.28, which `workspace.blood` pins.
 
 ```sh
 blood check
