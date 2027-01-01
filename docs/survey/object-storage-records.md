@@ -264,7 +264,51 @@ The server never took more than 82 MB for this.
 - As in Temporal, pages aren't a snapshot: a run that closes between two calls can be on both pages.
 - A record that can't be read back from visibility could be built again from history. There is no such repair.
 
-**Backpressure.** Modeled: commits don't slow down when the compactor is behind. Reads and space do: three times the load for 5 minutes left 60 runs when the compactor had hardly more than it needed, and nothing to see when it had three times that. Reads hardly notice: 126 ms at 60 runs without filters in memory, 230 ms at 120. SlateDB stops new writes at [16 runs that aren't merged](https://github.com/slatedb/slatedb/blob/main/rfcs/0002-compaction.md) (read). Ours has no such bound yet. It only refuses requests when memory is full, see above.
+**Backpressure.** A server that took more than it could do did less than before, and didn't recover. Measured with one core, 500 MB, S3 Standard's latency, workflows of 10 activities, a worker on Temporal's Rust SDK, and calls that come whether or not the earlier ones are over. One run each:
+
+| Offered | Done a second, before | Now | Refused a second |
+|---|---|---|---|
+| 100 a second | 89 | 92 | 0 |
+| 250 for a minute | 3 | 111 | 560 |
+| then 100 for a minute | 0 | 122 | 71 |
+| 600 for a minute | 2 | 121 | 1,924 |
+| then 100 for a minute | 0 | 113 | 180 |
+| 90 for 130 seconds, and the bucket takes ten times as long for 30 of them | 27 | 83 | 38 |
+| 90 for two minutes, and after 40 seconds the server is killed and another starts with nothing in memory | 17 | 89 | 0 |
+
+Before, most of the work wasn't done four minutes after the load had ended, in each of these. Now all that was taken is done two seconds after the end. A refusal takes 3 to 4 ms in the middle, and a start that is taken 70 to 80, with a 99th percentile of 250. The memory stays under 240 MB. Each refused call is made again up to three times, as the SDK does it.
+
+Most of this was no lack of limits but mistakes that only show with a backlog:
+
+- **Everyone who waits was asked again.** In each pass the server looked at each run that a client waits for. That was 56% of its time, and another 16% went to forgetting those runs. Now it looks once someone has written to the run.
+- **All polls waited for the first task.** If its run had to be read, no other task of the queue went out. So tasks of runs that aren't in memory went out one at a time. Now such a task is set aside, and the polls go on (`cold_tasks.blood`).
+- **Each commit woke every task that reads.** With 64 of them that was 39% of the CPU.
+
+With the first of these alone it did up to 140 workflows a second instead of 90. With 250 offered it still fell to 34, and then to 9 with 100.
+
+What lets requests in is in one place (`admission.blood`). Each resource has a limit: memory, changes on their way, reads, runs that aren't merged, bytes of calls, how late the server is, and its CPU. Each class of requests is let in up to a share of each.
+
+- **The order:** searches, then reads, then new workflows and activities, then signals and updates, then answers of workers. Temporal's order is another ([quotas.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/frontend/configs/quotas.go), read): there starts, signals and answers are equal, and polls give way first.
+- **Polls are never refused.** The Rust and the Go SDK then halve the number of their polls (read). They wait, and get no tasks while bytes are short. When the CPU is, they do get them, since that is how the work that was let in ends.
+- **By the headers alone.** The body isn't read, and a refusal doesn't wait for a commit. At first it did, and each pass with only refusals wrote an object.
+- **Not by TCP.** WarpStream has clients wait by not reading from them (reported). SDKs have all calls of a worker on one connection, so that would stop its answers too.
+- **Starts have a rate.** What a start costs comes later. With a limit that is either on or off, 2,500 workflows too many came in before it took effect, and it did 50 a second for the next 20 seconds. The rate falls by a tenth every quarter of a second while the server has too much to do, and rises by a 25th while it hasn't. Temporal's limit on its database does the same every 10 seconds (read).
+- **Memory stops only what is new.** What a program has taken it doesn't give back, so whatever that stops would stay stopped. A server that runs out starts again within seconds, and has all that it told anyone.
+- **How a small cache shows:** blocks read again soon after they left. While 300 workflows a second came that weren't refused, it was 9 of 10. By itself that is no reason to refuse: with runs that are used once in a while it is so at any load. The reads that wait are.
+
+*Simulated*: whole servers that are short of something at random. What they refuse is asked again, nothing that was answered is lost, and every workflow ends. A planted mistake, a task that stays aside, is found.
+
+Signals to 20,000 open workflows at random, with a cache of 8 MB for some 24 MB that they need:
+
+| Offered | Taken a second, before | Now |
+|---|---|---|
+| 100 | 99 | 92 |
+| 400 | 394 | 367 |
+| 800 | 792 | 657 |
+
+Here the server now takes fewer. Before, the workers got next to nothing to do, as each of these tasks waited for the one before it. Now both go on, and share the reads. With the first limit for reads, half of the cache, it was only 288 of 800. So reads have a limit of their own, 64 MB. Tasks get half of that, and signals may have the rest. Each signal still costs some 200 KB from the bucket, 12 blocks: its workflow has a part in many runs.
+
+The same loop serves a server in memory, and it broke down there too. With 500 workflows a second for 20 seconds it did 18 a second, and then 3 at 200 a second. Now it is 118 and then 230, with the worker as the limit.
 
 **When S3 is slow.** Passes that wait for a free write share the next object, so there are fewer and larger ones. *Proven* in the simulation with outages: after 30 seconds without an answer the server starts again.
 
