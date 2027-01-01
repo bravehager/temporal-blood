@@ -50,11 +50,12 @@ generate() {
 generate google/protobuf google/protobuf
 generate temporal/api temporal/api
 generate temporal/server/api temporal/server
-# check_code: fails if the code we have is stale, and shows how.
+# check_code: fails if the code we have is stale, and shows how. The diff has new
+# files whole, so that it can be applied where bproto can't be built.
 check_code() {
   stale=0
   for package in google/protobuf temporal/api temporal/server/api; do
-    diff -r --exclude temporal.desc "$out/$package/gen" "$root/pkg/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; stale=1; }
+    diff -ruN --exclude temporal.desc "$root/pkg/$package/gen" "$out/$package/gen" >&2 || { echo "gen-protos: pkg/$package/gen is stale; run tools/gen-protos.sh" >&2; stale=1; }
   done
   return "$stale"
 }
