@@ -24,7 +24,8 @@
 ///
 /// Four runs of a table that are about as large are merged into one, so there
 /// are only a few to look in (`State.next_merge`). That goes on beside
-/// everything else, and what was deleted or replaced goes with it. Queues are
+/// everything else, and what was deleted or replaced goes with it. What a merge
+/// makes can be larger than the memory: it is in parts. Queues are
 /// deleted from the front (`delete_before`), so most of what they have in runs
 /// is gone before it would pay to merge that. They wait for sixteen, and a run
 /// whose records are all deleted goes without being read (`State.finished_runs`).
@@ -67,6 +68,8 @@ namespace temporal.server.persistence.records
     WritingUnseen
     /// Merging forgets that a record was deleted, though an older run has it.
     MergeForgetsDeleted
+    /// The manifest lacks the last part of what a merge made.
+    PartForgotten
     /// When merging, the older of two records stays.
     MergeKeepsOld
     /// Merged runs are deleted before the manifest names the new one.
@@ -89,7 +92,8 @@ namespace temporal.server.persistence.records
     pub memory_bytes: u64 = 16_777_216
     /// Whether runs are merged. Only a measurement wants to know what that costs.
     pub merges: bool = true
-    /// The most bytes that a merge puts together. It has them in memory.
+    /// How large a part of what a merge makes can be. It has one in memory. A merge
+    /// of more than this is a large one, and goes on beside the others.
     pub merge_bytes: u64 = 67_108_864
     /// How many runs of a table with queues it takes to merge them, up to sixteen.
     pub queues_together: u64 = 16
@@ -203,6 +207,8 @@ pub shareable service Records {
     pub fetched: u64
     /// What a new server would have to read from the log.
     pub log_objects: u64
+    /// How many groups are deleted up to somewhere.
+    pub floors: u64
 }
 
 @derive(Copy, Eq, Show) pub enum JobKind { Write, Read }
@@ -214,6 +220,9 @@ pub enum Job {
     priv Sweep
     priv Fetch(Vec<Want>)
 }
+
+/// For tests that have one go on for long.
+fn is_large_merge(j: Job) -> bool { j is .Merge(m) && m.is_large }
 
 /// Does what is to be done next, and says whether there was anything. For the
 /// tasks beside the server's.
@@ -289,13 +298,20 @@ priv struct Snapshot {
     priv floors: Vec<Vec<u8>>
 }
 
-/// Runs to merge, the oldest first.
+/// Merges that go on. `wholes` are runs of a table, each in its parts, the oldest
+/// first. `has_oldest`: no older ones have records of that table.
 priv struct Merging {
-    priv runs: Vec<RunRef>
-    /// No older run has the same table.
+    priv wholes: Vec<Vec<RunRef>>
     priv has_oldest: bool
-    /// The object that they go to.
+    priv is_large: bool
+    /// Of the first part that it makes.
     priv id: ObjectId
+}
+
+priv fn Merging.runs(m: Merging) -> Vec<RunRef> {
+    let out: Vec<RunRef> = []
+    for w in m.wholes { for r in w { out.push(r) } }
+    out
 }
 
 /// A block of a run, or its index.
@@ -356,6 +372,8 @@ struct State {
     priv flushes: u64 = 0
     /// What is being merged, and what is about to go without that.
     priv in_merge: Vec<ObjectId> = []
+    /// The same of a large merge. One of each kind can go on.
+    priv in_large_merge: Vec<ObjectId> = []
     priv finished: Vec<ObjectId> = []
     priv merges: u64 = 0
     /// Someone is replacing the manifest.
@@ -784,7 +802,8 @@ priv fn State.head(mut s: State, source: Source, from: [u8], is_one_group: bool,
             if !s.may_have(run, group_in(from))? && is_one_group { return .Over }
             let first = if s.indexes.get_view(run.id) is .Some(index) { index.block_for(from) } else { 0 }
             let .Some(block) = s.next_wanted(run, first, x) else { return .Over }
-            if x.tallies && s.indexes.get_view(run.id) is .Some(index) && !is_before(index.blocks[block].first.view_of(), from) { return .Before { run, block } }
+            // The part before it comes first, so this may never be needed.
+            if (x.tallies || run.parts > 1) && s.indexes.get_view(run.id) is .Some(index) && !is_before(index.blocks[block].first.view_of(), from) { return .Before { run, block } }
             let kept = s.block_to_scan(run, block, x)?
             let at = s.blocks.values_view()[kept].block.seek(from)
             // All of the block can be before `from`, and the next one isn't.
@@ -874,7 +893,7 @@ fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options)
         }
         let .Some(b) = best else { break out }
         if heads[b] is .Before { run, block } {
-            if s.whole_tally(run, block, b, heads.view_of(), keys.view_of(), x) is .Some(all) {
+            if x.tallies && s.whole_tally(run, block, b, heads.view_of(), keys.view_of(), x) is .Some(all) {
                 for t in all { add_tally(mut out.tally, t) }
                 heads[b] = s.next_block(run, block, x)?
                 keys[b] = s.key_at(heads[b])
@@ -1193,7 +1212,11 @@ priv fn State.next_job(mut s: State, kind: JobKind, options: Options) -> Option<
         return .Some(.Flush(std.mem.replace(mut s.snapshot, .None)?))
     }
     if s.unswept { s.unswept = false; return .Some(.Sweep) }
-    if options.merges && s.in_merge.is_empty() && s.next_merge(options) is .Some(m) { s.in_merge = [r.id for r in m.runs]; return .Some(.Merge(m)) }
+    if options.merges && s.next_merge(options) is .Some(m) {
+        let ids = [r.id for r in m.runs()]
+        if m.is_large { s.in_large_merge = ids } else { s.in_merge = ids }
+        return .Some(.Merge(m))
+    }
     .None
 }
 
@@ -1331,12 +1354,15 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         m.runs.retain { r => !finished.contains(r.id) }
         for x in runs { m.runs.push(x) }
         m.logs = [LogPart { epoch, from: snapshot.log_from, upto: .None }]
-        m.floors = snapshot.floors.clone()
+        m.floors = state.with { s => s.floors_needed(snapshot.floors, m.runs.view_of()) }
     })?
+    state.with { mut s => s.drops_floors(snapshot.floors) }
     let (from, upto) = state.with { mut s => s.trim_log(snapshot.log_from) }
     for n in from..upto { garbage.push(log_key(epoch, n)) }
     delete(garbage)
 }
+
+priv fn State.is_in_merge(s: State, r: RunRef) -> bool { s.in_merge.contains(r.id) || s.in_large_merge.contains(r.id) }
 
 /// Whether all keys of `r` are known to be of the same group.
 priv fn State.is_one_group(s: State, r: RunRef) -> bool { s.indexes.get_view(r.id) is .Some(x) && group_in(x.blocks[0].first.view_of()) == group_in(x.last.view_of()) }
@@ -1346,12 +1372,36 @@ priv fn State.is_one_group(s: State, r: RunRef) -> bool { s.indexes.get_view(r.i
 priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options: Options) -> Vec<ObjectId> {
     let out: Vec<ObjectId> = []
     for r in s.manifest.runs {
-        if s.in_merge.contains(r.id) && options.bug != .FinishedWhileMerged { continue }
+        if s.is_in_merge(r) && options.bug != .FinishedWhileMerged { continue }
         let .Some(x) = s.indexes.get_view(r.id) else { continue }
         if s.is_one_group(r) && is_below(floors, x.last.view_of()) { out.push(r.id) }
     }
     s.finished = out.clone()
     out
+}
+
+/// Which of `floors` have to be kept. Those of workers' tasks only say what is
+/// deleted, and there is one for each queue that ever was. Once no run can have
+/// anything of its group, such a floor has nothing to say: what comes later is all
+/// after it. Those of other tables also say how far a queue is done.
+priv fn State.floors_needed(s: State, floors: Vec<Vec<u8>>, runs: [RunRef]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for f in floors {
+        let group = group_in(f.view_of()).to_vec()
+        let is_needed = f[0] != temporal.server.persistence.tasks.TASKS || runs.any({ r => r.table == f[0] && !(s.indexes.get_view(r.id) is .Some(x) && !x.filter.may_have(group.view_of())) })
+        if is_needed { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The manifest has all that `floors` say, and is without those that it doesn't
+/// need. Nor does the memory now.
+priv fn State.drops_floors(mut s: State, floors: Vec<Vec<u8>>) {
+    let kept = floors_of(s.manifest.floors.view_of())
+    for f in floors {
+        let group = group_in(f.view_of()).to_vec()
+        if !kept.contains(group) && s.floors.get_cloned(group) == .Some(f.clone()) { let _ = s.floors.remove(group) }
+    }
 }
 
 /// Runs have all before `log_from`. Which objects of the present log are of no
@@ -1377,10 +1427,21 @@ priv fn tier(bytes: u64, together: u64, options: Options) -> u64 {
     }
 }
 
+/// Runs of a table in their parts, the oldest first.
+priv fn wholes_of(runs: Vec<RunRef>) -> Vec<Vec<RunRef>> {
+    let out: Vec<Vec<RunRef>> = []
+    for r in runs { if out.len() > 0 && out[out.len() - 1][0].whole == r.whole { out[out.len() - 1].push(r) } else { out.push([r]) } }
+    out
+}
+
+priv fn run_bytes(runs: Vec<RunRef>) -> u64 { runs.fold(0u64, { n, r => n + r.bytes }) }
+
 /// The next runs to merge: four of a table, or sixteen, one written after the other, that
 /// are about as large. A small one before larger ones counts as one of those, or
-/// it would never be merged.
+/// it would never be merged. A large merge can take long, and the small ones go on
+/// beside it, among what is newer or older than what it has.
 priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
+    if !s.in_merge.is_empty() && !s.in_large_merge.is_empty() { return .None }
     let tables: Vec<u8> = []
     for r in s.manifest.runs { if !tables.contains(r.table) { tables.push(r.table) } }
     for table in tables {
@@ -1389,47 +1450,64 @@ priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
         // others: what deletes them may still be lost.
         if runs.any({ r => s.finished.contains(r.id) }) { continue }
         let together = if s.floors.keys_view().any({ g => g[0] == table }) { std.num.min(QUEUES_TOGETHER, options.queues_together) } else { TOGETHER }
-        if s.is_mostly_deleted(runs, options) { return .Some(s.merging(runs, true)) }
+        let wholes = wholes_of(runs)
+        // While that can't be done, what is newer is still merged as usual.
+        if s.is_mostly_deleted(runs) && s.can_merge(runs, options) { return .Some(s.merging(wholes, true, options)) }
         // From the newest on, how many there are of its size.
         let largest: u64 = 0
-        let first = runs.len()
-        let end = runs.len()
+        let first = wholes.len()
+        let end = wholes.len()
         while first > 0 {
-            let t = tier(runs[first - 1].bytes, together, options)
-            if t > largest { largest = t; end = first }
             first -= 1
+            if wholes[first].any({ r => s.is_in_merge(r) }) { largest = 0; end = first; continue }
+            let t = tier(run_bytes(wholes[first]), together, options)
+            if t > largest { largest = t; end = first + 1 }
             if end - first < together { continue }
-            let chosen = [runs[i] for i in first..end]
-            if chosen.fold(0u64, { n, r => n + r.bytes }) > options.merge_bytes { break }
-            return .Some(s.merging(chosen, first == 0))
+            let chosen = [wholes[i].clone() for i in first..end]
+            let all: Vec<RunRef> = []
+            for w in chosen { for r in w { all.push(r) } }
+            if s.can_merge(all, options) { return .Some(s.merging(chosen, first == 0, options)) }
+            break
         }
     }
     .None
 }
 
-priv fn State.merging(mut s: State, runs: Vec<RunRef>, has_oldest: bool) -> Merging {
+/// Whether nothing of `runs` is in a merge, and none of its kind goes on.
+priv fn State.can_merge(s: State, runs: Vec<RunRef>, options: Options) -> bool { !runs.any({ r => s.is_in_merge(r) }) && (if run_bytes(runs) > options.merge_bytes { s.in_large_merge.is_empty() } else { s.in_merge.is_empty() }) }
+
+priv fn State.new_object(mut s: State) -> ObjectId {
     s.next_object += 1
-    Merging { runs: runs.clone(), has_oldest, id: ObjectId { epoch: s.epoch, number: s.next_object - 1 } }
+    ObjectId { epoch: s.epoch, number: s.next_object - 1 }
 }
 
-/// Whether more than half of what `runs`, which are all of a table, have is
-/// deleted or says so. If all of the table is one group, a scan has to pass that. So
-/// they are merged into one, and then nothing of it is left. That happens again
-/// only once as much has been deleted as there is.
-priv fn State.is_mostly_deleted(s: State, runs: Vec<RunRef>, options: Options) -> bool {
-    if !runs.all({ r => s.is_one_group(r) }) { return false }
-    let (records, deleted, bytes) = (0u64, 0u64, 0u64)
-    for r in runs { records += r.records; deleted += r.deleted; bytes += r.bytes }
-    runs.len() > 1 && deleted * 4 > records && bytes <= options.merge_bytes
+priv fn State.merging(mut s: State, wholes: Vec<Vec<RunRef>>, has_oldest: bool, options: Options) -> Merging {
+    let bytes = wholes.fold(0u64, { n, w => n + run_bytes(w) })
+    Merging { wholes: wholes.clone(), has_oldest, is_large: bytes > options.merge_bytes, id: s.new_object() }
+}
+
+/// Whether much of what `runs`, which are all of a table, have only says that
+/// something was deleted. Each of those hides an older record, which would stay until
+/// there are more runs as large as the one that has it. So then they are all
+/// merged, and nothing of either is left. That happens again only once much has
+/// been deleted since, so each pays for a few records that are written again. If all of
+/// the table is one group, a scan has to pass what is deleted, and it is done sooner.
+priv fn State.is_mostly_deleted(s: State, runs: Vec<RunRef>) -> bool {
+    let share: u64 = if runs.all({ r => s.is_one_group(r) }) { 4 } else { 2 }
+    let (records, deleted) = (0u64, 0u64)
+    for r in runs { records += r.records; deleted += r.deleted }
+    wholes_of(runs).len() > 1 && deleted * share > records
 }
 
 /// How many blocks of a run to read at once.
 priv const MERGE_BLOCKS: u64 = 64
 
-/// Goes through the records of a run.
+/// Goes through the records of a run, one part after the other.
 priv struct Cursor {
-    priv run: RunRef
-    priv blocks: Vec<BlockAt>
+    priv parts: Vec<RunRef>
+    /// The part that it is in, and its blocks. `.None` before the first.
+    priv part: Option<u64> = .None
+    priv blocks: Vec<BlockAt> = []
     /// The next block to read.
     priv next: u64 = 0
     priv records: Vec<Record> = []
@@ -1439,12 +1517,22 @@ priv struct Cursor {
 /// Whether `c` is at a record. It reads more if it has none.
 priv fn Cursor.has(mut c: Cursor, options: Options) -> bool needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     if c.at < c.records.len() { return true }
-    if c.next == c.blocks.len() { return false }
+    while c.next == c.blocks.len() {
+        let part = if c.part is .Some(n) { n + 1 } else { 0 }
+        if part >= c.parts.len() { return false }
+        let r = c.parts[part]
+        let key = run_key(r.id)
+        let data = read_range(key, r.index_at, r.bytes - r.index_at, options)? ?? fail Lost { message: "$key is missing", taken: false }
+        let index = RunIndex.decode(data, key) catch { e => fail corrupt(e) }
+        c.part = .Some(part)
+        c.blocks = index.blocks
+        c.next = 0
+    }
     let first = c.next
     c.next = std.num.min(first + MERGE_BLOCKS, c.blocks.len())
     let from = c.blocks[first].at
     let len = c.blocks[c.next - 1].at + c.blocks[c.next - 1].len - from
-    let key = run_key(c.run.id)
+    let key = run_key(c.parts[c.part ?? 0].id)
     let data = read_range(key, from, len, options)? ?? fail Lost { message: "$key is missing", taken: false }
     if data.len() != len { fail corrupt(Corrupt { what: key }) }
     c.records = []
@@ -1459,7 +1547,7 @@ priv fn Cursor.has(mut c: Cursor, options: Options) -> bool needs { temporal.ser
 priv fn merge(state: std.sync.Mutex<State>, m: Merging, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
     let went = try merge_now(state, m, options)
     state.with { mut s => {
-        s.in_merge = []
+        if m.is_large { s.in_large_merge = [] } else { s.in_merge = [] }
         if went is .Ok(_) { s.merges += 1 }
         if went is .Err(e) && s.lost.is_none() { s.lost = .Some(e.clone()) }
     } }
@@ -1467,13 +1555,9 @@ priv fn merge(state: std.sync.Mutex<State>, m: Merging, options: Options) needs 
 
 priv fn merge_now(state: std.sync.Mutex<State>, m: Merging, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     let floors = state.with { s => if options.bug == .FloorsNotSaved { s.floors.clone() } else { floors_of(s.manifest.floors.view_of()) } }
-    let cursors: Vec<Cursor> = []
-    for r in m.runs {
-        let key = run_key(r.id)
-        let data = read_range(key, r.index_at, r.bytes - r.index_at, options)? ?? fail Lost { message: "$key is missing", taken: false }
-        let index = RunIndex.decode(data, key) catch { c => fail corrupt(c) }
-        cursors.push(Cursor { run: r, blocks: index.blocks })
-    }
+    let runs = m.runs()
+    let cursors = [Cursor { parts: w.clone() } for w in m.wholes]
+    let made: Vec<RunRef> = []
     let w = RunWriter.new()
     loop {
         // The first key, and the newest run that has it.
@@ -1492,17 +1576,23 @@ priv fn merge_now(state: std.sync.Mutex<State>, m: Merging, options: Options) ne
         cursors[b].at += 1
         // Something deleted has to stay so where an older run has it.
         let is_needed = r.value.is_some() || !(m.has_oldest || options.bug == .MergeForgetsDeleted)
-        if is_needed && !is_below(floors, r.key.view_of()) { w.add(r) }
+        if !is_needed || is_below(floors, r.key.view_of()) { continue }
+        w.add(r)
+        if w.size() < options.merge_bytes { continue }
+        let id = if made.is_empty() { m.id } else { state.with { mut s => s.new_object() } }
+        made.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), id, runs[0].table, options)?)
         continue
     }
-    let dead = [run_key(r.id) for r in m.runs]
+    let dead = [run_key(r.id) for r in runs]
     // Everything in them may have been deleted.
-    let made: Option<RunRef> = if w.records == 0 { .None } else { .Some(write_run(state, move w, m.id, m.runs[0].table, options)?) }
+    if w.records > 0 { made.push(write_run(state, move w, if made.is_empty() { m.id } else { state.with { mut s => s.new_object() } }, runs[0].table, options)?) }
+    for i in 0..made.len() { made[i].whole = m.id; made[i].parts = made.len() }
+    if options.bug == .PartForgotten && made.len() > 1 { let _ = made.try_remove(made.len() - 1) }
     if options.bug == .MergeDeletesEarly { delete(dead) }
     change_manifest(state, options, { mut x =>
-        let at = x.runs.find_index({ r => r.id == m.runs[0].id }) ?? 0
-        x.runs.retain { r => !m.runs.any({ y => y.id == r.id }) }
-        if made is .Some(run) { if options.bug == .MergedIsNewest { x.runs.push(run) } else { let _ = try x.runs.insert(at, run) } }
+        let at = x.runs.find_index({ r => r.id == runs[0].id }) ?? 0
+        x.runs.retain { r => !runs.any({ y => y.id == r.id }) }
+        for i in 0..made.len() { if options.bug == .MergedIsNewest { x.runs.push(made[i]) } else { let _ = try x.runs.insert(at + i, made[i]) } }
     })?
     delete(dead)
 }
@@ -1553,7 +1643,7 @@ priv fn State.usage(s: State) -> RecordsUsage {
     for x in s.indexes.values_view() { index_bytes += x.size() }
     // Runs can have what isn't in the log yet.
     let from = s.manifest.logs[s.manifest.logs.len() - 1].from
-    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, log_objects: std.num.max(s.next, from) - from }
+    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, log_objects: std.num.max(s.next, from) - from, floors: s.floors.len() }
 }
 
 /// Cuts, and wakes whoever waits for a job.
