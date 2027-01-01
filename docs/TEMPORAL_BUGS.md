@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change we looked on 2027-01-01, and for the last two in those of the Rust SDK.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change and the two about Nexus we looked on 2027-01-01, and for the last two in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -20,7 +20,8 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | none found |
 | [A deployment's change may name the wrong version as the one before](#a-deployments-change-may-name-the-wrong-version-as-the-one-before) | none found |
 | [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
-| [A change to an endpoint loses what it should keep](#a-change-to-an-endpoint-loses-what-it-should-keep) | not looked for |
+| [A change to an endpoint loses what it should keep](#a-change-to-an-endpoint-loses-what-it-should-keep) | the first three in [#13584](https://github.com/temporalio/temporal/issues/13584), open; fix in [#13585](https://github.com/temporalio/temporal/pull/13585), open. The fourth: none found |
+| [A reset loses the links of a Nexus operation](#a-reset-loses-the-links-of-a-nexus-operation) | none found |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
