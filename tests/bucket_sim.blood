@@ -11,6 +11,10 @@
 /// Memory is so small that most of what a request reads is in the bucket. The
 /// states of open runs leave memory too, at any time. A request that misses
 /// something is set aside, others go on, and it starts over once that is there.
+///
+/// A server lets requests in by how much it has in use, as `serve_grpc` does
+/// (pkg/temporal/server/admission.blood). Its store is always short here, and the rest
+/// is at times. What it refuses is asked again.
 namespace temporal.tests.bucket_sim
 
 /// Every workflow runs one activity and a timer, and waits for these signals.
@@ -77,6 +81,13 @@ priv struct World {
     priv aside: Vec<Vec<Aside>> = []
     /// What the servers' own tasks and polls have missed.
     priv missed: Vec<Vec<u64>> = []
+    /// What each lets in, and until which pass it is short of something else.
+    priv gates: Vec<temporal.server.Gate> = []
+    priv strained: Vec<(temporal.server.Load, u64)> = []
+    refused: u64 = 0
+    held_back: u64 = 0
+    /// Tasks that were set aside.
+    cold: u64 = 0
     /// Requests that were set aside.
     misses: u64 = 0
     /// Reads of something that wasn't brought to hand before.
@@ -243,10 +254,35 @@ priv fn World.hang_up(mut w: World) {
     if (try w.asked.remove(w.asked.len() - 1)) is .Ok(lost) { for a in lost { w.actors[a.who].waits = false; w.unheard += 1 } }
     if (try w.aside.remove(w.aside.len() - 1)) is .Ok(lost) { for a in lost { w.actors[a.asked.who].waits = false } }
     let _ = try w.missed.remove(w.missed.len() - 1)
+    let _ = try w.gates.remove(w.gates.len() - 1)
+    let _ = try w.strained.remove(w.strained.len() - 1)
+}
+
+/// Whether the server lets this in. If not, whoever asks hears so at once.
+priv fn World.lets_in(mut w: World, who: u64, ask: Ask) -> bool needs { std.sys.Clock } {
+    let line = w.gates.len() - 1
+    let method = match ask { .WorkflowTask => "PollWorkflowTaskQueue", .ActivityTask => "PollActivityTaskQueue", _ => on_the_wire(ask).0 }
+    let class = temporal.server.class_of(method)
+    let .Err(short) = w.gates[line].lets_in(class, std.sys.Clock.now()) else { return true }
+    if class is .Always || (class is .Answer && !(short is .Unsaved | .Runs | .Calls)) { w.violations.push("$method was refused for $short") }
+    w.refused += 1
+    w.hear(Asked { who, ask: ask.clone(), seen: 0, told: .Failed(.ResourceExhausted) })
+    false
+}
+
+/// A server begins to be short of something, or has been for long enough.
+priv fn World.strain(mut w: World, last: bool) needs { std.sim.TapeCtrl } {
+    let line = w.strained.len() - 1
+    if w.strained[line].1 > 0 { w.strained[line].1 -= 1; return }
+    w.strained[line].0 = temporal.server.Load {}
+    if std.sim.TapeCtrl.pick(if last { 200 } else { 20 }) > 0 { return }
+    let much = 50 + 10 * std.sim.TapeCtrl.pick(8)
+    let load = match std.sim.TapeCtrl.pick(5) { 0 => temporal.server.Load { memory: much }, 1 => temporal.server.Load { unsaved: much }, 2 => temporal.server.Load { runs: much }, 3 => temporal.server.Load { reads: much }, _ => temporal.server.Load { unsaved: much, memory: much, reads: much } }
+    w.strained[line] = (load, 1 + std.sim.TapeCtrl.pick(30))
 }
 
 /// Answers a request, or sets it aside. It has missed `misses` before.
-priv fn World.take(mut w: World, asked: Asked, misses: Vec<u64>) needs { temporal.Frontend, temporal.server.persistence.executions.Executions, temporal.server.persistence.records.Records, temporal.server.scheduler.TimeZones } {
+priv fn World.take(mut w: World, asked: Asked, misses: Vec<u64>) needs { temporal.server.Memory, temporal.Frontend, temporal.server.persistence.executions.Executions, temporal.server.persistence.records.Records, temporal.server.scheduler.TimeZones } {
     let line = w.asked.len() - 1
     let (method, payload) = on_the_wire(asked.ask)
     if (try temporal.server.ahead(method, payload.view_of())).is_err() {
@@ -257,6 +293,7 @@ priv fn World.take(mut w: World, asked: Asked, misses: Vec<u64>) needs { tempora
         return
     }
     let told = answered(asked.ask)
+    if asked.ask is .WorkflowTask | .ActivityTask && temporal.server.persistence.records.Records.missed() is .Some(m) { if temporal.server.note_cold_task(m) { w.cold += 1 } else { w.missed[line].push(m) } }
     w.note_missed()
     for m in misses { temporal.server.persistence.records.Records.forget(m) }
     w.asked[line].push(Asked { told, ..asked.clone() })
@@ -272,7 +309,16 @@ priv fn World.work(mut w: World) needs { temporal.Frontend, temporal.server.Memo
     // Everything may leave memory.
     if std.sim.TapeCtrl.pick(2) == 0 { temporal.server.persistence.executions.Executions.let_go() }
     let here = [m for m in w.missed[line] if temporal.server.persistence.records.Records.is_here(m)]
-    let _ = try temporal.server.tick(std.sys.Clock.wall())
+    let strain = temporal.server.persistence.records.Records.strain()
+    let more = w.strained[line].0
+    w.gates[line].begin(temporal.server.Load { memory: more.memory, unsaved: std.num.max(strain.unsaved, more.unsaved), reads: std.num.max(strain.reads, more.reads), runs: std.num.max(strain.runs, more.runs) }, 0, std.sys.Clock.now())
+    temporal.server.persistence.records.Records.ease(w.gates[line].eases())
+    let (unneeded, has_warm) = temporal.server.bring_back_tasks(std.sys.Clock.wall(), { m => temporal.server.persistence.records.Records.is_here(m) })
+    for m in unneeded { temporal.server.persistence.records.Records.forget(m) }
+    let hands_out = w.gates[line].hands_out(has_warm)
+    if !hands_out { w.held_back += 1 }
+    temporal.server.set_hands_out(hands_out)
+    if w.gates[line].goes_on() { let _ = try temporal.server.tick(std.sys.Clock.wall()) }
     w.note_missed()
     for a in std.mem.replace(mut w.aside[line], []) {
         if a.misses.all({ m => temporal.server.persistence.records.Records.is_here(m) }) { w.take(a.asked, a.misses) } else { w.aside[line].push(a.clone()) }
@@ -281,6 +327,7 @@ priv fn World.work(mut w: World) needs { temporal.Frontend, temporal.server.Memo
         let who = std.sim.TapeCtrl.pick(FLOWS + WORKERS)
         if w.actors[who].waits || w.actors[who].ended { continue }
         let ask = w.next_ask(who)
+        if !w.lets_in(who, ask) { continue }
         let seen = if ask is .History(k) { w.seen[k].len() } else { 0 }
         w.actors[who].waits = true
         w.take(Asked { who, ask, seen }, [])
@@ -288,6 +335,7 @@ priv fn World.work(mut w: World) needs { temporal.Frontend, temporal.server.Memo
     temporal.server.save_progress(std.sys.Clock.wall())
     for m in here { temporal.server.persistence.records.Records.forget(m) }
     w.missed[line].retain { m => !here.contains(m) }
+    w.gates[line].end(std.sys.Clock.now())
 }
 
 priv fn World.answer(mut w: World, number: u64, safe: u64) {
@@ -328,10 +376,14 @@ priv fn World.open(mut w: World, setup: Setup, depth: u64, last: bool) needs { t
         w.asked.push([])
         w.aside.push([])
         w.missed.push([])
+        w.gates.push(temporal.server.Gate.new())
+        w.strained.push((temporal.server.Load {}, 0))
+        temporal.server.set_cold_tasks_aside()
         defer { for what in temporal.server.persistence.executions.Executions.unprepared() { w.unprepared.push(what.clone()) }; w.merges += temporal.server.persistence.records.Records.usage().merges; w.hang_up() }
         let under_way: Vec<temporal.server.persistence.records.Job> = []
         for _ in 0..if last { 3_000u64 } else { 20 + std.sim.TapeCtrl.pick(80) } {
             if last && w.is_over() { for job in move under_way { temporal.server.persistence.records.Records.run(job) }; settle(); break }
+            w.strain(last)
             let went = try temporal.server.pass(mut w, { mut w => w.work() }, { _ => true }, { mut w, number, safe => w.answer(number, safe) })
             if went is .Err(why) { if why.taken { w.ousted += 1 }; fail why.clone() }
             std.sys.Clock.Test.advance(std.time.millis(match std.sim.TapeCtrl.pick(12) { 0 => 1_000, 1 => 3_000, 2 => if std.sim.TapeCtrl.pick(4) == 0 { 11_000 } else { 100 }, _ => 10 }))

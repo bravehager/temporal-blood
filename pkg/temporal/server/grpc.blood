@@ -104,8 +104,36 @@ priv enum Parked {
     Update { stream: u32, wait_id: str, call: UpdateCall }
 }
 
+/// When its time is up. Queries and updates end in another way.
+priv fn Parked.until(p: Parked) -> u64 {
+    match p { .Workflow { until, .. } => until, .Activity { until, .. } => until, .Commands { until, .. } => until, .History { until, .. } => until, .ActivityChange { until, .. } => until, .ActivityEnd { until, .. } => until, .Query { .. } | .Update { .. } => std.u64.MAX }
+}
+
 /// The calls that wait for an update: their answers differ.
 @derive(Copy) priv enum UpdateCall { Update, Poll, WithStart }
+
+/// A call that waits, and whether it is worth another look.
+///
+/// Most of them wait for a run to end. There can be thousands, and a look at the run
+/// may need the bucket. So they are looked at again once someone has written to it.
+priv struct Waiting {
+    call: Parked
+    /// The run that it waits for. Without one, it is looked at whenever the server
+    /// has done something.
+    run_id: Option<str> = .None
+    is_due: bool = false
+}
+
+/// The run that `p` waits for. Whoever parks it has just looked, so that is at hand.
+priv fn Parked.run_id(p: Parked) -> Option<str> needs { temporal.server.persistence.executions.Executions } {
+    let (workflow_id, run_id) = match p {
+        .History { req, .. } => return awaited_run(req),
+        .ActivityChange { req, .. } => (req.activity_id.clone(), req.run_id.clone()),
+        .ActivityEnd { req, .. } => (req.activity_id.clone(), req.run_id.clone()),
+        _ => return .None,
+    }
+    if run_id.is_empty() { temporal.server.persistence.executions.Executions.current_activity_at_hand(workflow_id) } else { .Some(run_id) }
+}
 
 priv fn Parked.stream(p: Parked) -> u32 {
     match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .Commands { stream, .. } => stream, .History { stream, .. } => stream, .ActivityChange { stream, .. } => stream, .ActivityEnd { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
@@ -139,7 +167,7 @@ priv struct Conn {
     /// Whether it may have something to read.
     ready: bool = true
     arriving: Vec<Arriving> = []
-    parked: Vec<Parked> = []
+    parked: Vec<Waiting> = []
     /// Requests that need something that isn't in memory.
     aside: Vec<Aside> = []
     /// What to send once the pass that it is from is safe.
@@ -160,6 +188,19 @@ priv fn Conn.reply(mut c: Conn, stream: u32, move payload: Vec<u8>) { c.replies.
 /// so it can go at once.
 priv fn Conn.reply_nothing(mut c: Conn, stream: u32) { c.replies.push(Reply { stream, status: grpc.Status.ok(), commit: .Some(0) }) }
 priv fn Conn.refuse(mut c: Conn, stream: u32, move status: grpc.Status) { c.replies.push(Reply { stream, status }) }
+
+/// Refuses a request that nothing was done for. That doesn't wait for the store
+/// either, and by itself it is no reason to write anything.
+priv fn Conn.refuse_now(mut c: Conn, stream: u32, move status: grpc.Status) { c.replies.push(Reply { stream, status, commit: .Some(0) }) }
+
+/// The bytes of requests and answers that it has in hand.
+priv fn Conn.bytes(c: Conn) -> u64 {
+    let n: u64 = 0
+    for a in c.arriving { n += a.body.len() }
+    for a in c.aside { n += a.request.body.len() }
+    for r in c.replies { n += r.payload.len() }
+    n
+}
 
 priv fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let Conn { socket, .. } = move c
@@ -592,11 +633,11 @@ priv fn method_of(path: str) -> str fails { grpc.Status } {
     path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
 }
 
-/// Whether requests of this kind never write anything.
-priv fn changes_nothing(method: str) -> bool { method.starts_with("Get") || method.starts_with("Describe") || method.starts_with("List") || method.starts_with("Count") }
-
-/// Whether it makes a workflow or an activity that wasn't there before.
-priv fn starts_something(method: str) -> bool { method == "StartWorkflowExecution" || method == "SignalWithStartWorkflowExecution" || method == "ExecuteMultiOperation" || method == "StartActivityExecution" || method == "CreateSchedule" || method == "StartBatchOperation" }
+/// The method that a request is for, before anything else of it is looked at.
+priv fn method_named(headers: [http.H2Field]) -> str {
+    for h in headers { if h.name.view_of() == b":path" { return last_part(std.text.from_utf8_slice(h.value.view_of()) ?? "", "/") } }
+    ""
+}
 
 /// Brings to hand what `answer` is going to read for this request. Only this can
 /// miss something, and it changes nothing. The other requests, polls among
@@ -646,7 +687,7 @@ pub fn ahead(method: str, payload: [u8]) needs { temporal.server.persistence.exe
 
 /// Decodes and answers one request message; a parked poll goes on `parked`, and
 /// one that has to wait for the store on `aside`.
-priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64, made: Option<u64> = .None)
+priv fn handle(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64, made: Option<u64> = .None)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     let stream = request.stream
     let outcome: Result<Answer, grpc.Status> = try {
@@ -657,19 +698,22 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, requ
         d.finish()?
         if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
         let method = method_of(head.path)?
-        if !changes_nothing(method) && ColdReads.is_behind() { fail grpc.Status.new(.ResourceExhausted, "the store can't keep up, please back off and retry") }
-        if starts_something(method) && ColdReads.is_short() { fail grpc.Status.new(.ResourceExhausted, "the server's memory is nearly used up, please back off and retry") }
         if queries.searches_beside && search_of(method, payloads[0].view_of()) is .Some(x) {
             if made is .Some(id) { if ColdReads.found(id) is .Some(went) { queries.found = [(x, went)] } }
             else if (try queries.has_search_made(x)) is .Ok(id) {
-                if ColdReads.is_busy() { ColdReads.forget(id); fail grpc.Status.new(.ResourceExhausted, "too many searches wait, please back off and retry") }
+                if ColdReads.is_busy() { ColdReads.forget(id); fail exhausted(.ConcurrentLimit, "too many searches wait") }
                 c.aside.push(Aside { missed: [id], request: request.clone(), search: .Some(id) })
                 return
             }
         }
+        if !gate.looks_for_waits() && end_waited_for(method, payloads[0].view_of()) is .Some(req) {
+            let run_id = awaited_run(req)
+            c.parked.push(Waiting { call: .History { stream, req, until: mono_now + LONG_POLL_NS }, run_id, is_due: true })
+            return
+        }
         if (try ahead(method, payloads[0].view_of())).is_err() {
             if ColdReads.missed() is .Some(missed) {
-                if ColdReads.is_busy() { ColdReads.forget(missed); fail grpc.Status.new(.ResourceExhausted, "too many requests wait for the store, please back off and retry") }
+                gate.reads(ColdReads.reads())
                 c.aside.push(Aside { missed: [missed], request: request.clone(), search: made })
                 return
             }
@@ -678,20 +722,29 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, requ
         answer(mut queries, mut shutdowns, method, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", mono_now)?
     }
     match outcome {
-        .Ok(.Reply(out)) => c.reply(stream, out),
-        .Ok(.Park(p)) => c.parked.push(p),
+        .Ok(.Reply(out)) => { gate.takes(out.len()); c.reply(stream, out) },
+        .Ok(.Park(p)) => {
+            if queries.has_newly_cold() && ColdReads.missed() is .Some(m) { queries.note_cold(m) }
+            let run_id = p.run_id(); c.parked.push(Waiting { call: p, run_id }) },
         .Err(status) => c.refuse(stream, status),
     }
 }
 
+/// A request that waits for the end of a run.
+priv fn end_waited_for(method: str, payload: [u8]) -> Option<temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest> {
+    if method != "GetWorkflowExecutionHistory" { return .None }
+    let .Ok(req) = try temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(payload, proto.Options.standard()) else { return .None }
+    if req.wait_new_event && req.history_event_filter_type is .CloseEvent { .Some(req) } else { .None }
+}
+
 /// Does again what was set aside, as far as what it missed is there. It starts
 /// over, as anything may have changed since.
-priv fn redo(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, mono_now: u64)
+priv fn redo(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns, mono_now: u64)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     for a in move std.mem.replace(mut c.aside, []) {
         if !a.missed.all({ m => ColdReads.is_here(m) }) { c.aside.push(move a); continue }
         let others = c.aside.len()
-        handle(mut c, mut queries, mut shutdowns, a.request, mono_now, a.search)
+        handle(mut c, mut gate, mut queries, mut shutdowns, a.request, mono_now, a.search)
         queries.found = []
         if c.aside.len() > others { for m in a.missed { c.aside[others].missed.push(m) } } else { for m in a.missed { ColdReads.forget(m) } }
     }
@@ -729,40 +782,47 @@ priv fn Conn.forget_aside(mut c: Conn, stream: Option<u32>) needs { ColdReads } 
 
 /// Answers parked polls that now have a task, or whose minute is up or
 /// worker has shut down, and queries and updates that have an answer.
-priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mono_now: u64) needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } {
+priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mut missed: Vec<u64>, looks_for_waits: bool, mono_now: u64) needs { ColdReads, temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } {
     let now = std.sys.Clock.wall()
-    let waiting: Vec<Parked> = []
-    for p in move std.mem.replace(mut c.parked, []) {
+    let waiting: Vec<Waiting> = []
+    for w in move std.mem.replace(mut c.parked, []) {
+        if w.run_id is .Some(run_id) && !w.is_due && !queries.has_changed(run_id) && mono_now < w.call.until() { waiting.push(move w); continue }
+        // Until it has been looked at, it stays due.
+        w.is_due = true
+        if w.run_id.is_some() && !looks_for_waits && mono_now < w.call.until() { waiting.push(move w); continue }
+        let p = w.call.clone()
+        // What a poll misses is for its task, and the rest for whoever comes again.
+        if ColdReads.missed() is .Some(m) { if queries.has_newly_cold() { queries.note_cold(m) } else { missed.push(m) } }
         if p is .Query { stream, query_id } {
             match try query_outcome(mut queries, query_id, now) {
                 .Ok(.Done(resp)) => c.reply(stream, temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp)),
-                .Ok(.Waiting { .. }) => waiting.push(p.clone()),
+                .Ok(.Waiting { .. }) => { w.is_due = false; waiting.push(move w) },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
         }
         if p is .Update { stream, wait_id, call } {
             match try outcome_of(mut queries, wait_id, now) {
-                .Ok(went) => match went.update { .Done(resp) => c.reply(stream, update_reply(call, went.start, resp)), .Waiting { .. } => waiting.push(p.clone()) },
+                .Ok(went) => match went.update { .Done(resp) => c.reply(stream, update_reply(call, went.start, resp)), .Waiting { .. } => { w.is_due = false; waiting.push(move w) } },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
         }
-        if p is .History { req, .. } && (try ahead_of_history_request(req)).is_err() { waiting.push(move p); continue }
-        if p is .ActivityChange { req, .. } && (try ahead_of_activity(req.activity_id, req.run_id)).is_err() { waiting.push(p.clone()); continue }
+        if p is .History { req, .. } && (try ahead_of_history_request(req)).is_err() { waiting.push(move w); continue }
+        if p is .ActivityChange { req, .. } && (try ahead_of_activity(req.activity_id, req.run_id)).is_err() { waiting.push(move w); continue }
         if p is .ActivityChange { stream, req, until } {
             match try queries.describe_activity_execution(req, true, now) {
                 .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
+                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {})) } else { { w.is_due = false; waiting.push(move w) } },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
         }
-        if p is .ActivityEnd { req, .. } && (try ahead_of_activity(req.activity_id, req.run_id)).is_err() { waiting.push(p.clone()); continue }
+        if p is .ActivityEnd { req, .. } && (try ahead_of_activity(req.activity_id, req.run_id)).is_err() { waiting.push(move w); continue }
         if p is .ActivityEnd { stream, req, until } {
             match try queries.wait_for_activity(req, true, now) {
                 .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
+                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {})) } else { { w.is_due = false; waiting.push(move w) } },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
@@ -795,9 +855,10 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
         match reply {
             // An empty message is an empty poll.
             .Some(out) => if out.is_empty() { c.reply_nothing(p.stream()) } else { c.reply(p.stream(), out) },
-            .None => waiting.push(move p),
+            .None => { w.is_due = false; waiting.push(move w) },
         }
     }
+    if ColdReads.missed() is .Some(m) { if queries.has_newly_cold() { queries.note_cold(m) } else { missed.push(m) } }
     c.parked = waiting
 }
 
@@ -808,7 +869,7 @@ priv fn Conn.arrived(mut c: Conn, stream: u32) -> Option<Arriving> {
 
 /// Reads what `c` has ready, up to `PER_PASS` frames, and does it. False
 /// once the connection is gone. `c.ready` then says whether there may be more.
-priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } fails { http.FetchError, http.H2Error } {
+priv fn serve_conn(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } fails { http.FetchError, http.H2Error } {
     for n in 0..PER_PASS {
         // All there is to send goes first, so the read has nothing to write.
         c.socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
@@ -823,29 +884,32 @@ priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) 
         }
         match move event {
             .Headers { stream, headers, end_stream } => {
+                if gate.lets_in(class_of(method_named(headers)), std.sys.Clock.now()) is .Err(short) { c.refuse_now(stream, refusal(short)); continue }
                 c.arriving.push(Arriving { stream, headers, body: [] })
-                if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now) }
+                if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut gate, mut queries, mut shutdowns, a, mono_now) }
             },
             .Data { stream, bytes, end_stream } => {
                 // One refused already may still be on its way.
                 let .Some(i) = c.arriving.find_index { a => a.stream == stream } else { continue }
                 c.arriving[i].body.push_bytes(bytes.view_of())
+                gate.takes(bytes.len())
                 if c.arriving[i].body.len() > MAX_REQUEST {
                     let _ = c.arrived(stream)
                     c.refuse(stream, grpc.Status.new(.ResourceExhausted, "grpc: received message larger than max ($MAX_REQUEST)"))
-                } else if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now) }
+                } else if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut gate, mut queries, mut shutdowns, a, mono_now) }
             },
-            .Trailers { stream, .. } => if c.arrived(stream) is .Some(a) { handle(mut c, mut queries, mut shutdowns, a, mono_now) },
+            .Trailers { stream, .. } => if c.arrived(stream) is .Some(a) { handle(mut c, mut gate, mut queries, mut shutdowns, a, mono_now) },
             .Reset { stream, .. } => {
                 // The client gave up. A query it was waiting on is dropped too.
                 // An update goes on, and only the wait ends.
                 let _ = c.arrived(stream)
-                for p in c.parked {
+                for w in c.parked {
+                    let p = w.call
                     if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
                     if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
                 }
                 c.forget_aside(.Some(stream))
-                c.parked.retain { p => p.stream() != stream }
+                c.parked.retain { w => w.call.stream() != stream }
                 c.replies.retain { r => r.stream != stream }
             },
             .GoAway { .. } => return false,
@@ -861,13 +925,16 @@ priv struct Serving {
     /// Tokens of the connections that are gone, or failed in a way that a
     /// server can't answer.
     gone: Vec<u64> = []
+    gate: Gate = Gate {}
     queries: Queries = Queries {}
     shutdowns: Shutdowns = Shutdowns { until: Map.new() }
     /// Whether this pass answered anything: a poll on another connection may
     /// have been waiting for that.
     busy: bool = false
+    turn: u64 = 0
     tasks_done: u64 = 0
     look_at: u64 = 0
+    tell_at: u64 = 0
     /// What timers, other tasks of the server's own and polls have missed. They
     /// are looked at again in any case.
     missed: Vec<u64> = []
@@ -882,41 +949,59 @@ priv fn Serving.note_missed(mut s: Serving) needs { ColdReads } { if ColdReads.m
 priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } {
     // A timer that can't fire now (the store is down) fires on a later pass.
     let here = [m for m in s.missed if ColdReads.is_here(m)]
-    // What is due waits. It would write as well.
-    let is_behind = ColdReads.is_behind()
+    // While the stores can't keep up, what is due waits. It would write as well.
+    let call_bytes: u64 = 0
+    for c in s.conns { call_bytes += c.bytes() }
+    s.gate.begin(ColdReads.load(), call_bytes, std.sys.Clock.now())
+    let goes_on = s.gate.goes_on()
+    ColdReads.ease(s.gate.eases())
     if s.queries.searches_beside { s.take_found() }
-    if !is_behind { let _ = try s.queries.tick(std.sys.Clock.wall()) }
+    if goes_on { let _ = try s.queries.tick(std.sys.Clock.wall()) }
     if s.queries.searches_beside { s.queries.found = []; s.search() }
     s.note_missed()
+    let (came_back, unneeded) = s.queries.bring_back(std.sys.Clock.wall(), { m => ColdReads.is_here(m) })
+    for m in unneeded { ColdReads.forget(m) }
+    s.queries.hands_out = s.gate.hands_out(s.queries.has_warm())
     let mono_now = std.sys.Clock.now()
     s.shutdowns.until.retain { _, until => until > mono_now }
-    let looks = s.busy || !here.is_empty() || s.queries.tasks_done() != s.tasks_done || mono_now >= s.look_at
+    let changed = s.queries.take_changed()
+    if !changed.is_empty() { for i in 0..s.conns.len() { for j in 0..s.conns[i].parked.len() { if s.conns[i].parked[j].run_id is .Some(id) && changed.contains(id) { s.conns[i].parked[j].is_due = true } } } }
+    let looks = came_back || !changed.is_empty() || s.busy || !here.is_empty() || s.queries.tasks_done() != s.tasks_done || mono_now >= s.look_at
     if looks { s.look_at = mono_now + LOOK_NS }
+    if mono_now >= s.tell_at {
+        s.tell_at = mono_now + LOOK_NS
+        s.gate.hears_of_waits(s.queries.take_waits(std.sys.Clock.wall()))
+        ColdReads.tell(s.gate.report())
+    }
     s.tasks_done = s.queries.tasks_done()
     s.busy = false
-    for i in 0..s.conns.len() {
+    // Each pass begins with another one. Or the first worker would get every task.
+    s.turn += 1
+    for k in 0..s.conns.len() {
+        let i = (s.turn + k) % s.conns.len()
         if !s.conns[i].ready && !looks && !s.busy { continue }
         if s.conns[i].ready {
             s.busy = true
-            let served: Option<bool> = try serve_conn(mut s.conns[i], mut s.queries, mut s.shutdowns)
+            let served: Option<bool> = try serve_conn(mut s.conns[i], mut s.gate, mut s.queries, mut s.shutdowns)
             if served != .Some(true) { s.gone.push(s.conns[i].id); continue }
         }
-        if !is_behind { retry_parked(mut s.conns[i], mut s.queries, s.shutdowns, std.sys.Clock.now()) }
+        if goes_on { retry_parked(mut s.conns[i], mut s.queries, s.shutdowns, mut s.missed, s.gate.looks_for_waits(), std.sys.Clock.now()) }
         s.note_missed()
     }
-    for i in 0..s.conns.len() { if !s.conns[i].aside.is_empty() { redo(mut s.conns[i], mut s.queries, mut s.shutdowns, std.sys.Clock.now()) } }
+    for i in 0..s.conns.len() { if !s.conns[i].aside.is_empty() { redo(mut s.conns[i], mut s.gate, mut s.queries, mut s.shutdowns, std.sys.Clock.now()) } }
     // Requests do tasks too.
     s.queries.save_progress(std.sys.Clock.wall())
     // Only now, or they could have been gone again.
     for m in here { ColdReads.forget(m) }
     s.missed.retain { m => !here.contains(m) }
+    s.gate.end(std.sys.Clock.now())
 }
 
 /// Whether this pass has an answer that says what the stores have.
 priv fn Serving.tells(s: Serving) -> bool { s.conns.any { c => c.replies.any { r => r.commit.is_none() } } }
 
 /// Whether an answer waits for the store.
-priv fn Serving.holds(s: Serving) -> bool { s.conns.any { c => !c.replies.is_empty() || !c.aside.is_empty() } || !s.missed.is_empty() || !s.searches.is_empty() }
+priv fn Serving.holds(s: Serving) -> bool { s.conns.any { c => !c.replies.is_empty() || !c.aside.is_empty() } || !s.missed.is_empty() || !s.searches.is_empty() || !s.queries.cold.is_empty() }
 
 priv fn Serving.answer(mut s: Serving, number: u64, safe: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for i in 0..s.conns.len() {
@@ -953,14 +1038,16 @@ priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, opt
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let last_id: u64 = 0
-    let s = Serving { queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, searches_beside: ColdReads.searches_beside() } }
+    let s = Serving { queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, searches_beside: ColdReads.searches_beside(), notes_changes: true, sets_aside: true } }
     defer {
         let Serving { conns, .. } = move s
         for c in move conns { c.close() }
     }
     while !stop.is_cancelled() {
         // Without the poller, every connection is asked in turn.
+        let waits_from = std.sys.Clock.now()
         if (try std.sys.Poll.wait(mut poller, mut events, .Some(if s.busy { 0 } else if s.holds() { HOLD_WAIT_NS } else { IDLE_WAIT_NS }))) is .Err(_) { for i in 0..s.conns.len() { s.conns[i].ready = true } }
+        s.gate.idles(std.sys.Clock.now() - waits_from)
         for e in events { if s.conns.find_index({ c => c.id == e.token.raw }) is .Some(i) { s.conns[i].ready = true } }
         loop {
             let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }

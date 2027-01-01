@@ -1,0 +1,86 @@
+/// Tasks of workflows that aren't in memory.
+///
+/// To start a task, the server reads its run. If that isn't in memory, the poll
+/// that got the task waits, and another might get a task that could start at once.
+/// Were all to wait for the first task of a queue, those of such workflows would go
+/// out one at a time, each after a read of the bucket or two. So a task is set
+/// aside while its run is read, and the polls go on to the next. It then has
+/// its old place again.
+///
+/// In Temporal each poll is a goroutine and waits for its own task's run.
+namespace temporal.server
+
+/// For how long a task that could start keeps what was read for it in memory, if no
+/// poll comes.
+priv const KEPT: std.time.Duration = std.time.seconds(2)
+
+@derive(Eq, Show) priv struct ColdTask {
+    queue: u64
+    partition: u64
+    id: u64
+    /// What was asked for, by its numbers (`ColdReads.missed`). All of it stays in
+    /// memory, or what it needs first could be gone once the rest is there.
+    misses: Vec<u64> = []
+    asked_at: std.time.Timestamp
+    /// Since when all of that is there.
+    here_since: Option<std.time.Timestamp> = .None
+    is_over: bool = false
+}
+
+/// The task that a poll picked can't start before more is read. Nothing else is
+/// asked for before `note_cold`.
+fn Queries.set_aside(mut qs: Queries, p: Picked, now: std.time.Timestamp) {
+    if !qs.sets_aside || !qs.matching.set_aside(p.queue, p.partition, p.task.id) { return }
+    let i = qs.cold.find_index({ c => c.queue == p.queue && c.partition == p.partition && c.id == p.task.id }) ?? qs.cold.len()
+    if i == qs.cold.len() { qs.cold.push(ColdTask { queue: p.queue, partition: p.partition, id: p.task.id, asked_at: now }) }
+    qs.cold[i].here_since = .None
+    qs.newly_cold = .Some(i)
+}
+
+/// Whether the last poll has set a task aside. What it missed is for `note_cold`.
+fn Queries.has_newly_cold(qs: Queries) -> bool { qs.newly_cold.is_some() }
+
+fn Queries.note_cold(mut qs: Queries, missed: u64) { if std.mem.replace(mut qs.newly_cold, .None) is .Some(i) { qs.cold[i].misses.push(missed) } }
+
+/// Whether tasks that were set aside can start.
+fn Queries.has_warm(qs: Queries) -> bool { qs.cold.any({ c => c.here_since.is_some() }) }
+
+/// The task has started, or never will.
+fn Queries.is_warm(mut qs: Queries, p: Picked) { for i in 0..qs.cold.len() { if qs.cold[i].queue == p.queue && qs.cold[i].partition == p.partition && qs.cold[i].id == p.task.id { qs.cold[i].is_over = true } } }
+
+/// Tasks whose runs are in memory by now get their places again. Says whether there
+/// were any, and what nobody needs to stay there any more.
+fn Queries.bring_back(mut qs: Queries, now: std.time.Timestamp, is_here: (u64) -> bool) -> (bool, Vec<u64>) needs { Bugs } {
+    let done: Vec<u64> = []
+    let came_back = false
+    qs.newly_cold = .None
+    for c in move std.mem.take(mut qs.cold) {
+        if c.here_since.is_none() && c.misses.all(is_here) {
+            c.here_since = .Some(now)
+            came_back = true
+            if !Bugs.planted(.ColdTaskForgotten) { qs.matching.bring_back(c.queue, c.partition, c.id) }
+        }
+        let is_late = c.here_since is .Some(since) && temporal.internal.later(since, KEPT) <= now
+        if c.is_over || is_late { for m in c.misses { done.push(m) } } else { qs.cold.push(move c) }
+    }
+    (came_back, done)
+}
+
+/// How long tasks waited although there was a poll for them: since the later of the two
+/// came. So it is the server that took that long, and not that workers are few.
+@derive(Copy, Eq, Show) priv struct TaskWaits { count: u64 = 0, total_ns: u64 = 0 }
+
+fn Queries.note_wait(mut qs: Queries, created_at: std.time.Timestamp, polled_at: std.time.Timestamp, now: std.time.Timestamp) {
+    qs.waits.count += 1
+    qs.waits.total_ns += std.num.max(std.time.between(if created_at > polled_at { created_at } else { polled_at }, now).ns, 0).to_u64()
+}
+
+/// The mean of those since the last call. If no task has started since, it is how
+/// long the first of those has waited that are set aside.
+fn Queries.take_waits(mut qs: Queries, now: std.time.Timestamp) -> u64 {
+    let w = std.mem.replace(mut qs.waits, TaskWaits {})
+    if w.count > 0 { return w.total_ns / w.count }
+    let longest: u64 = 0
+    for c in qs.cold { if c.here_since.is_none() { longest = std.num.max(longest, std.num.max(std.time.between(c.asked_at, now).ns, 0).to_u64()) } }
+    longest
+}

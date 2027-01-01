@@ -102,6 +102,10 @@ namespace temporal.server.persistence.records
     pub most_memory_bytes: u64 = 67_108_864
     /// How many reads may wait for the bucket. The same goes for these.
     pub most_misses: u64 = 1_000
+    /// How many bytes of changes may be on their way to the bucket, or wait for that.
+    pub most_unsaved_bytes: u64 = 33_554_432
+    /// How many runs a table may have that aren't merged yet.
+    pub most_runs: u64 = 200
     /// How much memory blocks of runs may take.
     pub cache_bytes: u64 = 268_435_456
     /// How many objects of the log can be on their way at once.
@@ -172,6 +176,9 @@ pub shareable service Records {
     fn is_full() -> bool;
     /// Whether too many reads wait, so that the next should give up.
     fn is_busy() -> bool;
+    fn strain() -> Strain;
+    /// Whether work that can wait should: large merges, and reading ahead.
+    fn ease(on: bool);
     /// Puts everything that has changed in the log, and gives it a number. If
     /// nothing has, it is the last cut's.
     fn cut() -> u64 fails { Lost };
@@ -192,6 +199,18 @@ pub shareable service Records {
     fn usage() -> RecordsUsage;
 }
 
+/// How much of what the store can take on is in use, each in percent.
+@derive(Copy, Eq, Show) pub struct Strain {
+    /// Of `Options.most_unsaved_bytes`.
+    pub unsaved: u64 = 0
+    /// Of the reads that can wait for the bucket, or of the blocks they may hold in
+    /// memory. That is half of `Options.cache_bytes`: with more, each read would push out
+    /// what others are about to use.
+    pub reads: u64 = 0
+    /// Of `Options.most_memory_bytes`, or of `Options.most_runs`.
+    pub runs: u64 = 0
+}
+
 @derive(Copy, Eq, Show) pub struct RecordsUsage {
     /// Cuts that aren't saved.
     pub unsaved: u64
@@ -205,6 +224,9 @@ pub shareable service Records {
     pub index_bytes: u64
     /// Blocks and indexes that were read from the bucket.
     pub fetched: u64
+    /// Those of them that had been in memory shortly before. If that is a large
+    /// part, what the clients work with doesn't fit in `Options.cache_bytes`.
+    pub fetched_again: u64
     /// What a new server would have to read from the log.
     pub log_objects: u64
     /// How many groups are deleted up to somewhere.
@@ -361,6 +383,9 @@ struct State {
     priv next: u64 = 0
     priv sent: Map<u64, u64>
     priv arrived: Map<u64, bool>
+    /// The bytes of each object that is on its way, and of all of them.
+    priv sizes: Map<u64, u64>
+    priv sent_bytes: u64 = 0
     /// All objects before this have arrived.
     priv complete: u64 = 0
     priv lost: Option<Lost> = .None
@@ -391,6 +416,13 @@ struct State {
     priv indexes: Map<ObjectId, RunIndex>
     priv blocks: Map<Want, Kept>
     priv cached_bytes: u64 = 0
+    /// Of blocks that stay because someone who missed them is about to read them.
+    priv pinned_bytes: u64 = 0
+    /// What `trim` removed lately, and what it did before that.
+    priv left: Map<Want, bool>
+    priv left_before: Map<Want, bool>
+    priv fetched_again: u64 = 0
+    priv is_eased: bool = false
     /// Where `trim` goes on.
     priv hand: u64 = 0
     /// What reads since the last `missed` lacked.
@@ -621,7 +653,7 @@ fn take(nonce: u64, options: Options) -> State needs { temporal.server.persisten
 
 /// With what the runs have.
 fn State.on(move m: Manifest, move etag: str) -> State {
-    State { changed: std.bytes.Bytes.new(), changed_floors: Map.new(), floors: floors_of(m.floors.view_of()), epoch: m.epoch, nonce: m.nonce, etag, sent: Map.new(), arrived: Map.new(), swept: m.swept, manifest: m, indexes: Map.new(), blocks: Map.new(), misses: Map.new(), fetching: Map.new() }
+    State { changed: std.bytes.Bytes.new(), changed_floors: Map.new(), floors: floors_of(m.floors.view_of()), epoch: m.epoch, nonce: m.nonce, etag, sent: Map.new(), arrived: Map.new(), sizes: Map.new(), left: Map.new(), left_before: Map.new(), swept: m.swept, manifest: m, indexes: Map.new(), blocks: Map.new(), misses: Map.new(), fetching: Map.new() }
 }
 
 /// The servers before this one left changes in their logs. A log ends at its
@@ -692,7 +724,9 @@ priv fn State.may_have(mut s: State, r: RunRef, group: [u8]) -> bool fails { Mis
 priv fn State.block(mut s: State, r: RunRef, n: u64) -> u64 fails { Missing } {
     let w = Want { run: r.id, block: n }
     let .Some(i) = s.blocks.index_of_opt(w) else { s.lacks(w); fail Missing {} }
-    s.blocks.with_value_mut(i, { mut k => { k.used = true } })
+    // Whoever missed a block reads it once more. Only what is read after that is
+    // worth more than what comes next, so a scan doesn't push out what others use.
+    s.blocks.with_value_mut(i, { mut k => { if k.pins == 0 { k.used = true } } })
     i
 }
 
@@ -780,7 +814,7 @@ priv fn State.block_to_scan(mut s: State, r: RunRef, n: u64, x: Sought) -> u64 f
     s.block(r, n) catch {
         Missing {} => {
             let m = n
-            for _ in 1..x.ahead {
+            for _ in 1..(if s.is_eased { 1 } else { x.ahead }) {
                 let .Some(next) = s.next_wanted(r, m + 1, x) else { break }
                 m = next
                 let _ = try s.block(r, m)
@@ -913,10 +947,30 @@ fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options)
     }
 }
 
+priv fn State.pin(mut s: State, w: Want) {
+    let .Some(i) = s.blocks.index_of_opt(w) else { return }
+    if s.blocks.values_view()[i].pins == 0 { s.pinned_bytes += s.blocks.values_view()[i].bytes }
+    s.blocks.with_value_mut(i, { mut k => { k.pins += 1 } })
+}
+
+priv fn State.unpin(mut s: State, w: Want) {
+    let .Some(i) = s.blocks.index_of_opt(w) else { return }
+    if s.blocks.values_view()[i].pins == 0 { return }
+    s.blocks.with_value_mut(i, { mut k => { k.pins -= 1 } })
+    if s.blocks.values_view()[i].pins == 0 { s.pinned_bytes -= s.blocks.values_view()[i].bytes }
+}
+
+/// Removes a block, if it is there.
+priv fn State.drop_block(mut s: State, w: Want) {
+    let .Some(k) = s.blocks.remove(w) else { return }
+    s.cached_bytes -= k.bytes
+    if k.pins > 0 { s.pinned_bytes -= k.bytes }
+}
+
 /// Has `wants` stay in memory from when they are there until `forget`, and gives
 /// that a number.
 priv fn State.holds(mut s: State, wants: Vec<Want>) -> u64 {
-    for w in wants { if s.blocks.index_of_opt(w) is .Some(i) { s.blocks.with_value_mut(i, { mut k => { k.pins += 1 } }) } }
+    for w in wants { s.pin(w) }
     s.next_miss += 1
     s.misses.insert(s.next_miss - 1, wants.clone())
     s.next_miss - 1
@@ -945,7 +999,7 @@ priv fn State.takes_over(mut s: State, missed: u64) -> Vec<Want> {
 
 fn State.forget(mut s: State, missed: u64, options: Options) {
     let .Some(wants) = s.misses.remove(missed) else { return }
-    for w in wants { if s.blocks.index_of_opt(w) is .Some(i) { s.blocks.with_value_mut(i, { mut k => { if k.pins > 0 { k.pins -= 1 } } }) } }
+    for w in wants { s.unpin(w) }
     s.trim(options)
 }
 
@@ -961,8 +1015,36 @@ priv fn State.trim(mut s: State, options: Options) {
             s.hand += 1
         } else {
             let w = s.blocks.keys_view()[s.hand]
-            if s.blocks.remove(w) is .Some(gone) { s.cached_bytes -= gone.bytes }
+            s.drop_block(w)
+            s.has_left(w)
         }
+    }
+}
+
+/// How many blocks `left` has at least before the older ones are forgotten.
+priv const LEAST_LEFT: u64 = 256
+
+priv fn State.has_left(mut s: State, w: Want) {
+    if s.left.len() >= std.num.max(LEAST_LEFT, s.blocks.len()) { s.left_before = std.mem.replace(mut s.left, Map.new()) }
+    s.left.insert(w, true)
+}
+
+priv fn percent(n: u64, most: u64) -> u64 { n * 100 / std.num.max(most, 1) }
+
+priv fn State.strain(s: State, options: Options) -> Strain {
+    let unsaved = s.changed.len() + s.sent_bytes
+    for b in s.queue { unsaved += b.changes.len() }
+    let reads = s.pinned_bytes + (s.wanted.len() + s.fetching.len()) * BLOCK_BYTES
+    // The most runs of a table, in all their parts.
+    let counts: Map<u8, u64> = Map.new()
+    let last: Option<ObjectId> = .None
+    for r in s.manifest.runs { if last != .Some(r.whole) { counts.insert(r.table, (counts.get_cloned(r.table) ?? 0) + 1) }; last = .Some(r.whole) }
+    let runs: u64 = 0
+    for c in counts.values_view() { runs = std.num.max(runs, c) }
+    Strain {
+        unsaved: percent(unsaved, options.most_unsaved_bytes),
+        reads: std.num.max(percent(s.misses.len(), options.most_misses), percent(reads, options.cache_bytes / 2)),
+        runs: std.num.max(percent(s.active.bytes + s.writing.bytes, options.most_memory_bytes), percent(runs, options.most_runs)),
     }
 }
 
@@ -992,21 +1074,28 @@ priv fn State.place_of(s: State, wants: Vec<Want>) -> Option<(u64, u64)> {
 }
 
 /// Reads blocks that come one after the other, or an index.
-priv fn fetch(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, wants: Vec<Want>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
+priv fn fetch(state: std.sync.Mutex<State>, wants: Vec<Want>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
     let went = try fetch_now(state, wants, options)
     state.with { mut s => {
         for w in wants { let _ = s.fetching.remove(w) }
         if went is .Err(e) && s.lost.is_none() { s.lost = .Some(e.clone()) }
         s.trim(options)
     } }
-    ring(bell)
 }
 
 /// `State.scan`, however long it takes. It reads what it needs itself.
 priv fn read_page(state: std.sync.Mutex<State>, from: Vec<u8>, limit: u64, x: Sought, options: Options) -> Page needs { Requests } fails { Lost } {
     let misses: Vec<u64> = []
     let went = try read_page_in(state, mut misses, from, limit, x, options)
-    state.with { mut s => for m in misses { s.forget(m, options) } }
+    state.with { mut s => {
+        // What only this has read isn't worth a full memory.
+        let is_full = s.cached_bytes > options.cache_bytes / 8 * 7
+        for m in misses {
+            let wants = s.misses.get_cloned(m) ?? []
+            s.forget(m, options)
+            if is_full { for w in wants { if s.blocks.index_of_opt(w) is .Some(i) && !s.blocks.values_view()[i].used && s.blocks.values_view()[i].pins == 0 { s.drop_block(w) } } }
+        }
+    } }
     went?
 }
 
@@ -1083,10 +1172,12 @@ priv fn take_in(state: std.sync.Mutex<State>, wants: Vec<Want>, at: u64, len: u6
 priv fn State.keep(mut s: State, w: Want, block: Block, bytes: u64) {
     s.fetched += 1
     if s.blocks.contains(w) { return }
+    if s.left.remove(w).is_some() || s.left_before.remove(w).is_some() { s.fetched_again += 1 }
     let pins: u64 = 0
     for wants in s.misses.values_view() { if wants.contains(w) { pins += 1 } }
-    s.blocks.insert(w, Kept { block: block.clone(), bytes, used: true, pins })
+    s.blocks.insert(w, Kept { block: block.clone(), bytes, used: false, pins })
     s.cached_bytes += bytes
+    if pins > 0 { s.pinned_bytes += bytes }
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,7 +1291,10 @@ priv fn State.claim(mut s: State, options: Options) -> Option<(u64, Vec<u8>)> {
     s.sent.insert(n, b.upto)
     let changes = b.changes
     for f in b.floors.values_view() { put_record(mut changes, floor_record(f)) }
-    .Some((n, changes_object(changes.view_of(), s.nonce)))
+    let data = changes_object(changes.view_of(), s.nonce)
+    s.sizes.insert(n, data.len())
+    s.sent_bytes += data.len()
+    .Some((n, data))
 }
 
 priv fn State.next_job(mut s: State, kind: JobKind, options: Options) -> Option<Job> {
@@ -1223,6 +1317,7 @@ priv fn State.next_job(mut s: State, kind: JobKind, options: Options) -> Option<
 /// Object `n` is there.
 priv fn State.arrive(mut s: State, n: u64, options: Options) {
     s.arrived.insert(n, true)
+    s.sent_bytes -= s.sizes.remove(n) ?? 0
     if options.bug == .GapsIgnored { s.saved = std.num.max(s.saved, s.sent.get_cloned(n) ?? 0) }
     while s.arrived.remove(s.complete).is_some() {
         if s.sent.remove(s.complete) is .Some(upto) { s.saved = std.num.max(s.saved, upto) }
@@ -1315,7 +1410,7 @@ priv fn State.now_has(mut s: State, m: Manifest, etag: str) {
     s.etag = etag.clone()
     if gone.is_empty() { return }
     for id in gone { let _ = s.indexes.remove(id) }
-    for w in s.blocks.keys() { if gone.contains(w.run) && s.blocks.remove(w) is .Some(k) { s.cached_bytes -= k.bytes } }
+    for w in s.blocks.keys() { if gone.contains(w.run) { s.drop_block(w) } }
 }
 
 priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
@@ -1473,8 +1568,13 @@ priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
     .None
 }
 
-/// Whether nothing of `runs` is in a merge, and none of its kind goes on.
-priv fn State.can_merge(s: State, runs: Vec<RunRef>, options: Options) -> bool { !runs.any({ r => s.is_in_merge(r) }) && (if run_bytes(runs) > options.merge_bytes { s.in_large_merge.is_empty() } else { s.in_merge.is_empty() }) }
+/// Whether nothing of `runs` is in a merge, and none of its kind goes on. A large one
+/// waits while the server has too much to do, unless there are many runs by now.
+priv fn State.can_merge(s: State, runs: Vec<RunRef>, options: Options) -> bool {
+    if runs.any({ r => s.is_in_merge(r) }) { return false }
+    if run_bytes(runs) <= options.merge_bytes { return s.in_merge.is_empty() }
+    s.in_large_merge.is_empty() && !(s.is_eased && s.strain(options).runs < 50)
+}
 
 priv fn State.new_object(mut s: State) -> ObjectId {
     s.next_object += 1
@@ -1643,7 +1743,7 @@ priv fn State.usage(s: State) -> RecordsUsage {
     for x in s.indexes.values_view() { index_bytes += x.size() }
     // Runs can have what isn't in the log yet.
     let from = s.manifest.logs[s.manifest.logs.len() - 1].from
-    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, log_objects: std.num.max(s.next, from) - from, floors: s.floors.len() }
+    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, fetched_again: s.fetched_again, log_objects: std.num.max(s.next, from) - from, floors: s.floors.len() }
 }
 
 /// Cuts, and wakes whoever waits for a job.
@@ -1658,7 +1758,7 @@ priv fn do_job(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Share
         .Log { number, data } => write_log(state, bell, number, data, options),
         .Flush(snapshot) => flush(state, snapshot, options),
         .Merge(m) => merge(state, m, options),
-        .Fetch(wants) => fetch(state, bell, wants, options),
+        .Fetch(wants) => fetch(state, wants, options),
         // If the bucket gives no answer, the log says so too.
         .Sweep => { let _ = try sweep(state, options) },
     }
@@ -1673,18 +1773,21 @@ priv fn taken_state(options: Options) -> std.sync.Mutex<State> needs { temporal.
 pub layer Records.InBucket(options: Options): Records needs { temporal.server.persistence.objects.Objects, std.sys.Clock, std.sys.Random, Requests } fails { Lost } {
     let state: std.sync.Mutex<State> = taken_state(options)?
     let bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>> = new_bell()
+    // One for each block to read. Many may wait to do that, and to wake them all for
+    // one costs more than the read.
+    let to_read: std.sync.Semaphore = std.sync.Semaphore.new(0)
     defer hang_up(move bell)
 
     fn get(key: [u8]) -> Option<Vec<u8>> fails { Missing } { state.with { mut s => s.get(key, options)? } }
     fn scan(from: [u8], upto: [u8], limit: u64) -> Vec<Record> fails { Missing } { state.with { mut s => s.scan(from, upto, limit, options)? } }
-    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64, wanted: Wanted, ahead: u64, tallies: bool) -> Page fails { Lost } { read_page(state, from, limit, Sought { wanted: Wanted { terms: wanted.terms.clone() }, ahead, upto: upto.clone(), tallies }, options)? }
+    fn page(from: Vec<u8>, upto: Vec<u8>, limit: u64, wanted: Wanted, ahead: u64, tallies: bool) -> Page fails { Lost } { read_page(state, from, limit, Sought { wanted: Wanted { terms: wanted.terms.clone() }, ahead: std.num.min(ahead, std.num.max(BLOCKS_AHEAD, options.cache_bytes / 8 / BLOCK_BYTES)), upto: upto.clone(), tallies }, options)? }
     fn put(key: Vec<u8>, value: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .Some(value.clone()) }) } }
     fn delete(key: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .None }) } }
     fn delete_before(key: Vec<u8>) { state.with { mut s => s.deletes_before(key) } }
     fn deleted_before(key: Vec<u8>) -> Option<Vec<u8>> { state.with { s => s.floors.get_cloned(group_in(key.view_of()).to_vec()) } }
     fn missed() -> Option<u64> {
-        let n = state.with { mut s => s.missed() }
-        if n.is_some() { ring(bell) }
+        let (n, count) = state.with { mut s => let before = s.wanted.len(); (s.missed(), s.wanted.len() - before) }
+        if count > 0 { to_read.release(count) }
         n
     }
     fn is_here(missed: u64) -> bool { state.with { s => s.is_here(missed) } }
@@ -1692,12 +1795,15 @@ pub layer Records.InBucket(options: Options): Records needs { temporal.server.pe
     fn fetch(missed: u64) fails { Lost } { fetch_all(state, in_a_row(state.with({ mut s => s.takes_over(missed) })), options)? }
     fn is_full() -> bool { state.with { s => s.active.bytes + s.writing.bytes > options.most_memory_bytes } }
     fn is_busy() -> bool { state.with { s => s.misses.len() > options.most_misses } }
+    fn strain() -> Strain { state.with { s => s.strain(options) } }
+    fn ease(on: bool) { state.with { mut s => s.is_eased = on } }
     fn cut() -> u64 fails { Lost } { cut_and_ring(state, bell, false, options)? }
     fn mark() -> u64 fails { Lost } { cut_and_ring(state, bell, true, options)? }
     fn saved() -> u64 fails { Lost } { state.with { s => s.now_saved()? } }
     fn wait(cut: u64) fails { Lost } { temporal.server.persistence.records.wait(state, bell, options, cut)? }
     fn next_job(kind: JobKind) -> Option<Job> { state.with { mut s => s.next_job(kind, options) } }
     fn await_job(kind: JobKind, wait: std.time.Duration) -> Option<Job> {
+        if kind == .Read { return if to_read.acquire_timeout(1, wait) { state.with { mut s => s.next_job(kind, options) } } else { .None } }
         let flag = bell.with { b => b.share() }
         defer std.sync.Shared.release(move flag)
         if state.with({ mut s => s.next_job(kind, options) }) is .Some(job) { return .Some(job) }

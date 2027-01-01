@@ -1,0 +1,390 @@
+/// Who is let in when the server is near one of its limits, and who has to come
+/// back later.
+///
+/// A server that takes more than it can do does less than before: everything
+/// takes longer, tasks time out and are done again, and each run has left the
+/// memory by the time that it is needed. It may not recover even once the load is
+/// gone. So it refuses what it couldn't finish, and that as early as it can:
+/// when the headers of a request are there, by the name of its method, before the
+/// rest is read or decoded.
+///
+/// Each resource has a limit, and how much of it is in use is a percentage
+/// (`Load`). Each class of requests has a share of each resource (`share`), and is let
+/// in while less than that is in use. So the classes give way one after the
+/// other, those first whose loss does the least harm. One task lets everyone in, and
+/// the use goes up with each request, so no two can take the same room.
+///
+/// Temporal limits requests by their number, with priorities
+/// (service/frontend/configs/quotas.go). There polls give way first, and starts of
+/// workflows last, together with what workers answer. We differ in both:
+/// - An answer is never refused while there is any way to take it. It is for work that
+///   is done, and ends more.
+/// - A poll is never refused. SDKs would then halve how many they make. It waits, and
+///   while bytes are short it gets no task (`hands_out`). When the server is late it
+///   does, as that is how the work that was let in ends.
+///
+/// A refusal is one call's `ResourceExhausted`. Not to read from a connection would
+/// stop a worker's answers too, since SDKs have all their calls on one.
+namespace temporal.server
+
+/// What can run short.
+@derive(Copy, Eq, Hash, Show) pub enum Resource {
+    /// What the program takes of the memory that it may.
+    Memory
+    /// Changes on their way to the bucket.
+    Unsaved
+    /// Reads that wait for the bucket, and blocks that they hold in memory.
+    Reads
+    /// Changes that no sorted run has yet, and sorted runs that aren't merged.
+    Runs
+    /// Requests and answers that the server has in hand.
+    Calls
+    /// How long it takes until the server gets to a request, or to a task that a poll
+    /// waits for.
+    Time
+    /// How much of the time the task that serves everyone works.
+    Cpu
+}
+
+/// Every resource.
+pub const RESOURCES: [Resource; 7] = [.Memory, .Unsaved, .Reads, .Runs, .Calls, .Time, .Cpu]
+
+/// How much of each resource is in use, in percent of its limit.
+@derive(Copy, Eq, Show) pub struct Load {
+    pub memory: u64 = 0
+    pub unsaved: u64 = 0
+    pub reads: u64 = 0
+    pub runs: u64 = 0
+    pub calls: u64 = 0
+    pub time: u64 = 0
+    pub cpu: u64 = 0
+}
+
+pub fn Load.of(l: Load, r: Resource) -> u64 {
+    match r { .Memory => l.memory, .Unsaved => l.unsaved, .Reads => l.reads, .Runs => l.runs, .Calls => l.calls, .Time => l.time, .Cpu => l.cpu }
+}
+
+/// Requests that give way together. The last ones do first.
+@derive(Copy, Eq, Hash, Show) pub enum Class {
+    /// A client asks these before anything else, and they cost nothing. Polls wait
+    /// instead.
+    Always
+    /// What workers say about the tasks that they have.
+    Answer
+    /// A page of a run's history. Workers need it for the tasks that they have.
+    History
+    /// What changes a workflow that there is.
+    Change
+    /// What makes new ones.
+    Start
+    Read
+    Search
+}
+
+pub const CLASSES: [Class; 7] = [.Always, .Answer, .History, .Change, .Start, .Read, .Search]
+
+pub fn class_of(method: str) -> Class {
+    match method {
+        "GetSystemInfo" | "GetClusterInfo" | "DescribeNamespace" | "ListNamespaces" | "GetSearchAttributes" | "ShutdownWorker" => .Always,
+        "PollWorkflowTaskQueue" | "PollActivityTaskQueue" | "PollNexusTaskQueue" => .Always,
+        "StartWorkflowExecution" | "SignalWithStartWorkflowExecution" | "ExecuteMultiOperation" | "StartActivityExecution" | "CreateSchedule" | "StartBatchOperation" => .Start,
+        "GetWorkflowExecutionHistory" => .History,
+        "QueryWorkflow" | "GetWorkflowExecutionHistoryReverse" | "RecordWorkerHeartbeat" => .Read,
+        _ => if method.starts_with("Respond") || method.starts_with("RecordActivityTaskHeartbeat") { .Answer }
+            else if method.starts_with("List") || method.starts_with("Count") || method.starts_with("Scan") { .Search }
+            else if method.starts_with("Get") || method.starts_with("Describe") { .Read }
+            else { .Change },
+    }
+}
+
+/// How much of `r` can be in use, in percent, for a request of class `c` to be let in.
+/// `.None`: it is in any case.
+///
+/// What writes nothing may go on while the stores can't write.
+///
+/// Memory doesn't come back once it is taken, so whatever it stops stays stopped. What is
+/// under way goes on, therefore. If it ends in a crash, the server starts again with all
+/// that it has told anyone.
+priv fn share(c: Class, r: Resource) -> Option<u64> {
+    match c {
+        .Always => .None,
+        .Answer => if r is .Unsaved | .Runs | .Calls { .Some(100) } else { .None },
+        // It may well be at work nearly all of the time. Only if it always is, it can't
+        // keep up, and what it has in hand takes longer and longer.
+        .History | .Change if r is .Cpu => .None,
+        .Start if r is .Cpu => .Some(97),
+        .Read if r is .Cpu => .Some(98),
+        .Search if r is .Cpu => .Some(90),
+        .History | .Read | .Search if r is .Unsaved | .Runs => .None,
+        .History | .Change => .Some(if r is .Memory { 95 } else if r is .Time { 100 } else { 90 }),
+        .Start => .Some(80),
+        .Read => .Some(70),
+        .Search => .Some(60),
+    }
+}
+
+/// What the server is at, for whoever watches it or decides how many there should be.
+pub struct Report {
+    pub load: Load = Load {}
+    /// How long a pass takes at present (commits.blood), and how long tasks wait for
+    /// the server.
+    pub late: std.time.Duration = std.time.nanos(0)
+    pub task_wait: std.time.Duration = std.time.nanos(0)
+    pub let_in: u64 = 0
+    /// How many were refused since the server began, by class and by what was short.
+    pub refused: Map<(Class, Resource), u64> = Map.new()
+}
+
+pub fn Report.refusals(r: Report) -> u64 {
+    let n: u64 = 0
+    for x in r.refused.values_view() { n += x }
+    n
+}
+
+/// What a value of `Resource` or `Class` is called, without the type.
+priv fn named(shown: str) -> str { last_part(shown, ".") }
+
+/// As metrics in the text format that Prometheus reads.
+pub fn Report.metrics(r: Report) -> str {
+    let out: Vec<str> = ["# TYPE temporal_server_load_percent gauge"]
+    for x in RESOURCES { out.push("temporal_server_load_percent{resource=\"${named("$x")}\"} ${r.load.of(x)}") }
+    out.push("# TYPE temporal_server_requests_total counter")
+    out.push("temporal_server_requests_total ${r.let_in}")
+    out.push("# TYPE temporal_server_requests_refused_total counter")
+    for c in CLASSES { for x in RESOURCES { if r.refused.get_cloned((c, x)) is .Some(n) { out.push("temporal_server_requests_refused_total{class=\"${named("$c")}\",resource=\"${named("$x")}\"} $n") } } }
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// What `serve_grpc` decides by.
+pub struct Gate {
+    pub load: Load = Load {}
+    /// How late the server may be, and how many bytes of calls it may have in hand.
+    most_late_ns: u64 = 400_000_000
+    /// How long a task may take to start with a poll there. In a bucket that takes some
+    /// reads, one after the other.
+    most_wait_ns: u64 = 1_000_000_000
+    most_call_bytes: u64 = 67_108_864
+    priv call_bytes: u64 = 0
+    /// How long passes took lately, and when this one began.
+    priv late_ns: u64 = 0
+    priv began: u64 = 0
+    /// How long it had nothing to do since `counted`.
+    priv idle_ns: u64 = 0
+    priv counted: u64 = 0
+    priv cpu: u64 = 0
+    priv wait_ns: u64 = 0
+    priv starts: Starts = Starts {}
+    priv last_short: Resource = .Cpu
+    priv let_in: u64 = 0
+    priv refused: Map<(Class, Resource), u64> = Map.new()
+}
+
+/// How many new workflows and activities are let in.
+///
+/// What a start costs comes after it: the tasks of a workflow for as long as it lives.
+/// Were all refused while the server is over their share, and all let in once it
+/// isn't, far too many would come each time. So their rate falls while the server has
+/// too much to do, and rises while it hasn't.
+priv struct Starts {
+    /// In thousandths a second. `.None`: as many as come.
+    most: Option<u64> = .None
+    /// What is left of that for now, in thousandths of a start.
+    room: u64 = 0
+    /// Let in since the last look, and how many a second usually are, in thousandths.
+    count: u64 = 0
+    usual: u64 = 0
+    /// What the server has too much of.
+    short: Option<Resource> = .None
+}
+
+/// The rate is never less, in thousandths: someone has to find out that it can rise.
+priv const LEAST_STARTS: u64 = 2_000
+
+/// `ns` are over since the last time. `short` is what the server now has too much of.
+priv fn Starts.look(mut s: Starts, short: Option<Resource>, ns: u64) {
+    let now = s.count * 1_000_000_000_000 / std.num.max(ns, 1)
+    let was_short = s.short.is_some()
+    if short.is_some() {
+        // From what came in, so the first time takes effect at once.
+        s.most = .Some(std.num.max(std.num.min(s.most ?? now, std.num.max(now, LEAST_STARTS)) * 9 / 10, LEAST_STARTS))
+        s.short = short
+    } else if s.most is .Some(most) {
+        // Most of what it has been able to do so far, and then more and more.
+        let next = (if was_short { std.num.max(most, s.usual / 2) } else { most }) * 26 / 25 + 500
+        // There are fewer than that, so it is over.
+        s.most = if next > 4 * std.num.max(now, LEAST_STARTS) && next > 2 * s.usual { .None } else { .Some(next) }
+        s.short = .None
+    }
+    s.usual = (39 * s.usual + now) / 40
+    s.count = 0
+    if s.most is .Some(most) { s.room = std.num.min(s.room, most / 4) }
+}
+
+priv fn Starts.passes(mut s: Starts, ns: u64) { if s.most is .Some(most) { s.room = std.num.min(s.room + most * ns / 1_000_000_000, std.num.max(most / 4, 1_000)) } }
+
+priv fn Starts.lets_in(mut s: Starts) -> bool {
+    if s.most.is_some() && s.room < 1_000 { return false }
+    if s.most.is_some() { s.room -= 1_000 }
+    s.count += 1
+    true
+}
+
+/// Of a server that has nothing to do yet.
+pub fn Gate.new() -> Gate { Gate {} }
+
+/// A pass begins. `stores` says how the stores are, and `call_bytes` what is in hand.
+pub fn Gate.begin(mut g: Gate, stores: Load, call_bytes: u64, now: u64) {
+    if g.began > 0 { g.starts.passes(now - g.began) }
+    g.began = now
+    g.call_bytes = call_bytes
+    g.load = Load { calls: call_bytes * 100 / g.most_call_bytes, time: std.num.max(g.late_ns * 100 / g.most_late_ns, g.wait_ns * 100 / g.most_wait_ns), cpu: g.in_use(), ..stores }
+}
+
+/// So long tasks waited lately.
+fn Gate.hears_of_waits(mut g: Gate, ns: u64) { g.wait_ns = (g.wait_ns + ns) / 2 }
+
+/// How much of its time the server needs. While its passes are short it has more to
+/// give, even if one follows the other: with more to do in each, a request costs less.
+priv fn Gate.in_use(g: Gate) -> u64 { if g.late_ns < SHORT_PASS_NS { std.num.min(g.cpu, 50) } else { g.cpu } }
+priv const SHORT_PASS_NS: u64 = 1_000_000
+
+/// The server had nothing to do for so long.
+pub fn Gate.idles(mut g: Gate, ns: u64) { g.idle_ns += ns }
+
+/// The pass is over.
+pub fn Gate.end(mut g: Gate, now: u64) {
+    g.late_ns = (3 * g.late_ns + now - g.began) / 4
+    if now - g.counted < CPU_WINDOW_NS { return }
+    g.cpu = (g.cpu + 100 - std.num.min(g.idle_ns * 100 / (now - g.counted), 100)) / 2
+    g.load.cpu = g.in_use()
+    let short: Option<Resource> = .None
+    for r in [Resource.Reads, .Time, .Cpu] { if share(.Start, r) is .Some(most) && g.load.of(r) >= most { short = .Some(r) } }
+    if short is .Some(r) { g.last_short = r }
+    g.starts.look(short, now - g.counted)
+    g.idle_ns = 0
+    g.counted = now
+}
+
+/// Over how long the share of the time is taken that the server works.
+priv const CPU_WINDOW_NS: u64 = 250_000_000
+
+/// So many more bytes are in hand.
+fn Gate.takes(mut g: Gate, bytes: u64) {
+    g.call_bytes += bytes
+    g.load.calls = g.call_bytes * 100 / g.most_call_bytes
+}
+
+priv fn Gate.refuses(mut g: Gate, c: Class, r: Resource) -> Result<(), Resource> {
+    g.refused.insert((c, r), (g.refused.get_cloned((c, r)) ?? 0) + 1)
+    .Err(r)
+}
+
+/// What a request missed is asked for, so more is read now.
+fn Gate.reads(mut g: Gate, percent: u64) { g.load.reads = percent }
+
+/// Lets in a request of class `c`, or says what is short. A pass that has taken too
+/// long already counts at once.
+pub fn Gate.lets_in(mut g: Gate, c: Class, now: u64) -> Result<(), Resource> {
+    g.load.time = std.num.max(g.load.time, (now - g.began) * 100 / g.most_late_ns)
+    for r in RESOURCES {
+        // For those that pass by themselves the rate falls instead, unless it is too late.
+        if c is .Start && (r is .Cpu || (r is .Reads | .Time && g.load.of(r) < 100)) { continue }
+        if share(c, r) is .Some(most) && g.load.of(r) >= most { return g.refuses(c, r) }
+    }
+    if c is .Start && !g.starts.lets_in() { return g.refuses(c, g.starts.short ?? g.last_short) }
+    g.let_in += 1
+    .Ok(())
+}
+
+/// Whether polls get tasks. Each is an answer to come, and more to read and write.
+/// `has_warm`: for some all has been read, and it stays in memory until they start.
+pub fn Gate.hands_out(g: Gate, has_warm: bool) -> bool { g.load.unsaved < 90 && g.load.runs < 90 && g.load.calls < 90 && (g.load.reads < 80 || has_warm) }
+
+/// Whether those who wait for the end of a run that isn't in memory have it looked at.
+/// They can as well wait for that.
+fn Gate.looks_for_waits(g: Gate) -> bool { g.load.reads < 70 }
+
+/// Whether the server's own work can go on. It writes too.
+pub fn Gate.goes_on(g: Gate) -> bool { g.load.unsaved < 100 && g.load.runs < 100 }
+
+/// Whether work that can wait should.
+pub fn Gate.eases(g: Gate) -> bool { RESOURCES.any({ r => g.load.of(r) >= 60 }) }
+
+pub fn Gate.report(g: Gate) -> Report { Report { load: g.load, late: std.time.nanos(g.late_ns), task_wait: std.time.nanos(g.wait_ns), let_in: g.let_in, refused: g.refused.clone() } }
+
+priv const RESOURCE_EXHAUSTED: str = "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+
+/// The answer to a request that isn't let in, with the cause that Temporal has for it.
+fn refusal(r: Resource) -> grpc.Status {
+    let why = match r {
+        .Memory => "the server's memory is nearly used up",
+        .Unsaved | .Runs => "the store can't keep up",
+        .Reads => "too many requests wait for the store",
+        .Calls => "the server has too many requests in hand",
+        .Time | .Cpu => "the server has more to do than it can",
+    }
+    exhausted(.SystemOverloaded, why)
+}
+
+fn exhausted(cause: temporal.api.enums.v1.ResourceExhaustedCause, why: str) -> grpc.Status {
+    let message = "$why, please back off and retry"
+    let detail = temporal.api.errordetails.v1.ResourceExhaustedFailure { cause, r#scope: .System }
+    grpc.Status { details_bin: .Some(grpc.Status.Details { code: grpc.Code.ResourceExhausted.to_u8().to_i32(), message: message.clone(), details: [grpc.Status.Detail { type_url: RESOURCE_EXHAUSTED, value: detail.encode() }] }.encode()), ..grpc.Status.new(.ResourceExhausted, message) }
+}
+
+test "the classes give way one after the other" {
+    for r in RESOURCES {
+        let last: u64 = 0
+        for c in [Class.Search, .Read, .Start, .Change, .Answer, .Always] {
+            if (c is .Read | .Search && r is .Unsaved | .Runs) || r is .Cpu { continue }
+            let most = share(c, r) ?? std.u64.MAX
+            std.test.assert_eq("$c and $r", most >= last, true)
+            last = most
+        }
+    }
+    let g = Gate {}
+    g.begin(Load { memory: 85 }, 0, 0)
+    assert g.lets_in(class_of("StartWorkflowExecution"), 0) == .Err(.Memory)
+    assert g.lets_in(class_of("SignalWorkflowExecution"), 0) == .Ok(())
+    assert g.lets_in(class_of("RespondWorkflowTaskCompleted"), 0) == .Ok(())
+    g.begin(Load { memory: 200, reads: 200 }, 0, 0)
+    for m in ["RespondWorkflowTaskCompleted", "RespondActivityTaskFailedById", "RecordActivityTaskHeartbeat", "PollActivityTaskQueue"] { assert g.lets_in(class_of(m), 1_000_000_000) == .Ok(()) }
+    assert g.report().refusals() == 1
+}
+
+test "a request takes its room at once" {
+    let g = Gate { most_call_bytes: 1_000 }
+    g.begin(Load {}, 700, 0)
+    assert g.lets_in(.Start, 0) == .Ok(())
+    g.takes(200)
+    assert g.lets_in(.Start, 0) == .Err(.Calls)
+    // And so does the time that a pass takes.
+    g.begin(Load {}, 0, 0)
+    assert g.lets_in(.Start, g.most_late_ns / 2) == .Ok(())
+    assert g.lets_in(.Start, g.most_late_ns) == .Err(.Time)
+    assert g.report().metrics().contains("temporal_server_requests_refused_total{class=\"Start\",resource=\"Calls\"} 1")
+}
+
+/// `offered` starts a second come for `seconds`, and a server that can do `most` is at
+/// work all the time while it has more than those in hand. How many it lets in.
+priv fn let_in_over(mut s: Starts, offered: u64, seconds: u64, most: u64, mut waiting: u64) -> u64 {
+    let n: u64 = 0
+    for ms in 0..seconds * 1_000 {
+        s.passes(1_000_000)
+        if ms * offered / 1_000 != (ms + 1) * offered / 1_000 && s.lets_in() { n += 1; waiting += 1 }
+        if ms * most / 1_000 != (ms + 1) * most / 1_000 && waiting > 0 { waiting -= 1 }
+        if ms % 250 == 249 { s.look(if waiting > 20 { .Some(.Cpu) } else { .None }, 250_000_000) }
+    }
+    n
+}
+
+test "starts come at the rate that the server can do, and at any other once they are few" {
+    let s = Starts {}
+    let waiting: u64 = 0
+    std.test.assert_eq("all of few", let_in_over(mut s, 50, 20, 100, mut waiting), 1_000)
+    let n = let_in_over(mut s, 500, 60, 100, mut waiting)
+    if n < 4_500 || n > 7_000 { std.test.fail_msg("$n of 6,000") }
+    if waiting > 1_000 { std.test.fail_msg("$waiting wait") }
+    let _ = let_in_over(mut s, 50, 60, 100, mut waiting)
+    assert let_in_over(mut s, 50, 20, 100, mut waiting) == 1_000
+}

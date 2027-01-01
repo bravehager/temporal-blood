@@ -1,7 +1,9 @@
 //! The Rust side of the comparison: a worker with the workflows of
 //! `../perf.blood`, a client that drives either worker, and a replayer.
 //!
-//!     temporal-perf-rust worker ADDRESS QUEUE
+//!     temporal-perf-rust worker ADDRESS QUEUE [POLLS]
+//!         with POLLS it asks for up to so many tasks of each kind at a time, and can
+//!         do four times as many. A server whose store is far away needs that
 //!     temporal-perf-rust load ADDRESS QUEUE KIND N OPEN SECONDS [RATE]
 //!         RATE is how many start a second, if OPEN are enough for that
 //!     temporal-perf-rust start ADDRESS QUEUE ID
@@ -11,8 +13,11 @@
 //!         OPEN at once, first alone and then beside READERS that read the
 //!         histories of those workflows, RATE a second together, or as fast as
 //!         they can if it is 0
+//!     temporal-perf-rust flood ADDRESS QUEUE KIND N PHASE...
+//!         how a server does with more than it can take (`flood.rs`)
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
+mod flood;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +33,7 @@ use temporalio_sdk::{
     ActivityOptions, Runtime, SyncWorkflowContext, Worker, WorkerOptions, WorkflowContext,
     WorkflowResult,
     activities::{ActivityContext, ActivityError},
+    runtime::{AutoscalingOptions, PollerBehavior, worker_tuner::{FixedSizeSlotSupplier, TunerHolder}},
     workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions},
 };
 
@@ -161,7 +167,23 @@ async fn main() -> anyhow::Result<()> {
     match args[0].as_str() {
         "worker" => {
             let runtime = Runtime::from_current_tokio(Default::default())?;
+            let polls: Option<usize> = args.get(3).map(|n| n.parse()).transpose()?;
+            let scaled = polls.map(|maximum| {
+                PollerBehavior::Autoscaling(AutoscalingOptions::builder().minimum(2).maximum(maximum).initial(maximum / 2).build())
+            });
+            let slots = polls.map_or(100, |n| 4 * n);
             let options = WorkerOptions::new(args[2].clone())
+                .maybe_workflow_task_poller_behavior(scaled)
+                .maybe_activity_task_poller_behavior(scaled)
+                .max_cached_workflows(50 * slots)
+                .tuner(
+                    TunerHolder::builder()
+                        .workflow_task_slot_supplier(FixedSizeSlotSupplier::new(slots))
+                        .activity_task_slot_supplier(FixedSizeSlotSupplier::new(slots))
+                        .local_activity_task_slot_supplier(FixedSizeSlotSupplier::new(slots))
+                        .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(slots))
+                        .build(),
+                )
                 .register_activities(Acts)
                 .register_workflow::<Steps>()?
                 .register_workflow::<Big>()?
@@ -227,6 +249,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("{what}: p50 {:.1} ms, p99 {:.1} ms", at(&took, 0.5), at(&took, 0.99));
             }
         }
+        "flood" => flood::run(&args[1], &args[2], &args[3], args[4].parse()?, &args[5..]).await?,
         "cold" => {
             let queue = args[2].clone();
             let n: Vec<u64> = args[3..9].iter().map(|x| x.parse()).collect::<Result<_, _>>()?;
