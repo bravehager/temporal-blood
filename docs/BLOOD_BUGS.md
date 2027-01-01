@@ -1,6 +1,6 @@
 # Bugs found in Blood
 
-Bugs in Blood 0.0.28 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix. The links to Blood's source are to 0.0.26, where we found the first two.
+Bugs in Blood 0.0.30 that we ran into, as reports ready to file at [anomalyco/blood](https://github.com/anomalyco/blood/issues). None is filed yet. When one is, link it here, and remove it once the version we use has the fix. Each example was run again with 0.0.30, and its numbers are from then. Those of our own code ("in our case") are from 0.0.28. The links to Blood's source are to 0.0.26, where we found the first two.
 
 | Bug | What it means for us |
 |---|---|
@@ -28,7 +28,7 @@ Title: [compiler] On `--engine vm`, a value held in a `Mutex` is never reclaimed
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -109,7 +109,7 @@ Title: [compiler] On `--engine vm`, the 1,024 bytes reserved for each fiber are 
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -190,7 +190,7 @@ Title: [compiler] A closure passed straight to a call is refused as "unsupported
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -269,7 +269,7 @@ Title: [compiler] A function clears a temporary for every `match` arm that moves
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -326,10 +326,10 @@ pub fn main() needs { std.sys.Stdio } fails { Bad } {
 
 | Arms | Time per call | Calls of `memset` in `read` |
 |---|---|---|
-| 1 | 202 and 211 ns | 2 |
-| 4 | 287 and 298 ns | 12 |
-| 15 | 538 and 555 ns | 45 |
-| 60 | 2591 and 2603 ns | 181 |
+| 1 | 268 and 272 ns | 2 |
+| 4 | 335 and 338 ns | 12 |
+| 15 | 631 and 658 ns | 45 |
+| 60 | 3150 and 3162 ns | 181 |
 
 With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
 
@@ -348,7 +348,7 @@ Title: [std] A program can't tell threads on one CPU from forks that take turns
 Labels: `enhancement`, `std`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -401,7 +401,7 @@ Title: [bsqlite] `exec_params` and `query_params` parse and plan the same SQL on
 Labels: `bug`, `performance`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -474,7 +474,7 @@ pub fn main() needs { std.sys.Stdio } fails { bsqlite.Error } {
 
 **Expected vs actual**
 - Expected: the second call with the same SQL takes about as long as a statement that is prepared once, because the connection keeps the last few plans. Many SQLite drivers do that.
-- Actual, three runs: 11.7 to 13.3 us a call with `exec_params`, and 5.2 to 5.6 us with one `Statement`.
+- Actual, three runs: 14.4 to 15.3 us a call with `exec_params`, and 6.5 to 6.7 us with one `Statement`.
 
 In our case the stores make a few dozen different calls, over and over. By profile, 16% of the server's CPU goes to parsing and planning them. A `Statement` for each would avoid that. But it is linear, needs the connection for `step`, `reset` and `finish`, and has to be ended on every path.
 
@@ -491,7 +491,7 @@ Title: [bsqlite] After one `Error.Full`, a connection answers `Error.Io` for goo
 Labels: `bug`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -553,7 +553,7 @@ Title: [bproto] A message with a `oneof` is as large as the largest message in i
 Labels: `enhancement`, `performance`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -607,7 +607,7 @@ Title: [compiler] A layer with `..` doesn't forward the service's `priv` operati
 Labels: `bug`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64
@@ -669,7 +669,7 @@ Title: [test] Run the seeds of `--seeds` on all cores, or several in one process
 Labels: `enhancement`, `performance`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -714,7 +714,7 @@ blood test --release --seeds 1000 -k "with a mutex" --self-profile
 
 **Expected vs actual**
 - Wish: a sweep over many seeds takes about as long as its work, divided by the cores. Either several processes run at a time, or one takes many seeds, as for `plain`.
-- Actual: `test_run` takes 95 ms for `plain` and 1,380 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
+- Actual: `test_run` takes 107 ms for `plain` and 1,300 ms for `with a mutex`. The first runs all seeds in one process. The second starts 1,000, one after the other (`strace -f -e trace=execve`), and uses one core.
 
 It is the same if the test's code can reach a `Cell`, `Atomic`, `Semaphore`, `Channel`, `WaitFlag` or `Shared`, real stdio, `dbg` or `std.perf.now_ns`, even if it never runs. `std.sys.Clock.Test` and `std.sim.SimTapeStore` count too, so no test that simulates something on a tape gets around it. A layer has no other place for state that changes.
 
@@ -735,7 +735,7 @@ Title: [compiler] After an edit in the body of a layer's operation, `blood test`
 Labels: `bug`, `compiler`, `performance`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -802,10 +802,10 @@ sh repro.sh
 
 | Edit | Time | Checks |
 |---|---|---|
-| None | 0.2 s | 0 |
-| In `behind`, which the layer calls | 0.3 s | 1 |
-| In `thick`, in the layer | 4.4 s | 1,005, with "1 rebuilds" |
-| The same, after `blood check` | 0.75 s | 1 |
+| None | 0.1 s | 0 |
+| In `behind`, which the layer calls | 0.2 s | 1 |
+| In `thick`, in the layer | 4.2 s | 1,005, with "1 rebuilds" |
+| The same, after `blood check` | 0.3 s | 1 |
 
 Start with an empty cache (`XDG_CACHE_HOME`), or the last result is there from the beginning: once `blood check` has run, each later edit in the layer is quick, too.
 
@@ -838,7 +838,7 @@ Title: [runtime] A slab with one block in use never reuses the blocks that other
 Labels: `bug`, `runtime`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`, and 0.0.26 as well
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`, and 0.0.26 as well
 
 **Platform**
 Linux x86_64
@@ -918,7 +918,7 @@ Title: [verify] Treat a failed `assert` or a trap in the body of `verify.propert
 Labels: `enhancement`, `verify`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -975,7 +975,7 @@ Title: [verify] Run the trials of `verify.property` on all cores
 Labels: `enhancement`, `performance`, `verify`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -1004,7 +1004,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --release --self-profile
 
 **Expected vs actual**
 - Wish: `test_run` takes the time of the work, divided by the cores.
-- Actual: 3.3 to 3.9 s, on one core.
+- Actual: 4.2 s, on one core.
 
 Each trial has a seed of its own, so they don't depend on each other. A caller can't spread them either: the body is a closure, and one that is a parameter can't go to `std.tasks.par_map_dynamic`. A named function can.
 
@@ -1021,7 +1021,7 @@ Title: [compiler] Let a derive write a `test`
 Labels: `enhancement`, `compiler`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -1048,7 +1048,7 @@ Title: [runtime] Let native code pause and go on later on the same thread, as fi
 Labels: `enhancement`, `runtime`
 
 **Version**
-`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`
+`blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`
 
 **Platform**
 Linux x86_64, 4 cores
@@ -1098,7 +1098,7 @@ blood build repro.main --release -o repro && ./repro
 
 **Expected vs actual**
 - Wish: a change of turn costs about as much as a call, and stays on its core. Ruby's fibers and Python's coroutines do that.
-- Actual: each is a wait for another thread. It takes 0.8 to 2.4 µs here, over eight runs.
+- Actual: each is a wait for another thread. It takes 0.45 to 0.63 µs here, over nine runs.
 
 That is the cheapest case, with little in the caches and nothing else to run. In our tests a client and a simulated workflow take turns like this, about five times in a run, while all cores have such runs to do. Per run, the median on 4 cores is 205 µs with a client that only waits for the result, and 147 without one.
 
