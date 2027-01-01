@@ -149,7 +149,7 @@ def blood(work):
     def ran(output, tally, cases):
         return cases if "passed=1 failed=0" in output else 0  # `check` passes only if all did
 
-    return Setup("temporal-blood", project, env, lambda n: (command, {"CASES": str(n)}), 350_000, 1, ran)
+    return Setup("temporal-blood", project, env, lambda n: (command, {"CASES": str(n)}), 250_000, 1, ran)
 
 
 # The report

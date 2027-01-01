@@ -711,7 +711,18 @@ Local activities that run at once also end in every order, and calls come betwee
 
 ### Random tests
 
-How many random tests of one workflow finish in a minute? [The benchmark](../benchmarks/testing/README.md) runs the same workflow with Temporal's Python, Go and Rust SDKs on Temporal's dev server, and here with `check`. GitHub runs it every week, and shows the numbers in the summary of [each run](https://github.com/bravehager/temporal-blood/actions/workflows/benchmark.yml).
+How many random tests of one workflow finish in a minute, on a machine with 4 cores?
+
+| | Server | Tests a minute |
+|---|---|---|
+| Python | Temporal's dev server | 2,100 |
+| Go | Temporal's dev server | 2,900 |
+| Rust | Temporal's dev server | 3,100 |
+| temporal-blood | Ours, inside the test | 220,000 |
+
+Most of the difference is the server, not the language. The dev server is Temporal's real one. For each test it answers some 28 requests and makes some 56 calls to its database, which takes some 60 ms of processor time. Ours does the same steps as function calls on data in memory, which takes about 1 ms with the test itself.
+
+We measured on three of GitHub's machines, and these are the numbers of the one in the middle. On the other two, temporal-blood ran 160,000 and 350,000 tests, 94 and 165 times as many as Python there. It ran with `--release`. Without, `check` is about a quarter as fast. [The benchmark](../benchmarks/testing/README.md) says how it is measured, and what it doesn't show. GitHub runs it every week.
 
 ### What each SDK has for tests
 
