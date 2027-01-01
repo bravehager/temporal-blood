@@ -401,22 +401,49 @@ fn unsupported_start(option: str) -> temporal.Error {
 }
 
 pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let start = checked_workflow_start(req, now)?
+    if check_starting_memo(start.request.memo) is .Some(why) { fail error(.InvalidArgument, why) }
+    qs.start_checked(start.request, start.policies, start.timeouts, StartedBy {}, .Alone, now)?
+}
+
+/// A client's start that is well-formed, with what it left out filled in.
+struct CheckedStart {
+    request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest
+    policies: IdPolicies
+    timeouts: StartTimeouts
+}
+
+/// Checks a client's start in the order Temporal's frontend service does.
+fn checked_workflow_start(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> CheckedStart needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     if req.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
+    check_length("WorkflowId", req.workflow_id)?
     if system_id(req.workflow_id) is .Some(why) { fail error(.InvalidArgument, why) }
-    check_request_id(req.request_id)?
-    let policies = id_policies(req, .Fail)
     if bad_retry_policy(req.retry_policy) is .Some(why) { fail error(.InvalidArgument, why) }
     check_start_delay(req)?
     check_cron(req.cron_schedule, now)?
+    let ty = if req.workflow_type is .Some(t) { t.name.clone() } else { "" }
+    if ty.is_empty() { fail error(.InvalidArgument, "WorkflowType is not set on request.") }
+    if ty.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "WorkflowType length exceeds limit.") }
+    let queue = req.task_queue ?? fail error(.InvalidArgument, "taskQueue is not set")
+    if queue.name.is_empty() { fail error(.InvalidArgument, "missing task queue name") }
+    if wrong_queue_name(queue.name) is .Some(why) { fail error(.InvalidArgument, why) }
     if unsupported_start_option(req) is .Some(option) { fail unsupported_start(option) }
     let timeouts = start_timeouts(req)?
+    check_request_id(req.request_id)?
+    let policies = id_policies(req, .Fail)
     policies.check()?
-    let sent = req.clone()
-    sent.search_attributes = checked_search_attributes(req.search_attributes)?
     if req.on_conflict_options is .Some(o) && o.attach_completion_callbacks && !o.attach_request_id { fail error(.InvalidArgument, "attaching request ID is required for attaching completion callbacks") }
+    let request = req.clone()
+    request.search_attributes = checked_search_attributes(req.search_attributes)?
     if wrong_priority(req.priority) is .Some(why) { fail error(.InvalidArgument, why) }
-    if check_starting_memo(req.memo) is .Some(why) { fail error(.InvalidArgument, why) }
-    qs.start_checked(sent, policies, timeouts, StartedBy {}, now)?
+    CheckedStart { request, policies, timeouts }
+}
+
+/// What comes with a start, for the run's first workflow task.
+enum StartWith {
+    Alone
+    Signal(temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes)
+    Update(HeldUpdate)
 }
 
 /// What a run is started by, if it isn't a client: the run it is a child of,
@@ -430,7 +457,7 @@ struct StartedBy {
 
 /// Starts a run as `req` asks, once that is found to be well-formed, or finds
 /// the one that is there already.
-fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, by: StartedBy, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, by: StartedBy, with: StartWith, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     qs.check_override(req.versioning_override, req.task_queue)?
     let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
     let replaced: Option<temporal.server.persistence.executions.MutableState> = .None
@@ -458,7 +485,7 @@ fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.S
     let run_id = new_id()?
     let start = req.clone()
     if start.request_id.is_empty() { start.request_id = new_id()? }
-    qs.start_run(start, timeouts, run_id, by, .None, move replaced, now)?
+    qs.start_run(start, timeouts, run_id, by, with, move replaced, now)?
     qs.note_override(req.versioning_override, now)
     let eager_workflow_task = qs.first_task(req, run_id, now)?
     temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { first_execution_run_id: run_id.clone(), run_id, started: true, status: .Running, eager_workflow_task }
@@ -473,8 +500,9 @@ priv fn Queries.attach(mut qs: Queries, state: temporal.server.persistence.execu
     qs.commit(move t)?
 }
 
-/// Starts run `run_id` as `req` asks, and with `signal` in its first workflow task if there is one. `replaced` is the open run it takes the place of.
-fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, by: StartedBy, signal: Option<temporal.api.history.v1.WorkflowExecutionSignaledEventAttributes>, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+/// Starts run `run_id` as `req` asks, and with what comes `with` it in its first
+/// workflow task. `replaced` is the open run it takes the place of.
+fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, timeouts: StartTimeouts, run_id: str, by: StartedBy, with: StartWith, move replaced: Option<temporal.server.persistence.executions.MutableState>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let start = temporal.api.history.v1.WorkflowExecutionStartedEventAttributes {
         workflow_type: req.workflow_type.clone(),
         task_queue: temporal.internal.task_queue(if req.task_queue is .Some(q) { q.name.clone() } else { "" }),
@@ -501,7 +529,8 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
     }
     if by.parent is .Some(p) { set_parent(mut start, p, req.r#namespace) }
     set_origin(mut start, Origin { versioning_override: if req.versioning_override is .Some(o) && !Bugs.planted(.OverrideIgnored) { .Some(current_form(o)) } else { .None }, ..by.origin.clone() })
-    let created = new_workflow(req.workflow_id, run_id, req.request_id, move start, req.user_metadata, signal, now)
+    let (created, memory) = new_workflow(req.workflow_id, run_id, req.request_id, move start, req.user_metadata, with, now)
+    memory.id = qs.fresh_id()
     created.state.owner = by.owner.clone()
     if move replaced is .Some(state) {
         let t = qs.take(move state, now)?
@@ -516,6 +545,8 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         let at = qs.to_write(s)?
         qs.wrote(s, try temporal.server.persistence.executions.Executions.create(at, move created))?
     }
+    // Only now: an update is never there without its run.
+    if qs.open_with(req.workflow_id) is .Some(s) { qs.hold(s, move memory) }
 }
 
 pub fn Queries.signal_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } { qs.signal_run(req, .None, now)? }

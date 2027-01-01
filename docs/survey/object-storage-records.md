@@ -144,7 +144,7 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 Also:
 
 - These passed too: `ebb_and_flow` with a backlog of up to 2,000 (8,600 activities at least), `out_of_order_signals`, `workflow_with_many_timers`, `workflow_with_single_noop_activity`, `scheduler_stress`, and `state_transitions_steady` with 100 workflows a second for 2 minutes. `workflow_with_many_actions` passes with one iteration at a time. With more it gives different workflows children with the same ID, and fails in memory as well.
-- Two things were left out, as our server has neither with any store: Nexus, and starting a workflow with an update (`ExecuteMultiOperation`). omes starts half of its workflows so. We changed it to start them all the usual way.
+- Nexus was left out, as our server has it with no store. In the tables above every workflow starts the usual way. omes starts half of them with an update (`ExecuteMultiOperation`), which our server couldn't do then. It can now, and `throughput_stress` as it is passes in memory and on the bucket: with 40 pollers and 20 iterations at a time, 120 in 61 s and 100 in 92 s. With no state of runs in memory and 1 MB for blocks it still passes, 100 in 113 s.
 
 ## A read that isn't in memory
 
@@ -234,6 +234,8 @@ Before that, all of them were in memory. Measured with workflows that are starte
 - **A server can be told how much memory it may take.** It then merges less at once, and from four fifths of that on it refuses new workflows and activities with `ResourceExhausted`, which SDKs try again. Signals, answers and timers go on. Temporal has nothing like it.
 - Starts stay at 4,000 to 5,500 a second all the way.
 - A count of all 1.7 million open workflows takes 2.5 s. Blocks of open runs have no counts.
+
+**What queues leave behind** isn't solved. How far each queue is done stays in the manifest for good, some 40 bytes for each. A worker has a queue of its own for as long as it runs, so a million workers that start one after the other would leave 40 MB (calculated), written again with every new manifest.
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 

@@ -1,4 +1,4 @@
-"""SERVER is `dev` or `test`. CASES orders are shared out among PROCESSES, which
+"""On Temporal's dev server. CASES orders are shared out among PROCESSES, which
 pytest-xdist runs. Each has a server and a worker, and AT_ONCE threads that run
 the property, each one order after another."""
 
@@ -19,7 +19,7 @@ from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
 from orders import Activities, FulfillOrder, Line, Order, Shop, Trouble
 
-SERVER, CASES, PROCESSES, AT_ONCE = os.environ["SERVER"], *(int(os.environ[name]) for name in ("CASES", "PROCESSES", "AT_ONCE"))
+CASES, PROCESSES, AT_ONCE = (int(os.environ[name]) for name in ("CASES", "PROCESSES", "AT_ONCE"))
 logging.getLogger("temporalio.activity").setLevel(logging.CRITICAL)  # a stack for each failed attempt takes time
 
 lines = st.lists(st.builds(Line, sku=st.integers(0, 19), quantity=st.integers(1, 5), cents=st.integers(1, 10_000)), min_size=1, max_size=20)
@@ -33,26 +33,13 @@ troubles = st.fixed_dictionaries(
     }
 )
 # Canceled half a minute before this minute, or not at all. All else happens at
-# whole minutes, and the test server can stand still if both come at once.
+# whole minutes.
 canceled_at = st.none() | st.integers(1, 120)
-
-
-async def start_server() -> WorkflowEnvironment:
-    if SERVER == "test":
-        return await WorkflowEnvironment.start_time_skipping(test_server_existing_path=os.environ["TEMPORAL_TEST_SERVER"])
-    return await WorkflowEnvironment.start_local(dev_server_existing_path=os.environ["TEMPORAL_DEV_SERVER"], dev_server_log_level="never")
 
 
 async def fulfill(env: WorkflowEnvironment, order: Order, canceled_at: int | None) -> str:
     """Runs the workflow to its end, and skips its waits."""
-    # Without a timeout, the test server's clock leaves the calendar in the end.
     options = {"id": order.id, "task_queue": "orders", "execution_timeout": timedelta(days=1)}
-    if SERVER == "test":
-        handle = await env.client.start_workflow(FulfillOrder.run, order, **options)
-        if canceled_at:
-            await env.sleep(timedelta(minutes=canceled_at - 0.5))
-            await cancel(handle)
-        return await handle.result()
     skipper = TimeSkipper(env.client)
     if not canceled_at:
         return await skipper.client.execute_workflow(FulfillOrder.run, order, **options)
@@ -92,7 +79,7 @@ def test_an_order_is_never_left_half_done(process):
         ran.append(end)
 
     async def start():
-        env = await start_server()
+        env = await WorkflowEnvironment.start_local(dev_server_existing_path=os.environ["TEMPORAL_DEV_SERVER"], dev_server_log_level="never")
         steps = [
             activities.reserve_stock, activities.release_stock, activities.charge_card, activities.refund_card,
             activities.ship_parcel, activities.recall_parcel, activities.send_email,

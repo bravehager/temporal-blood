@@ -41,7 +41,7 @@ The model is ahead of the code.
 | Summaries of workflows, timers and activities | built |
 | Continue-as-new | built |
 | Random numbers, UUIDs and what a workflow knows of itself | built |
-| Signal-with-start from a client | built |
+| Signal-with-start and update-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
 | Signals and cancels from one workflow to another | built |
@@ -816,8 +816,8 @@ pub service CartWorkflow {
 
 This is Rust's `#[init]`, Python's `@workflow.init` and Java's
 `@WorkflowInit`. It runs before anything else, so a signal that came with the
-start (`Client.signal_with_start_workflow`) already finds the input in the state. The
-fields then need no defaults. A state that has neither doesn't compile.
+start (`Client.signal_with_start_workflow`), or an update that did, already finds
+the input in the state. The fields then need no defaults. A state that has neither doesn't compile.
 
 The workflow's input goes to `init`, to `run`, or to both, and is of one type.
 `init` can't wait or fail, and one that starts something and drops the failure
@@ -1030,6 +1030,7 @@ let user = temporal.Activity.headers().get<str>("user")? ?? "nobody"   // in an 
 | a signal, from a client or a workflow | `SignalOptions` | `Workflow.headers` in its handler, or what `Workflow.recv_signal` returns |
 | signal-with-start | `StartWorkflowOptions` | both of these |
 | an update or a query | `UpdateOptions`, `QueryOptions` | `Workflow.headers` in its handler or validator |
+| update-with-start | `UpdateWithStartWorkflowOptions`: `start_headers` and `update_headers` | the first as for a start, the second as for an update |
 | an activity | `ActivityOptions`, `LocalActivityOptions` | `Activity.headers` |
 | a child workflow | `ChildWorkflowOptions` | `Workflow.headers` in the child |
 | the next run | `ContinueAsNewOptions` | `Workflow.headers` in that run |
@@ -2199,7 +2200,8 @@ The client's have the labels `operation`, which is the name of the call, such as
 | `request_failure`, `long_request_failure` | counter | `status_code` |
 
 The long requests are those that the Rust SDK counts as such: a worker's polls,
-`UpdateWorkflowExecution`, and the wait for a workflow's result.
+`UpdateWorkflowExecution`, `ExecuteMultiOperation`, and the wait for a workflow's
+result.
 `PollWorkflowExecutionUpdate`, which waits for an update's result, is a plain
 `request` there and here. A call is counted again when it is sent again.
 `status_code` is gRPC's, such as `NOT_FOUND`, or `TRANSPORT_ERROR` if the
@@ -2685,6 +2687,39 @@ workflow task. `id_conflict_policy` is `.UseExisting` unless you say
 `InvalidArgument` if the options have `enable_eager_workflow_start`, which works
 for a plain start only. A signal that another workflow declares is a compile
 error.
+
+An update can start its workflow too:
+
+```blood
+let count = temporal.Client.execute_update_with_start_workflow(cart_workflow, temporal.NoValue {}, CartWorkflow.updates().add, "tea", id: "cart-ann", task_queue: "carts", id_conflict_policy: .UseExisting)?
+```
+
+This sends the update to the workflow if it is running, and ignores the input.
+If not, it starts the workflow, which has the update in its first workflow task.
+Then it waits for the update's result. `start_update_with_start_workflow` waits
+only until the update is accepted or rejected, and returns the same handle as
+`start_update`. For the workflow itself, use `temporal.Client.get_workflow_handle`
+with its ID.
+
+- You have to give `id_conflict_policy`, as in Rust. `.UseExisting` updates the
+  workflow that is running, `.Fail` fails with `AlreadyExists`, and
+  `.TerminateExisting` stops it and starts a new one.
+- `update_id` is the update's ID. If the last run with this workflow ID has
+  completed an update with the same ID, you get that result again and nothing
+  is started, even if the run has closed.
+- If the server refuses the start or the update, it does neither, and the error is
+  that of the one it refused. If the workflow rejects the update, the call fails
+  with `temporal.Failure`, and the workflow goes on.
+- It is sent again like any other update, with the same IDs. So a workflow is
+  started once and updated once, even if an answer is lost.
+- If the server stops between the two, the workflow can be there without the
+  update. The call that is sent again then finds this workflow and updates it.
+- There is no cron schedule, start delay or eager start here, because the server
+  refuses them.
+
+A test that runs its worker in the same task uses
+`temporal.Client.send_update_with_start_workflow`, then `outcome()` once the
+worker has run.
 
 `h.query(.., reject: .NotOpen)` refuses to ask a workflow that has closed, and
 `.NotCompletedCleanly` one that closed other than by completing. A query
