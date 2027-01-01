@@ -684,6 +684,9 @@ pub const moved: temporal.Signal<Shipping, (str, u64), temporal.Args2> = tempora
 let (item, count) = temporal.Workflow.recv(moved)?
 ```
 
+Don't leave out `temporal.Args2`. The tuple is then one argument, sent as the
+JSON array `["tea",3]`, and for up to four elements the compiler accepts that.
+
 As in Rust, several arguments have to arrive in exactly that number. Another
 number counts as an input that can't be read: a workflow fails, a signal with a
 handler fails the workflow task, `recv` skips it, and a query or an update fails.

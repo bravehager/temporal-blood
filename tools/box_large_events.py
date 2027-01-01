@@ -7,8 +7,7 @@ With these four in a box, an event takes 1.2 KB instead of 3.4, and a simulation
 is a sixth faster. The next largest is an activity's schedule, with 744 bytes,
 which is too common for a box. Remove this step once bproto can do it.
 
-Run it after split_oneof_readers.py, whose code it changes. It changes nothing
-on the wire, and stops if the code isn't what it expects.
+It changes nothing on the wire, and stops if the code isn't what it expects.
 """
 import re
 import sys
@@ -21,7 +20,7 @@ KINDS = [f"{kind}EventAttributes" for kind in (
 
 
 def box(code: str) -> str:
-    def replace(pattern: str, by) -> None:
+    def replace(pattern: str, by: str) -> None:
         nonlocal code
         code, count = re.subn(pattern, by, code, flags=re.M)
         if count != 1:
@@ -29,12 +28,13 @@ def box(code: str) -> str:
 
     for kind in KINDS:
         arm = rf"\.Some\(\.{kind}"
-        # The case itself, its length, its writer, and its reader.
+        # The case itself, its length, and its writer.
         replace(rf"^    {kind}\({kind}\),$", f"    {kind}(std.Box<{kind}>),")
         replace(rf"({arm}\(v\)\) => \{{ let _s = {kind}\.encoded_len\()v\)", r"\1v.view())")
         replace(rf"({arm}\(v\)\) => \{{\n.*{kind}\.encoded_len\()v(\)\)\n.*{kind}\.write\()v,", r"\1v.view()\2v.view(),")
-        replace(rf"(is {arm}\(same\)\) \{{ )same \}}", r"\1std.Box.into_inner(move same) }")
-        replace(rf"(= {arm}\()({kind}\.(?:Merger\.finish\(open\.pop\(\)\)|merge_reader\(move base, mut sub, data\)\?))\)\)", r"\1std.Box.new(\2)))")
+        # Its reader takes it out and puts it back.
+        replace(rf"({arm}\(_p\)\) \{{\n +)_p$", r"\1std.Box.into_inner(move _p)")
+        replace(rf"(= {arm}\()move _v\)\)", r"\1std.Box.new(move _v)))")
     return code
 
 
