@@ -106,11 +106,16 @@ impl Counter {
     }
 }
 
+/// `TEMPORAL_NAMESPACE`, as other tools have it.
+fn namespace() -> String {
+    std::env::var("TEMPORAL_NAMESPACE").unwrap_or("default".into())
+}
+
 async fn client(address: &str) -> anyhow::Result<Client> {
     let connection =
         Connection::connect(ConnectionOptions::new(format!("http://{address}").parse::<temporalio_client::Url>()?).build())
             .await?;
-    Ok(Client::new(connection, ClientOptions::new("default").build())?)
+    Ok(Client::new(connection, ClientOptions::new(namespace()).build())?)
 }
 
 /// One workflow of `kind` from its start to its result.

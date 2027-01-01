@@ -158,9 +158,10 @@ priv struct Aside {
 }
 
 /// One client connection, the requests on their way and the polls parked on
-/// it.
+/// it. Its socket is in `Serving.sockets`, unless a front door has that (door.blood).
 priv struct Conn {
-    socket: http.H2Socket
+    /// Calls that came through the door.
+    inbox: Vec<DoorCall> = []
     /// Its token in the poller, and the descriptor that is registered there.
     id: u64
     fd: i32
@@ -191,7 +192,7 @@ priv fn Conn.refuse(mut c: Conn, stream: u32, move status: grpc.Status) { c.repl
 
 /// Refuses a request that nothing was done for. That doesn't wait for the store
 /// either, and by itself it is no reason to write anything.
-priv fn Conn.refuse_now(mut c: Conn, stream: u32, move status: grpc.Status) { c.replies.push(Reply { stream, status, commit: .Some(0) }) }
+fn Conn.refuse_now(mut c: Conn, stream: u32, move status: grpc.Status) { c.replies.push(Reply { stream, status, commit: .Some(0) }) }
 
 /// The bytes of requests and answers that it has in hand.
 priv fn Conn.bytes(c: Conn) -> u64 {
@@ -202,11 +203,6 @@ priv fn Conn.bytes(c: Conn) -> u64 {
     n
 }
 
-priv fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let Conn { socket, .. } = move c
-    socket.close()
-}
-
 /// What a request comes to: a reply now, or a parked poll.
 priv enum Answer {
     Reply(Vec<u8>)
@@ -215,20 +211,28 @@ priv enum Answer {
 
 priv fn decode_failed(e: proto.Error) -> grpc.Status { grpc.Status.invalid_argument("malformed request: $e") }
 
+/// Takes the answers that can go: those that wait for a commit up to `safe`. What has
+/// come in since the last call is from the pass with commit `number`.
+fn Conn.safe_replies(mut c: Conn, number: u64, safe: u64) -> Vec<Reply> {
+    let held: Vec<Reply> = []
+    let out: Vec<Reply> = []
+    for r in move std.mem.replace(mut c.replies, []) {
+        let commit = r.commit ?? number
+        if commit <= safe { out.push(move r) } else { r.commit = .Some(commit); held.push(move r) }
+    }
+    c.replies = held
+    out
+}
+
 /// Sends what this connection's requests came to, as far as the commits up to
 /// `safe` are concerned. What has come in since the last call is from the pass
 /// with commit `number`. Only `serve_grpc` calls this.
-priv fn Conn.send_replies(mut c: Conn, number: u64, safe: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
-    let held: Vec<Reply> = []
-    for r in move std.mem.replace(mut c.replies, []) {
-        let commit = r.commit ?? number
-        if commit <= safe { respond(mut c.socket, r.stream, r.status, r.payload.view_of())? } else { r.commit = .Some(commit); held.push(move r) }
-    }
-    c.replies = held
-    c.socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
+priv fn Conn.send_replies(mut c: Conn, mut socket: http.H2Socket, number: u64, safe: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
+    for r in move c.safe_replies(number, safe) { respond(mut socket, r.stream, r.status, r.payload.view_of())? }
+    socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
 }
 
-priv fn respond(mut socket: http.H2Socket, stream: u32, status: grpc.Status, payload: [u8]) fails { http.H2Error } {
+fn respond(mut socket: http.H2Socket, stream: u32, status: grpc.Status, payload: [u8]) fails { http.H2Error } {
     // A reply too large to frame goes out as that failure instead.
     let (sent, body): (grpc.Status, Vec<u8>) = if status.code is .Ok {
         match try grpc.frame_message(payload, .Identity, grpc.EnvelopeLimits { max_send_message_bytes: MAX_ANSWER }) {
@@ -634,7 +638,7 @@ priv fn method_of(path: str) -> str fails { grpc.Status } {
 }
 
 /// The method that a request is for, before anything else of it is looked at.
-priv fn method_named(headers: [http.H2Field]) -> str {
+fn method_named(headers: [http.H2Field]) -> str {
     for h in headers { if h.name.view_of() == b":path" { return last_part(std.text.from_utf8_slice(h.value.view_of()) ?? "", "/") } }
     ""
 }
@@ -687,7 +691,7 @@ pub fn ahead(method: str, payload: [u8]) needs { temporal.server.persistence.exe
 
 /// Decodes and answers one request message; a parked poll goes on `parked`, and
 /// one that has to wait for the store on `aside`.
-priv fn handle(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64, made: Option<u64> = .None)
+fn handle(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64, made: Option<u64> = .None)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     let stream = request.stream
     let outcome: Result<Answer, grpc.Status> = try {
@@ -775,7 +779,7 @@ priv fn Serving.take_found(mut s: Serving) needs { ColdReads } {
     }
 }
 
-priv fn Conn.forget_aside(mut c: Conn, stream: Option<u32>) needs { ColdReads } {
+fn Conn.forget_aside(mut c: Conn, stream: Option<u32>) needs { ColdReads } {
     for a in c.aside { if stream.is_none() || stream == .Some(a.request.stream) { for m in a.missed { ColdReads.forget(m) } } }
     c.aside.retain { a => stream.is_some() && stream != .Some(a.request.stream) }
 }
@@ -869,16 +873,30 @@ priv fn Conn.arrived(mut c: Conn, stream: u32) -> Option<Arriving> {
     if c.arriving.find_index({ a => a.stream == stream }) is .Some(i) { (try c.arriving.remove(i)).ok() } else { .None }
 }
 
+/// A query that the client was waiting on is dropped too. An update goes on, and only
+/// the wait ends.
+fn Conn.client_gave_up(mut c: Conn, mut queries: Queries, stream: u32) needs { ColdReads } {
+    let _ = c.arrived(stream)
+    for w in c.parked {
+        let p = w.call
+        if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
+        if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
+    }
+    c.forget_aside(.Some(stream))
+    c.parked.retain { w => w.call.stream() != stream }
+    c.replies.retain { r => r.stream != stream }
+}
+
 /// Reads what `c` has ready, up to `PER_PASS` frames, and does it. False
 /// once the connection is gone. `c.ready` then says whether there may be more.
-priv fn serve_conn(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } fails { http.FetchError, http.H2Error } {
+priv fn serve_conn(mut c: Conn, mut socket: http.H2Socket, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } fails { http.FetchError, http.H2Error } {
     for n in 0..PER_PASS {
         // All there is to send goes first, so the read has nothing to write.
-        c.socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
+        socket.flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
         let mono_now = std.sys.Clock.now()
         // Only the first read may wait. With a deadline that has passed, the
         // rest is what came with it, and the poller tells of anything newer.
-        let event = match c.socket.poll_stream(if n == 0 { mono_now + READ_WAIT_NS } else { mono_now })? {
+        let event = match socket.poll_stream(if n == 0 { mono_now + READ_WAIT_NS } else { mono_now })? {
             .Event(e) => move e,
             .Progress => continue,
             .Timeout => { c.ready = false; return true },
@@ -901,19 +919,7 @@ priv fn serve_conn(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdo
                 } else if end_stream && c.arrived(stream) is .Some(a) { handle(mut c, mut gate, mut queries, mut shutdowns, a, mono_now) }
             },
             .Trailers { stream, .. } => if c.arrived(stream) is .Some(a) { handle(mut c, mut gate, mut queries, mut shutdowns, a, mono_now) },
-            .Reset { stream, .. } => {
-                // The client gave up. A query it was waiting on is dropped too.
-                // An update goes on, and only the wait ends.
-                let _ = c.arrived(stream)
-                for w in c.parked {
-                    let p = w.call
-                    if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
-                    if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
-                }
-                c.forget_aside(.Some(stream))
-                c.parked.retain { w => w.call.stream() != stream }
-                c.replies.retain { r => r.stream != stream }
-            },
+            .Reset { stream, .. } => c.client_gave_up(mut queries, stream),
             .GoAway { .. } => return false,
             .Informational { .. } => {},
         }
@@ -924,6 +930,9 @@ priv fn serve_conn(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdo
 /// What a pass of `serve_grpc` works on.
 priv struct Serving {
     conns: Vec<Conn> = []
+    /// Of each of those. None if there is a door.
+    sockets: Vec<http.H2Socket> = []
+    has_door: bool = false
     /// Tokens of the connections that are gone, or failed in a way that a
     /// server can't answer.
     gone: Vec<u64> = []
@@ -948,7 +957,7 @@ priv fn Serving.note_missed(mut s: Serving) needs { ColdReads } { if ColdReads.m
 
 /// Does what is due and what the clients ask for. A connection gets a share of
 /// the pass (`PER_PASS`), so that a busy one doesn't hold up the others' answers.
-priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } {
+fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } {
     // A timer that can't fire now (the store is down) fires on a later pass.
     let here = [m for m in s.missed if ColdReads.is_here(m)]
     // While the stores can't keep up, what is due waits. It would write as well.
@@ -984,7 +993,7 @@ priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executi
         if !s.conns[i].ready && !looks && !s.busy { continue }
         if s.conns[i].ready {
             s.busy = true
-            let served: Option<bool> = try serve_conn(mut s.conns[i], mut s.gate, mut s.queries, mut s.shutdowns)
+            let served: Option<bool> = if s.has_door { .Some(serve_inbox(mut s.conns[i], mut s.gate, mut s.queries, mut s.shutdowns)) } else { try serve_conn(mut s.conns[i], mut s.sockets[i], mut s.gate, mut s.queries, mut s.shutdowns) }
             if served != .Some(true) { s.gone.push(s.conns[i].id); continue }
         }
         if goes_on { retry_parked(mut s.conns[i], mut s.queries, s.shutdowns, mut s.missed, s.gate.looks_for_waits(), std.sys.Clock.now()) }
@@ -1000,14 +1009,14 @@ priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executi
 }
 
 /// Whether this pass has an answer that says what the stores have.
-priv fn Serving.tells(s: Serving) -> bool { s.conns.any { c => c.replies.any { r => r.commit.is_none() } } }
+fn Serving.tells(s: Serving) -> bool { s.conns.any { c => c.replies.any { r => r.commit.is_none() } } }
 
 /// Whether an answer waits for the store.
 priv fn Serving.holds(s: Serving) -> bool { s.conns.any { c => !c.replies.is_empty() || !c.aside.is_empty() } || !s.missed.is_empty() || !s.searches.is_empty() || !s.queries.cold.is_empty() }
 
 priv fn Serving.answer(mut s: Serving, number: u64, safe: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for i in 0..s.conns.len() {
-        let sent: Option<()> = try s.conns[i].send_replies(number, safe)
+        let sent: Option<()> = try s.conns[i].send_replies(mut s.sockets[i], number, safe)
         if sent.is_none() { s.gone.push(s.conns[i].id) }
     }
 }
@@ -1031,6 +1040,22 @@ pub fn serve_grpc(listener: std.os.Fd, stop: std.tasks.CancelToken, options: Ser
     provide { tls.Disabled } { serve_in_the_clear(listener, stop, options)? }
 }
 
+fn new_serving(options: ServeOptions, has_door: bool) -> Serving needs { ColdReads } {
+    Serving { has_door, queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, searches_beside: ColdReads.searches_beside(), notes_changes: true, sets_aside: true } }
+}
+
+/// The server stops, and its clients lose their connections.
+fn Serving.drop_sockets(move s: Serving) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Serving { sockets, .. } = move s
+    for c in move sockets { c.close() }
+}
+
+/// How long it may wait for a call before the next pass.
+fn Serving.wait_ns(s: Serving) -> u64 { if s.busy { 0 } else if s.holds() { HOLD_WAIT_NS } else { IDLE_WAIT_NS } }
+
+/// What clients may send and get on a connection.
+priv const CLIENTS: http.H2Config = http.H2Config { max_streams: MAX_CALLS, max_send_body: MAX_ANSWER, max_send_buffered: MAX_ANSWER, ..http.H2Config.streaming() }
+
 priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, options: ServeOptions)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Commits, ColdReads, Bugs, Dispatch, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } fails { std.sys.IoError, Unsaved } {
     // One task serves every connection, so accepting must not wait.
@@ -1040,30 +1065,28 @@ priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, opt
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let last_id: u64 = 0
-    let s = Serving { queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, searches_beside: ColdReads.searches_beside(), notes_changes: true, sets_aside: true } }
-    defer {
-        let Serving { conns, .. } = move s
-        for c in move conns { c.close() }
-    }
+    let s = new_serving(options, false)
+    defer { Serving.drop_sockets(move s) }
     while !stop.is_cancelled() {
         // Without the poller, every connection is asked in turn.
         let waits_from = std.sys.Clock.now()
-        if (try std.sys.Poll.wait(mut poller, mut events, .Some(if s.busy { 0 } else if s.holds() { HOLD_WAIT_NS } else { IDLE_WAIT_NS }))) is .Err(_) { for i in 0..s.conns.len() { s.conns[i].ready = true } }
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(s.wait_ns()))) is .Err(_) { for i in 0..s.conns.len() { s.conns[i].ready = true } }
         s.gate.idles(std.sys.Clock.now() - waits_from)
         for e in events { if s.conns.find_index({ c => c.id == e.token.raw }) is .Some(i) { s.conns[i].ready = true } }
         loop {
             let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
             last_id += 1
             let fd = peer.borrow().raw_fd()
-            let .Ok(socket) = try http.H2Socket.accept(move peer, http.H2Config { max_streams: MAX_CALLS, max_send_body: MAX_ANSWER, max_send_buffered: MAX_ANSWER, ..http.H2Config.streaming() }) else { continue }
-            if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: last_id }, std.sys.Interest.of(.Readable))).is_ok() { s.conns.push(Conn { socket, id: last_id, fd }) } else { socket.close() }
+            let .Ok(socket) = try http.H2Socket.accept(move peer, CLIENTS) else { continue }
+            if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: last_id }, std.sys.Interest.of(.Readable))).is_ok() { s.conns.push(Conn { id: last_id, fd }); s.sockets.push(move socket) } else { socket.close() }
         }
         pass(mut s, { mut s => s.work() }, { s => s.tells() }, { mut s, number, safe => s.answer(number, safe) })?
         for id in std.mem.replace(mut s.gone, []) {
             let .Some(i) = s.conns.find_index { c => c.id == id } else { continue }
             let _ = try std.sys.Poll.deregister(mut poller, s.conns[i].fd)
             s.conns[i].forget_aside(.None)
-            match try s.conns.remove(i) { .Ok(gone) => gone.close(), .Err(_) => {} }
+            let _ = try s.conns.remove(i)
+            match try s.sockets.remove(i) { .Ok(gone) => gone.close(), .Err(_) => {} }
         }
     }
 }

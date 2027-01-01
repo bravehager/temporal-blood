@@ -16,7 +16,7 @@
 //! gave up, and how many were done. For each phase it then says the same, and how
 //! long the tries that were taken took. After the last phase it waits until all is
 //! done that was taken.
-use crate::{Counter, Steps, at};
+use crate::{Counter, Steps, at, namespace};
 use std::{
     collections::HashMap,
     sync::{
@@ -43,7 +43,7 @@ async fn connect(address: &str, retries: bool) -> anyhow::Result<Client> {
     } else {
         Connection::connect(options.retry_options(RetryOptions::no_retries()).build()).await?
     };
-    Ok(Client::new(connection, ClientOptions::new("default").build())?)
+    Ok(Client::new(connection, ClientOptions::new(namespace()).build())?)
 }
 
 #[derive(Default)]

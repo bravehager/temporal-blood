@@ -1,0 +1,247 @@
+/// Several groups of namespaces behind one address.
+///
+/// A server serves everything in one task. So it uses one core, and all that it has
+/// belongs to one owner. To do more, and to move a part of it, namespaces are in
+/// groups. Each group has stores of its own, and a task on another thread that
+/// serves it as if it were the only one (`serve_group`).
+///
+/// Clients know one address. The front door (`serve_door`) has all their connections,
+/// and hands each call to the group of its namespace. SDKs say that in a header, so the
+/// door reads no message. Answers go back the same way.
+namespace temporal.server
+
+/// The namespace that a call is for, as SDKs say it (`temporalNamespaceHeaderKey` in
+/// sdk-go's internal/grpc_dialer.go).
+priv const NAMESPACE_HEADER: [u8] = b"temporal-namespace"
+
+/// A call, or the end of one, from connection `from`.
+pub struct DoorCall {
+    from: u64
+    stream: u32
+    headers: Vec<http.H2Field> = []
+    body: Vec<u8> = []
+    /// The client has given up, or is gone. Without a stream, all of its calls are over.
+    is_over: bool = false
+}
+
+/// What a group answers.
+pub struct DoorAnswer {
+    from: u64
+    stream: u32
+    status: grpc.Status
+    payload: Vec<u8>
+}
+
+/// Between the door and the groups.
+pub shareable service Switchboard {
+    /// How many groups there are.
+    fn groups() -> u64;
+    fn group_of(name: str) -> u64;
+    fn call(group: u64, calls: Vec<DoorCall>);
+    /// Calls for a group. If there are none, it waits for up to `wait_ns`.
+    fn take(group: u64, wait_ns: u64) -> Vec<DoorCall>;
+    fn answer(answers: Vec<DoorAnswer>);
+    fn take_answers() -> Vec<DoorAnswer>;
+}
+
+priv struct GroupLine { calls: std.sync.Mutex<Vec<DoorCall>>, bell: std.sync.Semaphore }
+
+priv fn group_lines(count: u64) -> Vec<GroupLine> {
+    let out: Vec<GroupLine> = []
+    for _ in 0..count { out.push(GroupLine { calls: std.sync.Mutex.new([]), bell: std.sync.Semaphore.new(0) }) }
+    out
+}
+
+priv fn hang_up_lines(move lines: Vec<GroupLine>) { for l in move lines { let GroupLine { calls, .. } = move l; let _ = std.sync.Mutex.into_inner(move calls) } }
+
+/// For `count` groups. `homes` says in which one each namespace is. Others are in the
+/// first.
+pub layer Switchboard.Of(count: u64, homes: Map<str, u64>): Switchboard {
+    let lines: Vec<GroupLine> = group_lines(count)
+    defer hang_up_lines(move lines)
+    let out: std.sync.Mutex<Vec<DoorAnswer>> = std.sync.Mutex.new([])
+    fn groups() -> u64 { count }
+    fn group_of(name: str) -> u64 { homes.get_cloned(name) ?? 0 }
+    fn call(group: u64, calls: Vec<DoorCall>) {
+        let was_empty = lines[group].calls.with { mut l => { let e = l.is_empty(); for c in calls { l.push(c.clone()) }; e } }
+        if was_empty { lines[group].bell.release(1) }
+    }
+    fn take(group: u64, wait_ns: u64) -> Vec<DoorCall> {
+        let now = lines[group].calls.with { mut l => std.mem.replace(mut l, []) }
+        if !now.is_empty() || wait_ns == 0 { return now }
+        if !lines[group].bell.acquire_timeout(1, std.time.nanos(wait_ns)) { return [] }
+        lines[group].calls.with { mut l => std.mem.replace(mut l, []) }
+    }
+    fn answer(answers: Vec<DoorAnswer>) { out.with { mut l => for a in answers { l.push(a.clone()) } } }
+    fn take_answers() -> Vec<DoorAnswer> { out.with { mut l => std.mem.replace(mut l, []) } }
+}
+
+// ---------------------------------------------------------------------------
+// A group
+
+/// Does the calls that have come in for `c`. As many as there are: the door has let
+/// each connection have its share.
+fn serve_inbox(mut c: Conn, mut gate: Gate, mut queries: Queries, mut shutdowns: Shutdowns) -> bool needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, ColdReads, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
+    for call in move std.mem.replace(mut c.inbox, []) {
+        let now = std.sys.Clock.now()
+        if call.is_over { c.client_gave_up(mut queries, call.stream); continue }
+        if gate.lets_in(class_of(method_named(call.headers.view_of())), now) is .Err(short) { c.refuse_now(call.stream, refusal(short)); continue }
+        gate.takes(call.body.len())
+        handle(mut c, mut gate, mut queries, mut shutdowns, Arriving { stream: call.stream, headers: call.headers, body: call.body }, now)
+    }
+    c.ready = false
+    true
+}
+
+/// Serves group `group` of those behind the door until `stop` is cancelled, from the
+/// caller's stores. Another thread serves each of the others.
+pub fn serve_group(group: u64, stop: std.tasks.CancelToken, options: ServeOptions = ServeOptions {})
+    needs { Switchboard, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Commits, ColdReads, Bugs, Dispatch, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { Unsaved } {
+    provide { tls.Disabled } {
+        let s = new_serving(options, true)
+        defer { Serving.drop_sockets(move s) }
+        while !stop.is_cancelled() {
+            let waits_from = std.sys.Clock.now()
+            let calls = Switchboard.take(group, s.wait_ns())
+            s.gate.idles(std.sys.Clock.now() - waits_from)
+            for call in calls { s.hand_in(call) }
+            pass(mut s, { mut s => s.work() }, { s => s.tells() }, { mut s, number, safe => {
+                let out: Vec<DoorAnswer> = []
+                for i in 0..s.conns.len() { let id = s.conns[i].id; for r in move s.conns[i].safe_replies(number, safe) { out.push(DoorAnswer { from: id, stream: r.stream, status: r.status.clone(), payload: r.payload.clone() }) } }
+                if !out.is_empty() { Switchboard.answer(out) }
+            } })?
+            for id in std.mem.replace(mut s.gone, []) { if s.conns.find_index({ c => c.id == id }) is .Some(i) { s.conns[i].forget_aside(.None); let _ = try s.conns.remove(i) } }
+        }
+    }
+}
+
+priv fn Serving.hand_in(mut s: Serving, call: DoorCall) {
+    if call.is_over && call.stream == 0 { s.gone.push(call.from); return }
+    let i = s.conns.find_index({ c => c.id == call.from }) ?? s.conns.len()
+    if i == s.conns.len() { s.conns.push(Conn { id: call.from, fd: 0, ready: false }) }
+    s.conns[i].inbox.push(call.clone())
+    s.conns[i].ready = true
+}
+
+// ---------------------------------------------------------------------------
+// The door
+
+/// A client, and which of its calls are where.
+priv struct Visitor {
+    id: u64
+    fd: i32
+    ready: bool = true
+    arriving: Vec<Arriving> = []
+    /// The group that each call went to, by stream.
+    asked: Map<u32, u64> = Map.new()
+}
+
+priv struct Door {
+    visitors: Vec<Visitor> = []
+    sockets: Vec<http.H2Socket> = []
+    gone: Vec<u64> = []
+    /// For each group, what it gets next.
+    calls: Vec<Vec<DoorCall>>
+}
+
+priv fn header_of(headers: [http.H2Field], name: [u8]) -> str {
+    for h in headers { if h.name.view_of() == name { return (std.text.from_utf8_slice(h.value.view_of()) ?? "").clone() } }
+    ""
+}
+
+/// Hands a call to its group. One that names no namespace is for the first.
+priv fn Door.send(mut d: Door, i: u64, a: Arriving) needs { Switchboard } {
+    let name = header_of(a.headers.view_of(), NAMESPACE_HEADER)
+    let group = if name.is_empty() { 0 } else { Switchboard.group_of(name) }
+    d.visitors[i].asked.insert(a.stream, group)
+    d.calls[group].push(DoorCall { from: d.visitors[i].id, stream: a.stream, headers: a.headers.clone(), body: a.body.clone() })
+}
+
+priv fn Door.over(mut d: Door, i: u64, stream: u32) {
+    if d.visitors[i].asked.remove(stream) is .Some(group) { d.calls[group].push(DoorCall { from: d.visitors[i].id, stream, is_over: true }) }
+}
+
+/// Reads what client `i` has sent. False once it is gone.
+priv fn Door.read(mut d: Door, i: u64) -> bool needs { Switchboard, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
+    for n in 0..PER_PASS {
+        d.sockets[i].flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
+        let now = std.sys.Clock.now()
+        let event = match d.sockets[i].poll_stream(if n == 0 { now + READ_WAIT_NS } else { now })? {
+            .Event(e) => move e,
+            .Progress => continue,
+            .Timeout => { d.visitors[i].ready = false; return true },
+            .Eof => return false,
+        }
+        match move event {
+            .Headers { stream, headers, end_stream } => {
+                let a = Arriving { stream, headers, body: [] }
+                if end_stream { d.send(i, a) } else { d.visitors[i].arriving.push(a) }
+            },
+            .Data { stream, bytes, end_stream } => {
+                let .Some(k) = d.visitors[i].arriving.find_index { a => a.stream == stream } else { continue }
+                d.visitors[i].arriving[k].body.push_bytes(bytes.view_of())
+                if d.visitors[i].arriving[k].body.len() > MAX_REQUEST {
+                    let _ = try d.visitors[i].arriving.remove(k)
+                    respond(mut d.sockets[i], stream, grpc.Status.new(.ResourceExhausted, "grpc: received message larger than max ($MAX_REQUEST)"), [])?
+                } else if end_stream && (try d.visitors[i].arriving.remove(k)) is .Ok(a) { d.send(i, a) }
+            },
+            .Trailers { stream, .. } => if d.visitors[i].arriving.find_index({ a => a.stream == stream }) is .Some(k) && (try d.visitors[i].arriving.remove(k)) is .Ok(a) { d.send(i, a) },
+            .Reset { stream, .. } => { d.visitors[i].arriving.retain { a => a.stream != stream }; d.over(i, stream) },
+            .GoAway { .. } => return false,
+            .Informational { .. } => {},
+        }
+    }
+    true
+}
+
+/// How long the door waits for its clients while groups have calls of theirs. An answer
+/// waits for the door at most this long.
+priv const DOOR_WAIT_NS: u64 = 500_000
+
+/// Has the connections of all clients on `listener`, and hands their calls to the groups.
+pub fn serve_door(listener: std.os.Fd, stop: std.tasks.CancelToken) needs { Switchboard, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    provide { tls.Disabled } {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let last_id: u64 = 0
+        let d = Door { calls: [[] for _ in 0..Switchboard.groups()] }
+        defer { let Door { sockets, .. } = move d; for s in move sockets { s.close() } }
+        let is_busy = false
+        while !stop.is_cancelled() {
+            if (try std.sys.Poll.wait(mut poller, mut events, .Some(if is_busy { 0 } else { DOOR_WAIT_NS }))) is .Err(_) { for i in 0..d.visitors.len() { d.visitors[i].ready = true } }
+            for e in events { if d.visitors.find_index({ c => c.id == e.token.raw }) is .Some(i) { d.visitors[i].ready = true } }
+            loop {
+                let .Ok(peer) = try std.sys.Net.accept_nonblocking(listener) else { break }
+                last_id += 1
+                let fd = peer.borrow().raw_fd()
+                let .Ok(socket) = try http.H2Socket.accept(move peer, CLIENTS) else { continue }
+                if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: last_id }, std.sys.Interest.of(.Readable))).is_ok() { d.visitors.push(Visitor { id: last_id, fd }); d.sockets.push(move socket) } else { socket.close() }
+            }
+            is_busy = false
+            for a in Switchboard.take_answers() {
+                let .Some(i) = d.visitors.find_index { v => v.id == a.from } else { continue }
+                // The client may have given up since.
+                if d.visitors[i].asked.remove(a.stream).is_none() { continue }
+                is_busy = true
+                if (try respond(mut d.sockets[i], a.stream, a.status, a.payload.view_of())).is_err() { d.gone.push(a.from) }
+            }
+            for i in 0..d.visitors.len() {
+                if !d.visitors[i].ready { if (try d.sockets[i].flush(std.sys.Clock.now() + WRITE_WAIT_NS)).is_err() { d.gone.push(d.visitors[i].id) }; continue }
+                is_busy = true
+                let went: Option<bool> = try d.read(i)
+                if went != .Some(true) { d.gone.push(d.visitors[i].id) }
+            }
+            for id in std.mem.replace(mut d.gone, []) {
+                let .Some(i) = d.visitors.find_index { v => v.id == id } else { continue }
+                let _ = try std.sys.Poll.deregister(mut poller, d.visitors[i].fd)
+                for g in 0..d.calls.len() { d.calls[g].push(DoorCall { from: id, stream: 0, is_over: true }) }
+                let _ = try d.visitors.remove(i)
+                match try d.sockets.remove(i) { .Ok(s) => s.close(), .Err(_) => {} }
+            }
+            for g in 0..d.calls.len() { if !d.calls[g].is_empty() { Switchboard.call(g, std.mem.replace(mut d.calls[g], [])) } }
+        }
+    }
+}
