@@ -8,9 +8,8 @@
 # annotations (HTTP routes, Nexus and protometa options). They don't affect the
 # wire format, so we strip them into a build copy and generate from that.
 #
-# What bproto writes then goes through split_oneof_readers.py, which works around
-# a bug that makes reading a history slow, and box_large_events.py, which makes an
-# event a third as large.
+# What bproto writes then goes through box_large_events.py, which makes an event a
+# third as large.
 #
 # bproto is Blood's protobuf compiler. The first run builds it from the Blood
 # release this workspace pins, into build/. Set BPROTO to use another.
@@ -60,7 +59,7 @@ check_code() {
   return "$stale"
 }
 # If bproto's code can't be changed so any more, the difference says why.
-{ python3 -I "$root/tools/split_oneof_readers.py" "$out/google/protobuf/gen" "$out/temporal/api/gen" "$out/temporal/server/api/gen" && python3 -I "$root/tools/box_large_events.py" "$out/temporal/api/gen"; } || { [ "$mode" != check ] || check_code || true; exit 1; }
+python3 -I "$root/tools/box_large_events.py" "$out/temporal/api/gen" || { [ "$mode" != check ] || check_code || true; exit 1; }
 [ "$mode" != check ] || check_code
 
 # The descriptor set: every message's field names and types, so tests can

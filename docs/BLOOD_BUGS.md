@@ -7,7 +7,7 @@ Bugs in Blood 0.0.30 that we ran into, as reports ready to file at [anomalyco/bl
 | [Values in a `Mutex` are never freed](#1-values-in-a-mutex-are-never-freed) | Tests on `--engine vm` run out of memory sooner |
 | [Memory for fibers is never given back](#2-memory-for-fibers-is-never-given-back) | The same, for tests with many short forks |
 | [A closure is refused in a layer](#3-a-closure-is-refused-in-a-layer) | `temporal.all` has to go in a function of its own, as [DEFINITIONS.md](DEFINITIONS.md) says |
-| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | `tools/split_oneof_readers.py` has to change what bproto writes. Without that, reading a history takes five times as long |
+| [A `match` clears room for every arm](#4-a-match-clears-room-for-every-arm) | Nothing since 0.0.29, whose bproto gives each arm a function of its own. Code of ours with such a `match` would be slow |
 | [Nothing says whether forks run at the same time](#5-nothing-says-whether-forks-run-at-the-same-time) | `has_threads` in `pkg/temporal/workflow_tasks.blood` compares a limit with 64, a number inside Blood |
 | [bsqlite plans the same SQL again on each call](#6-bsqlite-plans-the-same-sql-again-on-each-call) | A sixth of the server's CPU with a file. Statements could be kept by hand, but they are linear, so the stores would be harder to read |
 | [bsqlite refuses everything after a full disk](#7-bsqlite-refuses-everything-after-a-full-disk) | After a commit that fails, the server has to open its file again. It does (`Commits` in `pkg/temporal/server/sqlite/persistence.blood`), since its memory is then ahead of the file anyway |
@@ -275,7 +275,7 @@ Labels: `bug`, `compiler`
 Linux x86_64
 
 **Minimal reproduction**
-`python3 gen.py 60 > repro.blood` writes a function with 60 arms. Each takes the old payload out of the same field, changes it and puts it back. That is what bproto writes for a `oneof`.
+`python3 gen.py 60 > repro.blood` writes a function with 60 arms. Each takes the old payload out of the same field, changes it and puts it back. That is what bproto wrote for a `oneof` until 0.0.28.
 
 `package.blood`:
 
@@ -333,7 +333,7 @@ pub fn main() needs { std.sys.Stdio } fails { Bad } {
 
 With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
 
-In our case it is the reader of `HistoryEvent`, which bproto wrote for a `oneof` of 60 messages. A history of 2400 events, with 26 bytes each, takes 15 ms to read. With each arm in its own function it takes 2.8 ms. With what bproto of 0.0.26 wrote, gdb counted 62 calls of `memset` with 2,936 bytes for each event. Two fixes are possible: clear a temporary only in the arm that uses it, or have bproto write a function per arm.
+In our case it was the reader of `HistoryEvent`, which bproto wrote for a `oneof` of 60 messages. A history of 2400 events, with 26 bytes each, took 15 ms to read, and 2.8 ms with each arm in its own function. bproto has written it like that since 0.0.29. Other code still meets the bug. The fix is to clear a temporary only in the arm that uses it.
 
 **Cause**
 Seen in the machine code: the function begins with a row of `memset` calls, one per temporary, each as large as the field. Not traced in the compiler.
