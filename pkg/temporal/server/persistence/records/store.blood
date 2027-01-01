@@ -34,6 +34,12 @@
 /// seal: a former server may still be about to write that number,
 /// however long it has been paused.
 ///
+/// A namespace can go to a store of its own without a copy (`lend`). Runs never change, so
+/// two stores can name the same. The new one sees only the namespace in them, and has what it
+/// needs of them in runs of its own soon, by merging. The old one deletes them once neither has a use for
+/// them: it looks into the other's manifest for that. So each object is deleted by the store
+/// that wrote it and no other, and there is nothing that two servers have to agree on.
+///
 ///     manifest                the epoch, the runs, the logs since
 ///     log/<epoch>/<number>    changed records, or a seal
 ///     runs/<epoch>.<number>   a sorted run
@@ -91,6 +97,22 @@ namespace temporal.server.persistence.records
     EndForgotten
     /// The next server doesn't hear which namespaces are deleted.
     EndNotRead
+    /// A namespace goes to another store while the log still has something of it.
+    LentTooSoon
+    /// The store that lends a namespace still has it.
+    LentAndKept
+    /// A run that is lent is deleted once its own store has merged it.
+    LentDeleted
+    /// The next server takes runs that are lent for garbage.
+    LentSwept
+    /// Runs that are lent count as given back while the other store isn't there yet.
+    BackTooSoon
+    /// A store deletes what it was lent.
+    BorrowedDeleted
+    /// All in a run that is lent counts.
+    BorrowsAll
+    /// The other store doesn't hear up to where groups are deleted.
+    FloorsNotLent
 }
 
 @derive(Copy) pub struct Options {
@@ -130,6 +152,9 @@ namespace temporal.server.persistence.records
     /// It only looks at what runs have, and takes nothing. So does a server that is going to
     /// take the store soon (`Objects.Warmed`).
     pub only_looks: bool = false
+    /// Which of several stores in the bucket it is, each with a part of its own
+    /// (`temporal.server.persistence.objects.Objects.AtPlace`).
+    pub place: u64 = 0
     /// Whether it had the store and lost sight of the bucket. Then it takes the
     /// store again only if no other server has since.
     pub again: bool = false
@@ -198,6 +223,11 @@ pub shareable service Records {
     /// another server, which then has little of a log to read.
     fn write_out();
     fn is_written_out() -> bool;
+    /// Gives a namespace to the store at `to`, which is made for it and begins with the
+    /// records `with` too. From then on it is deleted here, and can't come back. To do that again after
+    /// a crash does what is left to do, and nothing if all was done. Only for the start of a server: it
+    /// waits for the bucket, and what is written meanwhile goes wrong.
+    fn lend(space: Vec<u8>, to: u64, with: Vec<Record>) fails { Lost };
     /// Whether work that can wait should: large merges, and reading ahead.
     fn ease(on: bool);
     /// Puts everything that has changed in the log, and gives it a number. If
@@ -250,6 +280,10 @@ pub shareable service Records {
     pub log_objects: u64
     /// How many groups are deleted up to somewhere.
     pub floors: u64
+    /// Of the runs, how many another store lends. Until there are none it can't lend itself.
+    pub borrowed: u64
+    /// How many it lends.
+    pub lent: u64
 }
 
 @derive(Copy, Eq, Show) pub enum JobKind { Write, Read }
@@ -259,6 +293,7 @@ pub enum Job {
     priv Flush(Snapshot)
     priv Merge(Merging)
     priv Sweep
+    priv TakeBack
     priv Fetch(Vec<Want>)
 }
 
@@ -428,6 +463,8 @@ struct State {
     priv wants_runs: bool = false
     /// The present log's objects before this are deleted.
     priv trimmed: u64 = 0
+    /// The stores that were lent something may be done with some of it.
+    priv asks_back: bool = false
     /// Objects that older servers left are still to be looked for.
     priv unswept: bool = true
     /// Older servers than this one left none.
@@ -676,7 +713,7 @@ fn take(nonce: u64, options: Options) -> State needs { temporal.server.persisten
 
 /// With what the runs have.
 fn State.on(move m: Manifest, move etag: str) -> State {
-    State { changed: std.bytes.Bytes.new(), changed_floors: Map.new(), floors: floors_of(m.floors.view_of()), epoch: m.epoch, nonce: m.nonce, etag, sent: Map.new(), arrived: Map.new(), sizes: Map.new(), left: Map.new(), left_before: Map.new(), swept: m.swept, manifest: m, indexes: Map.new(), blocks: Map.new(), misses: Map.new(), fetching: Map.new() }
+    State { changed: std.bytes.Bytes.new(), changed_floors: Map.new(), floors: floors_of(m.floors.view_of()), epoch: m.epoch, nonce: m.nonce, etag, sent: Map.new(), arrived: Map.new(), sizes: Map.new(), left: Map.new(), left_before: Map.new(), swept: m.swept, manifest: m, indexes: Map.new(), blocks: Map.new(), misses: Map.new(), fetching: Map.new(), asks_back: true }
 }
 
 /// The servers before this one left changes in their logs. A log ends at its
@@ -755,6 +792,7 @@ priv fn State.block(mut s: State, r: RunRef, n: u64) -> u64 fails { Missing } {
 
 /// What run `r` has by `key`.
 priv fn State.get_in(mut s: State, r: RunRef, key: [u8]) -> Option<Record> fails { Missing } {
+    if r.only is .Some(o) && Space.of(space_in(key)) != o { return .None }
     if !s.may_have(r, group_in(key))? { return .None }
     let (n, count) = if s.indexes.get_view(r.id) is .Some(x) { (x.block_for(key), x.blocks.len()) } else { (0u64, 0u64) }
     if n == count { return .None }
@@ -851,22 +889,29 @@ priv fn Sorted.head(m: Sorted, at: Spot, is_active: bool) -> Head { if !m.has(at
 
 /// The first record of `source` from `from` on.
 priv fn State.head(mut s: State, source: Source, from: [u8], is_one_group: bool, x: Sought) -> Head fails { Missing } {
+    if source is .Run(run) && run.range() is .Some((first, end)) {
+        if !is_before(from, end.view_of()) { return .Over }
+        // Nothing before the namespace counts, and a scan of one group isn't before it.
+        if is_before(from, first.view_of()) { return if is_one_group { .Over } else { s.head_of_run(run, first.view_of(), false, x)? } }
+    }
     match source {
         .Active => s.active.head(s.active.seek(from), true),
         .Writing => s.writing.head(s.writing.seek(from), false),
-        .Run(run) => {
-            // Of several groups, any can be there. Its index is needed all the same.
-            if !s.may_have(run, group_in(from))? && is_one_group { return .Over }
-            let first = if s.indexes.get_view(run.id) is .Some(index) { index.block_for(from) } else { 0 }
-            let .Some(block) = s.next_wanted(run, first, x) else { return .Over }
-            // The part before it comes first, so this may never be needed.
-            if (x.tallies || run.parts > 1) && s.indexes.get_view(run.id) is .Some(index) && !is_before(index.blocks[block].first.view_of(), from) { return .Before { run, block } }
-            let kept = s.block_to_scan(run, block, x)?
-            let at = s.blocks.values_view()[kept].block.seek(from)
-            // All of the block can be before `from`, and the next one isn't.
-            if at < s.blocks.values_view()[kept].block.len() { .InBlock { run, block, kept, at } } else { s.next_block(run, block, x)? }
-        },
+        .Run(run) => s.head_of_run(run, from, is_one_group, x)?,
     }
+}
+
+priv fn State.head_of_run(mut s: State, run: RunRef, from: [u8], is_one_group: bool, x: Sought) -> Head fails { Missing } {
+    // Of several groups, any can be there. Its index is needed all the same.
+    if !s.may_have(run, group_in(from))? && is_one_group { return .Over }
+    let first = if s.indexes.get_view(run.id) is .Some(index) { index.block_for(from) } else { 0 }
+    let .Some(block) = s.next_wanted(run, first, x) else { return .Over }
+    // The part before it comes first, so this may never be needed.
+    if (x.tallies || run.parts > 1) && s.indexes.get_view(run.id) is .Some(index) && !is_before(index.blocks[block].first.view_of(), from) { return .Before { run, block } }
+    let kept = s.block_to_scan(run, block, x)?
+    let at = s.blocks.values_view()[kept].block.seek(from)
+    // All of the block can be before `from`, and the next one isn't.
+    if at < s.blocks.values_view()[kept].block.len() { .InBlock { run, block, kept, at } } else { s.next_block(run, block, x)? }
 }
 
 priv fn State.next_block(mut s: State, run: RunRef, block: u64, x: Sought) -> Head fails { Missing } {
@@ -900,13 +945,13 @@ priv fn State.key_at(s: State, h: Head) -> Vec<u8> {
 
 /// How many records of each kind block `n` of `run` has, if all of them count: no
 /// other source has anything among them, and all are before the end.
-priv fn State.whole_tally(s: State, run: RunRef, n: u64, me: u64, heads: [Head], keys: [Vec<u8>], x: Sought) -> Option<Vec<Tally>> {
+priv fn State.whole_tally(s: State, run: RunRef, n: u64, me: u64, heads: [Head], keys: [Vec<u8>], upto: [u8]) -> Option<Vec<Tally>> {
     let index = s.indexes.get_view(run.id)?
     if index.blocks[n].tally.is_empty() { return .None }
     let is_last = n + 1 == index.blocks.len()
     // The first key after it, or its last.
     let end = if is_last { index.last.clone() } else { index.blocks[n + 1].first.clone() }
-    if is_before(x.upto.view_of(), end.view_of()) || (is_last && x.upto == end) { return .None }
+    if is_before(upto, end.view_of()) || (is_last && upto == end.view_of()) { return .None }
     for i in 0..heads.len {
         if i == me || heads[i] is .Over { continue }
         if is_before(keys[i].view_of(), end.view_of()) || (is_last && keys[i] == end) { return .None }
@@ -936,8 +981,13 @@ fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options)
     let is_one_group = group_in(from) == group_in(upto)
     if is_one_group && has_end(s.floors, from) { return out }
     let heads: Vec<Head> = []
+    // Up to where each source counts.
+    let ends: Vec<Vec<u8>> = []
     let misses = false
-    for source in s.sources_between(from[0], upto[0], options) { match try s.head(source, first.view_of(), is_one_group, x) { .Ok(h) => heads.push(h), .Err(_) => misses = true } }
+    for source in s.sources_between(from[0], upto[0], options) {
+        match try s.head(source, first.view_of(), is_one_group, x) { .Ok(h) => heads.push(h), .Err(_) => misses = true }
+        ends.push(if source is .Run(run) && run.range() is .Some((_, end)) && is_before(end.view_of(), upto) { end.clone() } else { x.upto.clone() })
+    }
     if misses { fail Missing {} }
     // Where each is. There can be many to pass that are deleted.
     let keys = [s.key_at(h) for h in heads]
@@ -945,13 +995,13 @@ fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options)
         let best: Option<u64> = .None
         for i in 0..heads.len() {
             if heads[i] is .Over { continue }
-            if !is_before(keys[i].view_of(), upto) { heads[i] = .Over; continue }
+            if !is_before(keys[i].view_of(), ends[i].view_of()) { heads[i] = .Over; continue }
             if best is .Some(b) && !is_before(keys[i].view_of(), keys[b].view_of()) { continue }
             best = .Some(i)
         }
         let .Some(b) = best else { break out }
         if heads[b] is .Before { run, block } {
-            if x.tallies && s.whole_tally(run, block, b, heads.view_of(), keys.view_of(), x) is .Some(all) {
+            if x.tallies && s.whole_tally(run, block, b, heads.view_of(), keys.view_of(), ends[b].view_of()) is .Some(all) {
                 for t in all { add_tally(mut out.tally, t) }
                 heads[b] = s.next_block(run, block, x)?
                 keys[b] = s.key_at(heads[b])
@@ -1159,7 +1209,7 @@ priv fn fetch_all(state: std.sync.Mutex<State>, parts: Vec<Vec<Want>>, options: 
     // One whose run is gone isn't needed. The next look goes elsewhere.
     let there: Vec<(Vec<Want>, u64, u64)> = []
     for p in parts { if state.with({ s => s.place_of(p) }) is .Some((at, len)) { there.push((p.clone(), at, len)) } }
-    let found = Requests.read_parts([(run_key(p[0].run), at, len) for (p, at, len) in there], options)
+    let found = Requests.read_parts([(run_key(p[0].run, options.place), at, len) for (p, at, len) in there], options)
     for i in 0..there.len() {
         let (wants, at, len) = there[i]
         match found[i] { .Ok(data) => take_in(state, wants, at, len, data)?, .Err(e) => fail e.clone() }
@@ -1168,7 +1218,7 @@ priv fn fetch_all(state: std.sync.Mutex<State>, parts: Vec<Vec<Want>>, options: 
 
 priv fn fetch_now(state: std.sync.Mutex<State>, wants: Vec<Want>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     let .Some((at, len)) = state.with({ s => s.place_of(wants) }) else { return }
-    take_in(state, wants, at, len, read_range(run_key(wants[0].run), at, len, options)?)?
+    take_in(state, wants, at, len, read_range(run_key(wants[0].run, options.place), at, len, options)?)?
 }
 
 /// Has `wants` in memory. `data` are the `len` bytes from `at` on of their run, or
@@ -1177,18 +1227,18 @@ priv fn take_in(state: std.sync.Mutex<State>, wants: Vec<Want>, at: u64, len: u6
     let id = wants[0].run
     let .Some(data) = data else {
         // Merged into another, and deleted.
-        if state.with({ s => s.manifest.runs.any { r => r.id == id } }) { fail Lost { message: "${run_key(id)} is missing", taken: false } }
+        if state.with({ s => s.manifest.runs.any { r => r.id == id } }) { fail Lost { message: "${run_key(id, id.place)} is missing", taken: false } }
         return
     }
-    if data.len() != len { fail corrupt(Corrupt { what: run_key(id) }) }
+    if data.len() != len { fail corrupt(Corrupt { what: run_key(id, id.place) }) }
     if wants[0].block == THE_INDEX {
-        let x = RunIndex.decode(data.clone(), run_key(id)) catch { c => fail corrupt(c) }
+        let x = RunIndex.decode(data.clone(), run_key(id, id.place)) catch { c => fail corrupt(c) }
         state.with { mut s => { s.fetched += 1; s.indexes.insert(id, x) } }
         return
     }
     for w in wants {
         let .Some((from, size)) = state.with({ s => s.place_of([w]) }) else { return }
-        let block = Block.decode(data.slice(from - at, from - at + size), run_key(id)) catch { c => fail corrupt(c) }
+        let block = Block.decode(data.slice(from - at, from - at + size), run_key(id, id.place)) catch { c => fail corrupt(c) }
         state.with { mut s => s.keep(w, block, size) }
     }
 }
@@ -1224,6 +1274,8 @@ priv fn bytes_in(records: [Record]) -> u64 {
 fn State.deletes_before(mut s: State, key: Vec<u8>) {
     if s.is_deleted(key.view_of()) { return }
     let group = group_in(key.view_of()).to_vec()
+    // The store that lends it has no use for its runs any more, and waits for us.
+    if key[0] == FLOORS && s.manifest.runs.any({ r => r.only == .Some(Space.of(space_in(key.view_of()))) }) { s.wants_runs = true }
     s.changed_floors.insert(group.clone(), key.clone())
     s.floors.insert(group, key.clone())
 }
@@ -1351,6 +1403,7 @@ priv fn State.next_job(mut s: State, kind: JobKind, options: Options) -> Option<
         return .Some(.Flush(std.mem.replace(mut s.snapshot, .None)?))
     }
     if s.unswept { s.unswept = false; return .Some(.Sweep) }
+    if s.asks_back { s.asks_back = false; if !s.manifest.lent.is_empty() { return .Some(.TakeBack) } }
     if options.merges && s.next_merge(options) is .Some(m) {
         let ids = [r.id for r in m.runs()]
         if m.is_large { s.in_large_merge = ids } else { s.in_merge = ids }
@@ -1418,13 +1471,14 @@ priv fn flush(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Options
     state.with { mut s => {
         s.in_flush = false
         s.finished = []
+        s.asks_back = true
         if went is .Err(e) && s.lost.is_none() { s.lost = .Some(e.clone()) }
     } }
 }
 
 priv fn write_run(state: std.sync.Mutex<State>, move w: RunWriter, id: ObjectId, table: u8, options: Options) -> RunRef needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     let (data, run, index) = w.finish(id, table)
-    write_new(run_key(id), data, options)?
+    write_new(run_key(id, options.place), data, options)?
     state.with { mut s => s.indexes.insert(id, index) }
     run
 }
@@ -1477,7 +1531,7 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         for r in records {
             // All that a table has may be deleted by now.
             if table is .Some(t) && t != r.key[0] && w.records > 0 {
-                runs.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), ObjectId { epoch, number }, t, options)?)
+                runs.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), ObjectId { place: options.place, epoch, number }, t, options)?)
                 number += 1
             }
             table = .Some(r.key[0])
@@ -1485,11 +1539,11 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         }
         continue
     }
-    if table is .Some(t) && w.records > 0 { runs.push(write_run(state, move w, ObjectId { epoch, number }, t, options)?) }
+    if table is .Some(t) && w.records > 0 { runs.push(write_run(state, move w, ObjectId { place: options.place, epoch, number }, t, options)?) }
     let finished = state.with { mut s => s.finished_runs(if options.bug == .FinishedTooEarly { s.floors.clone() } else { floors.clone() }, options) }
-    let garbage = [run_key(id) for id in finished]
+    let garbage: Vec<str> = []
     for p in logs { if p.upto is .Some(upto) { for n in p.from..upto + (if options.bug == .SealDeleted { 1 } else { 0 }) { garbage.push(log_key(p.epoch, n)) } } }
-    if options.bug == .DeletesEarly { delete(garbage) }
+    if options.bug == .DeletesEarly { delete(garbage); delete(state.with { s => s.no_longer_named(finished, options) }) }
     change_manifest(state, options, { mut m =>
         m.runs.retain { r => !finished.contains(r.id) }
         for x in runs { m.runs.push(x) }
@@ -1499,13 +1553,19 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
     state.with { mut s => s.drops_floors(snapshot.floors) }
     let (from, upto) = state.with { mut s => s.trim_log(snapshot.log_from) }
     for n in from..upto { garbage.push(log_key(epoch, n)) }
+    for k in state.with({ s => s.no_longer_named(finished, options) }) { garbage.push(k.clone()) }
     delete(garbage)
 }
 
 priv fn State.is_in_merge(s: State, r: RunRef) -> bool { s.in_merge.contains(r.id) || s.in_large_merge.contains(r.id) }
 
+/// The keys of those of `runs`, which this store has no use for any more, that it may delete.
+priv fn State.no_longer_named(s: State, runs: Vec<ObjectId>, options: Options) -> Vec<str> {
+    [run_key(id, options.place) for id in runs if (id.place == options.place || options.bug == .BorrowedDeleted) && (options.bug == .LentDeleted || !s.manifest.lent.any({ l => l.runs.any({ r => r.id == id }) }))]
+}
+
 /// Whether all keys of `r` are known to be of the same group.
-priv fn State.is_one_group(s: State, r: RunRef) -> bool { s.indexes.get_view(r.id) is .Some(x) && group_in(x.blocks[0].first.view_of()) == group_in(x.last.view_of()) }
+priv fn State.is_one_group(s: State, r: RunRef) -> bool { r.only.is_none() && s.indexes.get_view(r.id) is .Some(x) && group_in(x.blocks[0].first.view_of()) == group_in(x.last.view_of()) }
 
 /// The runs that have nothing but what `floors` delete. Their tables aren't
 /// merged until the manifest is without them. A merge that has one reads it still, so then it stays.
@@ -1513,6 +1573,7 @@ priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options
     let out: Vec<ObjectId> = []
     for r in s.manifest.runs {
         if s.is_in_merge(r) && options.bug != .FinishedWhileMerged { continue }
+        if r.range() is .Some((first, _)) { if has_end(floors, first.view_of()) { out.push(r.id) }; continue }
         let .Some(x) = s.indexes.get_view(r.id) else { continue }
         let (first, last) = (x.blocks[0].first.view_of(), x.last.view_of())
         if is_below(floors, last) && (s.is_one_group(r) || (space_in(first) == space_in(last) && has_end(floors, last))) { out.push(r.id) }
@@ -1523,6 +1584,7 @@ priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options
 
 /// Whether `r` can have anything of a namespace.
 priv fn State.may_have_space(s: State, r: RunRef, space: [u8]) -> bool {
+    if r.only is .Some(o) { return o == Space.of(space) }
     let .Some(x) = s.indexes.get_view(r.id) else { return true }
     let (from, upto) = space_range(r.table, space)
     for i in 0..x.blocks.len() {
@@ -1611,7 +1673,8 @@ priv fn State.next_merge(mut s: State, options: Options) -> Option<Merging> {
         let together = if s.floors.keys_view().any({ g => g[0] == table }) { std.num.min(QUEUES_TOGETHER, options.queues_together) } else { TOGETHER }
         let wholes = wholes_of(runs)
         // While that can't be done, what is newer is still merged as usual.
-        if s.is_mostly_deleted(runs) && s.can_merge(runs, options) { return .Some(s.merging(wholes, true, options)) }
+        // What is lent has to go back.
+        if (runs.any({ r => r.only.is_some() }) || s.is_mostly_deleted(runs)) && s.can_merge(runs, options) { return .Some(s.merging(wholes, true, options)) }
         // From the newest on, how many there are of its size.
         let largest: u64 = 0
         let first = wholes.len()
@@ -1640,14 +1703,14 @@ priv fn State.can_merge(s: State, runs: Vec<RunRef>, options: Options) -> bool {
     s.in_large_merge.is_empty() && !(s.is_eased && s.strain(options).runs < 50)
 }
 
-priv fn State.new_object(mut s: State) -> ObjectId {
+priv fn State.new_object(mut s: State, options: Options) -> ObjectId {
     s.next_object += 1
-    ObjectId { epoch: s.epoch, number: s.next_object - 1 }
+    ObjectId { place: options.place, epoch: s.epoch, number: s.next_object - 1 }
 }
 
 priv fn State.merging(mut s: State, wholes: Vec<Vec<RunRef>>, has_oldest: bool, options: Options) -> Merging {
     let bytes = wholes.fold(0u64, { n, w => n + run_bytes(w) })
-    Merging { wholes: wholes.clone(), has_oldest, is_large: bytes > options.merge_bytes, id: s.new_object() }
+    Merging { wholes: wholes.clone(), has_oldest, is_large: bytes > options.merge_bytes, id: s.new_object(options) }
 }
 
 /// Whether much of what `runs`, which are all of a table, have only says that
@@ -1685,34 +1748,37 @@ priv fn Cursor.has(mut c: Cursor, options: Options) -> bool needs { temporal.ser
         let part = if c.part is .Some(n) { n + 1 } else { 0 }
         if part >= c.parts.len() { return false }
         let r = c.parts[part]
-        let key = run_key(r.id)
+        let key = run_key(r.id, options.place)
         let data = read_range(key, r.index_at, r.bytes - r.index_at, options)? ?? fail Lost { message: "$key is missing", taken: false }
         let index = RunIndex.decode(data, key) catch { e => fail corrupt(e) }
         c.part = .Some(part)
-        c.blocks = index.blocks
+        // Of a run that is lent, those with the namespace. The first can begin before it.
+        let (first, end) = (if r.range() is .Some((from, _)) { index.block_for(from.view_of()) } else { 0 }, if r.range() is .Some((_, upto)) { index.blocks.find_index({ b => !is_before(b.first.view_of(), upto.view_of()) }) ?? index.blocks.len() } else { index.blocks.len() })
+        c.blocks = index.blocks.slice(std.num.min(first, end), end)
         c.next = 0
     }
     let first = c.next
     c.next = std.num.min(first + MERGE_BLOCKS, c.blocks.len())
     let from = c.blocks[first].at
     let len = c.blocks[c.next - 1].at + c.blocks[c.next - 1].len - from
-    let key = run_key(c.parts[c.part ?? 0].id)
+    let part = c.parts[c.part ?? 0]
+    let key = run_key(part.id, options.place)
     let data = read_range(key, from, len, options)? ?? fail Lost { message: "$key is missing", taken: false }
     if data.len() != len { fail corrupt(Corrupt { what: key }) }
     c.records = []
     c.at = 0
     for i in first..c.next {
         let b = c.blocks[i]
-        for r in move records_in(data.slice(b.at - from, b.at - from + b.len), key) catch { e => fail corrupt(e) } { c.records.push(move r) }
+        for r in move records_in(data.slice(b.at - from, b.at - from + b.len), key) catch { e => fail corrupt(e) } { if part.only.is_none() || part.only == .Some(Space.of(space_in(r.key.view_of()))) { c.records.push(move r) } }
     }
-    true
+    if c.records.is_empty() { c.has(options)? } else { true }
 }
 
 priv fn merge(state: std.sync.Mutex<State>, m: Merging, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
     let went = try merge_now(state, m, options)
     state.with { mut s => {
         if m.is_large { s.in_large_merge = [] } else { s.in_merge = [] }
-        if went is .Ok(_) { s.merges += 1 }
+        if went is .Ok(_) { s.merges += 1; s.asks_back = true }
         if went is .Err(e) && s.lost.is_none() { s.lost = .Some(e.clone()) }
     } }
 }
@@ -1743,22 +1809,92 @@ priv fn merge_now(state: std.sync.Mutex<State>, m: Merging, options: Options) ne
         if !is_needed || is_below(floors, r.key.view_of()) { continue }
         w.add(r)
         if w.size() < options.merge_bytes { continue }
-        let id = if made.is_empty() { m.id } else { state.with { mut s => s.new_object() } }
+        let id = if made.is_empty() { m.id } else { state.with { mut s => s.new_object(options) } }
         made.push(write_run(state, std.mem.replace(mut w, RunWriter.new()), id, runs[0].table, options)?)
         continue
     }
-    let dead = [run_key(r.id) for r in runs]
+    let dead = [r.id for r in runs]
     // Everything in them may have been deleted.
-    if w.records > 0 { made.push(write_run(state, move w, if made.is_empty() { m.id } else { state.with { mut s => s.new_object() } }, runs[0].table, options)?) }
+    if w.records > 0 { made.push(write_run(state, move w, if made.is_empty() { m.id } else { state.with { mut s => s.new_object(options) } }, runs[0].table, options)?) }
     for i in 0..made.len() { made[i].whole = m.id; made[i].parts = made.len() }
     if options.bug == .PartForgotten && made.len() > 1 { let _ = made.try_remove(made.len() - 1) }
-    if options.bug == .MergeDeletesEarly { delete(dead) }
+    if options.bug == .MergeDeletesEarly { delete(state.with { s => s.no_longer_named(dead, options) }) }
     change_manifest(state, options, { mut x =>
         let at = x.runs.find_index({ r => r.id == runs[0].id }) ?? 0
         x.runs.retain { r => !runs.any({ y => y.id == r.id }) }
         for i in 0..made.len() { if options.bug == .MergedIsNewest { x.runs.push(made[i]) } else { let _ = try x.runs.insert(at + i, made[i]) } }
     })?
-    delete(dead)
+    delete(state.with { s => s.no_longer_named(dead, options) })
+}
+
+// ---------------------------------------------------------------------------
+// Lending
+
+/// Gives a namespace to another store, or goes on with that (`Records.lend`).
+///
+/// With the manifest that says so, it has happened. Then the other store is made from what that
+/// says, which doesn't change any more, by this server or by any that comes after it.
+priv fn lend(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, space: Vec<u8>, to: u64, with: Vec<Record>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    if read(key_elsewhere(to, MANIFEST_KEY), options)?.is_some() { return }
+    if state.with({ s => s.lent_to(to).is_none() }) {
+        // Each has to know which stores use its runs.
+        if state.with({ s => s.manifest.runs.any({ r => r.only.is_some() }) }) { fail Lost { message: "a store can't lend what it was lent", taken: false } }
+        if options.bug != .LentTooSoon { write_all_out(state, bell, options)? }
+        let first_log = std.bytes.Bytes.new()
+        for r in with { put_record(mut first_log, r) }
+        let it = Space.of(space.view_of())
+        let (runs, floors) = state.with { s => ([RunRef { only: if options.bug == .BorrowsAll { .None } else { .Some(it) }, ..r } for r in s.manifest.runs if s.may_have_space(r, space.view_of())], [f.clone() for f in s.floors.values_view() if space_in(f.view_of()) == space.view_of()]) }
+        // Nothing is ever written there again, as in one that is deleted.
+        let end = end_of(space.view_of())
+        let l = Lent { space: it, to, runs, floors: if options.bug == .FloorsNotLent { [] } else { floors.clone() }, first_log: std.bytes.Bytes.into_vec(move first_log) }
+        change_manifest(state, options, { mut m =>
+            m.lent.push(l.clone())
+            if options.bug != .LentAndKept { m.floors.retain { f => space_in(f.view_of()) != space.view_of() }; m.floors.push(end.clone()) }
+        })?
+        if options.bug != .LentAndKept { state.with { mut s => { for f in floors { let _ = s.floors.remove(group_in(f.view_of()).to_vec()) }; s.floors.insert(group_in(end.view_of()).to_vec(), end.clone()) } } }
+    }
+    let .Some(l) = state.with({ s => s.lent_to(to) }) else { return }
+    begin_elsewhere(l, options)?
+}
+
+priv fn State.lent_to(s: State, to: u64) -> Option<Lent> { .Some(s.manifest.lent[s.manifest.lent.find_index({ l => l.to == to })?].clone()) }
+
+/// Has all changes in runs, and nothing in memory or the log.
+priv fn write_all_out(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    state.with { mut s => s.wants_runs = true }
+    let _ = cut_and_ring(state, bell, true, options)?
+    while state.with({ s => s.wants_runs || s.snapshot.is_some() || s.in_flush }) {
+        if state.with({ mut s => s.next_job(.Write, options) }) is .Some(job) { do_job(state, bell, job, options) } else { let _ = state.with { s => s.now_saved()? }; std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+/// Makes the store that `l` is lent to, if nobody has yet. It is as if it had had one server, which
+/// wrote one object to its log.
+priv fn begin_elsewhere(l: Lent, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    let _ = create(key_elsewhere(l.to, log_key(0, 0)), changes_object(l.first_log.view_of(), 0), options)?
+    let m = Manifest { epoch: 0, nonce: 0, runs: l.runs.clone(), floors: l.floors.clone(), logs: [LogPart { epoch: 0, from: 0, upto: .None }] }
+    let _ = create(key_elsewhere(l.to, MANIFEST_KEY), m.encode(), options)?
+}
+
+/// Looks which runs that were lent are of no more use to the others. Those never begin to use one
+/// again. What the next manifest doesn't name here either can go.
+priv fn take_back(state: std.sync.Mutex<State>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
+    let back: Vec<(u64, ObjectId)> = []
+    let over: Vec<u64> = []
+    for l in state.with({ s => s.manifest.lent.clone() }) {
+        let found = read(key_elsewhere(l.to, MANIFEST_KEY), options)?
+        // It isn't made yet.
+        if found.is_none() && options.bug != .BackTooSoon { continue }
+        let theirs: Vec<RunRef> = if found is .Some(o) { (Manifest.decode(o.data.clone()) catch { c => fail corrupt(c) }).runs } else { [] }
+        for r in l.runs { if !theirs.any({ x => x.id == r.id }) { back.push((l.to, r.id)) } }
+        if !l.runs.any({ r => theirs.any({ x => x.id == r.id }) }) { over.push(l.to) }
+    }
+    if back.is_empty() && over.is_empty() { return }
+    change_manifest(state, options, { mut m =>
+        for i in 0..m.lent.len() { let to = m.lent[i].to; m.lent[i].runs.retain { r => !back.any({ b => b.0 == to && b.1 == r.id }) } }
+        m.lent.retain { l => !over.contains(l.to) }
+    })?
+    delete(state.with { s => s.no_longer_named([b.1 for b in back if !s.manifest.runs.any({ r => r.id == b.1 })], options) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1768,18 +1904,20 @@ priv fn epoch_of(key: str, prefix: str) -> u64 { std.num.parse_u64(key[prefix.le
 
 /// Looks for objects of older servers that nobody needs: runs that were written
 /// before their server died, or deletes that failed. Once for each server, and
-/// only among those since the last that did.
+/// of logs only among those since the last that did.
 ///
 /// Seals stay, all of them. An old server that was only slow may still come to the number
 /// of one, and that has to end it. Which it will come to isn't always the first: whoever wants the store may
 /// have read an old manifest, and sealed the log where its server had already tidied up.
 priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     let (mine, from) = state.with { s => (s.epoch, s.swept) }
-    let runs = keys_after("runs/", "runs/${padded(from)}", options)?
+    // All of them: a server can die between a merge and the deletes, whatever age the runs are that it merged.
+    let runs = keys_after("runs/", "", options)?
     let logs = keys_after("log/", "log/${padded(from)}", options)?
     // Read after the lists. What was in use then and isn't now can go as well.
     let m = state.with { s => s.manifest.clone() }
-    let used = [run_key(r.id) for r in m.runs]
+    let used = [run_key(r.id, options.place) for r in m.runs]
+    if options.bug != .LentSwept { for l in m.lent { for r in l.runs { used.push(run_key(r.id, options.place)) } } }
     let garbage = [k.clone() for k in runs if epoch_of(k, "runs/") < mine && !used.contains(k)]
     for k in logs {
         let epoch = epoch_of(k, "log/")
@@ -1805,7 +1943,7 @@ priv fn State.usage(s: State) -> RecordsUsage {
     for x in s.indexes.values_view() { index_bytes += x.size() }
     // Runs can have what isn't in the log yet.
     let from = s.manifest.logs[s.manifest.logs.len() - 1].from
-    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, fetched_again: s.fetched_again, log_objects: std.num.max(s.next, from) - from, floors: s.floors.len() }
+    RecordsUsage { unsaved: s.cuts - s.saved, epoch: s.epoch, runs: s.manifest.runs.len(), run_bytes, flushes: s.flushes, merges: s.merges, cached_bytes: s.cached_bytes, index_bytes, fetched: s.fetched, fetched_again: s.fetched_again, log_objects: std.num.max(s.next, from) - from, floors: s.floors.len(), borrowed: s.manifest.runs.count({ r => r.only.is_some() }), lent: s.manifest.lent.fold(0u64, { n, l => n + l.runs.len() }) }
 }
 
 /// Cuts, and wakes whoever waits for a job.
@@ -1823,6 +1961,7 @@ priv fn do_job(state: std.sync.Mutex<State>, bell: std.sync.Mutex<std.sync.Share
         .Fetch(wants) => fetch(state, wants, options),
         // If the bucket gives no answer, the log says so too.
         .Sweep => { let _ = try sweep(state, options) },
+        .TakeBack => if (try take_back(state, options)) is .Err(e) && e.taken { state.with { mut s => if s.lost.is_none() { s.lost = .Some(e.clone()) } } },
     }
 }
 
@@ -1865,6 +2004,7 @@ pub layer Records.InBucket(options: Options): Records needs { temporal.server.pe
     fn strain() -> Strain { state.with { s => s.strain(options) } }
     fn write_out() { state.with { mut s => s.wants_runs = s.since_snapshot > 0 || s.changed.len() > 0 } }
     fn is_written_out() -> bool { state.with { s => !s.wants_runs && s.snapshot.is_none() && !s.in_flush } }
+    fn lend(space: Vec<u8>, to: u64, with: Vec<Record>) fails { Lost } { temporal.server.persistence.records.lend(state, bell, space, to, with, options)? }
     fn ease(on: bool) { state.with { mut s => s.is_eased = on } }
     fn cut() -> u64 fails { Lost } { cut_and_ring(state, bell, false, options)? }
     fn mark() -> u64 fails { Lost } { cut_and_ring(state, bell, true, options)? }
