@@ -59,6 +59,8 @@ priv const CALLBACK_TOKEN: str = "temporal-callback-token"
     scheduled_id: u64
     /// How many calls for the operation were over before.
     attempt: u64
+    /// It asks for the operation to be canceled.
+    is_cancel: bool = false
     /// The endpoint's name then.
     endpoint: str
     /// When nobody waits for the answer any more.
@@ -165,8 +167,23 @@ fn Transaction.cancel_operation(mut t: Transaction, command: Option<temporal.api
     if found is .None && !t.state.buffered.any({ b => ended_operation(b.event) == .Some(id) }) { return bad(cause, "requested cancelation for a non-existing or already completed operation with scheduled event ID of $id") }
     if found is .Some(i) && t.state.operations[i].cancel.is_some() { return bad(cause, "cancelation was already requested for an operation with scheduled event ID $id") }
     let requested_id = t.add(.NexusOperationCancelRequested, .NexusOperationCancelRequestedEventAttributes(temporal.api.history.v1.NexusOperationCancelRequestedEventAttributes { scheduled_event_id: id, workflow_task_completed_event_id: completed.to_i64() }))
-    if found is .Some(i) { t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id }) }
+    if found is .Some(i) {
+        t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id })
+        t.release_cancel(i)
+    }
     .None
+}
+
+/// Has the handler of operation `i` told that the workflow wants it canceled, if the
+/// workflow does and the operation has started.
+fn Transaction.release_cancel(mut t: Transaction, i: u64) {
+    let now = t.now
+    if !(t.state.operations[i].phase is .Started { .. }) { return }
+    let .Some(c) = t.state.operations[i].cancel else { return }
+    if !(c.phase is .Waiting) { return }
+    t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { phase: .Scheduled { due: now }, requested_at: .Some(now), ..c.clone() })
+    let id = t.state.operations[i].scheduled_id
+    t.transfer(.CancelOperation, "", id, 0)
 }
 
 fn operation_index(state: temporal.server.persistence.executions.MutableState, scheduled_id: u64) -> Option<u64> { state.operations.find_index { o => o.scheduled_id == scheduled_id } }
@@ -189,6 +206,20 @@ fn ended_operation(e: temporal.api.history.v1.HistoryEvent) -> Option<i64> {
 priv fn call_limit(o: temporal.server.persistence.executions.PendingOperation) -> Option<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> {
     if o.start_due() is .Some(at) { return .Some((at, .ScheduleToStart)) }
     if o.close_due() is .Some(at) { .Some((at, .ScheduleToClose)) } else { .None }
+}
+
+/// The same for a call that asks to cancel.
+priv fn cancel_limit(o: temporal.server.persistence.executions.PendingOperation) -> Option<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> {
+    let (run, whole) = (o.run_due(), o.close_due())
+    if whole is .Some(at) && !(run is .Some(first) && first < at) { return .Some((at, .ScheduleToClose)) }
+    if run is .Some(at) { .Some((at, .StartToClose)) } else { .None }
+}
+
+/// When the call to cancel that is due from `due` on is over, without an answer.
+priv fn cancel_over(o: temporal.server.persistence.executions.PendingOperation, due: std.time.Timestamp) -> std.time.Timestamp {
+    let end = temporal.internal.later(due, CALL_TIMEOUT)
+    if cancel_limit(o) is .Some((limit, _)) { end = std.num.min(end, limit) }
+    std.time.Timestamp { ns: end.ns - ANSWER_MARGIN.ns }
 }
 
 /// When the call that is due from `due` on is over, without an answer.
@@ -219,14 +250,22 @@ priv fn operation_due(o: temporal.server.persistence.executions.PendingOperation
         .Started { .. } => .None,
     }
     for (at, _) in operation_timeouts(o) { first = .Some(earliest_of(first, at)) }
+    if o.cancel is .Some(c) {
+        match c.phase { .Scheduled { due } => first = .Some(earliest_of(first, cancel_over(o, due))), .BackingOff { until } => first = .Some(earliest_of(first, until)), .Waiting | .Succeeded | .Failed => {} }
+    }
     first
 }
 
 priv fn earliest_of(a: Option<std.time.Timestamp>, b: std.time.Timestamp) -> std.time.Timestamp { if a is .Some(x) { std.num.min(x, b) } else { b } }
 
-/// The same for all the operations of a run.
+/// The same for all the operations of a run. Once it has closed, only its callbacks
+/// have anything left.
 fn next_due(state: temporal.server.persistence.executions.MutableState) -> Option<std.time.Timestamp> needs { Bugs } {
     let first: Option<std.time.Timestamp> = .None
+    if state.status != .Running {
+        for c in state.callbacks { if callback_due(c) is .Some(at) { first = .Some(earliest_of(first, at)) } }
+        return first
+    }
     for o in state.operations { if operation_due(o) is .Some(at) { first = .Some(earliest_of(first, at)) } }
     first
 }
@@ -242,12 +281,62 @@ fn Transaction.operations_due(mut t: Transaction, at: std.time.Timestamp) -> boo
         for x in operation_timeouts(o) { if x.0 <= at && !(over is .Some(first) && first.0 <= x.0) { over = .Some(x) } }
         let kind = if over is .Some((_, kind)) { Option.Some(kind) } else { no_time_left(o, at) }
         if kind is .Some(k) && !(o.phase is .Started { .. }) || over.is_some() { t.time_out_operation(o, kind ?? .Unspecified); continue }
+        if o.phase is .Started { .. } { t.cancel_due(i, at); continue }
         // A wait is over. Or nobody is making the call: a restart has lost it, or it wasn't allowed.
         t.state.operations[i].phase = .Scheduled { due: at }
         if !(Bugs.planted(.LostCallForgotten) && o.phase is .Scheduled { .. }) { t.transfer(.StartOperation, "", id, o.attempt) }
     }
     !due.is_empty()
 }
+
+/// Has the handler of operation `i` asked again to cancel, as the last try is over.
+priv fn Transaction.cancel_due(mut t: Transaction, i: u64, at: std.time.Timestamp) needs { Bugs } {
+    let o = t.state.operations[i].clone()
+    let .Some(c) = o.cancel else { return }
+    if cancel_limit(o) is .Some((limit, kind)) && limit.ns - at.ns < SHORTEST_CALL.ns { t.cancel_failed(i, no_time_to_cancel(kind)); return }
+    t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { phase: .Scheduled { due: at }, ..c.clone() })
+    t.transfer(.CancelOperation, "", o.scheduled_id, c.attempt)
+}
+
+/// The failure of a request to cancel for which there is no time.
+priv fn no_time_to_cancel(kind: temporal.api.enums.v1.TimeoutType) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure { message: "not enough time to execute another request before ${last_part("$kind", ".")} timeout", failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "CallError", non_retryable: true })) }
+}
+
+/// Notes that the handler was asked to cancel operation `i`, and whether it heard.
+priv fn Transaction.cancel_ended(mut t: Transaction, i: u64, failure: Option<temporal.api.failure.v1.Failure>) needs { Bugs } {
+    let o = t.state.operations[i].clone()
+    let .Some(c) = o.cancel else { return }
+    t.settle("")
+    t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel {
+        phase: if failure.is_some() { .Failed } else { .Succeeded }, attempt: c.attempt + 1, last_attempt_complete_time: .Some(t.now), last_failure: if failure is .Some(f) { temporal.server.persistence.executions.encode_failure(f) } else { [] }, ..c.clone()
+    })
+    let (scheduled_event_id, requested_event_id) = (o.scheduled_id.to_i64(), c.requested_id.to_i64())
+    let now = t.now
+    let e = match failure {
+        .None => arrived(now, .NexusOperationCancelRequestCompleted, .NexusOperationCancelRequestCompletedEventAttributes(temporal.api.history.v1.NexusOperationCancelRequestCompletedEventAttributes { scheduled_event_id, requested_event_id })),
+        .Some(f) => arrived(now, .NexusOperationCancelRequestFailed, .NexusOperationCancelRequestFailedEventAttributes(temporal.api.history.v1.NexusOperationCancelRequestFailedEventAttributes { scheduled_event_id, requested_event_id, failure: .Some(f.clone()) })),
+    }
+    t.arrive([temporal.api.history.v1.HistoryEvent { worker_may_ignore: true, ..e }])
+    t.ensure_workflow_task()
+}
+
+priv fn Transaction.cancel_failed(mut t: Transaction, i: u64, failure: temporal.api.failure.v1.Failure) needs { Bugs } { t.cancel_ended(i, .Some(failure.clone())) }
+
+/// Takes what came of a call that asks to cancel operation `i`.
+priv fn Transaction.cancel_answered(mut t: Transaction, i: u64, answer: OperationAnswer) needs { Bugs } {
+    let .Refused { failure } = answer else { t.cancel_ended(i, .None); return }
+    if !may_retry(failure) { t.cancel_failed(i, failure); return }
+    let .Some(c) = t.state.operations[i].cancel else { return }
+    let attempt = c.attempt + 1
+    t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel {
+        phase: .BackingOff { until: temporal.internal.later(t.now, call_backoff(attempt)) }, attempt, last_attempt_complete_time: .Some(t.now), last_failure: temporal.server.persistence.executions.encode_failure(failure), ..c.clone()
+    })
+}
+
+/// How long to wait after call number `attempt` has failed
+/// (`component.nexusoperations.retryPolicy` and `component.callbacks.retryPolicy`).
+fn call_backoff(attempt: u64) -> std.time.Duration { temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy { initial_interval: std.time.seconds(1), maximum_interval: .Some(std.time.seconds(3_600)) }, attempt) }
 
 // ---------------------------------------------------------------------------
 // How it ends
@@ -280,10 +369,9 @@ priv fn Transaction.end_operation(mut t: Transaction, scheduled_id: u64, event_t
 priv fn Transaction.back_off(mut t: Transaction, i: u64, failure: temporal.api.failure.v1.Failure) needs { Bugs } {
     let o = t.state.operations[i].clone()
     o.attempt += 1
-    let wait = temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy { initial_interval: std.time.seconds(1), maximum_interval: .Some(std.time.seconds(3_600)) }, o.attempt)
     o.last_attempt_complete_time = .Some(t.now)
     o.last_failure = temporal.server.persistence.executions.encode_failure(failure)
-    o.phase = .BackingOff { until: if Bugs.planted(.OperationRetriedAtOnce) { t.now } else { temporal.internal.later(t.now, wait) } }
+    o.phase = .BackingOff { until: if Bugs.planted(.OperationRetriedAtOnce) { t.now } else { temporal.internal.later(t.now, call_backoff(o.attempt)) } }
     t.state.operations[i] = o
 }
 
@@ -304,7 +392,7 @@ fn handler_failure(kind: str, message: str) -> temporal.api.failure.v1.Failure {
 }
 
 /// Takes what came of a call for operation `i`.
-priv fn Transaction.operation_answered(mut t: Transaction, i: u64, answer: OperationAnswer) needs { Bugs } {
+fn Transaction.operation_answered(mut t: Transaction, i: u64, answer: OperationAnswer) needs { Bugs } {
     let o = t.state.operations[i].clone()
     let (scheduled_event_id, request_id) = (o.scheduled_id.to_i64(), o.request_id.clone())
     match answer {
@@ -325,6 +413,7 @@ priv fn Transaction.operation_answered(mut t: Transaction, i: u64, answer: Opera
             let now = t.now
             t.arrive([temporal.api.history.v1.HistoryEvent { links: links_in(links), ..arrived(now, .NexusOperationStarted, .NexusOperationStartedEventAttributes(started)) }])
             t.ensure_workflow_task()
+            t.release_cancel(i)
         },
         .Failed { failure } => if failure.failure_info is .Some(.CanceledFailureInfo(_)) {
             t.end_operation(o.scheduled_id, .NexusOperationCanceled, .NexusOperationCanceledEventAttributes(temporal.api.history.v1.NexusOperationCanceledEventAttributes { scheduled_event_id, failure: operation_failure(o, failure), request_id }), [])
@@ -341,7 +430,7 @@ priv fn Transaction.operation_answered(mut t: Transaction, i: u64, answer: Opera
 // Calls
 
 /// Whether the call is under way.
-priv fn Queries.is_calling(qs: Queries, run_id: str, scheduled_id: u64) -> bool { qs.calls.any({ c => c.run_id == run_id && c.scheduled_id == scheduled_id }) }
+priv fn Queries.is_calling(qs: Queries, run_id: str, scheduled_id: u64, is_cancel: bool) -> bool { qs.calls.any({ c => c.run_id == run_id && c.scheduled_id == scheduled_id && c.is_cancel == is_cancel }) }
 
 /// Makes the call for the operation that event `scheduled_id` of `state`'s run
 /// scheduled, unless that is over, or the endpoint is out of order.
@@ -350,7 +439,7 @@ fn Queries.call_handler(mut qs: Queries, state: temporal.server.persistence.exec
     let .Some(i) = operation_index(state, scheduled_id) else { return }
     let o = state.operations[i].clone()
     let .Scheduled { due } = o.phase else { return }
-    if o.attempt != attempt || qs.is_calling(state.run_id, scheduled_id) { return }
+    if o.attempt != attempt || qs.is_calling(state.run_id, scheduled_id, false) { return }
     if no_time_left(o, now) is .Some(kind) {
         let t = qs.begin(state.run_id, now)?
         t.time_out_operation(o, kind)
@@ -377,6 +466,38 @@ fn Queries.call_handler(mut qs: Queries, state: temporal.server.persistence.exec
     qs.outgoing.push(OutgoingCall { call, endpoint_id: o.endpoint_id.clone(), request: request.encode(), operation_until: ends })
 }
 
+/// Asks the handler of an operation to cancel it, as `call_handler` calls it.
+fn Queries.ask_to_cancel(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, scheduled_id: u64, attempt: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    if state.status != .Running { return }
+    let .Some(i) = operation_index(state, scheduled_id) else { return }
+    let o = state.operations[i].clone()
+    let .Some(c) = o.cancel else { return }
+    let .Scheduled { due } = c.phase else { return }
+    if c.attempt != attempt || qs.is_calling(state.run_id, scheduled_id, true) { return }
+    if cancel_limit(o) is .Some((limit, kind)) && limit.ns - now.ns < SHORTEST_CALL.ns {
+        let t = qs.begin(state.run_id, now)?
+        t.cancel_failed(i, no_time_to_cancel(kind))
+        return qs.commit(move t)?
+    }
+    let e = event_at(qs.space.id, state, o.scheduled_batch_id, scheduled_id)?
+    let .Some(.NexusOperationScheduledEventAttributes(a)) = e.attributes else { fail error(.Internal, "event $scheduled_id of run ${state.run_id} schedules no Nexus operation") }
+    if !qs.breakers.allows(breaker_of(o.endpoint, true), now) { return }
+    let header = [temporal.api.nexus.v1.Request_HeaderEntry { key: h.key.clone(), value: h.value.clone() } for h in a.nexus_header]
+    // It gets there over HTTP, without a body.
+    for (key, value) in [("user-agent", "temporalio/server"), ("content-length", "0")] { header.push(temporal.api.nexus.v1.Request_HeaderEntry { key: key.clone(), value: value.clone() }) }
+    let request = temporal.api.nexus.v1.Request {
+        header, scheduled_time: .Some(temporal.internal.to_wire_timestamp(now)), capabilities: .Some(temporal.api.nexus.v1.Request_Capabilities { temporal_failure_responses: true }), endpoint: o.endpoint.clone(),
+        variant: .Some(.CancelOperation(temporal.api.nexus.v1.CancelOperationRequest { r#service: o.service_name.clone(), operation: o.operation.clone(), operation_id: o.token.clone(), operation_token: o.token.clone() })),
+    }
+    let call = OperationCall { namespace_id: qs.space.id.clone(), run_id: state.run_id.clone(), scheduled_id, attempt, is_cancel: true, endpoint: o.endpoint.clone(), until: cancel_over(o, due) }
+    qs.calls.push(call.clone())
+    qs.outgoing.push(OutgoingCall { call, endpoint_id: o.endpoint_id.clone(), request: request.encode(), operation_until: .None })
+}
+
+/// What `Breakers` has calls to an endpoint under. Those to cancel count by
+/// themselves.
+priv fn breaker_of(endpoint: str, is_cancel: bool) -> str { if is_cancel { "cancel $endpoint" } else { endpoint.clone() } }
+
 /// Says to whoever reports the end of an operation which one it was.
 @derive(Eq, Show, std.Json) priv struct CallbackToken { v: u64, d: str }
 
@@ -393,10 +514,16 @@ priv fn callback_token(namespace_id: str, state: temporal.server.persistence.exe
 fn Queries.call_answered(mut qs: Queries, call: OperationCall, answer: OperationAnswer, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
     let waited = qs.calls.any({ c => c == call })
     qs.calls.retain { c => c != call }
-    if waited { qs.breakers.called(call.endpoint, !(answer is .Refused { failure } && may_retry(failure)), now) }
+    if waited { qs.breakers.called(breaker_of(call.endpoint, call.is_cancel), !(answer is .Refused { failure } && may_retry(failure)), now) }
     let t = qs.begin(call.run_id, now)?
     let found = operation_index(t.state, call.scheduled_id)
     let .Some(i) = found else { qs.keep(move t); return }
+    if call.is_cancel {
+        let is_last = t.state.operations[i].cancel is .Some(c) && c.attempt == call.attempt && c.phase is .Scheduled { .. }
+        if t.state.status != .Running || !is_last { qs.keep(move t); return }
+        t.cancel_answered(i, answer)
+        return qs.commit(move t)?
+    }
     let same = t.state.operations[i].attempt == call.attempt && t.state.operations[i].phase is .Scheduled { .. } || Bugs.planted(.AnyAnswerCounts)
     if t.state.status != .Running || !same { qs.keep(move t); return }
     t.operation_answered(i, answer)
@@ -465,7 +592,16 @@ priv fn Queries.pending_operation_info(qs: Queries, o: temporal.server.persisten
         next_attempt_schedule_time: if o.phase is .BackingOff { until } { .Some(temporal.internal.to_wire_timestamp(until)) } else { .None },
         state: if is_blocked { .Blocked } else { match o.phase { .Scheduled { .. } => .Scheduled, .BackingOff { .. } => .BackingOff, .Started { .. } => .Started } },
         blocked_reason: if is_blocked { "The circuit breaker is open." } else { "" },
-        cancellation_info: if o.cancel.is_some() { .Some(temporal.api.workflow.v1.NexusOperationCancellationInfo {}) } else { .None },
+        cancellation_info: if o.cancel is .Some(c) { .Some(qs.cancellation_info(o, c)) } else { .None },
+    }
+}
+
+priv fn Queries.cancellation_info(qs: Queries, o: temporal.server.persistence.executions.PendingOperation, c: temporal.server.persistence.executions.OperationCancel) -> temporal.api.workflow.v1.NexusOperationCancellationInfo {
+    let is_blocked = c.phase is .Scheduled { .. } && qs.breakers.is_open(breaker_of(o.endpoint, true))
+    temporal.api.workflow.v1.NexusOperationCancellationInfo {
+        requested_time: c.requested_at.map { move at => temporal.internal.to_wire_timestamp(at) }, state: if is_blocked { .Blocked } else { c.phase.to_wire() }, attempt: c.attempt.to_i32(),
+        last_attempt_complete_time: c.last_attempt_complete_time.map { move at => temporal.internal.to_wire_timestamp(at) }, last_attempt_failure: temporal.server.persistence.executions.decode_failure(c.last_failure.view_of()),
+        next_attempt_schedule_time: if c.phase is .BackingOff { until } { .Some(temporal.internal.to_wire_timestamp(until)) } else { .None }, blocked_reason: if is_blocked { "The circuit breaker is open." } else { "" },
     }
 }
 
@@ -483,12 +619,59 @@ fn replay_operation(mut state: temporal.server.persistence.executions.MutableSta
             state.operations[i].attempt += 1
             state.operations[i].last_attempt_complete_time = .Some(at)
             state.operations[i].phase = .Started { at }
+            ask_again(mut state, i, now)
         },
-        .Some(.NexusOperationCancelRequestedEventAttributes(a)) => if operation_index(state, a.scheduled_event_id.to_u64()) is .Some(i) { state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id: e.event_id.to_u64() }) },
+        .Some(.NexusOperationCancelRequestedEventAttributes(a)) => if operation_index(state, a.scheduled_event_id.to_u64()) is .Some(i) {
+            state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id: e.event_id.to_u64() })
+            ask_again(mut state, i, now)
+        },
+        .Some(.NexusOperationCancelRequestCompletedEventAttributes(a)) => set_cancel(mut state, a.scheduled_event_id, .Succeeded, at),
+        .Some(.NexusOperationCancelRequestFailedEventAttributes(a)) => set_cancel(mut state, a.scheduled_event_id, .Failed, at),
         _ => {
             let .Some(id) = ended_operation(e) else { return false }
             state.operations.retain { o => o.scheduled_id != id.to_u64() }
         },
     }
     true
+}
+
+/// An operation of a run that a reset makes has started, and its cancellation was
+/// asked for: the handler is told (again).
+priv fn ask_again(mut state: temporal.server.persistence.executions.MutableState, i: u64, now: std.time.Timestamp) {
+    if state.operations[i].phase is .Started { .. } && state.operations[i].cancel is .Some(c) { state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { phase: .Scheduled { due: now }, requested_at: .Some(now), ..c.clone() }) }
+}
+
+priv fn set_cancel(mut state: temporal.server.persistence.executions.MutableState, scheduled_id: i64, phase: temporal.server.persistence.executions.CancelPhase, at: std.time.Timestamp) {
+    let .Some(i) = operation_index(state, scheduled_id.to_u64()) else { return }
+    if state.operations[i].cancel is .Some(c) { state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { phase, attempt: c.attempt + 1, last_attempt_complete_time: .Some(at), ..c.clone() }) }
+}
+
+/// Has every call made that the run's operations wait for, as after a reset.
+fn Transaction.call_again(mut t: Transaction) {
+    for o in t.state.operations.clone() {
+        if o.phase is .Scheduled { .. } { t.transfer(.StartOperation, "", o.scheduled_id, o.attempt) }
+        if o.cancel is .Some(c) && c.phase is .Scheduled { .. } { t.transfer(.CancelOperation, "", o.scheduled_id, c.attempt) }
+    }
+}
+
+/// Tells a run that a reset made what its base heard of an operation after that
+/// point, if the run has the same operation.
+fn Transaction.reapply_operation(mut t: Transaction, e: temporal.api.history.v1.HistoryEvent) needs { Bugs } {
+    let (id, request_id) = match e.attributes {
+        .Some(.NexusOperationStartedEventAttributes(a)) => (a.scheduled_event_id, a.request_id.clone()),
+        .Some(.NexusOperationCompletedEventAttributes(a)) => (a.scheduled_event_id, a.request_id.clone()),
+        .Some(.NexusOperationFailedEventAttributes(a)) => (a.scheduled_event_id, a.request_id.clone()),
+        .Some(.NexusOperationCanceledEventAttributes(a)) => (a.scheduled_event_id, a.request_id.clone()),
+        .Some(.NexusOperationTimedOutEventAttributes(a)) => (a.scheduled_event_id, a.request_id.clone()),
+        .Some(.NexusOperationCancelRequestCompletedEventAttributes(a)) => (a.scheduled_event_id, ""),
+        .Some(.NexusOperationCancelRequestFailedEventAttributes(a)) => (a.scheduled_event_id, ""),
+        _ => return,
+    }
+    let .Some(i) = operation_index(t.state, id.to_u64()) else { return }
+    if !request_id.is_empty() && t.state.operations[i].request_id != request_id || request_id.is_empty() && t.state.operations[i].cancel.is_none() { return }
+    let .Some(attributes) = e.attributes else { return }
+    let now = t.now
+    // As on Temporal's server, without its links.
+    t.arrive([temporal.api.history.v1.HistoryEvent { worker_may_ignore: e.worker_may_ignore, ..arrived(now, e.event_type, attributes.clone()) }])
+    let _ = replay_operation(mut t.state, e, 0, now, now)
 }

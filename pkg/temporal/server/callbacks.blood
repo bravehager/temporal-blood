@@ -1,0 +1,241 @@
+/// Completion callbacks: whom a workflow's end is reported to, as in Temporal's
+/// service/history/hsm/callbacks, service/frontend/nexus_completion_http_handler.go
+/// and service/history/hsm/nexusoperations/completion.go.
+///
+/// A handler that starts a workflow for a Nexus operation gives it the callback that
+/// came with the call. When the workflow closes, with no other run after it, the
+/// server tells the workflow that called how it went. That may be in another
+/// namespace. As by default on Temporal's server, a callback can't lead anywhere
+/// else.
+///
+/// 1. The write that closes the run makes its callbacks due, each with a `Callback`
+///    transfer task.
+/// 2. That task makes up the result (`Queries.make_callback`), and the server gives
+///    it to the other namespace (`Server.send_calls`).
+/// 3. The run notes how that went. If it may go better later, the run's timer task
+///    tries again.
+///
+/// A closed run has this left to do and nothing else. If a restart comes between the
+/// steps, the timer task finds a callback that is long due, and makes it again. The
+/// operation has ended then, and the callback fails, as it does on Temporal's server.
+namespace temporal.server
+
+/// The most callbacks of a run (`callback.maxPerExecution` and
+/// `system.maxCallbacksPerWorkflow`), and the longest URL and header of one
+/// (`frontend.callbackURLMaxLength`, `frontend.callbackHeaderMaxLength`).
+priv const MAX_CALLBACKS: u64 = 2_000
+priv const MAX_CALLBACK_URL: u64 = 1_000
+priv const MAX_CALLBACK_HEADER: u64 = 8_192
+
+/// The header with the token of what the handler has started, if it gave one.
+priv const OPERATION_TOKEN: str = "nexus-operation-token"
+
+/// A result on its way to the workflow that waits for it.
+struct OutgoingResult {
+    run_id: str
+    callback_id: str
+    attempt: u64
+    header: Vec<(str, str)>
+    answer: OperationAnswer
+    /// The run that did it, and when that began: for a caller that hasn't heard of
+    /// its start.
+    link: temporal.api.nexus.v1.Link
+    started_at: std.time.Timestamp
+}
+
+/// Why a callback failed.
+@derive(Eq, Show) struct CallbackError { message: str, may_retry: bool }
+
+// ---------------------------------------------------------------------------
+// Taking them
+
+/// Checks the callbacks of a start, and gives them with their headers' names in
+/// small letters.
+fn checked_callbacks(all: Vec<temporal.api.common.v1.Callback>) -> Vec<temporal.api.common.v1.Callback> fails { temporal.Error } {
+    if all.len() > MAX_CALLBACKS { fail error(.InvalidArgument, "cannot attach more than $MAX_CALLBACKS callbacks to an execution") }
+    let out: Vec<temporal.api.common.v1.Callback> = []
+    for c in all {
+        let to = match c.variant {
+            .Some(.Nexus(x)) => x.clone(),
+            .Some(.NexusHandler(_)) => fail error(.InvalidArgument, "nexus_handler callbacks are not enabled for this execution type"),
+            .Some(.Internal(_)) | .None => fail error(.Internal, "${grpc.Code.Unimplemented}: unknown callback variant: <nil>"),
+        }
+        if to.url.len() > MAX_CALLBACK_URL { fail error(.InvalidArgument, "invalid url: url length longer than max length allowed of $MAX_CALLBACK_URL") }
+        if to.url != CALLBACK_URL {
+            let is_web = scheme_of(to.url) is "http" | "https"
+            fail error(.InvalidArgument, if is_web { "invalid url: url does not match any configured callback address: ${to.url}" } else { "invalid url: unknown scheme: ${to.url}" })
+        }
+        let size: u64 = 0
+        for i in 0..to.header.len() {
+            size += to.header[i].key.len() + to.header[i].value.len()
+            to.header[i].key = to.header[i].key.lower()
+        }
+        if size > MAX_CALLBACK_HEADER { fail error(.InvalidArgument, "invalid header: header size longer than max allowed size of $MAX_CALLBACK_HEADER") }
+        out.push(temporal.api.common.v1.Callback { variant: .Some(.Nexus(to)), links: c.links.clone() })
+    }
+    out
+}
+
+/// Notes the callbacks that came with request `request_id`. Those of the start
+/// itself have a different kind of ID.
+fn add_callbacks(mut state: temporal.server.persistence.executions.MutableState, all: Vec<temporal.api.common.v1.Callback>, request_id: str, attached: bool, now: std.time.Timestamp) {
+    for i in 0..all.len() {
+        let .Some(.Nexus(to)) = all[i].variant else { continue }
+        state.callbacks.push(temporal.server.persistence.executions.CompletionCallback {
+            id: if attached { "cb-$request_id-$i" } else { "0-1-$i" }, url: to.url.clone(), header: [(h.key.clone(), h.value.clone()) for h in to.header], request_id: request_id.clone(), registered: now,
+        })
+    }
+}
+
+/// Fails if the run would have too many callbacks with `more`.
+fn check_room_for_callbacks(state: temporal.server.persistence.executions.MutableState, more: u64) fails { temporal.Error } {
+    let has = state.callbacks.len()
+    if has + more > MAX_CALLBACKS { fail error(.FailedPrecondition, "cannot attach more than $MAX_CALLBACKS callbacks to a workflow ($has callbacks already attached)") }
+}
+
+fn callback_on_wire(c: temporal.server.persistence.executions.CompletionCallback) -> temporal.api.common.v1.Callback {
+    temporal.api.common.v1.Callback { variant: .Some(.Nexus(temporal.api.common.v1.Callback_Nexus { url: c.url.clone(), header: [temporal.api.common.v1.Callback_Nexus_HeaderEntry { key: k.clone(), value: v.clone() } for (k, v) in c.header] })) }
+}
+
+fn described_callbacks(state: temporal.server.persistence.executions.MutableState) -> Vec<temporal.api.workflow.v1.CallbackInfo> {
+    [temporal.api.workflow.v1.CallbackInfo {
+        callback: .Some(callback_on_wire(c)), trigger: .Some(temporal.api.workflow.v1.CallbackInfo_Trigger { variant: .Some(.WorkflowClosed(temporal.api.workflow.v1.CallbackInfo_WorkflowClosed {})) }),
+        registration_time: .Some(temporal.internal.to_wire_timestamp(c.registered)), attempt: c.attempt.to_i32(), last_attempt_complete_time: c.last_attempt_complete_time.map { move at => temporal.internal.to_wire_timestamp(at) },
+        last_attempt_failure: c.failure(), next_attempt_schedule_time: if c.phase is .BackingOff { until } { .Some(temporal.internal.to_wire_timestamp(until)) } else { .None }, request_id: c.request_id.clone(),
+        state: match c.phase { .Standby => .Standby, .Scheduled { .. } => .Scheduled, .BackingOff { .. } => .BackingOff, .Succeeded => .Succeeded, .Failed => .Failed },
+    } for c in state.callbacks]
+}
+
+// ---------------------------------------------------------------------------
+// When the run closes
+
+/// Makes the callbacks of a run due that has just closed, unless another run goes on
+/// for it: that has them then.
+fn Transaction.release_callbacks(mut t: Transaction) needs { Bugs } {
+    if t.state.callbacks.is_empty() || t.state.status == .Running || t.is_replaced || !t.state.new_execution_run_id.is_empty() && !Bugs.planted(.ContinuedRunReports) { return }
+    for i in 0..t.state.callbacks.len() {
+        if !(t.state.callbacks[i].phase is .Standby) { continue }
+        t.state.callbacks[i].phase = .Scheduled { due: t.now }
+        t.transfer(.Callback, "", i + 1, 0)
+    }
+}
+
+/// When the last call of a callback that is due is over.
+priv fn callback_due(c: temporal.server.persistence.executions.CompletionCallback) -> Option<std.time.Timestamp> {
+    match c.phase { .Scheduled { due } => .Some(temporal.internal.later(due, CALL_TIMEOUT)), .BackingOff { until } => .Some(until), .Standby | .Succeeded | .Failed => .None }
+}
+
+/// Makes the callbacks again whose time has come at `at`.
+fn Transaction.callbacks_due(mut t: Transaction, at: std.time.Timestamp) -> bool {
+    let any = false
+    for i in 0..t.state.callbacks.len() {
+        if !(callback_due(t.state.callbacks[i]) is .Some(when) && when <= at) { continue }
+        t.state.callbacks[i].phase = .Scheduled { due: at }
+        t.transfer(.Callback, "", i + 1, t.state.callbacks[i].attempt)
+        any = true
+    }
+    any
+}
+
+priv fn first_of(result: Option<temporal.api.common.v1.Payloads>) -> temporal.api.common.v1.Payload { if result is .Some(r) && r.payloads.len() > 0 { r.payloads[0].clone() } else { no_result() } }
+
+/// What a closed run's last event says of an operation that it did.
+priv fn result_in(e: temporal.api.history.v1.HistoryEvent) -> OperationAnswer fails { temporal.Error } {
+    match e.attributes {
+        .Some(.WorkflowExecutionCompletedEventAttributes(a)) => .Completed { result: first_of(a.result), links: [] },
+        .Some(.WorkflowExecutionFailedEventAttributes(a)) => .Failed { failure: a.failure.clone() ?? temporal.api.failure.v1.Failure {} },
+        .Some(.WorkflowExecutionCanceledEventAttributes(a)) => .Failed { failure: temporal.api.failure.v1.Failure { message: "operation canceled", failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo { details: a.details.clone() })) } },
+        .Some(.WorkflowExecutionTerminatedEventAttributes(_)) => .Failed { failure: temporal.api.failure.v1.Failure { message: "operation terminated", failure_info: .Some(.TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo {})) } },
+        .Some(.WorkflowExecutionTimedOutEventAttributes(_)) => .Failed { failure: temporal.api.failure.v1.Failure { message: "operation exceeded internal timeout", failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo {})) } },
+        _ => fail error(.Internal, "invalid workflow execution status: ${e.event_type}"),
+    }
+}
+
+/// Puts the result of `state`'s run on its way, if its callback number `n` still has
+/// to be made.
+fn Queries.make_callback(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, n: u64, attempt: u64) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if n == 0 || n > state.callbacks.len() { return }
+    let c = state.callbacks[n - 1].clone()
+    if !(c.phase is .Scheduled { .. }) || c.attempt != attempt { return }
+    let events = temporal.server.persistence.executions.Executions.read_events(qs.space.id, state.history_branch(), state.last_first_event_id, state.next_event_id) catch { e => fail error_from_executions(e) }
+    if events.is_empty() { fail error(.Internal, "run ${state.run_id} has no last event") }
+    let attached = state.attached(c.request_id)
+    let link = if attached { link_to_request(qs.space.name, state.workflow_id, state.run_id, c.request_id, .WorkflowExecutionOptionsUpdated) } else { link_to_event(qs.space.name, state.workflow_id, state.run_id, 1, .WorkflowExecutionStarted) }
+    qs.results.push(OutgoingResult { run_id: state.run_id.clone(), callback_id: c.id.clone(), attempt, header: c.header.clone(), answer: result_in(events[events.len() - 1])?, link, started_at: state.start_time })
+}
+
+/// Notes how a callback went.
+fn Queries.callback_made(mut qs: Queries, x: OutgoingResult, went: Option<CallbackError>, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.load(x.run_id, now)?
+    let .Some(i) = t.state.callbacks.find_index({ c => c.id == x.callback_id && c.attempt == x.attempt && c.phase is .Scheduled { .. } }) else { qs.keep(move t); return }
+    let attempt = x.attempt + 1
+    t.state.callbacks[i].attempt = attempt
+    t.state.callbacks[i].last_attempt_complete_time = .Some(now)
+    t.state.callbacks[i].last_failure = if went is .Some(e) { e.message.clone() } else { "" }
+    let once = Bugs.planted(.CallbackTriedOnce)
+    t.state.callbacks[i].phase = match went {
+        .None => .Succeeded,
+        .Some(e) if e.may_retry && !once => .BackingOff { until: temporal.internal.later(now, call_backoff(attempt)) },
+        .Some(_) => .Failed,
+    }
+    qs.commit(move t)?
+}
+
+// ---------------------------------------------------------------------------
+// At the workflow that called
+
+/// The operation that a callback's header names.
+priv fn completion_in(header: Vec<(str, str)>) -> Option<temporal.server.api.token.v1.NexusOperationCompletion> {
+    let .Some((_, text)) = header.find({ h => h.0 == CALLBACK_TOKEN }) else { return .None }
+    let token = std.json.decode<CallbackToken>(text) catch { std.json.Bad { .. } => return .None }
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(token.d).view_of(), .Url) catch { std.Malformed { .. } => return .None }
+    let done = temporal.server.api.token.v1.NexusOperationCompletion.decode(data.view_of(), proto.Options.standard()) catch { proto.Error { .. } => return .None }
+    if token.v != 1 || done.request_id.is_empty() { .None } else { .Some(done) }
+}
+
+/// Tells whoever called of a result.
+fn Server.report(mut s: Server, x: OutgoingResult, now: std.time.Timestamp) -> Option<CallbackError> needs { temporal.server.persistence.executions.Executions, Bugs, Dispatch } {
+    let .Some(done) = completion_in(x.header) else { return .Some(CallbackError { message: "handler error (BAD_REQUEST): invalid callback token", may_retry: false }) }
+    let .Some(i) = s.place_of_id(done.namespace_id) else { return .Some(CallbackError { message: "handler error (NOT_FOUND): namespace ${std.json.encode(done.namespace_id)} not found", may_retry: false }) }
+    s.wake(i)
+    let token = if x.header.find({ h => h.0 == OPERATION_TOKEN }) is .Some((_, v)) { v.clone() } else { "" }
+    let went = try s.spaces[i].between_runs { mut q => try q.complete_operation(done, token, x, now) }
+    match went {
+        .Ok(_) => .None,
+        .Err(e) if e.kind == .NotFound => .Some(CallbackError { message: "handler error (NOT_FOUND): ${e.message}", may_retry: false }),
+        .Err(e) => .Some(CallbackError { message: "handler error (UNAVAILABLE): ${e.message}", may_retry: true }),
+    }
+}
+
+/// Ends the operation that `done` names with the result `x`. If its run was reset,
+/// the operation is in the workflow's current run.
+priv fn Queries.complete_operation(mut qs: Queries, done: temporal.server.api.token.v1.NexusOperationCompletion, token: str, x: OutgoingResult, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let id = ""
+    if done.r#ref is .Some(r) && !r.path.is_empty() { id = r.path[0].id.clone() }
+    let scheduled_id = (try std.num.parse_u64(id)).ok() ?? 0
+    let went = try qs.complete_in(done.run_id, scheduled_id, done.request_id, token, x, now)
+    if went is .Err(e) && e.kind == .NotFound && e.message != OTHER_OPERATION && !Bugs.planted(.ResultMissesReset) {
+        return qs.complete_in(current_run(qs.space.id, done.workflow_id)?, scheduled_id, done.request_id, token, x, now)?
+    }
+    went?
+}
+
+/// The run has an operation there, but another.
+priv const OTHER_OPERATION: str = "operation not found"
+
+priv fn Queries.complete_in(mut qs: Queries, run_id: str, scheduled_id: u64, request_id: str, token: str, x: OutgoingResult, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.begin(run_id, now)?
+    let found = operation_index(t.state, scheduled_id)
+    let wrong = if t.state.status != .Running { "workflow execution already completed" } else {
+        match found { .None => "stale reference: state machine not found: ${temporal.server.persistence.executions.OPERATIONS}:$scheduled_id", .Some(i) => if t.state.operations[i].request_id == request_id { "" } else { OTHER_OPERATION } }
+    }
+    if !wrong.is_empty() { qs.keep(move t); fail error(.NotFound, wrong) }
+    let i = found ?? 0
+    // The result can be faster than the handler's answer.
+    if !(t.state.operations[i].phase is .Started { .. }) {
+        let started = temporal.api.history.v1.NexusOperationStartedEventAttributes { scheduled_event_id: scheduled_id.to_i64(), operation_id: token.clone(), operation_token: token.clone(), request_id: request_id.clone() }
+        t.arrive([temporal.api.history.v1.HistoryEvent { links: links_in([x.link.clone()]), ..arrived(x.started_at, .NexusOperationStarted, .NexusOperationStartedEventAttributes(started)) }])
+    }
+    t.operation_answered(i, x.answer)
+    qs.commit(move t)?
+}
