@@ -243,7 +243,7 @@ Two things aren't covered. Workers are all gone or all there, so you can't test 
 | An activity fails before it does anything, or after its work. `simulate` does this only if asked | The activity runs again after a backoff, or fails for good if it has no attempt left |
 | A worker crashes or is slow during a workflow task | The workflow replays from its history. Local activities that have ended in that task run again |
 | An RPC fails, or succeeds and loses the reply | Retries, some of them of calls that worked |
-| The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID |
+| The server restarts, and loses the updates no worker has accepted | The client sends the update again, with the same ID. One that was to start its workflow finds it started |
 | A database call fails, or succeeds and reports failure | The same, inside the server |
 | History can't reach matching, or the other way around, or the answer is lost | A task comes late, or times out although no worker had it |
 | Timers fire late | More time has passed than the workflow asked for |
@@ -591,7 +591,33 @@ Each look is a query, and each step takes time to simulate. In the `each_*` func
 - A query is answered as by Temporal's server: with the state after all that the workflow has been told, and also once it has closed. While the workflow's tasks keep failing, or no worker is there, Temporal refuses a query, and it drops an update if the task fails that has it. The simulated client then asks again.
 - A signal that comes after the workflow has closed fails with `NotFound`. A test in which that can happen has to expect it. If `each_termination` or `each_cancellation` stopped the workflow, a late signal does nothing instead, since your client can't know of that. An update or `result()` still says what happened.
 - `h.handle.send_update(..)` doesn't wait, so several updates can be open at once. Ask its handle for the `result()` later. If the server loses the update, it is sent again.
-- The client can't start, terminate, reset, describe or list workflows.
+- `temporal.Client.execute_update_with_start_workflow` can start the workflow that you test, if it is the client's first call and has the same workflow ID. See [below](#when-an-update-starts-the-workflow).
+- The client can't start a workflow in another way, and can't terminate, reset, describe or list workflows.
+
+### When an update starts the workflow
+
+If the client's first call is an update-with-start, that call starts the workflow. The workflow's input is the one in the call:
+
+```blood
+test "a client's update starts the workflow" {
+    provide { Shop } {
+        let end = temporal.testing.execute_locally_with_client(tab_workflow, temporal.NoValue {}, { h =>
+            temporal.Client.execute_update_with_start_workflow(tab_workflow, temporal.NoValue {}, TabWorkflow.updates().buy, "tea", id: h.handle.workflow_id.clone(), task_queue: "shop", id_conflict_policy: .UseExisting)?
+            h.close()?
+            h.result()?
+        })?
+        assert end == "tea"
+    }
+}
+```
+
+The faults are those of the other calls. The answer can be lost, and the call is made again. The server can lose the update, and the workflow is there without it until the client asks again. In `simulate_with_client`, somebody else has started the workflow first in half of the runs. So `.Fail` can fail with `AlreadyExists`, as it can for a real client.
+
+Once the workflow has closed, the same call starts it again. If the client returns without having started it, the test fails with a `temporal.Failure` of the kind `WorkflowNotStarted`.
+
+[update_with_start_tests.blood](../pkg/temporal/testing/update_with_start_tests.blood) has more.
+
+### What a client can't do here
 
 The client is one sequence of calls. It works only inside the closure, and an activity can't use it. A function of your own that calls `temporal.testing.sleep` needs `temporal.testing.Simulation`. One that takes the client itself as a closure and passes it on doesn't compile, as Blood lets no closure that can fail through a second function here. Write such a client as a function, and call it in the closure: `{ h => follow(h)? }`.
 
@@ -740,7 +766,7 @@ Four things make a difference on your side:
 
 ### Simulation
 
-`tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
+`tests/sim.blood` runs 16 workflows at once on three workers, with a client that starts, signals, updates, queries and cancels them, sometimes with an update that starts its workflow, and an operator that terminates and resets them. One of them has signal handlers that wait, branches, and a scope that cancels its own activities. Another gets new code, behind a patch, while it runs: the workers change over one after another, so for a while a run meets both versions. Another has local activities that fail, take too long, or outlast their workflow task. Another continues as new after every signal and update it gets. It draws every choice from one tape, so `pkg/verify` can repeat a run and shrink a failure to the faults that matter.
 
 A restart is of the whole server, or of its history or matching service alone. History has one to three shards.
 
@@ -765,6 +791,7 @@ Every run is checked for these:
 - An attempt isn't handed out after its schedule-to-start timeout, and none starts or completes after the schedule-to-close timeout.
 - The result of a local activity comes from an attempt that a worker made in time. A worker makes each attempt once, waits before a retry, and starts none after the schedule-to-close timeout.
 - An update runs once for its ID, however often it is sent. An accepted one completes once, or the run closes. A rejected one leaves nothing in history.
+- An update that is sent with a start finds a run or starts one, as the ID policies say. However often it is sent, it starts no second run, and a completed one starts none.
 - Runs that follow one another say so, and name the first of them. A run that continues as new waits as long as it was asked to, and no signal or update is lost between two runs.
 - A run that a signal started has it before its first workflow task, and the run before it doesn't have that signal.
 - A query changes nothing, and its answer reflects every signal acknowledged before it.
@@ -932,7 +959,7 @@ The stores in memory and those in SQLite run the same simulation from the same t
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
 
-Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`), for changing the options of an open workflow (`tests/option_scenarios.blood`) and for deleting workflows (`tests/deletion_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
+Temporal's histories are recorded in `tests/fixtures/conformance`, so the everyday test run needs no server. The `.pb` file is the recording and the `.txt` file shows it as text. A `.replies.txt` file has the server's answers to queries and to other calls that matter. The scenarios are ordinary workflows (timers, parallel activities, signals, retries, races) and the ways they go wrong: retries running out, a failing worker, an invalid command, a termination while a worker holds the task, and a history longer than one page. The scenarios for cancellation and activity timeouts have no workflow code: the test sends the commands itself (`tests/cancellation_scenarios.blood`, `tests/timeout_scenarios.blood`), and so do those for markers and search attributes (`tests/marker_scenarios.blood`), for changing the options of an open workflow (`tests/option_scenarios.blood`) and for deleting workflows (`tests/deletion_scenarios.blood`). So do most of those for updates, which also send the server wrong requests and answers (`tests/update_scenarios.blood`), all of those for updates that start their workflow (`tests/update_with_start_scenarios.blood`), and one of the two in `tests/local_activity_scenarios.blood`. The other one runs local activities with our SDK.
 
 Temporal hands out tasks in no fixed order, so the replay follows the order in the recording. The question is whether our server can produce exactly the history Temporal did.
 

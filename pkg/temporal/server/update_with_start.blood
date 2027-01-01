@@ -1,0 +1,168 @@
+/// An update that starts the workflow if it isn't running (`ExecuteMultiOperation`), as
+/// Temporal's frontend service checks the request and its history service
+/// carries it out (service/history/api/multioperation).
+///
+/// The run it starts has the update in memory before anyone can see the run.
+/// Like every update that no worker has accepted, it isn't stored. After a crash
+/// the run may be there without it. The client's next try has the same request
+/// ID, so it finds that run and gives it the update.
+namespace temporal.server
+
+/// The start of an update-with-start, while a client waits for the update.
+struct StartBeside {
+    start: CheckedStart
+    /// What came of it.
+    response: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse
+    /// The run that was open closed without taking the update, and the server
+    /// has done all of it once more.
+    again: bool = false
+}
+
+/// The run that has the update, and the `RunMemory` that has it if it isn't stored.
+priv struct Placed {
+    priv run_id: str
+    priv memory: u64 = 0
+    priv response: temporal.api.workflowservice.v1.StartWorkflowExecutionResponse
+}
+
+// ---------------------------------------------------------------------------
+// Failures
+
+/// How an operation went that didn't fail itself.
+priv fn aborted() -> temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+    temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+        code: grpc.Code.Aborted.to_u8().to_i32(), message: "Operation was aborted.",
+        details: [google.protobuf.Any { type_url: temporal.internal.OPERATION_ABORTED, value: temporal.api.failure.v1.MultiOperationExecutionAborted {}.encode() }],
+    }
+}
+
+priv fn status_of(e: temporal.Error) -> temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {
+    let s = temporal.internal.Error.to_status(e)
+    let details = if s.details() is .Some(d) { [google.protobuf.Any { type_url: x.type_url.clone(), value: x.value.clone() } for x in d.details] } else { [] }
+    temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus { code: s.code.to_u8().to_i32(), message: s.message.clone(), details }
+}
+
+/// The failure of the whole call, of the kind that the operation's failure `e` has.
+priv fn call_failed(e: temporal.Error, statuses: Vec<temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus>) -> temporal.Error {
+    temporal.Error { kind: e.kind, message: "Update-with-Start could not be executed.", multi_operation: .Some(temporal.api.errordetails.v1.MultiOperationExecutionFailure { statuses: statuses.clone() }) }
+}
+
+/// `e` as it was, if whoever calls history has to see it: it tries elsewhere.
+priv fn start_failed(e: temporal.Error) -> temporal.Error { if is_shard_lost(e) { e.clone() } else { call_failed(e, [status_of(e), aborted()]) } }
+
+/// `started`: the start went through.
+priv fn update_failed(e: temporal.Error, started: bool) -> temporal.Error {
+    if is_shard_lost(e) || e.multi_operation.is_some() { return e.clone() }
+    call_failed(e, [if started { temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus {} } else { aborted() }, status_of(e)])
+}
+
+/// The failure `e` of the wait for an update, as its client sees it.
+fn UpdateWait.failure(w: UpdateWait, e: temporal.Error) -> temporal.Error {
+    let .Some(s) = w.start else { return e.clone() }
+    let failed = update_failed(e, s.response.started)
+    // The run that this found the second time closed too. A client tries again
+    // after `Aborted`.
+    if s.again && !s.response.started && e == aborted_by_closing() && failed.multi_operation is .Some(m) {
+        let statuses = m.statuses.clone()
+        statuses[1].code = grpc.Code.Aborted.to_u8().to_i32()
+        return call_failed(temporal.Error { kind: .Unavailable, message: "" }, statuses)
+    }
+    failed
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+
+priv fn check_same_namespace(of_operation: str, of_call: str) fails { temporal.Error } {
+    if !of_operation.is_empty() && of_operation != of_call { fail error(.InvalidArgument, "Operation namespace did not match request's namespace.") }
+}
+
+/// Checks the start by itself. Its request ID is filled in, so that the server
+/// knows its own start when it does this again.
+priv fn checked_start_beside(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, temporal_namespace: str, now: std.time.Timestamp) -> CheckedStart needs { temporal.server.persistence.executions.Executions, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    check_same_namespace(req.r#namespace, temporal_namespace)?
+    let start = checked_workflow_start(req, now)?
+    if !req.cron_schedule.is_empty() { fail error(.InvalidArgument, "CronSchedule is not allowed.") }
+    if req.request_eager_execution { fail error(.InvalidArgument, "RequestEagerExecution is not supported.") }
+    if capped(req.workflow_start_delay) > std.time.seconds(0) { fail error(.InvalidArgument, "WorkflowStartDelay is not supported.") }
+    if start.request.request_id.is_empty() { start.request.request_id = new_id()? }
+    start
+}
+
+priv fn checked_update_beside(req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest, temporal_namespace: str) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest needs { std.sys.Random } fails { temporal.Error } {
+    check_same_namespace(req.r#namespace, temporal_namespace)?
+    let update = checked_update(req)?
+    if !update.first_execution_run_id.is_empty() { fail error(.InvalidArgument, "FirstExecutionRunId is not allowed.") }
+    if update.workflow_execution is .Some(ex) && !ex.run_id.is_empty() { fail error(.InvalidArgument, "RunId is not allowed.") }
+    update
+}
+
+/// The two operations of `req`, if they are well-formed and for one workflow.
+/// What is wrong with either is told, not only the first mistake.
+priv fn checked_operations(req: temporal.api.workflowservice.v1.ExecuteMultiOperationRequest, now: std.time.Timestamp) -> (CheckedStart, temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) needs { temporal.server.persistence.executions.Executions, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let others = error(.InvalidArgument, "Operations have to be exactly [Start, Update].")
+    if req.operations.len() != 2 { fail others }
+    let .Some(.StartWorkflow(asked)) = req.operations[0].operation else { fail others }
+    let .Some(.UpdateWorkflow(wanted)) = req.operations[1].operation else { fail others }
+    match (try checked_start_beside(asked, req.r#namespace, now), try checked_update_beside(wanted, req.r#namespace)) {
+        (.Ok(start), .Ok(update)) => {
+            let same = update.workflow_execution is .Some(ex) && ex.workflow_id == start.request.workflow_id
+            if !same { fail update_failed(error(.InvalidArgument, "WorkflowId is not consistent with previous operation(s)."), false) }
+            (start.clone(), update.clone())
+        },
+        (.Ok(_), .Err(e)) => fail update_failed(e, false),
+        (.Err(e), .Ok(_)) => fail start_failed(e),
+        (.Err(s), .Err(u)) => fail call_failed(s, [status_of(s), status_of(u)]),
+    }
+}
+
+/// Updates the workflow's open run, or starts one that has the update, and
+/// waits for the stage that the client asked for, as `update_workflow_execution` does.
+pub fn Queries.execute_multi_operation(mut qs: Queries, req: temporal.api.workflowservice.v1.ExecuteMultiOperationRequest, now: std.time.Timestamp) -> temporal.MultiOperationProgress needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let (start, update) = checked_operations(req, now)?
+    let at = qs.update_or_start(start, update, now)?
+    let w = wait_for(update, at.run_id, at.memory, now)
+    w.start = .Some(StartBeside { start, response: at.response.clone() })
+    temporal.MultiOperationProgress { start: .Some(at.response), update: qs.wait_for_update(w, now)? }
+}
+
+/// Sees that the update is with a run: with the open one, or with a new one if
+/// there is none or `start` doesn't want to share it.
+priv fn Queries.update_or_start(mut qs: Queries, start: CheckedStart, update: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest, now: std.time.Timestamp) -> Placed needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let req = start.request
+    let id = requested_id(update.request)
+    let there: Option<temporal.server.persistence.executions.MutableState> = .None
+    try {
+        if temporal.server.persistence.executions.Executions.current_run(req.workflow_id)? is .Some(run) { there = .Some(temporal.server.persistence.executions.Executions.load(run)?) }
+    } catch { e => fail start_failed(error_from_executions(e)) }
+    if there is .Some(state) {
+        let found = temporal.api.workflowservice.v1.StartWorkflowExecutionResponse { run_id: state.run_id.clone(), started: false, status: state.status.to_wire() }
+        // Its outcome is there for good, whatever the policies say.
+        let known = update_index(state, id)
+        if known is .Some(i) && state.updates[i].stage is .Completed { .. } && !Bugs.planted(.CompletedUpdateStartsAgain) { return Placed { run_id: state.run_id.clone(), response: found } }
+        let same_start = state.start_request_id == req.request_id && !Bugs.planted(.NoUpdateWithStartDedupe)
+        let has_update = known.is_some() || (qs.held_run(state) is .Some(m) && m.index_of(id).is_some())
+        if state.status == .Running && (same_start || has_update || start.policies.conflicts() is .UseExisting) {
+            let (run_id, memory) = qs.take_update(update, id, now) catch { e => fail update_failed(e, false) }
+            return Placed { run_id, memory, response: found }
+        }
+    }
+    if check_starting_memo(req.memo) is .Some(why) { fail start_failed(error(.InvalidArgument, why)) }
+    let held = HeldUpdate { id, request: .Some((update.request ?? temporal.api.update.v1.Request {}).encode()) }
+    let response = qs.start_checked(req, start.policies, start.timeouts, StartedBy {}, .Update(held), now) catch { e => fail start_failed(e) }
+    // This start is known, and its run has closed or continued since.
+    if there is .Some(state) && state.run_id == response.run_id { fail start_failed(error(.Unavailable, "Workflow was not started: StartDeduped")) }
+    Placed { run_id: response.run_id.clone(), memory: qs.memory_of(req.workflow_id, response.run_id), response }
+}
+
+/// Does all of `w`'s call again, for an update that is with no run any more.
+/// Returns where it is then.
+fn Queries.place_again(mut qs: Queries, w: UpdateWait, s: StartBeside, now: std.time.Timestamp) -> (str, u64) needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let at = qs.update_or_start(s.start, w.request ?? temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {}, now)?
+    if qs.updates.find_index({ x => x.id == w.id }) is .Some(i) { qs.updates[i].start = .Some(StartBeside { response: at.response, ..s.clone() }) }
+    (at.run_id, at.memory)
+}
+
+/// Whether the server does `w`'s call once more after it failed with `e`: the
+/// run that was open has closed without taking the update, and this time one can start.
+fn UpdateWait.has_another_try(w: UpdateWait, e: temporal.Error) -> bool { w.start is .Some(s) && !s.again && !s.response.started && e == aborted_by_closing() }

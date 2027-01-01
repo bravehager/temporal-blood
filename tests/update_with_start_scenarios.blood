@@ -1,0 +1,328 @@
+/// Conformance scenarios for one call that updates a workflow and starts it if
+/// it isn't running. As for updates, the driver answers workflow tasks with
+/// commands and messages written here, and as for starts, a scenario may have
+/// several runs.
+namespace temporal.tests
+
+pub fn update_with_start_types() -> [str; 18] {
+    ["with_start_new", "with_start_rejected", "with_start_open", "with_start_open_replaced", "with_start_same_start", "with_start_same_update", "with_start_closed",
+     "with_start_accepted_then_closed", "with_start_no_worker", "with_start_task_failed", "with_start_failing", "with_start_closing", "with_start_closing_open",
+     "with_start_continued", "with_start_terminated", "with_start_backing_off", "with_start_limit", "with_start_refused"]
+}
+
+/// One call: a start with this request ID, and an update with this ID.
+priv struct BothCall {
+    start: str
+    update: str
+    stage: temporal.api.enums.v1.UpdateWorkflowExecutionLifecycleStage = .Completed
+    conflict: temporal.api.enums.v1.WorkflowIdConflictPolicy = .Unspecified
+    reuse: temporal.api.enums.v1.WorkflowIdReusePolicy = .Unspecified
+    /// The server starts another run while the client waits. Then our server in
+    /// this process has told of the first one already.
+    starts_over: bool = false
+}
+
+priv struct BothScript {
+    /// It takes and answers the tasks, and has all the replies.
+    script: Script
+    runs: Vec<RunName> = []
+}
+
+pub fn both_requests(start: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, update: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> temporal.api.workflowservice.v1.ExecuteMultiOperationRequest {
+    temporal.api.workflowservice.v1.ExecuteMultiOperationRequest { operations: [
+        temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation { operation: .Some(.StartWorkflow(start.clone())) },
+        temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation { operation: .Some(.UpdateWorkflow(update.clone())) },
+    ] }
+}
+
+priv fn start_beside(id: str, queue: str, c: BothCall) -> temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+    temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "scripted" }), task_queue: temporal.internal.task_queue(queue),
+        input: temporal.internal.to_wire_args([temporal.text("input")]), request_id: c.start.clone(), identity: conformance_identity(),
+        workflow_id_conflict_policy: c.conflict, workflow_id_reuse_policy: c.reuse,
+    }
+}
+
+/// How each of the two went, by the details of the failure of both.
+priv fn both_failed(e: temporal.Error) -> str {
+    let code = "${temporal.internal.Error.to_status(e).code}"
+    let message = e.message.clone()
+    // `Client.Live` puts the code there that came.
+    if message.starts_with("Code.") { let words = message.split(": "); code = words[0].clone(); message = message[code.len() + 2..].clone() }
+    let parts: Vec<str> = []
+    for s in (e.multi_operation.clone() ?? temporal.api.errordetails.v1.MultiOperationExecutionFailure {}).statuses {
+        // Ours gives the details that an SDK looks at.
+        let details = [last_word(d.type_url) for d in s.details if ["MultiOperationExecutionAborted", "WorkflowExecutionAlreadyStartedFailure"].any({ t => t == last_word(d.type_url) })]
+        let run = temporal.internal.Error.from_status(temporal.internal.status_of_operation(s)).already_started
+        let by = if run is .Some(a) { " (${a.run_id}, first ${a.first_execution_run_id}, request ${a.start_request_id})" } else { "" }
+        parts.push("${grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown} \"${s.message}\" [${std.text.join(details, ", ")}]$by")
+    }
+    if parts.is_empty() { "$code: $message" } else { "$code: $message\n  start: ${parts[0]}\n  update: ${std.text.join(parts[1..].to_vec(), ", ")}" }
+}
+
+priv fn last_word(name: str) -> str { let words = name.split("."); words[words.len() - 1].clone() }
+
+priv fn BothScript.note_run(mut s: BothScript, run_id: str) {
+    let run = RunName { workflow_id: s.script.id.clone(), run_id: run_id.clone() }
+    if !run_id.is_empty() && !s.runs.contains(run) { s.runs.push(run) }
+}
+
+/// Makes the call `c`. Once it has arrived, the worker takes and answers tasks by
+/// `turns`, or the workflow is terminated.
+priv fn BothScript.call(mut s: BothScript, c: BothCall, turns: [Turn], also: Also = .Nothing) needs { temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    s.call_as(c, turns, also, { mut _r => })?
+}
+
+priv fn BothScript.call_as(mut s: BothScript, c: BothCall, turns: [Turn], also: Also, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> ()) needs { temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let start = start_beside(s.script.id, s.script.queue, c)
+    set(mut start)
+    let req = both_requests(start, update_request(s.script.id, c.update, c.stage))
+    scope {
+        let calling = fork { Asker.update_with_start(req) }
+        let worked = try {
+            Asker.arrived()?
+            for turn in turns { s.script.turn(turn)? }
+            if also == .Terminate { terminate(s.script.id)? }
+        }
+        let called = calling.join()
+        worked?
+        s.told(c, match move called { .Ok(went) => went, .Err(_) => .Err(temporal.Error { kind: .Internal, message: "no outcome" }) })
+    }
+}
+
+/// Notes what the client is told in the end.
+priv fn BothScript.told(mut s: BothScript, c: BothCall, went: Result<temporal.MultiOperationProgress, temporal.Error>) needs { temporal.Frontend, Idle } {
+    let what = "${c.start} with update ${c.update}"
+    let done = try {
+        let p = went.clone()?
+        let r = match p.update { .Done(r) => r.clone(), .Waiting { wait_id } => outcome_in_time(wait_id)? }
+        (p.start.clone() ?? temporal.api.workflowservice.v1.StartWorkflowExecutionResponse {}, r)
+    }
+    match done {
+        .Ok((start, update)) => {
+            let taken_by = if update.update_ref is .Some(u) && u.workflow_execution is .Some(x) { x.run_id.clone() } else { "" }
+            if !c.starts_over { s.note_run(start.run_id) }
+            s.note_run(taken_by)
+            if !c.starts_over { s.script.replies.push("$what: ${start.run_id}, first \"${start.first_execution_run_id}\", started ${start.started}, ${start.status}") }
+            s.script.replies.push("$what: in $taken_by, ${update_text(c.update, .Ok(update))}")
+        },
+        .Err(e) => for l in both_failed(e).split("\n") { s.script.replies.push("$what: $l") },
+    }
+}
+
+/// How the update went that wait `wait_id` is for. Lets time pass if a real server's
+/// call would last longer.
+priv fn outcome_in_time(wait_id: str) -> temporal.api.workflowservice.v1.UpdateWorkflowExecutionResponse needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    for tries in 0..2u64 {
+        if tries == 1 { Idle.pass(std.time.seconds(20))? }
+        if temporal.Frontend.update_outcome(wait_id)? is .Done(r) { return r.clone() }
+    }
+    fail temporal.Error { kind: .Internal, message: "still waiting" }
+}
+
+/// Starts the workflow in an ordinary way.
+priv fn BothScript.start(mut s: BothScript, request_id: str, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> ()) needs { temporal.Frontend } fails { temporal.Error } {
+    let req = start_beside(s.script.id, s.script.queue, BothCall { start: request_id.clone(), update: "" })
+    set(mut req)
+    s.note_run(temporal.Frontend.start_workflow_execution(req)?.run_id)
+}
+
+/// Makes a call that the server refuses.
+priv fn BothScript.refused(mut s: BothScript, what: str, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, mut temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> ()) needs { Asker } {
+    let start = start_beside(s.script.id, s.script.queue, BothCall { start: "a", update: "" })
+    let update = update_request(s.script.id, "u", .Completed)
+    set(mut start, mut update)
+    s.refused_call(what, both_requests(start, update))
+}
+
+priv fn BothScript.refused_call(mut s: BothScript, what: str, req: temporal.api.workflowservice.v1.ExecuteMultiOperationRequest) needs { Asker } {
+    match Asker.update_with_start(req) {
+        .Ok(_) => s.script.replies.push("$what: accepted"),
+        .Err(e) => for l in both_failed(e).split("\n") { s.script.replies.push("$what: $l") },
+    }
+}
+
+/// Plays scenario `ty` with workflow `id`, and gives all its histories.
+pub fn play_update_with_start(ty: str, id: str) -> ScenarioHistory needs { temporal.Frontend, Idle, Asker, std.tasks.Tasks } fails { temporal.Error } {
+    let queue = "conformance-$id"
+    let s = BothScript { script: Script { id: id.clone(), queue: queue.clone() } }
+    let done: [Say; 2] = [Say.Accept, Say.Complete]
+    let long = std.text.repeat("x", 1001)
+    match ty {
+        // Then the same call is made again, after the workflow has closed too.
+        "with_start_new" => {
+            s.call(BothCall { start: "a", update: "u1" }, [Turn { says: done.to_vec() }])?
+            s.call(BothCall { start: "a", update: "u1" }, [])?
+            s.call(BothCall { start: "b", update: "u2", conflict: .UseExisting }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+            s.call(BothCall { start: "a", update: "u1" }, [])?
+        },
+        "with_start_rejected" => {
+            s.call(BothCall { start: "a", update: "u1" }, [Turn { says: [.Reject] }])?
+            // Nobody remembers that it was rejected.
+            s.call(BothCall { start: "a", update: "u1" }, [Turn { says: [.Reject], commands: [complete()] }])?
+        },
+        "with_start_open" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "b", update: "u1" }, [])?
+            s.call(BothCall { start: "b", update: "u1", conflict: .Fail }, [])?
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting }, [Turn { says: done.to_vec() }])?
+            // The reuse policy doesn't matter for an open run.
+            s.call(BothCall { start: "b", update: "u2", stage: .Accepted, conflict: .UseExisting, reuse: .RejectDuplicate }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        "with_start_open_replaced" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "b", update: "u1", conflict: .TerminateExisting }, [Turn { says: done.to_vec() }])?
+            // The older way to ask for that.
+            s.call(BothCall { start: "c", update: "u2", reuse: .TerminateIfRunning }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // The run is this client's own.
+        "with_start_same_start" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            for (update, conflict) in [("u1", temporal.api.enums.v1.WorkflowIdConflictPolicy.Fail), ("u2", .TerminateExisting)] { s.call(BothCall { start: "a", update: update.clone(), conflict }, [Turn { says: done.to_vec() }])? }
+            s.script.signal(1)?
+            s.script.turn(Turn { commands: [complete()] })?
+            // Its run has closed without this update.
+            s.call(BothCall { start: "a", update: "u3" }, [])?
+        },
+        "with_start_same_update" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "b", update: "u1", stage: .Accepted, conflict: .UseExisting }, [Turn { says: [.Accept] }])?
+            for conflict in [temporal.api.enums.v1.WorkflowIdConflictPolicy.Fail, .TerminateExisting] { s.call(BothCall { start: "c", update: "u1", stage: .Accepted, conflict }, [])? }
+            s.script.signal(1)?
+            s.script.complete_later("u1", [])?
+            s.call(BothCall { start: "c", update: "u1", conflict: .TerminateExisting }, [])?
+            s.script.signal(2)?
+            s.script.turn(Turn { commands: [complete()] })?
+            for reuse in [temporal.api.enums.v1.WorkflowIdReusePolicy.AllowDuplicate, .RejectDuplicate] { s.call(BothCall { start: "c", update: "u1", reuse }, [])? }
+        },
+        "with_start_closed" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn { commands: [complete()] })?
+            s.call(BothCall { start: "b", update: "u1", reuse: .RejectDuplicate }, [])?
+            s.call(BothCall { start: "b", update: "u1", reuse: .AllowDuplicateFailedOnly }, [])?
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting, reuse: .RejectDuplicate }, [])?
+            s.call(BothCall { start: "b", update: "u1" }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // An update that was accepted and never done has no outcome to give.
+        "with_start_accepted_then_closed" => {
+            s.call(BothCall { start: "a", update: "u1" }, [Turn { says: [.Accept], commands: [complete()] }])?
+            s.call(BothCall { start: "b", update: "u1", reuse: .RejectDuplicate }, [])?
+            s.call(BothCall { start: "a", update: "u1" }, [])?
+            s.call(BothCall { start: "b", update: "u1" }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // The server gives up waiting, and the client asks again.
+        "with_start_no_worker" => {
+            s.call(BothCall { start: "a", update: "u1", stage: .Accepted }, [])?
+            s.call(BothCall { start: "a", update: "u1", stage: .Accepted }, [Turn { says: [.Accept] }])?
+            s.script.signal(1)?
+            s.script.complete_later("u1", [complete()])?
+        },
+        // The first task fails, and the next one brings the update again.
+        "with_start_task_failed" => {
+            s.call(BothCall { start: "a", update: "u1" }, [Turn { fails: true }, Turn { says: done.to_vec() }])?
+            // The worker's answer isn't one the server takes.
+            s.call(BothCall { start: "b", update: "u2", conflict: .UseExisting }, [Turn { says: [.AcceptWrong] }])?
+            s.script.turn(Turn { commands: [complete()] })?
+        },
+        "with_start_failing" => {
+            s.start("a", { mut _r => })?
+            for _ in 0..2u64 { s.script.turn(Turn { fails: true })? }
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting }, [])?
+            s.call(BothCall { start: "a", update: "u1" }, [])?
+            s.script.turn(Turn { commands: [complete()] })?
+        },
+        // The run that the call started closes without taking the update.
+        "with_start_closing" => {
+            s.call(BothCall { start: "a", update: "u1", conflict: .UseExisting }, [Turn { commands: [complete()] }])?
+            s.note_run(run_of(id)?)
+        },
+        // So does the one that it found, and the server starts another.
+        "with_start_closing_open" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting, starts_over: true }, [Turn { commands: [complete()] }, Turn { says: done.to_vec(), commands: [complete()] }])?
+            // Unless that isn't allowed.
+            s.start("c", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "d", update: "u2", conflict: .UseExisting, reuse: .RejectDuplicate, starts_over: true }, [Turn { commands: [complete()] }])?
+        },
+        "with_start_continued" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting, starts_over: true }, [Turn { commands: [continue_with({ mut _a => })] }])?
+            s.script.turn(Turn { after: 2, commands: [complete()] })?
+        },
+        "with_start_terminated" => {
+            s.call(BothCall { start: "a", update: "u1" }, [], .Terminate)?
+            s.note_run(run_of(id)?)
+        },
+        // The first workflow task isn't due yet.
+        "with_start_backing_off" => {
+            s.start("a", { mut r => r.workflow_start_delay = secs(60) })?
+            s.call(BothCall { start: "b", update: "u1", conflict: .UseExisting }, [Turn { says: done.to_vec(), commands: [complete()] }])?
+        },
+        // One more than the run takes at a time.
+        "with_start_limit" => {
+            s.start("a", { mut _r => })?
+            s.script.turn(Turn {})?
+            for i in 0..10u64 { s.call(BothCall { start: "b", update: "u$i", stage: .Accepted, conflict: .UseExisting }, [Turn { says: [.Accept] }])? }
+            s.call(BothCall { start: "b", update: "one more", conflict: .UseExisting }, [])?
+            // The start isn't looked at any more once the update has its run.
+            s.call_as(BothCall { start: "c", update: "u1", stage: .Accepted, conflict: .UseExisting }, [], .Nothing, { mut r => r.memo = note(std.text.repeat("x", 3_000_000)) })?
+            s.call_as(BothCall { start: "c", update: "one more", conflict: .TerminateExisting }, [], .Nothing, { mut r => r.memo = note(std.text.repeat("x", 3_000_000)) })?
+            terminate(id)?
+        },
+        "with_start_refused" => {
+            s.refused_call("nothing", temporal.api.workflowservice.v1.ExecuteMultiOperationRequest {})
+            let start = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation { operation: .Some(.StartWorkflow(start_beside(id, queue, BothCall { start: "a", update: "" }))) }
+            let update = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation { operation: .Some(.UpdateWorkflow(update_request(id, "u", .Completed))) }
+            let wrong: Vec<(str, Vec<temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation>)> = [("a start", [start.clone()]), ("the other way around", [update.clone(), start.clone()]), ("two starts", [start.clone(), start.clone()]), ("two updates", [update.clone(), update.clone()]), ("three", [start.clone(), update.clone(), update.clone()]), ("an empty one", [start.clone(), temporal.api.workflowservice.v1.ExecuteMultiOperationRequest_Operation {}])]
+            for (what, operations) in wrong {
+                s.refused_call(what, temporal.api.workflowservice.v1.ExecuteMultiOperationRequest { operations: operations.clone() })
+            }
+            s.refused("another workflow", { mut _r, mut u => u.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "another" }) })
+            s.refused("a run", { mut _r, mut u => u.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: "01890a5d-ac96-774b-bcce-b302099a8057" }) })
+            s.refused("no run's ID", { mut _r, mut u => u.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: "x" }) })
+            s.refused("a first run", { mut _r, mut u => u.first_execution_run_id = "01890a5d-ac96-774b-bcce-b302099a8057" })
+            s.refused("a cron schedule", { mut r, mut _u => r.cron_schedule = "* * * * *" })
+            s.refused("a bad cron schedule", { mut r, mut _u => r.cron_schedule = "* * *" })
+            s.refused("a start for a worker at hand", { mut r, mut _u => r.request_eager_execution = true })
+            s.refused("a delay", { mut r, mut _u => r.workflow_start_delay = secs(1) })
+            s.refused("no workflow ID", { mut r, mut _u => r.workflow_id = "" })
+            s.refused("a long workflow ID", { mut r, mut _u => r.workflow_id = long.clone() })
+            s.refused("no workflow type", { mut r, mut _u => r.workflow_type = .None; r.task_queue = .None })
+            s.refused("a long workflow type", { mut r, mut _u => r.workflow_type = .Some(temporal.api.common.v1.WorkflowType { name: long.clone() }) })
+            s.refused("no task queue", { mut r, mut _u => r.task_queue = .None; r.request_id = long.clone() })
+            s.refused("a task queue without a name", { mut r, mut _u => r.task_queue = temporal.internal.task_queue(""); r.workflow_run_timeout = secs(-1) })
+            s.refused("a long task queue", { mut r, mut _u => r.task_queue = temporal.internal.task_queue(long) })
+            s.refused("a reserved task queue", { mut r, mut _u => r.task_queue = temporal.internal.task_queue("/_sys/mine") })
+            s.refused("a bad timeout", { mut r, mut _u => r.workflow_run_timeout = secs(-1); r.request_id = long.clone() })
+            s.refused("a long request ID", { mut r, mut _u => r.request_id = long.clone(); r.workflow_id_reuse_policy = .RejectDuplicate; r.workflow_id_conflict_policy = .TerminateExisting })
+            s.refused("policies that don't fit", { mut r, mut _u => r.workflow_id_reuse_policy = .RejectDuplicate; r.workflow_id_conflict_policy = .TerminateExisting })
+            s.refused("no update", { mut _r, mut u => u.request = .None })
+            s.refused("no input", { mut _r, mut u => u.request = .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }) }) })
+            s.refused("waiting for admitted", { mut _r, mut u => u.wait_policy = .Some(temporal.api.update.v1.WaitPolicy { lifecycle_stage: .Admitted }) })
+            s.refused("both wrong", { mut r, mut u => r.workflow_type = .None; u.request = .None })
+            s.refused("both wrong, for two workflows", { mut r, mut u => r.request_eager_execution = true; u.workflow_execution = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "another", run_id: "x" }) })
+            s.refused("a large memo", { mut r, mut _u => r.memo = note(std.text.repeat("x", 3_000_000)) })
+            // Nothing is left of any of them.
+            let there = try temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone() }) })
+            s.script.replies.push("the workflow: ${if there is .Err(e) { "${e.kind}" } else { "there" }}")
+            s.start("a", { mut _r => })?
+            terminate(id)?
+        },
+        _ => fail temporal.Error { kind: .Internal, message: "no scenario $ty" },
+    }
+    let all = StartScript { id: id.clone(), queue: queue.clone(), replies: s.script.replies.clone(), runs: s.runs.clone() }
+    StartScript.finish(mut all, ty)?
+}
+
+/// The workflow's current run.
+priv fn run_of(workflow_id: str) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    let d = temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id.clone() }) })?
+    if d.workflow_execution_info is .Some(i) && i.execution is .Some(x) { x.run_id.clone() } else { "" }
+}
