@@ -694,7 +694,7 @@ How many random tests of one workflow finish in a minute, on a machine with 4 co
 | Rust | Temporal's dev server | 3,100 |
 | temporal-blood | Ours, inside the test | 220,000 |
 
-Most of the difference is the server, not the language. The dev server is Temporal's real one. For each test it answers some 28 requests and makes some 56 calls to its database, which takes about 60 ms of processor time. Ours does the same steps as function calls on data in memory. With the test, that takes less than 1 ms.
+Most of the difference is the server, not the language. The dev server is Temporal's real one. For each test it answers some 28 requests and makes some 56 calls to its database, which takes some 60 ms of processor time. Ours does the same steps as function calls on data in memory, which takes about 1 ms with the test itself.
 
 We measured on three of GitHub's machines, and these are the numbers of the one in the middle. On the other two, temporal-blood ran 160,000 and 350,000 tests, 94 and 165 times as many as Python there. It ran with `--release`. Without, `check` is about a quarter as fast. [The benchmark](../benchmarks/testing/README.md) says how it is measured, and what it doesn't show. GitHub runs it every week.
 
