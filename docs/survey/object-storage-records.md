@@ -28,7 +28,7 @@ request -> server's memory -> one record group for everything that it changed
                                         time or number    ones by close time
 ```
 
-Built so far: all four. Tasks for workers are in the bucket, but all that wait stay in memory too. Visibility has filters and counts for each block of records instead of columns and an index.
+Built so far: all four. Visibility has filters and counts for each block of records instead of columns and an index.
 
 There is one bucket, one log for each server, one fence, one manifest and one garbage collection. Only the layouts for reading differ.
 
@@ -41,13 +41,13 @@ For a workflow with 10 activities in turn:
 | | Records | SQLite's file in the bucket |
 |---|---|---|
 | Rows that change | 44 KB, measured | the same |
-| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 66 KB, measured twice, as the model said | 642 KB, measured |
+| Sent to the bucket, 10 workflows a second for 3 minutes, S3 Standard's latency | 65 to 67 KB, measured in five runs, as the model said | 642 KB, measured |
 | The same without merging | 53 KB, measured before visibility was in it | |
-| PUTs, the same load | 7.2 and 7.4, measured | 6.9, measured |
-| GETs and bytes read, the same load | 0.4 and 35 KB, measured. All of it is merging | |
-| How long one takes there, median and 99th percentile | 1.55 and 2.0 s, 1.59 and 2.2 s, measured | |
+| PUTs, the same load | 7.2 to 7.4, measured | 6.9, measured |
+| GETs and bytes read, the same load | 0.3 and 28 KB, measured. All of it is merging | |
+| How long one takes there, median and 99th percentile | 1.6 to 1.7 s and 2.1 to 3.0 s in six runs, measured | |
 | Sent with a bucket close by, so that hardly any commits share an object | 75 KB in 28 PUTs, measured | 1,359 KB in 32 PUTs, measured |
-| As fast as it goes, 20 at a time, a bucket close by | 128 workflows a second, 64 KB each, measured | 60 a second, 712 KB each, measured |
+| As fast as it goes, 20 at a time, a bucket close by | 135 workflows a second, 56 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
 | Of that in the background | 36 KB, modeled | 52 to 89 KB up to 115 MB, 273 KB at 1 GB |
 | Start with a database of 115 MB, after a quiet time | | 0.2 s, measured |
@@ -96,17 +96,17 @@ The last row shows that it is the memory and not the size. Every miss stops the 
 
 The medians are about the same. The 99th percentiles are higher with merging in most pairs, but the rounds differ from each other by as much. Two rounds don't settle it.
 
-**Memory hardly grows with closed history.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run of 20 minutes:
+**Memory hardly grows with closed history.** Measured with 16 MB for blocks, 1,000 runs kept at hand, 50 workflows at a time and a bucket close by, one run of 9 minutes:
 
 | Closed workflows | Bytes in runs | Server's memory |
 |---|---|---|
-| 11,100 | 86 MB | 235 MB |
-| 42,800 | 310 MB | 412 MB |
-| 95,400 | 698 MB | 456 MB |
-| 185,200 | 1,364 MB | 522 MB, 614 MB at most |
+| 12,600 | 97 MB | 114 MB |
+| 48,300 | 349 MB | 171 MB |
+| 71,700 | 524 MB | 200 MB |
+| 105,100 | 771 MB | 198 MB, 279 MB at most |
 
-- After the first minutes that is some 0.7 KB for each closed workflow. A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
-- Most of it comes from the load and not from the data: a new server on a bucket with 56,500 closed workflows took 85 MB, and 360 MB after 90 seconds of the same load.
+- A server that keeps everything in memory takes 12.4 GB for 49,000 of them.
+- With a part of the memory for each thread, as the C library has it by itself, it was 456 MB at 95,000. See "Tasks that wait for a worker" below.
 - At first it was 1,020 MB for 43,600. Blood doesn't use small blocks again that another thread has freed, as long as others beside them are in use ([BLOOD_BUGS.md](../BLOOD_BUGS.md#12-small-blocks-that-another-thread-frees-arent-used-again)). The server's thread made the records and the tasks that write to the bucket freed them. Now the server's thread frees them itself, and blocks and changes for the log stay as the bytes that they are in the bucket.
 
 ## Temporal's own load generator
@@ -128,7 +128,8 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 | Store | Workflows a second | CPU for each | PUTs | GETs | Sent |
 |---|---|---|---|---|---|
 | in memory | 91 | 11 ms | | | |
-| the bucket | 58 | 19 ms | 1.2 | 1.3 | 145 KB |
+| the bucket, with 2.4 GB in it | 58 | 19 ms | 1.2 | 1.3 | 145 KB |
+| the bucket, empty at first | 64 | 16 ms | 1.1 | 0.5 | 173 KB |
 
 - At first it was 32 a second and 36 ms, and 64 ms with 20 iterations at a time. A profile showed why: the server read far more than it used. Each waiting update had its run's history read again in every pass. Each timeout of a run that has closed read both ends of its history. Each touch of a run read how all its updates ever ended. A query read the whole history, and so did every poll that couldn't even take the query. And machines counted for the limit of runs in memory, so with many schedules all other runs were thrown out in each pass.
 - Now a server keeps the first and the last events of open runs, up to 32 MB, and the rest of these reads are gone. The simulations run with and without runs in memory.
@@ -218,27 +219,21 @@ Pieces by due time, each merged once just before it is due, would take 6.9 KB (m
 
 What isn't solved: a timeout of a workflow that has closed still needs the workflow's state, only to see that. If that isn't in memory, it is a read of the bucket. Measured: a server took over from one that had just done 145 workflows a second. In its first 10 seconds it read 208 MB in 1,742 GETs, most of it probably for that. The others don't wait for these reads.
 
-**Tasks that wait for a worker** are all in memory, in the store and in matching. Measured with workflows that are started and that no worker takes, on a bucket close by:
+**Tasks that wait for a worker.** A partition of a task queue has up to 1,000 tasks of each priority in memory, and of each version that tasks must have. It reads the next ones once half of them are gone, and the rest stay in the bucket. Temporal does the same with its database ([pri_task_reader.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/pri_task_reader.go)). A new server reads nothing of them when it starts. *Simulated*: with one, two or five in memory, each poll gets the oldest task of the lowest level that it may have, over restarts too. Four planted mistakes are found.
 
-| Workflows that wait | Server's memory |
-|---|---|
-| 30,000 | 144 MB |
-| 120,000 | 387 MB |
-| 800,000 | 1,235 MB |
+Before that, all of them were in memory. Measured with workflows that are started and that no worker takes, and a server that may take 500 MB, on a bucket close by:
 
-- So 1 GB holds some 600,000, if they are as small as these. Starts stay as fast, some 4,800 a second.
-- **Beyond that the server dies.** It refuses nothing before. With a limit of 500 MB it was killed at some 220,000. A new one with the same limit was killed too, while it read the tasks. It needs more memory to start at all. Nothing that was answered is lost.
-- Temporal doesn't have this limit: a partition reads up to 1,000 tasks of a priority ahead, and the rest stay in its database ([pri_task_reader.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/pri_task_reader.go)).
+| | Workflows that wait | What happened then | A new server with the same memory |
+|---|---|---|---|
+| All tasks in memory | 220,000 | it was killed | was killed too, while it read them |
+| A window of tasks | 240,000 | it was killed | 107 MB, answers after 2 s |
+| The same, and one part of the memory for all threads | 1,010,000 | it was killed in a merge | 107 MB |
+| The same, and it keeps to its limit | 1,720,000 | it takes no new ones, and goes on with the rest | 116 MB, answers within a second |
 
-What it needs is the same here. A partition keeps a window of the next tasks, and the bucket has the rest. Then these have to change:
-
-1. Reading a queue can miss, like every other read. The poll waits, and the others go on.
-2. The order in the bucket has to be the order in which tasks are given out. So a group of keys is a partition, a priority and, for pinned tasks, a version, as Temporal has a queue of its own for each. Now it is a partition.
-3. How far each of those is done is a record of its own, as for history's queues.
-4. Tasks that aren't pinned go to a version when they are read, and stay in one order. If the first 1,000 are all for a version without workers, those behind wait. Temporal does the same.
-5. A new server reads the first window of a queue when it is first asked for, and nothing at the start.
-
-Tasks that a worker takes at once would never be read back. Not built.
+- **Most of the memory was waste.** The C library gives each thread its own part of the memory, and what one thread takes and another gives back isn't used again for long. With one part for all (`mallopt`), a server with 120,000 waiting workflows takes 127 MB instead of 306. The bucket server sets this itself.
+- **A server can be told how much memory it may take.** It then merges less at once, and from four fifths of that on it refuses new workflows and activities with `ResourceExhausted`, which SDKs try again. Signals, answers and timers go on. Temporal has nothing like it.
+- Starts stay at 4,000 to 5,500 a second all the way.
+- A count of all 1.7 million open workflows takes 2.5 s. Blocks of open runs have no counts.
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
