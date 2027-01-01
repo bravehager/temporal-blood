@@ -173,10 +173,10 @@ refused repro.spawn and join: VM byte cap spent (67108864)
 listed=0 picked=3 executed=1 passed=1 failed=0 skipped=0 refused=2
 ```
 
-The bare spawn and join passes at 65,000 iterations and is refused at 66,000, which is about 1,024 bytes each. A `scope` with one `fork` keeps about 4,550 bytes, so it is refused between 14,500 and 14,750 iterations.
+The bare spawn and join passes at 65,000 iterations and is refused at 66,000, which is about 1,024 bytes each. A `scope` with one `fork` keeps about 4,750 bytes, so it is refused between 14,000 and 14,250 iterations.
 
 **Cause**
-`fiber_entry` [reserves `FIBER_SPAWN_BYTES`](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/vm_fibers.blood#L433) for each spawn, and nothing refunds it when the fiber ends, although the fiber's slot is reused. #4883 lists this as a known limit. It accounts for 1,024 of the 4,550 bytes per scope and fork; I have not traced the rest.
+`fiber_entry` [reserves `FIBER_SPAWN_BYTES`](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/eval/vm_fibers.blood#L433) for each spawn, and nothing refunds it when the fiber ends, although the fiber's slot is reused. #4883 lists this as a known limit. It accounts for 1,024 of the 4,750 bytes per scope and fork; I have not traced the rest.
 
 Related: #4050 (closed by #4883), #11131 (timer fibers that outlive their wait).
 
@@ -331,7 +331,7 @@ pub fn main() needs { std.sys.Stdio } fails { Bad } {
 | 15 | 631 and 658 ns | 45 |
 | 60 | 3150 and 3162 ns | 181 |
 
-With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 290 ns.
+With each arm's work in an `@inline(never)` function of its own, a function with 60 arms takes about 280 ns.
 
 In our case it was the reader of `HistoryEvent`, which bproto wrote for a `oneof` of 60 messages. A history of 2400 events, with 26 bytes each, took 15 ms to read, and 2.8 ms with each arm in its own function. bproto has written it like that since 0.0.29. Other code still meets the bug. The fix is to clear a temporary only in the arm that uses it.
 
