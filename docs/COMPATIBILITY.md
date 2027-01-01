@@ -25,8 +25,8 @@ When something is built, go through the rows that name it, then run `tools/count
 |---|---|---|---|---|---|
 | Features | 141 | 100 | 0 | 33 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 104 | 1 | 21 | 3 |
-| Rust tests, one by one | 285 | 242 | 1 | 39 | 3 |
+| Rust tests, in groups | 129 | 106 | 1 | 19 | 3 |
+| Rust tests, one by one | 285 | 248 | 1 | 33 | 3 |
 
 ## Blockers
 
@@ -34,7 +34,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
-| Nexus | both | Operations, endpoints, handlers | 27 | 27 | 13 | 11 |
+| Nexus | both | Operations, endpoints, handlers | 27 | 27 | 7 | 5 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK | 6 | 6 | 1 | 1 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 18 |
@@ -312,9 +312,9 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | local_activities.rs: Run local activities, in series, in parallel and between timers | works | `tests/local_activity_tests.blood`, in tests whose comments name these | `one_local_activity`, `local_act_concurrent_with_timer`, `local_act_then_timer_then_wait_result`, `long_running_local_act_with_timer`, `local_act_fanout`, `local_act_many_concurrent`, `local_act_null_result`, `local_act_command_immediately_follows_la_marker`, `one_la_success`, `local_activity_marker_optionally_includes_arguments`, `local_activity_resolutions_are_delivered_incrementally`, `mixed_la_completion_times`, `two_sequential_las`, `las_separated_by_timer` |
 | modify_wf_properties.rs: Change the memo from a workflow | works | "a workflow reads and changes its memo" | `workflow_modify_props` |
 | modify_wf_properties.rs: Read the changed memo as a client | works | "a workflow reads and changes its memo" | `sends_modify_wf_props` |
-| nexus.rs: Nexus operation cancellation | blocked | Nexus | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
+| nexus.rs: Nexus operation cancellation | works | "our SDK replays the Nexus operations of the Rust SDK"; "a workflow cancels an operation that takes too long" | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | Nexus, worker execution and options | `nexus_must_complete_task_to_shutdown` |
-| nexus.rs: Nexus operations | blocked | Nexus | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
+| nexus.rs: Nexus operations | works | "a workflow calls an operation that is done at once, and one that goes on"; "a workflow hears how an operation failed"; "what becomes of an abandoned operation doesn't matter to the workflow" | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
 | nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
 | nexus_typed.rs: Typed Nexus operations | blocked | Nexus | `nexus_typed`, `nexus_typed_async` |
 | nexus_workers.rs: Nexus worker | blocked | Nexus | `nexus_worker` |

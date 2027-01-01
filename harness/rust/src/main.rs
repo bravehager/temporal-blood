@@ -5,10 +5,13 @@
 //!
 //! usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...
 //!        temporal-blood-harness replay <dir> <name>...
+//!        temporal-blood-harness nexus <server url> <suffix> <output dir>
 //!
 //! The second form replays each history `<dir>/<name>.pb` with the workflow
-//! it names, and prints `<name>: replays` or what went wrong.
+//! it names, and prints `<name>: replays` or what went wrong. The third runs
+//! the scenarios of nexus.rs, and writes only the histories.
 
+mod nexus;
 mod wire;
 mod workflows;
 
@@ -308,11 +311,53 @@ async fn replay(dir: &Path, names: &[String]) -> Result<(), Failed> {
     Ok(())
 }
 
+/// Runs the scenarios of nexus.rs at once, and writes their histories.
+async fn run_nexus(server: &str, suffix: &str, out: &Path) -> Result<(), Failed> {
+    fs::create_dir_all(out)?;
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::builder().heartbeat_interval(None).build()?)?;
+    let connection = Connection::connect(ConnectionOptions::new(Url::from_str(server)?).build()).await?;
+    let client = Client::new(connection, ClientOptions::new("default").build())?;
+    let queue = "harness-nexus";
+    nexus::create_endpoint(&client, queue).await?;
+    let options = WorkerOptions::new(queue)
+        .client_identity_override(IDENTITY)
+        .register_nexus_service(nexus::Handlers)?
+        .register_workflow::<nexus::ChargeWorkflow>()?
+        .register_workflow::<nexus::Checkout>()?
+        .build();
+    let mut worker = Worker::new(&runtime, client.clone(), options)?;
+    let shutdown = worker.shutdown_handle();
+    let all = async {
+        let runs = nexus::KINDS.map(|kind| {
+            let client = client.clone();
+            async move {
+                let id = format!("{kind}-{suffix}");
+                let said = nexus::run(&client, kind, &id, queue).await?;
+                let history = client.get_workflow_handle::<UntypedWorkflow>(&id).fetch_history(WorkflowFetchHistoryOptions::default());
+                let history = History { events: history.into_events().await? };
+                fs::write(out.join(format!("{kind}.pb")), history.encode_to_vec())?;
+                println!("{kind}: {said}");
+                Ok::<(), Failed>(())
+            }
+        });
+        let ended = futures::future::try_join_all(runs).await;
+        shutdown();
+        ended
+    };
+    let (ran, ended) = tokio::join!(worker.run(), all);
+    ran?;
+    ended?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Failed> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [mode, dir, names @ ..] = &args[..] && mode == "replay" {
         return replay(Path::new(dir), names).await;
+    }
+    if let [mode, server, suffix, out] = &args[..] && mode == "nexus" {
+        return run_nexus(server, suffix, Path::new(out)).await;
     }
     let [server, suffix, out, scenarios @ ..] = &args[..] else {
         return Err("usage: temporal-blood-harness <server url> <suffix> <output dir> <scenario>...".into());

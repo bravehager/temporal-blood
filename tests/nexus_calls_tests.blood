@@ -1,0 +1,289 @@
+/// Workflows that call Nexus operations, on our own server. The tests are the
+/// handler: they take its tasks and answer them.
+/// tests/rust_nexus_histories_tests.blood compares the calls with the Rust SDK's.
+namespace temporal.tests.nexus_calls_tests
+
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum PaymentError { Declined { code: u64 }, Closed }
+
+@derive(temporal.NexusService)
+@temporal.NexusService(name: "acme.Payments")
+pub service Payments {
+    fn quote(order: str) -> u64 fails { PaymentError };
+    @temporal.NexusService(name: "charge-card") fn charge(order: str) -> str fails { PaymentError };
+    fn close_books();
+}
+
+priv const MINUTE: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// What a workflow says of a failure.
+priv fn why(f: temporal.Failure) -> str {
+    let of = if f.nexus_operation is .Some(o) { " of ${o.endpoint}, ${o.service_name}, ${o.operation}, token '${o.operation_token}', handler error ${o.handler_error ?? "none"}" } else { "" }
+    "${f.kind}: ${f.message}$of"
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    try {
+        let price = Payments.execute_quote(order, endpoint: "pay", schedule_to_close_timeout: .Some(MINUTE), schedule_to_start_timeout: .Some(std.time.seconds(30)), start_to_close_timeout: .Some(std.time.seconds(20)), nexus_header: [("trace", "t-1")])?
+        let charge = Payments.start_charge(order, endpoint: "pay")?
+        "$price, ${Payments.wait_charge(charge)?}, token ${charge.operation_token ?? "none"}"
+    } catch {
+        PaymentError.Declined { code } => "declined: $code",
+        PaymentError.Closed => "closed",
+        temporal.Failure { message, kind, nexus_operation, .. } => why(temporal.Failure { message: message.clone(), kind: kind.clone(), nexus_operation: nexus_operation.clone() }),
+        _ => ?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The handler
+
+layer Rig = { std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess }
+
+/// What a call for an operation said.
+struct Call { token: Vec<u8>, header: Vec<(str, str)>, start: temporal.api.nexus.v1.StartOperationRequest }
+
+/// The next request for the handler, if there is one.
+priv fn next_request() -> Option<(Vec<u8>, temporal.api.nexus.v1.Request)> needs { temporal.Frontend, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.scheduler.TimeZones, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    temporal.server.tick(std.sys.Clock.wall())?
+    let task = temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("handlers"), identity: "h" })?
+    if task is .Some(t) { .Some((t.task_token.clone(), t.request ?? temporal.api.nexus.v1.Request {})) } else { .None }
+}
+
+priv fn take() -> Call needs { temporal.Frontend, temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, temporal.server.scheduler.TimeZones, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    if next_request()? is .Some((token, request)) && request.variant is .Some(.StartOperation(start)) { return Call { token: token.clone(), header: [(h.key.clone(), h.value.clone()) for h in request.header], start: start.clone() } }
+    fail temporal.Error { kind: .NotFound, message: "nobody calls an operation" }
+}
+
+priv fn Call.answer(c: Call, variant: temporal.api.nexus.v1.StartOperationResponse_Variant) needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: c.token.clone(), identity: "h", response: .Some(temporal.api.nexus.v1.Response { variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationResponse { variant: .Some(variant.clone()) })) }) })?
+}
+priv fn Call.returns(c: Call, p: temporal.Payload) needs { temporal.Frontend } fails { temporal.Error } { c.answer(.SyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Sync { payload: .Some(p.to_wire()) }))? }
+priv fn Call.fails_with(c: Call, f: temporal.Failure) needs { temporal.Frontend } fails { temporal.Error } { c.answer(.Failure(f.to_wire()))? }
+/// Workflow `id` does it. It stays open until somebody ends it.
+priv fn Call.backed_by(c: Call, id: str) needs { temporal.Frontend } fails { temporal.Error } {
+    let _ = temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "backs" }), task_queue: temporal.internal.task_queue("nobody"), request_id: c.start.request_id.clone(), completion_callbacks: [temporal.tests.callback_of(c.start)],
+    })?
+    c.answer(.AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async { operation_token: "token of $id" }))?
+}
+
+// ---------------------------------------------------------------------------
+
+test "a workflow calls an operation that is done at once, and one that goes on" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(checkout_workflow)
+        let h = temporal.Client.start_workflow(checkout_workflow, "tea", id: "c", task_queue: "q")?
+        temporal.tests.registry_tests.work(w)?
+        let quote = take()?
+        std.test.assert_eq("service", quote.start.r#service, "acme.Payments")
+        std.test.assert_eq("operation", quote.start.operation, "quote")
+        std.test.assert_eq("input", temporal.Payload.from_wire(quote.start.payload ?? temporal.api.common.v1.Payload {}).text()?, "tea")
+        assert quote.header.contains(("trace", "t-1"))
+        let scheduled = [a.clone() for e in temporal.server.whole_history("c")? if e.attributes is .Some(.NexusOperationScheduledEventAttributes(a))]
+        let given = [temporal.internal.from_wire_duration(d) ?? std.time.seconds(0) for d in [scheduled[0].schedule_to_close_timeout.clone(), scheduled[0].schedule_to_start_timeout.clone(), scheduled[0].start_to_close_timeout.clone()]]
+        std.test.assert_eq("timeouts", given, [MINUTE, std.time.seconds(30), std.time.seconds(20)])
+        quote.returns(temporal.Payload.encode(500u64))?
+        temporal.tests.registry_tests.work(w)?
+        let charge = take()?
+        std.test.assert_eq("operation", charge.start.operation, "charge-card")
+        charge.returns(temporal.text("charged"))?
+        temporal.tests.registry_tests.work(w)?
+        std.test.assert_eq("result", h.result()?, "500, charged, token none")
+        // So that a Rust worker compares the operations, too. Once is enough.
+        let flags = [m.core_used_flags.clone() for e in temporal.server.whole_history("c")? if e.attributes is .Some(.WorkflowTaskCompletedEventAttributes(a)) && a.sdk_metadata is .Some(m) && !m.core_used_flags.is_empty()]
+        std.test.assert_eq("flags", flags, [[4u32]])
+        assert temporal.replay(checkout_workflow, temporal.server.whole_history("c")?) == .None
+    }
+}
+
+test "a workflow hears how an operation failed" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(checkout_workflow)
+        let of = "of pay, acme.Payments, quote, token ''"
+        for (how, said) in [
+            ("declared", "declined: 51"),
+            ("undeclared", "Fire: the shop burns $of, handler error none"),
+            ("refused", "NexusHandlerFailure: no order $of, handler error BAD_REQUEST"),
+            ("canceled", "CanceledFailure: stopped $of, handler error none"),
+            ("late", "TimeoutFailure: operation timed out $of, handler error none"),
+        ] {
+            let h = temporal.Client.start_workflow(checkout_workflow, "tea", id: how.clone(), task_queue: "q")?
+            temporal.tests.registry_tests.work(w)?
+            let quote = take()?
+            match how {
+                "declared" => quote.fails_with(PaymentError.Declined { code: 51 }.to_failure())?,
+                "undeclared" => quote.fails_with(temporal.Failure.from_kind("Fire", "the shop burns"))?,
+                "refused" => temporal.tests.NexusCalls.respond_failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: quote.token.clone(), failure: temporal.tests.handler_error("BAD_REQUEST", "no order") })?,
+                "canceled" => quote.answer(.Failure(temporal.api.failure.v1.Failure { message: "stopped", failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {})) }))?,
+                _ => { std.sys.Clock.TestControl.advance(std.time.seconds(61)); temporal.server.tick(std.sys.Clock.wall())? },
+            }
+            temporal.tests.registry_tests.work(w)?
+            std.test.assert_eq(how, h.result()?, said)
+        }
+    }
+}
+
+/// Lets a failure of the operation through.
+@derive(temporal.WorkflowFunction)
+pub fn relay(order: str) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Payments.execute_close_books(endpoint: "pay")?
+    Payments.execute_charge(order, endpoint: "pay")?
+}
+
+test "a workflow that lets an operation's failure through fails as other SDKs' do" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(relay_workflow)
+        let _ = temporal.Client.start_workflow(relay_workflow, "tea", id: "r", task_queue: "q")?
+        temporal.tests.registry_tests.work(w)?
+        let books = take()?
+        std.test.assert_eq("operation", books.start.operation, "close_books")
+        std.test.assert_eq("input", temporal.Payload.from_wire(books.start.payload ?? temporal.api.common.v1.Payload {}).json, "null")
+        books.returns(temporal.Payload.empty())?
+        temporal.tests.registry_tests.work(w)?
+        take()?.fails_with(PaymentError.Declined { code: 51 }.to_failure())?
+        temporal.tests.registry_tests.work(w)?
+        let history = temporal.server.whole_history("r")?
+        let .Some(.WorkflowExecutionFailedEventAttributes(a)) = history[history.len() - 1].attributes else { std.test.fail_msg("it didn't fail"); return }
+        let f = (a.failure ?? temporal.api.failure.v1.Failure {}).clone()
+        std.test.assert_eq("message", f.message, "nexus operation completed unsuccessfully")
+        assert f.failure_info is .Some(.NexusOperationExecutionFailureInfo(o)) && o.operation == "charge-card" && o.endpoint == "pay"
+        std.test.assert_eq("kind", temporal.Failure.from_wire(a.failure).kind, "Declined")
+    }
+}
+
+/// Races the operation against a timer, and cancels it in the way `how` says.
+@derive(temporal.WorkflowFunction)
+pub fn impatient(how: str) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let charge = Payments.start_charge("tea", endpoint: "pay", cancellation: if how == "requested" { .WaitCancellationRequested } else { .WaitCancellationCompleted })?
+    let timer = temporal.Workflow.start_timer(std.time.seconds(5))?
+    if temporal.Workflow.wait_any([charge.handle, timer])? == 1 { charge.cancel() }
+    Payments.wait_charge(charge) catch {
+        temporal.Canceled { details, .. } => "canceled with ${std.text.join([d.json.clone() for d in details], " ")}",
+        temporal.Failure { message, kind, nexus_operation, .. } => why(temporal.Failure { message: message.clone(), kind: kind.clone(), nexus_operation: nexus_operation.clone() }),
+        _ => ?,
+    }
+}
+
+test "a workflow cancels an operation that takes too long" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(impatient_workflow)
+        for (how, said) in [
+            ("completed", "canceled with \"enough\""),
+            ("requested", "NexusHandlerFailure: can't of pay, acme.Payments, charge-card, token 'token of charge-requested', handler error NOT_IMPLEMENTED"),
+        ] {
+            let h = temporal.Client.start_workflow(impatient_workflow, how, id: how.clone(), task_queue: "q")?
+            temporal.tests.registry_tests.work(w)?
+            take()?.backed_by("charge-$how")?
+            temporal.tests.registry_tests.work(w)?
+            std.sys.Clock.TestControl.advance(std.time.seconds(5))
+            temporal.server.tick(std.sys.Clock.wall())?
+            temporal.tests.registry_tests.work(w)?
+            let .Some((token, request)) = next_request()? else { std.test.fail_msg("$how: nobody cancels"); return }
+            assert request.variant is .Some(.CancelOperation(x)) && x.operation_token == "token of charge-$how"
+            if how == "requested" {
+                temporal.tests.NexusCalls.respond_failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: token, failure: temporal.tests.handler_error("NOT_IMPLEMENTED", "can't") })?
+            } else {
+                temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: token, response: .Some(temporal.api.nexus.v1.Response { variant: .Some(.CancelOperation(temporal.api.nexus.v1.CancelOperationResponse {})) }) })?
+                temporal.tests.registry_tests.work(w)?
+                // It still waits: the handler's workflow goes on.
+                temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "charge-$how" }) })?
+                let task = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("nobody") })? ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}
+                let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: [temporal.api.command.v1.Command {
+                    command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes { details: temporal.internal.to_wire_args([temporal.text("enough")]) })),
+                }] })?
+                temporal.server.tick(std.sys.Clock.wall())?
+            }
+            temporal.tests.registry_tests.work(w)?
+            std.test.assert_eq(how, h.result()?, said)
+            assert temporal.replay(impatient_workflow, temporal.server.whole_history(how)?) == .None
+        }
+    }
+}
+
+/// Starts an operation, leaves it alone after five seconds, and goes on for a
+/// minute.
+@derive(temporal.WorkflowFunction)
+pub fn abandons(_: temporal.NoValue) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let charge = temporal.Workflow.start_operation("acme.Payments", "charge-card", temporal.text("tea"), endpoint: "pay", cancellation: .Abandon)?
+    temporal.Workflow.sleep(std.time.seconds(5))?
+    charge.closed.cancel()
+    let result = try { temporal.Workflow.wait(charge.started)?; temporal.Workflow.wait(charge.closed)?; "done" } catch { temporal.Canceled { .. } => "abandoned", _ => ? }
+    temporal.Workflow.sleep(MINUTE)?
+    result
+}
+
+// nexus_abandoned_operation_outcome_is_ignored
+test "what becomes of an abandoned operation doesn't matter to the workflow" {
+    for starts in [true, false] {
+        provide { Rig } {
+            temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+            let w = temporal.Worker.new("q").register_workflow(abandons_workflow)
+            let h = temporal.Client.start_workflow(abandons_workflow, temporal.NoValue {}, id: "a", task_queue: "q")?
+            temporal.tests.registry_tests.work(w)?
+            let charge = take()?
+            if starts { charge.backed_by("charge")? }
+            std.sys.Clock.TestControl.advance(std.time.seconds(5))
+            temporal.server.tick(std.sys.Clock.wall())?
+            temporal.tests.registry_tests.work(w)?
+            if starts { temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "charge" }) })? } else { charge.returns(temporal.text("late"))? }
+            assert next_request()?.is_none()
+            temporal.tests.registry_tests.work(w)?
+            std.sys.Clock.TestControl.advance(MINUTE)
+            temporal.server.tick(std.sys.Clock.wall())?
+            temporal.tests.registry_tests.work(w)?
+            std.test.assert_eq("result", h.result()?, "abandoned")
+            let history = temporal.server.whole_history("a")?
+            assert history.any({ e => e.attributes is .Some(.NexusOperationCompletedEventAttributes(_)) | .Some(.NexusOperationFailedEventAttributes(_)) })
+            assert temporal.replay(abandons_workflow, history) == .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the engine says of them
+
+@derive(temporal.WorkflowFunction)
+pub fn other_operation(order: str) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Failure, temporal.Canceled } { Payments.execute_charge(order, endpoint: "elsewhere")? }
+
+test "code that calls another operation than history has isn't deterministic" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(checkout_workflow)
+        let h = temporal.Client.start_workflow(checkout_workflow, "tea", id: "c", task_queue: "q")?
+        temporal.tests.registry_tests.work(w)?
+        std.test.assert_eq("replay", temporal.replay(other_operation_workflow.named("checkout"), temporal.server.whole_history("c")?),
+            .Some("workflow issued ScheduleNexusOperation(acme.Payments, charge-card) in workflow task 1, but history has NexusOperationScheduled(acme.Payments, quote)"))
+        let trace = temporal.internal.activate_with_queries(checkout_workflow, temporal.server.whole_history("c")?, [temporal.AskedQuery { id: "t", name: "__stack_trace", args: [] }]).1
+        assert trace[0] is .Answered(p) && p.text()?.contains("the start of a Nexus operation acme.Payments.quote, scheduled at 1970-01-01T")
+        let _ = h
+    }
+}
+
+/// Calls an operation although the workflow is canceled.
+@derive(temporal.WorkflowFunction)
+pub fn tidy(order: str) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Failure } {
+    temporal.Workflow.sleep(MINUTE) catch {
+        temporal.Canceled { .. } => { return provide { temporal.Workflow.Detached } { Payments.execute_charge(order, endpoint: "pay") catch { temporal.Canceled { .. } => "canceled", _ => ? } } },
+        _ => ?,
+    }
+    "done"
+}
+
+test "a canceled workflow can still call an operation to clean up" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "handlers")?
+        let w = temporal.Worker.new("q").register_workflow(tidy_workflow)
+        let h = temporal.Client.start_workflow(tidy_workflow, "tea", id: "t", task_queue: "q")?
+        temporal.tests.registry_tests.work(w)?
+        h.cancel("enough")?
+        temporal.tests.registry_tests.work(w)?
+        take()?.returns(temporal.text("refunded"))?
+        temporal.tests.registry_tests.work(w)?
+        std.test.assert_eq("result", h.result()?, "refunded")
+    }
+}

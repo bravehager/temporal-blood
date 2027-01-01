@@ -162,6 +162,12 @@ If the code gives no workflow ID, the engine makes a UUID from the run ID the wo
 
 A request to cancel a child is a command of its own, with an answer of its own. With `WaitCancellationRequested`, that answer ends the wait too. Signals and cancels to other workflows are the same kind of entry. One that is canceled in the workflow task that made it is never sent, and later nothing can take it back, so a wait for it isn't canceled with the workflow.
 
+### Nexus operations in workflows
+
+An operation has two entries as well ([`nexus_operations.blood`](../pkg/temporal/nexus_operations.blood)), and both are named by the `NexusOperationScheduled` event. One that is done at once has no event for its start, so its end counts for both. The event is compared by service and operation, and not by endpoint, as in Rust's core. The answer to the task that first schedules one has Core's flag 4, without which a Rust worker that takes the run over wouldn't compare them.
+
+A request to cancel is a command like that for a child. Its answer comes from the handler, and ends the wait with `WaitCancellationRequested`, also if it is a refusal. That is the one difference from a child, for which a request that fails changes nothing.
+
 ### Arguments
 
 Each argument is its own payload, in the encoding for its type, as in other SDKs: `binary/null` for JSON `null`, `binary/plain` for bytes, the two protobuf encodings for messages in `temporal.Protobuf` and `temporal.ProtobufJson`, and `json/plain` for the rest. A payload is read by the encoding it names. [`encodings.blood`](../pkg/temporal/encodings.blood) has the table. There are no codecs or custom converters; [payload-conversion.md](survey/payload-conversion.md) compares how other SDKs do them.

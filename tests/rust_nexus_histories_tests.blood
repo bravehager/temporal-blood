@@ -1,0 +1,111 @@
+/// Nexus operations as Temporal's Rust SDK called them on a real server
+/// (harness/rust/src/nexus.rs, recorded in tests/fixtures/rust_nexus), replayed
+/// by the same workflow in Blood.
+namespace temporal.tests.rust_nexus_histories_tests
+
+priv const DIR: str = "tests/fixtures/rust_nexus"
+
+/// What the workflow can do, each a scenario.
+priv const KINDS: [str; 16] = [
+    "sync", "sync_fails", "refused", "async", "async_fails", "times_out",
+    "cancel_completed", "cancel_requested", "cancel_try", "cancel_abandon",
+    "cancel_before_sent", "cancel_before_started", "cancel_before_started_try",
+    "cancel_twice", "client_cancels", "two_at_once",
+]
+
+@derive(Eq, Show, std.Json) pub struct Charge { pub order: str, pub end: str }
+
+@derive(Eq, Show, temporal.FailureType) pub enum PaymentError { Declined, OperationError { message: str } }
+
+@derive(temporal.NexusService)
+pub service Payments {
+    fn quote(charge: Charge) -> u64 fails { PaymentError };
+    fn charge(charge: Charge) -> str fails { PaymentError };
+}
+
+/// What came of an operation, as the workflow in Rust says it.
+priv fn end(kind: str, order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } {
+    let options = temporal.NexusOperationOptions { endpoint: "harness-payments" }
+    let how: temporal.NexusOperationCancellationType = match kind {
+        "cancel_requested" => .WaitCancellationRequested,
+        "cancel_try" | "cancel_before_started_try" => .TryCancel,
+        "cancel_abandon" => .Abandon,
+        _ => .WaitCancellationCompleted,
+    }
+    try {
+        match kind {
+            "sync" => "${Payments.execute_quote(Charge { order: order.clone(), end: "ok" }, options)?}",
+            "sync_fails" => "${Payments.execute_quote(Charge { order: order.clone(), end: "fails" }, options)?}",
+            "refused" => "${Payments.execute_quote(Charge { order: order.clone(), end: "refused" }, options)?}",
+            "async" => {
+                let charge = Payments.start_charge(Charge { order: order.clone(), end: "ok" }, options)?
+                "${Payments.wait_charge(charge)?}, ${charge.operation_token.is_some()}"
+            },
+            "async_fails" => Payments.execute_charge(Charge { order: order.clone(), end: "fails" }, options)?,
+            "times_out" => Payments.execute_charge(Charge { order: order.clone(), end: "waits" }, endpoint: "harness-payments", schedule_to_close_timeout: .Some(std.time.seconds(3)))?,
+            "client_cancels" => Payments.execute_charge(Charge { order: order.clone(), end: "waits" }, options)?,
+            "two_at_once" => {
+                let quote = temporal.Workflow.start_operation("Payments", "quote", temporal.Payload.encode(Charge { order: order.clone(), end: "ok" }), options)?
+                let charge = temporal.Workflow.start_operation("Payments", "charge", temporal.Payload.encode(Charge { order: order.clone(), end: "ok" }), options)?
+                let price = temporal.Workflow.wait(quote.closed)?.decode<u64>()?
+                "$price, ${temporal.Workflow.wait(charge.closed)?.decode<str>()?}"
+            },
+            "cancel_before_sent" => {
+                let start = temporal.Workflow.start_operation("Payments", "charge", temporal.Payload.encode(Charge { order: order.clone(), end: "waits" }), options)?
+                start.started.cancel()
+                after(1, start.started)?
+            },
+            "cancel_before_started" | "cancel_before_started_try" => {
+                let start = temporal.Workflow.start_operation("Payments", "charge", temporal.Payload.encode(Charge { order: order.clone(), end: "late" }), temporal.NexusOperationOptions { cancellation: how, ..options })?
+                temporal.Workflow.sleep(std.time.seconds(1))?
+                start.started.cancel()
+                let started = try { temporal.Workflow.wait(start.started)?; true } catch { temporal.Canceled { .. } => false, _ => ? }
+                "${if started { "started, " } else { "" }}${after(3, start.closed)?}"
+            },
+            _ => {
+                let charge = Payments.start_charge(Charge { order: order.clone(), end: "waits" }, endpoint: "harness-payments", cancellation: how)?
+                charge.cancel()
+                if kind == "cancel_twice" { charge.cancel() }
+                after(1, charge.handle)?
+            },
+        }
+    } catch {
+        temporal.Suspend { reason } => fail temporal.Suspend { reason: reason.clone() },
+        temporal.Canceled { .. } => "canceled",
+        PaymentError.Declined | PaymentError.OperationError { .. } => "failed",
+        temporal.Failure { kind: why, .. } => if why == "TimeoutFailure" { "timed out" } else { "failed" },
+    }
+}
+
+/// How `h` ended. Then the workflow goes on for a while.
+priv fn after(seconds: u64, h: temporal.Handle) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let result = try { temporal.Workflow.wait(h)?; "done" } catch { temporal.Canceled { .. } => "canceled", _ => ? }
+    temporal.Workflow.sleep(std.time.seconds(seconds.to_i64()))?
+    result
+}
+
+/// The workflow. It fails if it doesn't come to the recorded result.
+struct Checkout { order: str, result: str }
+impl temporal.WorkflowSet for Checkout {
+    fn handles(w: Checkout, workflow_type: str) -> bool { true }
+    fn run(w: Checkout, engine: temporal.internal.Engine, workflow_type: str, args: Vec<temporal.Payload>) -> temporal.Payload fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+        let result = provide { temporal.internal.Workflow.On(engine) } { end(args[0].text()?, w.order)? }
+        if result != w.result { fail temporal.Failure.application("the result was $result, and not ${w.result}") }
+        temporal.text(result)
+    }
+}
+
+test "our SDK replays the Nexus operations of the Rust SDK" {
+    provide { std.sys.SystemFs } {
+        let wrong: Vec<str> = []
+        for kind in KINDS {
+            let events = temporal.api.history.v1.History.decode(std.sys.Fs.read("$DIR/$kind.pb")?.view_of(), proto.Options {})?.events
+            let .Some(.WorkflowExecutionCompletedEventAttributes(a)) = events[events.len() - 1].attributes else { std.test.fail_msg("$kind didn't complete"); return }
+            let result = temporal.internal.Payload.from_wire_result(a.result).text()?
+            let w = Checkout { order: "$kind-1", result }
+            if temporal.replay(w, events) is .Some(why) { wrong.push("$kind: $why") }
+            if temporal.tests.crossing_tests.differs_in_runner(w, events) is .Some(at) { wrong.push("$kind: a runner answers otherwise, from event $at") }
+        }
+        if !wrong.is_empty() { std.test.fail_msg(std.text.join(wrong, "\n")) }
+    }
+}

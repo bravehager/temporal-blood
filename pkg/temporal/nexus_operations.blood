@@ -1,0 +1,165 @@
+/// Nexus operations as a workflow calls them: what it can say of one, and how the
+/// engine starts, cancels and replays it. docs/DEFINITIONS.md shows how to use
+/// them. What the server is asked for is what the Rust SDK asks for.
+namespace temporal
+
+/// What canceling a Nexus operation does.
+@derive(Copy, Eq, Show) pub enum NexusOperationCancellationType {
+    /// Asks the handler to cancel it, and waits until it has ended, however it
+    /// does. One that completes all the same gives its result.
+    WaitCancellationCompleted
+    /// Asks the handler to cancel it, and waits until that has heard so. If that
+    /// fails, so does the wait.
+    WaitCancellationRequested
+    /// Asks the handler to cancel it, and goes on at once.
+    TryCancel
+    /// Goes on at once and leaves it running.
+    Abandon
+}
+
+/// What a workflow says about a Nexus operation it calls, besides its input.
+@derive(Eq, Show) pub struct NexusOperationOptions {
+    /// The endpoint that leads to the service's handlers. The server knows it by
+    /// this name.
+    pub endpoint: str
+    /// How long the operation may take, with all the calls it needs. `.None`
+    /// means it may take as long as the workflow.
+    pub schedule_to_close_timeout: Option<std.time.Duration> = .None
+    /// How long it may take until its handler has started it, or done it if that
+    /// is all it needs.
+    pub schedule_to_start_timeout: Option<std.time.Duration> = .None
+    /// How long it may go on once its handler has started it.
+    pub start_to_close_timeout: Option<std.time.Duration> = .None
+    /// What canceling it does.
+    pub cancellation: NexusOperationCancellationType = .WaitCancellationCompleted
+    /// Values to send with each call, for the handler to read. They stay in the
+    /// workflow's history, and no codec encodes them.
+    pub nexus_header: Vec<(str, str)> = []
+}
+
+/// A Nexus operation that has started, whose result is an `O`.
+pub struct NexusOperationHandle<O> {
+    /// What its handler calls it. `.None` if it was done at once.
+    pub operation_token: Option<str>
+    /// For `Workflow.wait_any`, to race it against timers, activities and
+    /// other operations.
+    pub handle: Handle
+}
+
+/// What `Workflow.start_operation` gives: handles for whether the operation
+/// started, and for how it ended.
+@derive(Copy) pub struct OperationStarting {
+    pub started: Handle
+    pub closed: Handle
+}
+
+/// Cancels the operation, if it hasn't ended. What that does is up to the
+/// `cancellation` in its options. Waiting for it then raises `Canceled` if the
+/// operation stops, or doesn't have to be waited for.
+pub fn NexusOperationHandle.cancel<O>(h: NexusOperationHandle<O>) needs { Workflow } { Workflow.cancel(h.handle) }
+
+/// The operation that `p`, which `note_operation` made, says has started.
+pub fn temporal.internal.operation_handle<O>(starting: OperationStarting, p: Payload) -> NexusOperationHandle<O> fails { Failure } {
+    let token = p.decode<str>()?
+    NexusOperationHandle { operation_token: if token.is_empty() { .None } else { .Some(token) }, handle: starting.closed }
+}
+
+// ---------------------------------------------------------------------------
+// Engine
+//
+// Like a child (children.blood), an operation has two places in
+// `internal.Context.work`: one for its start and one for its end. History names both by
+// the event that scheduled it. One that is done at once has no start there. Then
+// its end is both.
+
+fn temporal.internal.Context.start_operation(mut c: internal.Context, service_name: str, operation: str, input: Payload, options: NexusOperationOptions) -> OperationStarting fails { Suspend, Canceled } {
+    c.may_start()?
+    if c.recall() is .Some(.Started(h)) { return OperationStarting { started: h, closed: handle(.Operation, h.seq + 1) } }
+    if input.conversion_error is .Some(why) {
+        let h = c.start_unsendable(why)
+        return OperationStarting { started: h, closed: c.push_unsendable(why) }
+    }
+    let cancellation: ActivityCancellationType = match options.cancellation { .TryCancel => .TryCancel, .Abandon => .Abandon, .WaitCancellationCompleted | .WaitCancellationRequested => .WaitCompleted }
+    let h = c.start(.OperationStart, cancellation, temporal.api.command.v1.Command {
+        command_type: .ScheduleNexusOperation,
+        attributes: .Some(.ScheduleNexusOperationCommandAttributes(temporal.api.command.v1.ScheduleNexusOperationCommandAttributes {
+            endpoint: options.endpoint.clone(), r#service: service_name.clone(), operation: operation.clone(), input: .Some(input.to_wire()),
+            schedule_to_close_timeout: options.schedule_to_close_timeout.map { move d => internal.to_wire_duration(d) },
+            schedule_to_start_timeout: options.schedule_to_start_timeout.map { move d => internal.to_wire_duration(d) },
+            start_to_close_timeout: options.start_to_close_timeout.map { move d => internal.to_wire_duration(d) },
+            nexus_header: [temporal.api.command.v1.ScheduleNexusOperationCommandAttributes_NexusHeaderEntry { key: k.clone(), value: v.clone() } for (k, v) in options.nexus_header],
+        })),
+    })?
+    let s = c.work.len() - 1
+    c.work[s].remote = .Some(internal.RemoteWork { ends_when_asked: options.cancellation == .WaitCancellationRequested })
+    let closed = handle(.Operation, h.seq + 1)
+    c.work.push(internal.Work { handle: closed, scope: c.scope, cancellation, started_in: c.horizon })
+    c.record(.Started(h))
+    OperationStarting { started: h, closed }
+}
+
+priv fn cancel_operation_command(scheduled_event_id: u64) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command {
+        command_type: .RequestCancelNexusOperation,
+        attributes: .Some(.RequestCancelNexusOperationCommandAttributes(temporal.api.command.v1.RequestCancelNexusOperationCommandAttributes { scheduled_event_id: scheduled_event_id.to_i64() })),
+    }
+}
+
+/// Why the handler of the operation that work `i` is of couldn't be asked to
+/// cancel it, if it was and that ends the wait.
+fn temporal.internal.Context.refusal_to_cancel(c: internal.Context, i: u64) -> Option<Failure> {
+    if c.ending_request(i) is .Some(q) && c.work[q].recorded is .Some(k) && c.resolution_of(k) is .Some(r) && r.outcome is .Failed(f) { .Some(f.clone()) } else { .None }
+}
+
+/// What the engine keeps of an operation, for its failures.
+priv fn scheduled_operation(event_id: i64, a: temporal.api.history.v1.NexusOperationScheduledEventAttributes) -> NexusOperationFailure {
+    NexusOperationFailure { endpoint: a.endpoint.clone(), service_name: a.r#service.clone(), operation: a.operation.clone(), scheduled_event_id: event_id }
+}
+priv fn called(of: NexusOperationFailure, token: str) -> NexusOperationFailure { NexusOperationFailure { operation_token: token.clone(), ..of.clone() } }
+
+/// The failure a workflow gets for an operation, if the server hasn't made it.
+priv fn operation_failure(message: str, cause: Option<temporal.api.failure.v1.Failure>, of: NexusOperationFailure) -> Failure {
+    Failure.from_wire(.Some(temporal.api.failure.v1.Failure {
+        message: message.clone(), source: SOURCE.clone(), cause: if cause is .Some(c) { .Some(std.Box.new(c.clone())) } else { .None },
+        failure_info: .Some(.NexusOperationExecutionFailureInfo(temporal.api.failure.v1.NexusOperationFailureInfo {
+            scheduled_event_id: of.scheduled_event_id, endpoint: of.endpoint.clone(), r#service: of.service_name.clone(), operation: of.operation.clone(), operation_token: of.operation_token.clone(),
+        })),
+    }))
+}
+
+/// Notes the operation that event `id` scheduled.
+fn temporal.internal.Past.note_scheduled_operation(mut p: internal.Past, id: i64, a: temporal.api.history.v1.NexusOperationScheduledEventAttributes) { p.operations.insert(id, scheduled_operation(id, a)) }
+
+/// Notes what event `e` says of an operation, which `step` is the first to see.
+fn temporal.internal.Past.note_operation(mut p: internal.Past, e: temporal.api.history.v1.HistoryEvent, step: u64) {
+    let (scheduled, outcome): (i64, internal.Outcome) = match e.attributes {
+        .Some(.NexusOperationStartedEventAttributes(a)) => {
+            // Older servers only have the ID.
+            let token = if a.operation_token.is_empty() { a.operation_id.clone() } else { a.operation_token.clone() }
+            if p.operations.get_cloned(a.scheduled_event_id) is .Some(o) { p.operations.insert(a.scheduled_event_id, called(o, token)) }
+            return resolve_in(mut p.resolutions, step, .Some(placed(.OperationStart, a.scheduled_event_id)), .Completed(Payload.encode(token)))
+        },
+        .Some(.NexusOperationCompletedEventAttributes(a)) => (a.scheduled_event_id, .Completed(if a.result is .Some(r) { Payload.from_wire(r) } else { Payload.empty() })),
+        .Some(.NexusOperationFailedEventAttributes(a)) => (a.scheduled_event_id, .Failed(Failure.from_wire(a.failure))),
+        .Some(.NexusOperationTimedOutEventAttributes(a)) => (a.scheduled_event_id, .Failed(Failure.from_wire(a.failure))),
+        .Some(.NexusOperationCanceledEventAttributes(a)) => (a.scheduled_event_id, .ClosedCanceled { details: canceled_with(a.failure), failure: Failure.from_wire(a.failure) }),
+        .Some(.NexusOperationCancelRequestCompletedEventAttributes(a)) => return resolve_in(mut p.resolutions, step, .Some(placed(.Request, a.requested_event_id)), .Completed(Payload.empty())),
+        .Some(.NexusOperationCancelRequestFailedEventAttributes(a)) => {
+            let of = p.operations.get_cloned(a.scheduled_event_id) ?? scheduled_operation(a.scheduled_event_id, temporal.api.history.v1.NexusOperationScheduledEventAttributes {})
+            return resolve_in(mut p.resolutions, step, .Some(placed(.Request, a.requested_event_id)), .Failed(operation_failure("Nexus operation cancellation request failed", a.failure, of)))
+        },
+        _ => return,
+    }
+    let start = placed(.OperationStart, scheduled)
+    if p.resolutions.get_view(start).is_none() {
+        resolve_in(mut p.resolutions, step, .Some(start), if outcome is .Completed(_) { .Completed(Payload.encode("")) } else { outcome.clone() })
+    }
+    resolve_in(mut p.resolutions, step, .Some(placed(.Operation, scheduled)), outcome)
+}
+
+/// What whoever canceled the operation said of it.
+priv fn canceled_with(f: Option<temporal.api.failure.v1.Failure>) -> Vec<Payload> {
+    let .Some(w) = f else { return [] }
+    if w.failure_info is .Some(.CanceledFailureInfo(i)) { return internal.from_wire_args(i.details) }
+    if w.cause is .Some(c) { canceled_with(.Some(c.get().clone())) } else { [] }
+}

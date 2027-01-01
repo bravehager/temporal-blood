@@ -13,6 +13,9 @@
 # usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...]
 #        tools/rust-harness.sh replay <dir> <name>...
 #                                        replays each history <dir>/<name>.pb
+#        tools/rust-harness.sh nexus <port> <suffix> <dir>
+#                                        runs the scenarios with Nexus operations,
+#                                        and writes only their histories
 #        tools/rust-harness.sh check     exits 0 if Docker can run it
 #
 # Uses the docker on PATH, or the program that DOCKER names.
@@ -24,11 +27,14 @@ docker=${DOCKER:-docker}
 command -v "$docker" >/dev/null 2>&1 || { echo "rust-harness: no $docker; install Docker, or set DOCKER to its path" >&2; exit 69; }
 "$docker" info >/dev/null 2>&1 || { echo "rust-harness: $docker can't reach a Docker daemon; is it running?" >&2; exit 69; }
 [ "${1:-}" = check ] && exit 0
-usage() { echo "usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...] | replay <dir> <name>..." >&2; exit 2; }
+usage() { echo "usage: tools/rust-harness.sh <port> <suffix> <dir> [scenario...] | nexus <port> <suffix> <dir> | replay <dir> <name>..." >&2; exit 2; }
 if [ "${1:-}" = replay ]; then
   [ $# -ge 3 ] || usage
   mode=replay dir=$2
   shift 2
+elif [ "${1:-}" = nexus ]; then
+  [ $# -eq 4 ] || usage
+  mode=nexus port=$2 suffix=$3 dir=$4
 else
   [ $# -ge 3 ] || usage
   mode=run port=$1 suffix=$2 dir=$3
@@ -49,6 +55,7 @@ case $(uname -s) in
 esac
 case $mode in
   replay) set -- replay /out "$@" ;;
+  nexus) set -- nexus "http://$host:$port" "$suffix" /out ;;
   *) set -- "http://$host:$port" "$suffix" /out "$@" ;;
 esac
 

@@ -44,6 +44,8 @@ The model is ahead of the code.
 | Signal-with-start and update-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
+| Nexus operations, as a workflow calls them | built |
+| Nexus operations, as a worker does them, and in tests | not built yet |
 | Signals and cancels from one workflow to another | built |
 | Dynamic workflows | built |
 | Dynamic handlers | not part of the model yet |
@@ -1385,6 +1387,75 @@ which child it was. That goes for one that somebody else canceled, too.
 A start is compared with history by the child's ID and workflow type. An ID that
 the engine made can't differ.
 
+## Nexus operations
+
+A workflow can have another team's service do something, without knowing whether
+an activity, a workflow or something else does it there. The service can be in
+another namespace. What both sides share is a service whose operations are Nexus
+operations:
+
+```blood
+@derive(temporal.FailureType) pub enum PaymentError { Declined { code: str } }
+
+@derive(temporal.NexusService)
+pub service Payments {
+    fn quote(order: str) -> u64 fails { PaymentError };
+    fn charge(order: str) -> str fails { PaymentError };
+}
+```
+
+A workflow calls one through an endpoint, a name under which the server knows a
+namespace and a task queue (`temporal operator nexus endpoint create`):
+
+```blood
+Payments.execute_charge(order, endpoint: "payments", schedule_to_close_timeout: .Some(std.time.seconds(3600))) catch {
+    PaymentError.Declined { code } => "declined: $code",
+    _ => ?,
+}
+```
+
+That waits for the result. To do something else in the meantime, start the
+operation and keep the handle:
+
+```blood
+let charge = Payments.start_charge(order, endpoint: "payments")?
+let timer = temporal.Workflow.start_timer(std.time.seconds(60))?
+if temporal.Workflow.wait_any([charge.handle, timer])? == 1 { charge.cancel() }
+let receipt = Payments.wait_charge(charge)?
+```
+
+`start_charge` returns once the handler has started the operation, or has done it.
+An operation that goes on has an `operation_token` then, which is what the handler
+calls it. If the operation fails before that, `start_charge` raises the failure.
+
+An operation takes one argument or none, as Nexus carries one value. On the wire,
+the service and its operations have the names that they have in the code.
+`@temporal.NexusService(name: "...")` on either gives it another.
+
+The options are the Rust SDK's:
+
+- `endpoint`, which has to be given. If the server has none of this name, the
+  workflow task fails.
+- `schedule_to_close_timeout`: how long all of it may take. Without one, it may
+  take as long as the workflow. The server calls the handler again and again until
+  then, unless the handler says that this is no use.
+- `schedule_to_start_timeout`: how long it may take until the handler has started
+  it or done it.
+- `start_to_close_timeout`: how long it may go on after that.
+- `cancellation`: see [Cancellation](#cancellation).
+- `nexus_header`: names and values for the handler to read. No
+  [payload codec](#payload-codecs) encodes them, and they stay in the workflow's
+  history, so they are no place for secrets.
+
+A failure that the operation declares arrives as itself. Any other bad end is a
+`temporal.Failure`, whose `nexus_operation` says which operation it was. That goes
+for one that somebody else canceled, too. If the handler couldn't do the call,
+`nexus_operation.handler_error` is the kind of error that it gave, such as
+`NOT_FOUND`. `temporal.Canceled` means that this workflow canceled it.
+
+A call is compared with history by its service and operation. The endpoint can
+change while workflows are open, as in the Rust SDK.
+
 ## Other workflows
 
 A workflow can signal its child through the child's handle, and any other
@@ -1644,6 +1715,11 @@ For a child workflow it is one of these:
 
 A child that finishes all the same gives its result.
 
+A Nexus operation has the same four, with its handler in place of the child. With
+`WaitCancellationRequested`, the workflow goes on once the handler has heard of it.
+If the handler can't cancel the operation, the wait fails. The handler is only asked
+once the operation has started.
+
 With `TryCancel`, a workflow that lets the cancel through closes in the same
 workflow task. Temporal passes nothing on for a workflow that has closed, so
 only the `parent_close_policy` reaches the child. With `Abandon` there, the
@@ -1654,7 +1730,7 @@ refund an order that ships anyway. An activity finds out from its
 heartbeats, so one that doesn't send any never does.
 
 A workflow can also cancel part of its own work. `cancel` on a handle stops
-one timer, activity or child workflow:
+one timer, activity, child workflow or Nexus operation:
 
 ```blood
 let ship = Shop.start_ship(order, quick())?

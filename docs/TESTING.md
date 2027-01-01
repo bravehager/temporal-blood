@@ -1031,6 +1031,14 @@ The Rust SDK's histories are recorded in `tests/fixtures/rust_sdk`. The everyday
 
 `tests/fixtures/rust_core` has histories from the tests of the Rust SDK's core, unmodified, with their [license](../tests/fixtures/rust_core/LICENSE) (MIT). They come from real workers, some of older versions, whose local activities ran while workers were lost or updates came. [rust_core_histories_tests.blood](../tests/rust_core_histories_tests.blood) replays them.
 
+`tests/fixtures/rust_nexus` has 16 histories of a workflow in Rust that calls Nexus operations: done at once or by a workflow, failed, refused, timed out, and canceled in each way and at each moment (`harness/rust/src/nexus.rs`). [rust_nexus_histories_tests.blood](../tests/rust_nexus_histories_tests.blood) has the same workflow in Blood, which has to replay them and come to the same results. To record them again:
+
+```sh
+tools/rust-harness.sh nexus 7233 "$(date +%s)" tests/fixtures/rust_nexus
+```
+
+`tests/nexus_calls_tests.blood` runs such workflows on our own server, with the tests as the handler.
+
 The harness builds and runs in Docker, so you don't need Rust. It uses the `docker` on your `PATH`, or the program that `DOCKER` names. The first build downloads the image and crates, and later runs reuse them.
 
 ```sh
