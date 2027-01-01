@@ -1,0 +1,429 @@
+/// Clients and workers of three namespaces on one server. They use the same
+/// workflow IDs, task queues, schedules, deployments and so on, and each has to
+/// see what it would see if the server had no other. So every run is played
+/// again for each namespace, on a server where the other two do nothing, and the
+/// answers are compared. See docs/TESTING.md.
+namespace temporal.tests.namespaces_sim
+
+pub const NAMES: [str; 3] = ["default", "billing", "shipping"]
+
+/// What somebody does. The numbers of its `Turn` say to what, and how.
+@derive(Copy, Eq, Hash, Show) pub enum Act {
+    Start
+    SignalWithStart
+    Signal
+    Cancel
+    Terminate
+    Delete
+    Query
+    Update
+    WorkflowTask
+    StickyTask
+    WorkflowTaskLost
+    ActivityTask
+    HeldActivity
+    StartActivity
+    CreateSchedule
+    TriggerSchedule
+    DeleteSchedule
+    StartBatch
+    AddAttribute
+    RemoveAttribute
+    SetVersion
+    Beat
+    LookAround
+    StrayToken
+    /// For the whole server.
+    Pass
+    Restart
+}
+
+priv const ACTS: [Act; 34] = [
+    .Start, .Start, .Start, .SignalWithStart, .Signal, .Signal, .Cancel, .Terminate, .Delete, .Query, .Update,
+    .WorkflowTask, .WorkflowTask, .WorkflowTask, .WorkflowTask, .StickyTask, .WorkflowTaskLost, .ActivityTask, .ActivityTask, .HeldActivity, .StartActivity,
+    .CreateSchedule, .TriggerSchedule, .DeleteSchedule, .StartBatch, .AddAttribute, .RemoveAttribute, .SetVersion, .Beat, .LookAround, .StrayToken,
+    .Pass, .Pass, .Restart,
+]
+
+@derive(Copy, Show) pub struct Turn { who: u64, act: Act, a: u64, b: u64 }
+
+/// The turns of run `seed`.
+pub fn turns(seed: u64, count: u64) -> Vec<Turn> {
+    let r = std.rand.seeded(seed)
+    [Turn { who: r.range_u64(0, NAMES.len()), act: ACTS[r.range_u64(0, ACTS.len())], a: r.range_u64(0, 1000), b: r.range_u64(0, 1000) } for _ in 0..count]
+}
+
+/// One namespace's side of a run.
+pub struct Side {
+    /// What it was told, a line for each call.
+    pub told: Vec<str> = []
+    /// Random IDs, in the order in which it saw them.
+    seen: Map<str, str> = Map.new()
+    /// Tokens that it has yet to use, or has used.
+    workflow_tokens: Vec<Vec<u8>> = []
+    activity_tokens: Vec<Vec<u8>> = []
+    held: Option<Vec<u8>> = .None
+    query: Option<str> = .None
+    acts: u64 = 0
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) }
+
+/// `text` with a number for each UUID, which are random.
+priv fn Side.plain(mut s: Side, text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop (i: u64 = 0) {
+        if i + 36 > bytes.len() { break }
+        let is_id = bytes[i + 8] == 45u8 && bytes[i + 13] == 45u8 && bytes[i + 18] == 45u8 && bytes[i + 23] == 45u8 && is_hex(bytes[i]) && is_hex(bytes[i + 35])
+        if !is_id { continue(i + 1) }
+        let id = text[i..i + 36].clone()
+        if !s.seen.contains(id) { s.seen.insert(id.clone(), "<${s.seen.len()}>") }
+        out.push(text[from..i].clone())
+        out.push(s.seen.get_cloned(id) ?? "")
+        from = i + 36
+        continue(i + 36)
+    }
+    out.push(text[from..text.len()].clone())
+    std.text.join(out, "")
+}
+
+priv fn Side.note(mut s: Side, what: str) { let line = s.plain(what); s.told.push(line) }
+
+/// What a message says, as it is sent: an ID takes as much of it as any other.
+priv fn wire<T>(r: Result<T, temporal.Error>, encode: (T) -> Vec<u8>) -> str { match r { .Ok(x) => std.text.from_utf8_lossy(encode(x).view_of()), .Err(e) => "${e.kind}: ${e.message}" } }
+
+priv fn went<T: std.Show>(r: Result<T, temporal.Error>) -> str { match r { .Ok(x) => "$x", .Err(e) => "${e.kind}: ${e.message}" } }
+
+priv fn updated(r: Result<temporal.UpdateProgress, temporal.Error>) -> str { match r { .Ok(.Waiting { wait_id, .. }) => "waits as $wait_id", .Ok(.Done(x)) => std.text.from_utf8_lossy(x.encode().view_of()), .Err(e) => "${e.kind}: ${e.message}" } }
+
+// ---------------------------------------------------------------------------
+// What each does
+
+priv fn workflow_id(n: u64) -> str { "w-${n % 3}" }
+priv fn queue(n: u64) -> str { "q-${n % 2}" }
+priv fn run(n: u64) -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: workflow_id(n) }) }
+priv fn some_seconds(n: u64) -> Option<google.protobuf.Duration> { .Some(google.protobuf.Duration { seconds: n.to_i64() }) }
+priv fn command(kind: temporal.api.enums.v1.CommandType, a: temporal.api.command.v1.Command_Attributes) -> temporal.api.command.v1.Command { temporal.api.command.v1.Command { command_type: kind, attributes: .Some(a.clone()) } }
+
+priv fn attribute_named(name: str, value: str) -> Option<temporal.api.common.v1.SearchAttributes> {
+    .Some(temporal.api.common.v1.SearchAttributes { indexed_fields: [temporal.api.common.v1.SearchAttributes_IndexedFieldsEntry { key: name.clone(), value: (temporal.internal.to_wire_args([temporal.text(value)]) ?? temporal.api.common.v1.Payloads {}).payloads.get_cloned(0) }] })
+}
+
+/// What a worker answers to the workflow task that began with event `n`.
+priv fn answer(n: u64, a: u64, b: u64) -> Vec<temporal.api.command.v1.Command> {
+    match a % 12 {
+        0 | 1 | 2 => [command(.ScheduleActivityTask, .ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes {
+            activity_id: "a-$n", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "charge" }), task_queue: temporal.internal.task_queue(queue(b)),
+            start_to_close_timeout: some_seconds(5 + b % 20), schedule_to_close_timeout: some_seconds(40), heartbeat_timeout: some_seconds(b % 4 * 3),
+        }))],
+        3 | 4 => [command(.StartTimer, .StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: "t-$n", start_to_fire_timeout: some_seconds(1 + b % 30) }))],
+        5 => [command(.StartChildWorkflowExecution, .StartChildWorkflowExecutionCommandAttributes(temporal.api.command.v1.StartChildWorkflowExecutionCommandAttributes {
+            workflow_id: workflow_id(b), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "child" }), task_queue: temporal.internal.task_queue(queue(b)),
+        }))],
+        6 => [command(.SignalExternalWorkflowExecution, .SignalExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.SignalExternalWorkflowExecutionCommandAttributes { execution: run(b), signal_name: "hi" }))],
+        7 => [command(.RequestCancelExternalWorkflowExecution, .RequestCancelExternalWorkflowExecutionCommandAttributes(temporal.api.command.v1.RequestCancelExternalWorkflowExecutionCommandAttributes { workflow_id: workflow_id(b) }))],
+        8 => [command(.UpsertWorkflowSearchAttributes, .UpsertWorkflowSearchAttributesCommandAttributes(temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes { search_attributes: attribute_named("Color", "red-${b % 3}") }))],
+        9 => [command(.CompleteWorkflowExecution, .CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: temporal.internal.to_wire_args([temporal.text("done $b")]) }))],
+        10 => [command(.ContinueAsNewWorkflowExecution, .ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "again" }), task_queue: temporal.internal.task_queue(queue(b)) }))],
+        _ => [],
+    }
+}
+
+priv fn version_options(n: u64) -> Option<temporal.api.deployment.v1.WorkerDeploymentOptions> {
+    if n % 3 == 0 { .Some(temporal.api.deployment.v1.WorkerDeploymentOptions { deployment_name: "shop", build_id: "b-${n % 2}", worker_versioning_mode: .Versioned }) } else { .None }
+}
+
+/// A list's answer, in an order that the random IDs in it can't change.
+priv fn Side.note_list(mut s: Side, what: str, rows: Vec<str>) {
+    let all = rows.clone()
+    all.sort()
+    s.note("$what: ${all.len()}")
+    for r in all { s.note("  $r") }
+}
+
+priv fn schedule_of_all(n: u64) -> Option<temporal.api.schedule.v1.Schedule> {
+    .Some(temporal.api.schedule.v1.Schedule {
+        spec: .Some(temporal.api.schedule.v1.ScheduleSpec { interval: [temporal.api.schedule.v1.IntervalSpec { interval: some_seconds(20 + n % 40) }] }),
+        action: .Some(temporal.api.schedule.v1.ScheduleAction { action: .Some(.StartWorkflow(temporal.api.workflow.v1.NewWorkflowExecutionInfo { workflow_id: "by-schedule", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "job" }), task_queue: temporal.internal.task_queue(queue(n)) })) }),
+    })
+}
+
+/// Does what turn `t` says. `strays` are tokens of other namespaces.
+priv fn Side.act(mut s: Side, t: Turn, strays: Vec<Vec<u8>>) needs { temporal.Frontend, temporal.Schedules, temporal.BatchOperations, temporal.Operator, temporal.server.Memory, std.sys.Clock } {
+    s.acts += 1
+    // Anything that is sent is known by this.
+    let n = s.acts
+    let (a, b) = (t.a, t.b)
+    match t.act {
+        .Start => s.note("start ${workflow_id(a)}: ${wire(try temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+            workflow_id: workflow_id(a), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "order" }), task_queue: temporal.internal.task_queue(queue(b)), request_id: "r-$n",
+            workflow_id_reuse_policy: if b % 5 == 0 { .RejectDuplicate } else { .AllowDuplicate }, workflow_id_conflict_policy: if b % 7 == 0 { .UseExisting } else { .Fail },
+            search_attributes: if b % 4 == 0 { attribute_named("Color", "blue") } else { .None }, workflow_run_timeout: if b % 6 == 0 { some_seconds(60) } else { .None },
+        }), { x => x.encode() })}"),
+        .SignalWithStart => s.note("signal with start ${workflow_id(a)}: ${went(try temporal.Frontend.signal_with_start_workflow_execution(temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest {
+            workflow_id: workflow_id(a), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "order" }), task_queue: temporal.internal.task_queue(queue(b)), request_id: "r-$n", signal_name: "hi",
+        }))}"),
+        .Signal => s.note("signal ${workflow_id(a)}: ${went(try temporal.Frontend.signal_workflow_execution(temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest { workflow_execution: run(a), signal_name: "hi", request_id: "r-$n" }))}"),
+        .Cancel => s.note("cancel ${workflow_id(a)}: ${went(try temporal.Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: run(a), request_id: "r-$n" }))}"),
+        .Terminate => s.note("terminate ${workflow_id(a)}: ${went(try temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: run(a), reason: "enough" }))}"),
+        .Delete => s.note("delete ${workflow_id(a)}: ${went(try temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: run(a) }))}"),
+        .Query => {
+            let got = try temporal.Frontend.query_workflow(temporal.api.workflowservice.v1.QueryWorkflowRequest { execution: run(a), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "state" }) })
+            if got is .Ok(.Waiting { query_id, .. }) { s.query = .Some(query_id.clone()) }
+            s.note("query ${workflow_id(a)}: ${went(got)}")
+        },
+        .Update => s.note("update ${workflow_id(a)}: ${updated(try temporal.Frontend.update_workflow_execution(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest {
+            workflow_execution: run(a), request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u-${b % 4}", identity: "client" }), input: .Some(temporal.api.update.v1.Input { name: "add" }) }),
+        }))}"),
+        .WorkflowTask | .StickyTask | .WorkflowTaskLost => {
+            let sticky = temporal.api.taskqueue.v1.TaskQueue { name: "sticky", kind: .Sticky, normal_name: queue(a) }
+            let polled = try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest {
+                task_queue: if t.act == .StickyTask { .Some(sticky.clone()) } else { temporal.internal.task_queue(queue(a)) }, identity: "worker", deployment_options: version_options(b),
+            })
+            let .Ok(.Some(task)) = polled else { s.note("workflow task on ${queue(a)}: ${if polled is .Err(e) { e.message.clone() } else { "none" }}"); return }
+            s.note("workflow task on ${queue(a)}: ${task.workflow_execution} from ${task.started_event_id}, attempt ${task.attempt}, query ${task.query}, messages ${task.messages.len()}, history ${std.text.from_utf8_lossy((task.history.clone() ?? temporal.api.history.v1.History {}).encode().view_of())}")
+            if task.query.is_some() {
+                s.note("answer: ${went(try temporal.Frontend.respond_query_task_completed(temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest { task_token: task.task_token.clone(), completed_type: .Answered, query_result: temporal.internal.to_wire_args([temporal.text("$n")]) }))}")
+                return
+            }
+            s.workflow_tokens.push(task.task_token.clone())
+            if t.act == .WorkflowTaskLost { return }
+            let done = try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest {
+                task_token: task.task_token.clone(), commands: answer(task.started_event_id.to_u64(), a / 2, b), identity: "worker", deployment_options: version_options(b),
+                sticky_attributes: if b % 2 == 0 { .Some(temporal.api.taskqueue.v1.StickyExecutionAttributes { worker_task_queue: .Some(sticky), schedule_to_start_timeout: some_seconds(5) }) } else { .None },
+            })
+            s.note("completed: ${if done is .Err(e) { e.message.clone() } else { "ok" }}")
+        },
+        .ActivityTask | .HeldActivity => {
+            let token = s.held.clone()
+            if t.act == .HeldActivity && token is .Some(held) {
+                s.note("heartbeat: ${went(try temporal.Frontend.record_activity_task_heartbeat(temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest { task_token: held.clone(), details: temporal.internal.to_wire_args([temporal.text("$n")]) }))}")
+                if b % 2 == 0 { return }
+                s.held = .None
+            } else {
+                let polled = try temporal.Frontend.poll_activity_task_queue(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { task_queue: temporal.internal.task_queue(queue(a)), identity: "worker", deployment_options: version_options(b) })
+                let .Ok(.Some(task)) = polled else { s.note("activity task on ${queue(a)}: ${if polled is .Err(e) { e.message.clone() } else { "none" }}"); return }
+                s.note("activity task on ${queue(a)}: ${task.activity_id} of ${task.workflow_execution}, attempt ${task.attempt}, scheduled ${task.scheduled_time}")
+                s.activity_tokens.push(task.task_token.clone())
+                token = .Some(task.task_token.clone())
+                if t.act == .HeldActivity { s.held = token; return }
+            }
+            let task_token = token ?? []
+            s.note("answer: ${went(if b % 3 == 0 {
+                try temporal.Frontend.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token, identity: "worker", failure: .Some(temporal.api.failure.v1.Failure { message: "no $n" }) })
+            } else {
+                try temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token, identity: "worker", result: temporal.internal.to_wire_args([temporal.text("$n")]) })
+            })}")
+        },
+        .StartActivity => s.note("start activity: ${went(try temporal.Frontend.start_activity_execution(temporal.api.workflowservice.v1.StartActivityExecutionRequest {
+            activity_id: "alone-${a % 2}", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "charge" }), task_queue: temporal.internal.task_queue(queue(b)), request_id: "r-$n", start_to_close_timeout: some_seconds(5 + b % 9), schedule_to_close_timeout: some_seconds(50),
+        }))}"),
+        .CreateSchedule => s.note("create schedule: ${went(try temporal.Schedules.create_schedule(temporal.api.workflowservice.v1.CreateScheduleRequest { schedule_id: "daily", schedule: schedule_of_all(b), request_id: "r-$n" }))}"),
+        .TriggerSchedule => s.note("trigger: ${went(try temporal.Schedules.patch_schedule(temporal.api.workflowservice.v1.PatchScheduleRequest { schedule_id: "daily", patch: .Some(temporal.api.schedule.v1.SchedulePatch { trigger_immediately: .Some(temporal.api.schedule.v1.TriggerImmediatelyRequest { overlap_policy: .AllowAll }) }), request_id: "r-$n" }))}"),
+        .DeleteSchedule => s.note("delete schedule: ${went(try temporal.Schedules.delete_schedule(temporal.api.workflowservice.v1.DeleteScheduleRequest { schedule_id: "daily" }))}"),
+        .StartBatch => s.note("batch: ${went(try temporal.BatchOperations.start_batch_operation(temporal.api.workflowservice.v1.StartBatchOperationRequest {
+            job_id: "job-${a % 3}", reason: "all", visibility_query: "WorkflowId STARTS_WITH 'w-'", operation: .Some(.SignalOperation(temporal.api.batch.v1.BatchOperationSignal { signal: "all", identity: "me" })),
+        }))}"),
+        .AddAttribute => s.note("add attribute: ${went(try temporal.Operator.add_search_attributes(temporal.api.operatorservice.v1.AddSearchAttributesRequest { search_attributes: [temporal.api.operatorservice.v1.AddSearchAttributesRequest_SearchAttributesEntry { key: "Color", value: if a % 4 == 0 { .Text } else { .Keyword } }] }))}"),
+        .RemoveAttribute => if a % 3 == 0 { s.note("remove attribute: ${went(try temporal.Operator.remove_search_attributes(temporal.api.operatorservice.v1.RemoveSearchAttributesRequest { search_attributes: ["Color"] }))}") },
+        .SetVersion => s.note("current version: ${went(try temporal.Frontend.set_worker_deployment_current_version(temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest { deployment_name: "shop", build_id: if a % 3 == 0 { "" } else { "b-${a % 2}" }, identity: "me" }))}"),
+        .Beat => s.note("heartbeat of a worker: ${went(try temporal.Frontend.record_worker_heartbeat(temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest { identity: "worker", worker_heartbeat: [temporal.api.worker.v1.WorkerHeartbeat { worker_instance_key: "key-${a % 2}", worker_identity: "worker", task_queue: queue(b), status: .Running }] }))}"),
+        .LookAround => s.look(),
+        .StrayToken => {
+            // Nobody else's task, for a server that has no other namespace.
+            let expected = "Operation requested with a token from a different namespace."
+            let said = expected
+            if !strays.is_empty() {
+                let stray = strays[a % strays.len()].clone()
+                let tried = if a % 2 == 0 {
+                    try temporal.Frontend.respond_activity_task_completed(temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest { task_token: stray })
+                } else {
+                    match try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: stray }) { .Ok(_) => Result<(), temporal.Error>.Ok(()), .Err(e) => Result<(), temporal.Error>.Err(e) }
+                }
+                said = if tried is .Err(e) { e.message.clone() } else { "taken" }
+            }
+            s.note("a stray token: $said")
+        },
+        .Pass | .Restart => {},
+    }
+}
+
+/// Asks the server everything about the namespace.
+priv fn Side.look(mut s: Side) needs { temporal.Frontend, temporal.Schedules, temporal.BatchOperations, temporal.Operator, temporal.server.Memory, std.sys.Clock } {
+    let listed = try temporal.Frontend.list_workflow_executions(temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest { page_size: 1000 })
+    if listed is .Ok(r) { s.note_list("workflows", ["${(x.execution ?? temporal.api.common.v1.WorkflowExecution {}).workflow_id} ${x.status} ${x.start_time} ${x.close_time} ${x.history_length} ${x.search_attributes}" for x in r.executions]) } else { s.note("workflows: ${went(listed)}") }
+    s.note("colored: ${went(try temporal.Frontend.count_workflow_executions(temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest { query: "Color = 'red-1'" }))}")
+    s.note("activities: ${went(try temporal.Frontend.count_activity_executions(temporal.api.workflowservice.v1.CountActivityExecutionsRequest {}))}")
+    s.note("attributes: ${went(try temporal.Operator.list_search_attributes(temporal.api.operatorservice.v1.ListSearchAttributesRequest {}))}")
+    s.note("schedules: ${went(try temporal.Schedules.list_schedules(temporal.api.workflowservice.v1.ListSchedulesRequest { maximum_page_size: 10 }))}")
+    s.note("schedule: ${went(try temporal.Schedules.describe_schedule(temporal.api.workflowservice.v1.DescribeScheduleRequest { schedule_id: "daily" }))}")
+    let batches = try temporal.BatchOperations.list_batch_operations(temporal.api.workflowservice.v1.ListBatchOperationsRequest { page_size: 100 })
+    if batches is .Ok(r) { s.note_list("batches", ["$x" for x in r.operation_info]) } else { s.note("batches: ${went(batches)}") }
+    for j in 0..3u64 { s.note("batch $j: ${went(try temporal.BatchOperations.describe_batch_operation(temporal.api.workflowservice.v1.DescribeBatchOperationRequest { job_id: "job-$j" }))}") }
+    s.note("workers: ${went(try temporal.server.list_workers(temporal.api.workflowservice.v1.ListWorkersRequest { page_size: 10 }))}")
+    s.note("deployment: ${went(try temporal.Frontend.describe_worker_deployment(temporal.api.workflowservice.v1.DescribeWorkerDeploymentRequest { deployment_name: "shop" }))}")
+    for a in 0..2u64 { s.note("activity $a: ${wire(try temporal.Frontend.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { activity_id: "alone-$a" }), { x => x.encode() })}") }
+    for w in 0..3u64 {
+        s.note("describe ${workflow_id(w)}: ${wire(try temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: run(w) }), { x => x.encode() })}")
+        s.note("history of ${workflow_id(w)}: ${wire(try temporal.Frontend.get_workflow_execution_history(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { execution: run(w) }), { x => x.encode() })}")
+    }
+    if s.query is .Some(id) { s.note("the query: ${went(try temporal.Frontend.query_outcome(id))}") }
+}
+
+// ---------------------------------------------------------------------------
+// The run
+
+pub fn new_sides() -> Vec<Side> { [Side {} for _ in NAMES] }
+
+/// How a run ends: everybody looks around, some time after the last turn.
+pub fn with_end(all: [Turn]) -> Vec<Turn> {
+    let turns = all.to_vec()
+    turns.push(Turn { who: 0, act: .Pass, a: 999, b: 999 })
+    for who in 0..NAMES.len() { turns.push(Turn { who, act: .LookAround, a: 0, b: 0 }) }
+    turns
+}
+
+/// Plays `turns`, or only what namespace `alone` does of them and what the whole
+/// server does. Every namespace is made either way. With the same random numbers
+/// they have the same IDs, and so the same workflows in each shard.
+pub fn play(mut sides: Vec<Side>, turns: [Turn], alone: Option<u64>) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    provide { temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Frontend.InProcess } {
+        for name in NAMES { provide { temporal.testing.internal.InNamespace(name) } { let _ = temporal.server.Memory.temporal_namespace() } }
+        for t in turns {
+            match t.act {
+                .Pass => for _ in 0..1 + t.a % 4 {
+                    std.sys.Clock.TestControl.advance(std.time.millis((1 + t.b * 9).to_i64()))
+                    settle()
+                },
+                .Restart => { temporal.server.restart(); settle() },
+                _ => {
+                    // The time that the others take passes all the same.
+                    if alone is .Some(one) && one != t.who { settle(); continue }
+                    let strays: Vec<Vec<u8>> = []
+                    for i in 0..sides.len() {
+                        if i == t.who { continue }
+                        for token in if t.a % 2 == 0 { sides[i].activity_tokens.clone() } else { sides[i].workflow_tokens.clone() } { strays.push(token.clone()) }
+                    }
+                    let name = NAMES[t.who].clone()
+                    provide { temporal.testing.internal.InNamespace(name), temporal.server.Frontend.Served, temporal.server.Schedules.Served, temporal.server.BatchOperations.Served, temporal.server.Operator.ServedIn(name) } { sides[t.who].act(t, strays) }
+                    settle()
+                },
+            }
+        }
+    }
+}
+
+/// Each namespace has `shards` shards.
+priv fn play_in_memory(all: [Turn], alone: Option<u64>, shards: u64 = 1) -> Vec<Side> needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } {
+    std.sys.Clock.Test.reset()
+    let _ = try temporal.server.persistence.executions.Executions.set_shard_count(shards)
+    let sides = new_sides()
+    play(mut sides, with_end(all), alone)
+    sides
+}
+
+/// Does all that is due, and what that leads to.
+priv fn settle() needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } {
+    for _ in 0..3u64 { let _ = try temporal.server.tick(std.sys.Clock.wall()) }
+}
+
+/// The first thing that a namespace of `together` was told and wasn't alone.
+pub fn difference(name: str, together: Side, alone: Side) -> Option<str> {
+    for i in 0..std.num.max(together.told.len(), alone.told.len()) {
+        let (x, y) = (together.told.get_cloned(i) ?? "nothing", alone.told.get_cloned(i) ?? "nothing")
+        if x != y { return .Some("$name, answer $i\n  with others: ${from_difference(x, y)}\n  alone:       ${from_difference(y, x)}") }
+    }
+    .None
+}
+
+priv fn cut(x: str, from: u64, to: u64) -> str { x[x.floor_char_boundary(from)..x.floor_char_boundary(std.num.min(to, x.len()))].clone() }
+
+/// The start of `x`, and what it has where it begins to differ from `y`.
+priv fn from_difference(x: str, y: str) -> str {
+    let at: u64 = 0
+    while at < x.len() && at < y.len() && x.byte(at) == y.byte(at) { at += 1 }
+    "${cut(x, 0, std.num.min(40, at))} .. ${cut(x, at.saturating_sub(60), at + 60)}"
+}
+
+/// Plays run `seed` together and alone. What differs, if anything.
+pub fn checked(seed: u64, count: u64) -> Option<str> needs { temporal.server.Bugs, std.sys.Clock, std.sys.Clock.TestControl } {
+    let all = turns(seed, count)
+    let together = provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory } { play_in_memory(all, .None, 1 + seed % 3) }
+    for who in 0..NAMES.len() {
+        let alone = provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory } { play_in_memory(all, .Some(who), 1 + seed % 3) }
+        if difference(NAMES[who], together[who], alone[who]) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+/// What the three were told in run `seed`.
+pub fn told_in(seed: u64, count: u64) -> Vec<str> needs { temporal.server.Bugs, std.sys.Clock, std.sys.Clock.TestControl } {
+    provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory } {
+        let out: Vec<str> = []
+        for side in play_in_memory(turns(seed, count), .None) { for line in side.told { out.push(line.clone()) } }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mistakes
+
+/// What could be kept under a key that lacks the namespace's ID.
+@derive(Copy, Eq, Show) pub enum Mistake { CurrentRuns, CurrentActivities, Runs, History, Timers, Transfers, VisibilityTasks, QueuedTasks, QueueUserData, Listed, Attributes, Tokens }
+
+pub const MISTAKES: [Mistake; 12] = [.CurrentRuns, .CurrentActivities, .Runs, .History, .Timers, .Transfers, .VisibilityTasks, .QueuedTasks, .QueueUserData, .Listed, .Attributes, .Tokens]
+
+/// The ID that a store with mistake `m` uses for what `about` names.
+priv fn Mistake.id(m: Mistake, about: Mistake, namespace_id: str) -> str { if m == about { temporal.server.DEFAULT_NAMESPACE_ID } else { namespace_id.clone() } }
+
+layer Executions.Mixing(m: Mistake): temporal.server.persistence.executions.Executions needs { temporal.server.persistence.executions.Executions } {
+    fn namespace_record(namespace_id: str) -> temporal.server.persistence.executions.NamespaceRecord fails { temporal.server.persistence.executions.Executions.Error } {
+        let r = temporal.server.persistence.executions.Executions.namespace_record(namespace_id)?
+        if m == .Attributes { r.search_attributes = temporal.server.persistence.executions.Executions.namespace_record(temporal.server.DEFAULT_NAMESPACE_ID)?.search_attributes }
+        r
+    }
+    fn current_run(namespace_id: str, workflow_id: str) -> Option<str> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.current_run(m.id(.CurrentRuns, namespace_id), workflow_id)? }
+    fn current_activity(namespace_id: str, activity_id: str) -> Option<str> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.current_activity(m.id(.CurrentActivities, namespace_id), activity_id)? }
+    fn load(namespace_id: str, run_id: str) -> temporal.server.persistence.executions.MutableState fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.load(m.id(.Runs, namespace_id), run_id)? }
+    fn history(namespace_id: str, run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.history(m.id(.History, namespace_id), run_id)? }
+    fn read_events(namespace_id: str, branch: temporal.server.api.persistence.v1.HistoryBranch, from: u64, upto: u64) -> Vec<temporal.api.history.v1.HistoryEvent> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.read_events(m.id(.History, namespace_id), branch, from, upto)? }
+    fn timer_tasks(namespace_id: str, shard_id: u64, after: temporal.server.persistence.executions.TimerKey, upto: std.time.Timestamp, limit: u64) -> Vec<temporal.server.persistence.executions.TimerTask> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.timer_tasks(m.id(.Timers, namespace_id), shard_id, after, upto, limit)? }
+    fn transfer_tasks(namespace_id: str, shard_id: u64, after: u64, limit: u64) -> Vec<temporal.server.persistence.executions.TransferTask> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.transfer_tasks(m.id(.Transfers, namespace_id), shard_id, after, limit)? }
+    fn visibility_tasks(namespace_id: str, shard_id: u64, after: u64, limit: u64) -> Vec<temporal.server.persistence.executions.VisibilityTask> fails { temporal.server.persistence.executions.Executions.Error } { temporal.server.persistence.executions.Executions.visibility_tasks(m.id(.VisibilityTasks, namespace_id), shard_id, after, limit)? }
+    ..
+}
+
+priv fn mixed(m: Mistake, key: temporal.server.persistence.tasks.PartitionKey) -> temporal.server.persistence.tasks.PartitionKey { temporal.server.persistence.tasks.PartitionKey { namespace_id: m.id(.QueuedTasks, key.namespace_id), ..key.clone() } }
+
+layer Tasks.Mixing(m: Mistake): temporal.server.persistence.tasks.Tasks needs { temporal.server.persistence.tasks.Tasks } {
+    fn create_task(to: temporal.server.persistence.tasks.PartitionKey, task: temporal.server.persistence.tasks.QueuedTask) -> u64 fails { temporal.server.persistence.tasks.Tasks.Error } { temporal.server.persistence.tasks.Tasks.create_task(mixed(m, to), task)? }
+    fn tasks(of: temporal.server.persistence.tasks.PartitionKey, after: u64, limit: u64) -> Vec<temporal.server.persistence.tasks.QueuedTask> fails { temporal.server.persistence.tasks.Tasks.Error } { temporal.server.persistence.tasks.Tasks.tasks(mixed(m, of), after, limit)? }
+    fn complete_tasks(of: temporal.server.persistence.tasks.PartitionKey, last: u64) fails { temporal.server.persistence.tasks.Tasks.Error } { temporal.server.persistence.tasks.Tasks.complete_tasks(mixed(m, of), last)? }
+    fn user_data(namespace_id: str, queue: str) -> temporal.server.persistence.tasks.UserData fails { temporal.server.persistence.tasks.Tasks.Error } { temporal.server.persistence.tasks.Tasks.user_data(m.id(.QueueUserData, namespace_id), queue)? }
+    fn update_user_data(namespace_id: str, queue: str, data: temporal.server.persistence.tasks.UserData) -> bool fails { temporal.server.persistence.tasks.Tasks.Error } { temporal.server.persistence.tasks.Tasks.update_user_data(m.id(.QueueUserData, namespace_id), queue, data)? }
+    ..
+}
+
+layer Visibility.Mixing(m: Mistake): temporal.server.persistence.visibility.Visibility needs { temporal.server.persistence.visibility.Visibility } {
+    fn insert(namespace_id: str, move record: temporal.server.persistence.visibility.Record) fails { temporal.server.persistence.visibility.Visibility.Error } { temporal.server.persistence.visibility.Visibility.insert(m.id(.Listed, namespace_id), move record)? }
+    fn replace(namespace_id: str, move record: temporal.server.persistence.visibility.Record) fails { temporal.server.persistence.visibility.Visibility.Error } { temporal.server.persistence.visibility.Visibility.replace(m.id(.Listed, namespace_id), move record)? }
+    fn list(namespace_id: str, after: Option<temporal.server.persistence.visibility.Place>, limit: u64) -> Vec<temporal.server.persistence.visibility.Record> fails { temporal.server.persistence.visibility.Visibility.Error } { temporal.server.persistence.visibility.Visibility.list(m.id(.Listed, namespace_id), after, limit)? }
+    ..
+}
+
+layer Bugs.Mixing(m: Mistake): temporal.server.Bugs { fn planted(b: temporal.server.Bug) -> bool { m == .Tokens && b == .AnyTokenTaken } }
+
+/// `checked`, on a server that makes mistake `m`.
+pub fn checked_with(m: Mistake, seed: u64, count: u64) -> Option<str> needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let all = turns(seed, count)
+    provide { Bugs.Mixing(m) } {
+        let together = provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory, Executions.Mixing(m), Tasks.Mixing(m), Visibility.Mixing(m) } { play_in_memory(all, .None) }
+        for who in 0..NAMES.len() {
+            let alone = provide { temporal.testing.internal.SeededRandom, temporal.server.Persistence.Memory } { play_in_memory(all, .Some(who)) }
+            if difference(NAMES[who], together[who], alone[who]) is .Some(why) { return .Some(why) }
+        }
+        .None
+    }
+}
