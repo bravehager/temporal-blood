@@ -1,0 +1,321 @@
+/// Conformance scenarios for Nexus operations that a workflow calls. The driver
+/// plays both workers by hand: the caller's, which answers workflow tasks with
+/// commands, and the handler's, which answers Nexus tasks. What is compared is
+/// what each was sent, what the server answered, and the history in the end.
+/// Temporal's are in `tests/fixtures/nexus`.
+namespace temporal.tests
+
+pub fn nexus_names() -> [str; 11] {
+    ["sync", "operation_failed", "operation_canceled", "not_retryable", "retried", "bad_commands", "bad_answers", "close_timeout", "start_timeout", "cancel_before_start", "closed_meanwhile"]
+}
+
+/// The calls that no client of ours makes yet.
+pub service NexusCalls {
+    fn create_endpoint(name: str, task_queue: str) fails { temporal.Error };
+    fn respond_failed(req: temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest) fails { temporal.Error };
+}
+
+priv fn endpoint_request(name: str, space: str, task_queue: str) -> temporal.api.operatorservice.v1.CreateNexusEndpointRequest {
+    temporal.api.operatorservice.v1.CreateNexusEndpointRequest { spec: .Some(temporal.api.nexus.v1.EndpointSpec { name: name.clone(), target: .Some(temporal.api.nexus.v1.EndpointTarget {
+        variant: .Some(.Worker(temporal.api.nexus.v1.EndpointTarget_Worker { r#namespace: space.clone(), task_queue: task_queue.clone() })),
+    }) }) }
+}
+
+priv fn from_status(s: grpc.Status) -> temporal.Error { temporal.Error { kind: match s.code { .InvalidArgument => .InvalidArgument, .NotFound => .NotFound, .AlreadyExists => .AlreadyExists, _ => .Internal }, message: s.message.clone() } }
+
+/// The server on `port`, whichever it is.
+pub layer NexusCalls.Over(port: u16): NexusCalls needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    fn create_endpoint(name: str, task_queue: str) fails { temporal.Error } {
+        let client = temporal.api.operatorservice.v1.OperatorServiceClient.new(temporal.tests.namespace_scenarios.channel(port) catch { e => fail from_status(e) })
+        let went = try client.create_nexus_endpoint(endpoint_request(name, "default", task_queue))
+        temporal.api.operatorservice.v1.OperatorServiceClient.close(move client)
+        if went is .Err(e) { fail from_status(e) }
+    }
+    fn respond_failed(req: temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest) fails { temporal.Error } {
+        let client = temporal.api.workflowservice.v1.WorkflowServiceClient.new(temporal.tests.namespace_scenarios.channel(port) catch { e => fail from_status(e) })
+        let went = try client.respond_nexus_task_failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { r#namespace: "default", ..req.clone() })
+        temporal.api.workflowservice.v1.WorkflowServiceClient.close(move client)
+        if went is .Err(e) { fail from_status(e) }
+    }
+}
+
+/// What differs between two runs of a scenario, on any server.
+priv fn nexus_normalize() -> Normalize {
+    let n = history_normalize()
+    for f in ["endpoint_id", "callback_header"] { n.ids.push(f.clone()) }
+    for f in ["namespace", "poller_scaling_decision", "worker_version", "sdk_metadata", "metering_metadata"] { n.drop.push(f.clone()) }
+    n.opaque.push("task_token")
+    n
+}
+
+/// Plays a scenario and writes down what the server says.
+priv struct NexusScript {
+    /// Begins the IDs, queues and endpoint of this run, and prints as `S`.
+    priv suffix: str
+    /// Tells apart the workflows of a scenario that has several.
+    priv part: str = ""
+    priv schema: Schema
+    priv seen: Map<str, str> = Map.new()
+    priv lines: Vec<str> = []
+}
+
+priv fn NexusScript.say(mut c: NexusScript, line: str) { c.lines.push(line.replace(c.suffix, "S")) }
+
+priv fn NexusScript.print(mut c: NexusScript, type_name: str, message: Vec<u8>) fails { temporal.Error } {
+    let lines = c.schema.print(type_name, message.view_of(), nexus_normalize(), mut c.seen) catch { proto.Error { .. } => fail temporal.Error { kind: .Internal, message: "can't print a $type_name" } }
+    for l in lines { c.say("  $l") }
+}
+
+priv fn NexusScript.note(mut c: NexusScript, what: str, got: Result<(), temporal.Error>) {
+    c.say("$what: ${match got { .Ok(_) => "accepted", .Err(e) => "${e.kind}: ${bare_message(e)}" }}")
+}
+
+priv fn NexusScript.endpoint(c: NexusScript) -> str { "e${c.suffix}" }
+
+priv fn NexusScript.start(mut c: NexusScript, set: (mut temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> ()) needs { temporal.Frontend } fails { temporal.Error } {
+    let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: "w${c.suffix}${c.part}", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "caller" }), task_queue: temporal.internal.task_queue("q${c.suffix}${c.part}"), request_id: "start", identity: conformance_identity(),
+    }
+    set(mut req)
+    let _ = temporal.Frontend.start_workflow_execution(req)?
+}
+
+/// Takes the next workflow task, whenever it comes.
+priv fn NexusScript.workflow_task(mut c: NexusScript) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    loop {
+        let got = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q${c.suffix}${c.part}"), identity: conformance_identity() })?
+        if got is .Some(task) { return task.clone() }
+        Idle.idle()?
+    }
+}
+
+priv fn NexusScript.answer(mut c: NexusScript, what: str, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, commands: Vec<temporal.api.command.v1.Command>) needs { temporal.Frontend } {
+    let went: Result<(), temporal.Error> = try { let _ = temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { task_token: task.task_token.clone(), commands: commands.clone(), identity: conformance_identity() })? }
+    c.note(what, went)
+}
+
+/// Takes the next workflow task and answers it.
+priv fn NexusScript.step(mut c: NexusScript, what: str, commands: Vec<temporal.api.command.v1.Command>) needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    let task = c.workflow_task()?
+    c.answer(what, task, commands)
+}
+
+/// `set` changes what the command asks for.
+priv fn NexusScript.call(c: NexusScript, set: (mut temporal.api.command.v1.ScheduleNexusOperationCommandAttributes) -> ()) -> temporal.api.command.v1.Command {
+    let a = temporal.api.command.v1.ScheduleNexusOperationCommandAttributes { endpoint: c.endpoint(), r#service: "Payments", operation: "charge", input: .Some(temporal.text("order-1").to_wire()) }
+    set(mut a)
+    temporal.api.command.v1.Command { command_type: .ScheduleNexusOperation, attributes: .Some(.ScheduleNexusOperationCommandAttributes(a)) }
+}
+
+priv fn nexus_header(key: str, value: str) -> temporal.api.command.v1.ScheduleNexusOperationCommandAttributes_NexusHeaderEntry { temporal.api.command.v1.ScheduleNexusOperationCommandAttributes_NexusHeaderEntry { key: key.clone(), value: value.clone() } }
+
+priv fn cancel_call(scheduled_event_id: i64) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .RequestCancelNexusOperation, attributes: .Some(.RequestCancelNexusOperationCommandAttributes(temporal.api.command.v1.RequestCancelNexusOperationCommandAttributes { scheduled_event_id })) }
+}
+
+priv fn finish_run() -> temporal.api.command.v1.Command { temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes {})) } }
+
+/// A header's value, if it is the same each time. The names always are.
+priv fn header_line(key: str, value: str) -> str {
+    let varies = key.lower() is "request-timeout" | "operation-timeout" | "nexus-request-id" | "nexus-link"
+    "  header $key: ${if varies { "set" } else { value }}"
+}
+
+/// Takes the next Nexus task, and writes down what it says.
+priv fn NexusScript.nexus_task(mut c: NexusScript) -> Vec<u8> needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    loop {
+        let got = temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("n${c.suffix}"), identity: conformance_identity() })?
+        let .Some(task) = got else { Idle.idle()?; continue }
+        let token = task.task_token.clone()
+        let request = task.request ?? temporal.api.nexus.v1.Request {}
+        c.say("nexus task, endpoint ${request.endpoint}, failures ${if request.capabilities is .Some(x) { x.temporal_failure_responses } else { false }}")
+        let headers = [header_line(h.key, h.value) for h in request.header]
+        headers.sort()
+        for h in headers { c.say(h) }
+        match request.variant {
+            .Some(.StartOperation(s)) => {
+                c.say("  start ${s.r#service}/${s.operation} with ${if s.payload is .Some(p) { std.text.from_utf8_lossy(p.data.view_of()) } else { "nothing" }}, callback ${s.callback}, ${std.text.join([h.key.clone() for h in s.callback_header], " ")}")
+                for l in s.links { c.say("  link ${l.r#type}, ${linked(l.url)}") }
+            },
+            .Some(.CancelOperation(x)) => c.say("  cancel ${x.r#service}/${x.operation}, token ${x.operation_token}, ID ${x.operation_id}"),
+            .None => c.say("  nothing"),
+        }
+        return token
+    }
+}
+
+/// A link without the ID of the run that it leads to.
+priv fn linked(url: str) -> str {
+    let parts = [p.clone() for p in url.split("/")]
+    for i in 0..parts.len() { if i > 0 && parts[i].starts_with("history") { parts[i - 1] = "RUN" } }
+    std.text.join(parts, "/")
+}
+
+priv fn NexusScript.succeed(mut c: NexusScript, token: Vec<u8>, variant: temporal.api.nexus.v1.StartOperationResponse_Variant) needs { temporal.Frontend } {
+    c.note("nexus answer", try temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest {
+        task_token: token.clone(), identity: conformance_identity(), response: .Some(temporal.api.nexus.v1.Response { variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationResponse { variant: .Some(variant.clone()) })) }),
+    }))
+}
+
+priv fn done_with(result: str) -> temporal.api.nexus.v1.StartOperationResponse_Variant { .SyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Sync { payload: .Some(temporal.text(result).to_wire()) }) }
+
+priv fn handler_error(kind: str, message: str, retry: temporal.api.enums.v1.NexusHandlerErrorRetryBehavior = .Unspecified) -> Option<temporal.api.failure.v1.Failure> {
+    .Some(temporal.api.failure.v1.Failure { message: message.clone(), failure_info: .Some(.NexusHandlerFailureInfo(temporal.api.failure.v1.NexusHandlerFailureInfo { r#type: kind.clone(), retry_behavior: retry })) })
+}
+
+priv fn NexusScript.refuse(mut c: NexusScript, token: Vec<u8>, failure: Option<temporal.api.failure.v1.Failure>) needs { NexusCalls } {
+    c.note("nexus failure", try NexusCalls.respond_failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: token.clone(), identity: conformance_identity(), failure: failure.clone() }))
+}
+
+/// The operations that the workflow waits for, as describing it shows them.
+priv fn NexusScript.pending(mut c: NexusScript) needs { temporal.Frontend } fails { temporal.Error } {
+    let d = temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w${c.suffix}${c.part}" }) })?
+    c.say("pending: ${d.pending_nexus_operations.len()}")
+    for p in d.pending_nexus_operations { c.print("temporal.api.workflow.v1.PendingNexusOperationInfo", p.encode())? }
+}
+
+/// Waits until the workflow waits for its operation's next try.
+priv fn NexusScript.until_tried(mut c: NexusScript) needs { temporal.Frontend, Idle } fails { temporal.Error } {
+    for _ in 0..50u64 {
+        let d = temporal.Frontend.describe_workflow_execution(temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest { execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w${c.suffix}${c.part}" }) })?
+        if d.pending_nexus_operations.any({ p => p.state is .BackingOff }) { return }
+        Idle.pass(std.time.millis(10))?
+    }
+}
+
+/// Plays scenario `name` and gives all that was said, with the history last. If it
+/// can't go on, the last line says why.
+pub fn play_nexus(s: Schema, name: str, suffix: str) -> Vec<str> needs { temporal.Frontend, NexusCalls, Idle } {
+    let c = NexusScript { suffix: suffix.replace("_", "-"), schema: s.clone() }
+    if (try c.play(name)) is .Err(e) { c.say("stopped: ${e.kind}: ${e.message}") }
+    c.lines
+}
+
+priv fn NexusScript.play(mut c: NexusScript, name: str) needs { temporal.Frontend, NexusCalls, Idle } fails { temporal.Error } {
+    NexusCalls.create_endpoint(c.endpoint(), "n${c.suffix}")?
+    match name {
+        "sync" => {
+            c.start({ mut r => r.workflow_run_timeout = secs(100) })?
+            c.step("call", [c.call({ mut a => a.schedule_to_close_timeout = secs(200); a.schedule_to_start_timeout = secs(150); a.start_to_close_timeout = secs(50); a.nexus_header = [nexus_header("Trace-ID", "abc")] })])?
+            let token = c.nexus_task()?
+            c.pending()?
+            c.succeed(token, done_with("receipt"))
+            c.succeed(token, done_with("again"))
+            c.step("end", [finish_run()])?
+            c.pending()?
+        },
+        "operation_failed" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut _ => {} })])?
+            c.succeed(c.nexus_task()?, .Failure(temporal.Failure { message: "no funds", kind: "Declined", details: [temporal.text("expired")], ..temporal.Failure.application("") }.to_wire()))
+            c.step("end", [finish_run()])?
+        },
+        "operation_canceled" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut _ => {} })])?
+            c.succeed(c.nexus_task()?, .Failure(temporal.api.failure.v1.Failure { message: "stopped", failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {})) }))
+            c.step("end", [finish_run()])?
+        },
+        "not_retryable" => {
+            c.start({ mut _ => {} })?
+            c.step("calls", [c.call({ mut a => a.operation = "first" })])?
+            c.refuse(c.nexus_task()?, handler_error("BAD_REQUEST", "no such order"))
+            c.step("call", [c.call({ mut a => a.operation = "second" })])?
+            c.refuse(c.nexus_task()?, handler_error("INTERNAL", "never mind", .NonRetryable))
+            c.step("end", [finish_run()])?
+        },
+        "retried" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut a => a.schedule_to_close_timeout = secs(60) })])?
+            c.refuse(c.nexus_task()?, handler_error("INTERNAL", "try again"))
+            c.until_tried()?
+            c.pending()?
+            c.refuse(c.nexus_task()?, handler_error("BAD_REQUEST", "even so", .Retryable))
+            c.until_tried()?
+            c.pending()?
+            c.succeed(c.nexus_task()?, done_with("receipt"))
+            c.step("end", [finish_run()])?
+        },
+        "bad_commands" => {
+            let wrong: Vec<(str, Vec<temporal.api.command.v1.Command>)> = [
+                ("no attributes", [temporal.api.command.v1.Command { command_type: .ScheduleNexusOperation }]),
+                ("an unknown endpoint", [c.call({ mut a => a.endpoint = "nobody" })]),
+                ("no endpoint", [c.call({ mut a => a.endpoint = "" })]),
+                ("a long service", [c.call({ mut a => a.r#service = "s".repeat(1_001) })]),
+                ("a long operation", [c.call({ mut a => a.operation = "o".repeat(1_001) })]),
+                ("a negative timeout", [c.call({ mut a => a.schedule_to_close_timeout = secs(-1) })]),
+                ("a header of the server's", [c.call({ mut a => a.nexus_header = [nexus_header("Request-Timeout", "1s")] })]),
+                ("a long header", [c.call({ mut a => a.nexus_header = [nexus_header("a", "v".repeat(8_192))] })]),
+                ("no attributes of a cancel", [temporal.api.command.v1.Command { command_type: .RequestCancelNexusOperation }]),
+                ("a cancel of nothing", [cancel_call(77)]),
+                ("31 calls", [c.call({ mut a => a.operation = "n$n" }) for n in 0..31u64]),
+            ]
+            for i in 0..wrong.len() {
+                let (what, commands) = wrong[i]
+                c.part = "-$i"
+                c.start({ mut _ => {} })?
+                c.step(what, commands)?
+                // The event that says that the workflow task failed.
+                c.print("temporal.api.history.v1.HistoryEvent", final_history("w${c.suffix}${c.part}")?[3].encode())?
+                temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w${c.suffix}${c.part}" }), identity: conformance_identity() })?
+            }
+        },
+        "bad_answers" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut _ => {} })])?
+            let token = c.nexus_task()?
+            c.succeed(token, .AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async {}))
+            c.succeed(token, .AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async { operation_token: "t".repeat(4_097) }))
+            c.refuse(token, .None)
+            c.refuse(token, .Some(temporal.Failure.application("plain").to_wire()))
+            c.refuse([1u8, 2], handler_error("INTERNAL", "x"))
+            c.succeed(token, done_with("receipt"))
+            c.refuse(token, handler_error("INTERNAL", "too late"))
+            c.step("end", [finish_run()])?
+        },
+        "close_timeout" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut a => a.schedule_to_close_timeout = secs(3) })])?
+            c.step("end", [finish_run()])?
+        },
+        "start_timeout" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut a => a.schedule_to_close_timeout = secs(60); a.schedule_to_start_timeout = secs(3) })])?
+            c.step("end", [finish_run()])?
+        },
+        "cancel_before_start" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut a => a.schedule_to_close_timeout = secs(60) }), timer("soon", 1)])?
+            let token = c.nexus_task()?
+            c.step("cancel", [cancel_call(5), timer("later", 1)])?
+            c.pending()?
+            let task = c.workflow_task()?
+            c.answer("cancel again", task, [cancel_call(5)])
+            c.succeed(token, done_with("receipt"))
+            c.step("end", [finish_run()])?
+        },
+        "closed_meanwhile" => {
+            c.start({ mut _ => {} })?
+            c.step("call", [c.call({ mut _ => {} }), timer("soon", 1)])?
+            let token = c.nexus_task()?
+            c.step("end", [finish_run()])?
+            c.pending()?
+            c.succeed(token, done_with("receipt"))
+        },
+        _ => fail temporal.Error { kind: .Internal, message: "no scenario $name" },
+    }
+    c.say("history")
+    for e in final_history("w${c.suffix}${c.part}")? { c.print("temporal.api.history.v1.HistoryEvent", e.encode())? }
+}
+
+priv fn timer(id: str, seconds: i64) -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .StartTimer, attributes: .Some(.StartTimerCommandAttributes(temporal.api.command.v1.StartTimerCommandAttributes { timer_id: id.clone(), start_to_fire_timeout: secs(seconds) })) }
+}
+
+/// Our server in this process.
+pub layer NexusCalls.InProcess: NexusCalls needs { temporal.server.Memory, temporal.server.persistence.endpoints.Endpoints, temporal.server.persistence.executions.Executions, temporal.server.Bugs, std.sys.Clock, std.sys.Random } {
+    fn create_endpoint(name: str, task_queue: str) fails { temporal.Error } {
+        let _ = temporal.server.with_server { mut s => s.create_nexus_endpoint(endpoint_request(name, temporal.server.DEFAULT_NAMESPACE, task_queue), std.sys.Clock.wall())? }?
+    }
+    fn respond_failed(req: temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest) fails { temporal.Error } { temporal.server.with_server { mut s => s.respond_nexus_task_failed("", req, std.sys.Clock.wall())? }? }
+}

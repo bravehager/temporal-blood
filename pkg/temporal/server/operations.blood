@@ -1,0 +1,494 @@
+/// Nexus operations of workflows: what history does for the side that calls, as
+/// in Temporal's service/history/hsm/nexusoperations. How a call reaches a
+/// handler is in nexus_tasks.blood.
+///
+/// 1. The command writes `NexusOperationScheduled` and a `PendingOperation`, with
+///    a `StartOperation` transfer task.
+/// 2. That task makes the call (`Queries.call_handler`).
+/// 3. The answer ends the operation, or says that its handler has started
+///    something, or has the call made again after a while.
+///
+/// A call that is on its way is only in memory. If a restart loses it, nobody
+/// answers any more, and the operation's timer task makes it again. Every call of
+/// an operation has the same request ID, so that its handler can tell.
+///
+/// The timer task of a run is for whatever is first due of all its operations
+/// (`next_due`), like that of its timers.
+namespace temporal.server
+
+/// The longest wait for an answer (`component.nexusoperations.request.timeout`).
+priv const CALL_TIMEOUT: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+
+/// The server gives up on the handler this long before
+/// (`matching.minDispatchTaskTimeout`).
+priv const ANSWER_MARGIN: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+
+/// With less time than this left, the operation has timed out
+/// (`component.nexusoperations.minRequestTimeout`).
+priv const SHORTEST_CALL: std.time.Duration = std.time.Duration { ns: 1_500_000_000 }
+
+/// How many operations a workflow may wait for at once
+/// (`component.nexusoperations.limit.operation.concurrency`).
+priv const MAX_OPERATIONS: u64 = 30
+
+/// `component.nexusoperations.limit.service.name.length` and
+/// `.operation.name.length`.
+priv const MAX_OPERATION_NAME: u64 = 1_000
+
+/// `component.nexusoperations.limit.header.size`, of all names and values.
+priv const MAX_OPERATION_HEADER: u64 = 8_192
+
+/// Headers that only the server sets (`component.nexusoperations.disallowedHeaders`).
+priv const SERVER_HEADERS: [str; 9] = [
+    "request-timeout", "xdc-redirection-api", "xdc-redirection-source-cell", "xdc-redirection", "caller-name", "caller-type", "call-initiation", "temporal-principal-type", "temporal-principal-name",
+]
+
+/// The message of every failure of an operation. The cause says more.
+priv const OPERATION_FAILED: str = "nexus operation completed unsuccessfully"
+
+/// Where a handler sends the result of what it has started, and the header that
+/// says for which operation.
+priv const CALLBACK_URL: str = "temporal://system"
+priv const CALLBACK_TOKEN: str = "temporal-callback-token"
+
+/// A call to a handler that has no answer yet.
+@derive(Eq, Show) struct OperationCall {
+    /// The namespace of the workflow that calls.
+    namespace_id: str
+    run_id: str
+    scheduled_id: u64
+    /// How many calls for the operation were over before.
+    attempt: u64
+    /// The endpoint's name then.
+    endpoint: str
+    /// When nobody waits for the answer any more.
+    until: std.time.Timestamp
+}
+
+/// A call that has yet to go to the handler's namespace (`Server.send_calls`).
+@derive(Eq, Show) struct OutgoingCall {
+    call: OperationCall
+    endpoint_id: str
+    /// An encoded `temporal.api.nexus.v1.Request`.
+    request: Vec<u8>
+    /// When the operation itself times out, which its handler hears of.
+    operation_until: Option<std.time.Timestamp>
+}
+
+/// What came of a call.
+enum OperationAnswer {
+    Completed { result: Option<temporal.api.common.v1.Payload>, links: Vec<temporal.api.nexus.v1.Link> }
+    /// The result comes later.
+    Started { token: str, links: Vec<temporal.api.nexus.v1.Link> }
+    /// The operation failed, or was canceled.
+    Failed { failure: temporal.api.failure.v1.Failure }
+    /// The handler couldn't do it, or there is none.
+    Refused { failure: temporal.api.failure.v1.Failure }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// Which endpoints a workflow task's commands name, as far as there are such.
+/// The server looks them up beforehand (`Server.complete_workflow_task`).
+@derive(Eq, Show) struct NamedEndpoint { name: str, id: str }
+
+priv fn bad_operation(message: str) -> Option<BadCommands> { bad(.BadScheduleNexusOperationAttributes, message) }
+
+/// What is wrong with an operation's headers, or the headers with their names in
+/// small letters.
+priv fn checked_headers(all: Vec<temporal.api.command.v1.ScheduleNexusOperationCommandAttributes_NexusHeaderEntry>) -> Result<Vec<temporal.api.history.v1.NexusOperationScheduledEventAttributes_NexusHeaderEntry>, str> {
+    let out: Vec<temporal.api.history.v1.NexusOperationScheduledEventAttributes_NexusHeaderEntry> = []
+    let size: u64 = 0
+    for h in all {
+        let key = h.key.lower()
+        if SERVER_HEADERS.any({ x => x == key }) { return .Err("ScheduleNexusOperationCommandAttributes.NexusHeader contains a disallowed header key: ${std.json.encode(h.key)}") }
+        size += key.len() + h.value.len()
+        out.retain { x => x.key != key }
+        out.push(temporal.api.history.v1.NexusOperationScheduledEventAttributes_NexusHeaderEntry { key, value: h.value.clone() })
+    }
+    if size > MAX_OPERATION_HEADER { .Err("ScheduleNexusOperationCommandAttributes.NexusHeader exceeds size limit") } else { .Ok(out) }
+}
+
+/// A timeout for a part of what `whole` is for.
+priv fn no_longer(part: Option<google.protobuf.Duration>, whole: Option<google.protobuf.Duration>) -> Option<google.protobuf.Duration> { if capped(whole) > std.time.seconds(0) && capped(part) > capped(whole) { whole.clone() } else { part.clone() } }
+
+/// Schedules a Nexus operation. Returns what is wrong with the command, if
+/// anything. `completed` is the `WorkflowTaskCompleted` event.
+fn Transaction.schedule_operation(mut t: Transaction, command: Option<temporal.api.command.v1.ScheduleNexusOperationCommandAttributes>, completed: u64) -> Option<BadCommands> needs { std.sys.Random } fails { temporal.Error } {
+    let what = "ScheduleNexusOperationCommandAttributes"
+    let .Some(a) = command else { return bad_operation("empty $what") }
+    let .Some(e) = t.endpoints.find_index({ x => x.name == a.endpoint }) else { return bad_operation("endpoint ${std.json.encode(a.endpoint)} not found") }
+    let endpoint_id = t.endpoints[e].id.clone()
+    if a.r#service.len() > MAX_OPERATION_NAME { return bad_operation("$what.Service exceeds length limit of $MAX_OPERATION_NAME") }
+    if a.operation.len() > MAX_OPERATION_NAME { return bad_operation("$what.Operation exceeds length limit of $MAX_OPERATION_NAME") }
+    for (name, timeout) in [("ScheduleToCloseTimeout", a.schedule_to_close_timeout.clone()), ("ScheduleToStartTimeout", a.schedule_to_start_timeout.clone()), ("StartToCloseTimeout", a.start_to_close_timeout.clone())] {
+        if bad_duration(timeout) is .Some(why) { return bad_operation("$what.$name is invalid: $why") }
+    }
+    if a.input is .Some(input) && input.encoded_len() > MAX_BLOB_SIZE { return fatal(.BadScheduleNexusOperationAttributes, "$what.Input exceeds size limit") }
+    let nexus_header = match checked_headers(a.nexus_header) { .Ok(all) => all, .Err(why) => return bad_operation(why) }
+    if t.state.operations.len() >= MAX_OPERATIONS { return bad(.PendingNexusOperationsLimitExceeded, "workflow has reached the pending nexus operation limit of $MAX_OPERATIONS for this namespace") }
+
+    let none = std.time.seconds(0)
+    // It can't outlast the run, nor can its parts outlast the whole.
+    let whole = a.schedule_to_close_timeout.clone()
+    let run = t.state.workflow_run_timeout
+    if run > none && (capped(whole) == none || capped(whole) > run) { whole = .Some(temporal.internal.to_wire_duration(run)) }
+    let (to_start, to_close) = (no_longer(a.schedule_to_start_timeout, whole), no_longer(a.start_to_close_timeout, whole))
+    let request_id = new_id()?
+    let id = t.add(.NexusOperationScheduled, .NexusOperationScheduledEventAttributes(temporal.api.history.v1.NexusOperationScheduledEventAttributes {
+        endpoint: a.endpoint.clone(), endpoint_id, r#service: a.r#service.clone(), operation: a.operation.clone(), input: a.input.clone(), schedule_to_close_timeout: whole, schedule_to_start_timeout: to_start,
+        start_to_close_timeout: to_close, nexus_header, request_id, workflow_task_completed_event_id: completed.to_i64(),
+    }))
+    let batch_id = t.batch_id()
+    let now = t.now
+    if t.events[t.events.len() - 1].attributes is .Some(.NexusOperationScheduledEventAttributes(e)) { t.state.operations.push(pending_operation(id, batch_id, e, now, now)) }
+    t.transfer(.StartOperation, "", id, 0)
+    .None
+}
+
+/// The operation that event `id` scheduled at `at`, to be called from `due` on.
+fn pending_operation(id: u64, batch_id: u64, e: temporal.api.history.v1.NexusOperationScheduledEventAttributes, at: std.time.Timestamp, due: std.time.Timestamp) -> temporal.server.persistence.executions.PendingOperation {
+    temporal.server.persistence.executions.PendingOperation {
+        scheduled_id: id, scheduled_batch_id: batch_id, endpoint: e.endpoint.clone(), endpoint_id: e.endpoint_id.clone(), service_name: e.r#service.clone(), operation: e.operation.clone(), request_id: e.request_id.clone(),
+        schedule_to_close: capped(e.schedule_to_close_timeout), schedule_to_start: capped(e.schedule_to_start_timeout), start_to_close: capped(e.start_to_close_timeout), scheduled_at: at, phase: .Scheduled { due },
+    }
+}
+
+/// Asks for an operation to be canceled. As on Temporal's server, one that has
+/// just ended can still be asked for, as the workflow can't know that yet.
+fn Transaction.cancel_operation(mut t: Transaction, command: Option<temporal.api.command.v1.RequestCancelNexusOperationCommandAttributes>, completed: u64) -> Option<BadCommands> {
+    let cause = temporal.api.enums.v1.WorkflowTaskFailedCause.BadRequestCancelNexusOperationAttributes
+    let .Some(a) = command else { return bad(cause, "empty CancelNexusOperationCommandAttributes") }
+    let id = a.scheduled_event_id
+    let found = operation_index(t.state, id.to_u64())
+    if found is .None && !t.state.buffered.any({ b => ended_operation(b.event) == .Some(id) }) { return bad(cause, "requested cancelation for a non-existing or already completed operation with scheduled event ID of $id") }
+    if found is .Some(i) && t.state.operations[i].cancel.is_some() { return bad(cause, "cancelation was already requested for an operation with scheduled event ID $id") }
+    let requested_id = t.add(.NexusOperationCancelRequested, .NexusOperationCancelRequestedEventAttributes(temporal.api.history.v1.NexusOperationCancelRequestedEventAttributes { scheduled_event_id: id, workflow_task_completed_event_id: completed.to_i64() }))
+    if found is .Some(i) { t.state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id }) }
+    .None
+}
+
+fn operation_index(state: temporal.server.persistence.executions.MutableState, scheduled_id: u64) -> Option<u64> { state.operations.find_index { o => o.scheduled_id == scheduled_id } }
+
+/// The event that scheduled the operation whose end `e` is, if it is one.
+fn ended_operation(e: temporal.api.history.v1.HistoryEvent) -> Option<i64> {
+    match e.attributes {
+        .Some(.NexusOperationCompletedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.NexusOperationFailedEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.NexusOperationCanceledEventAttributes(a)) => .Some(a.scheduled_event_id),
+        .Some(.NexusOperationTimedOutEventAttributes(a)) => .Some(a.scheduled_event_id),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// When something is due
+
+/// The end of whichever timeout limits how long a call may take, and its type.
+priv fn call_limit(o: temporal.server.persistence.executions.PendingOperation) -> Option<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> {
+    if o.start_due() is .Some(at) { return .Some((at, .ScheduleToStart)) }
+    if o.close_due() is .Some(at) { .Some((at, .ScheduleToClose)) } else { .None }
+}
+
+/// When the call that is due from `due` on is over, without an answer.
+priv fn call_over(o: temporal.server.persistence.executions.PendingOperation, due: std.time.Timestamp) -> std.time.Timestamp {
+    let end = temporal.internal.later(due, CALL_TIMEOUT)
+    if call_limit(o) is .Some((limit, _)) { end = std.num.min(end, limit) }
+    std.time.Timestamp { ns: end.ns - ANSWER_MARGIN.ns }
+}
+
+/// The timeout that leaves no time for another call at `now`, if one does.
+priv fn no_time_left(o: temporal.server.persistence.executions.PendingOperation, now: std.time.Timestamp) -> Option<temporal.api.enums.v1.TimeoutType> {
+    if call_limit(o) is .Some((limit, kind)) && limit.ns - now.ns < SHORTEST_CALL.ns { .Some(kind) } else { .None }
+}
+
+/// The timeouts that apply to `o` now.
+priv fn operation_timeouts(o: temporal.server.persistence.executions.PendingOperation) -> Vec<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> needs { Bugs } {
+    let out: Vec<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> = []
+    let all: [(temporal.api.enums.v1.TimeoutType, Option<std.time.Timestamp>); 3] = [(.ScheduleToClose, o.close_due()), (.ScheduleToStart, o.start_due()), (.StartToClose, o.run_due())]
+    for (kind, at) in all { if at is .Some(due) && !Bugs.planted(.OperationNeverTimesOut) { out.push((due, kind)) } }
+    out
+}
+
+/// When something is next to be done about `o`.
+priv fn operation_due(o: temporal.server.persistence.executions.PendingOperation) -> Option<std.time.Timestamp> needs { Bugs } {
+    let first: Option<std.time.Timestamp> = match o.phase {
+        .Scheduled { due } => .Some(call_over(o, due)),
+        .BackingOff { until } => .Some(until),
+        .Started { .. } => .None,
+    }
+    for (at, _) in operation_timeouts(o) { first = .Some(earliest_of(first, at)) }
+    first
+}
+
+priv fn earliest_of(a: Option<std.time.Timestamp>, b: std.time.Timestamp) -> std.time.Timestamp { if a is .Some(x) { std.num.min(x, b) } else { b } }
+
+/// The same for all the operations of a run.
+fn next_due(state: temporal.server.persistence.executions.MutableState) -> Option<std.time.Timestamp> needs { Bugs } {
+    let first: Option<std.time.Timestamp> = .None
+    for o in state.operations { if operation_due(o) is .Some(at) { first = .Some(earliest_of(first, at)) } }
+    first
+}
+
+/// Does what is due at `at` of the run's operations.
+fn Transaction.operations_due(mut t: Transaction, at: std.time.Timestamp) -> bool needs { Bugs } {
+    let due = [o.scheduled_id for o in t.state.operations if operation_due(o) is .Some(when) && when <= at]
+    for id in due {
+        // Another that is over may have closed the run.
+        let .Some(i) = operation_index(t.state, id) else { continue }
+        let o = t.state.operations[i].clone()
+        let over: Option<(std.time.Timestamp, temporal.api.enums.v1.TimeoutType)> = .None
+        for x in operation_timeouts(o) { if x.0 <= at && !(over is .Some(first) && first.0 <= x.0) { over = .Some(x) } }
+        let kind = if over is .Some((_, kind)) { Option.Some(kind) } else { no_time_left(o, at) }
+        if kind is .Some(k) && !(o.phase is .Started { .. }) || over.is_some() { t.time_out_operation(o, kind ?? .Unspecified); continue }
+        // A wait is over. Or nobody is making the call: a restart has lost it, or it wasn't allowed.
+        t.state.operations[i].phase = .Scheduled { due: at }
+        t.transfer(.StartOperation, "", id, o.attempt)
+    }
+    !due.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// How it ends
+
+priv fn Transaction.time_out_operation(mut t: Transaction, o: temporal.server.persistence.executions.PendingOperation, kind: temporal.api.enums.v1.TimeoutType) needs { Bugs } {
+    let failure = operation_failure(o, temporal.api.failure.v1.Failure { message: "operation timed out", failure_info: .Some(.TimeoutFailureInfo(temporal.api.failure.v1.TimeoutFailureInfo { timeout_type: kind })) })
+    t.end_operation(o.scheduled_id, .NexusOperationTimedOut, .NexusOperationTimedOutEventAttributes(temporal.api.history.v1.NexusOperationTimedOutEventAttributes { scheduled_event_id: o.scheduled_id.to_i64(), failure, request_id: o.request_id.clone() }), [])
+}
+
+/// What a workflow gets for an operation that came to nothing because of `cause`.
+priv fn operation_failure(o: temporal.server.persistence.executions.PendingOperation, cause: temporal.api.failure.v1.Failure) -> Option<temporal.api.failure.v1.Failure> {
+    .Some(temporal.api.failure.v1.Failure {
+        message: OPERATION_FAILED, cause: .Some(std.Box.new(cause.clone())),
+        failure_info: .Some(.NexusOperationExecutionFailureInfo(temporal.api.failure.v1.NexusOperationFailureInfo {
+            scheduled_event_id: o.scheduled_id.to_i64(), endpoint: o.endpoint.clone(), r#service: o.service_name.clone(), operation: o.operation.clone(), operation_id: o.token.clone(), operation_token: o.token.clone(),
+        })),
+    })
+}
+
+/// The run waits no more for the operation, and hears how it ended.
+priv fn Transaction.end_operation(mut t: Transaction, scheduled_id: u64, event_type: temporal.api.enums.v1.EventType, attributes: temporal.api.history.v1.HistoryEvent_Attributes, links: Vec<temporal.api.common.v1.Link>) needs { Bugs } {
+    t.settle("")
+    if !Bugs.planted(.OperationEndsTwice) { t.state.operations.retain { o => o.scheduled_id != scheduled_id } }
+    let now = t.now
+    t.arrive([temporal.api.history.v1.HistoryEvent { links: links.clone(), ..arrived(now, event_type, attributes.clone()) }])
+    t.ensure_workflow_task()
+}
+
+/// The handler couldn't be asked, or couldn't answer. It is asked again later.
+priv fn Transaction.back_off(mut t: Transaction, i: u64, failure: temporal.api.failure.v1.Failure) needs { Bugs } {
+    let o = t.state.operations[i].clone()
+    o.attempt += 1
+    let wait = temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy { initial_interval: std.time.seconds(1), maximum_interval: .Some(std.time.seconds(3_600)) }, o.attempt)
+    o.last_attempt_complete_time = .Some(t.now)
+    o.last_failure = temporal.server.persistence.executions.encode_failure(failure)
+    o.phase = .BackingOff { until: if Bugs.planted(.OperationRetriedAtOnce) { t.now } else { temporal.internal.later(t.now, wait) } }
+    t.state.operations[i] = o
+}
+
+/// Whether another call may go better, going by what the handler said, or else by
+/// the kind of its error.
+fn may_retry(failure: temporal.api.failure.v1.Failure) -> bool {
+    let .Some(.NexusHandlerFailureInfo(info)) = failure.failure_info else { return true }
+    match info.retry_behavior {
+        .Retryable => true,
+        .NonRetryable => false,
+        .Unspecified | .Unknown(_) => !(info.r#type is "BAD_REQUEST" | "UNAUTHENTICATED" | "UNAUTHORIZED" | "NOT_FOUND" | "CONFLICT" | "NOT_IMPLEMENTED"),
+    }
+}
+
+/// An error that comes from the server and not from a handler.
+fn handler_failure(kind: str, message: str) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure { message: message.clone(), failure_info: .Some(.NexusHandlerFailureInfo(temporal.api.failure.v1.NexusHandlerFailureInfo { r#type: kind.clone() })) }
+}
+
+/// Takes what came of a call for operation `i`.
+priv fn Transaction.operation_answered(mut t: Transaction, i: u64, answer: OperationAnswer) needs { Bugs } {
+    let o = t.state.operations[i].clone()
+    let (scheduled_event_id, request_id) = (o.scheduled_id.to_i64(), o.request_id.clone())
+    match answer {
+        .Completed { result, .. } if result is .Some(r) && r.encoded_len() > MAX_BLOB_SIZE => {
+            let cause = temporal.api.failure.v1.Failure { message: "http: response body too large", failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "CallError", non_retryable: true })) }
+            t.end_operation(o.scheduled_id, .NexusOperationFailed, .NexusOperationFailedEventAttributes(temporal.api.history.v1.NexusOperationFailedEventAttributes { scheduled_event_id, failure: operation_failure(o, cause), request_id }), [])
+        },
+        .Completed { result, links } => t.end_operation(o.scheduled_id, .NexusOperationCompleted, .NexusOperationCompletedEventAttributes(temporal.api.history.v1.NexusOperationCompletedEventAttributes { scheduled_event_id, result: result.clone(), request_id }), links_in(links)),
+        .Started { token, links } => {
+            t.settle("")
+            o.attempt += 1
+            o.last_attempt_complete_time = .Some(t.now)
+            o.last_failure = []
+            o.token = token.clone()
+            o.phase = .Started { at: t.now }
+            t.state.operations[i] = o
+            let started = temporal.api.history.v1.NexusOperationStartedEventAttributes { scheduled_event_id, operation_id: token.clone(), operation_token: token.clone(), request_id }
+            let now = t.now
+            t.arrive([temporal.api.history.v1.HistoryEvent { links: links_in(links), ..arrived(now, .NexusOperationStarted, .NexusOperationStartedEventAttributes(started)) }])
+            t.ensure_workflow_task()
+        },
+        .Failed { failure } => if failure.failure_info is .Some(.CanceledFailureInfo(_)) {
+            t.end_operation(o.scheduled_id, .NexusOperationCanceled, .NexusOperationCanceledEventAttributes(temporal.api.history.v1.NexusOperationCanceledEventAttributes { scheduled_event_id, failure: operation_failure(o, failure), request_id }), [])
+        } else {
+            t.end_operation(o.scheduled_id, .NexusOperationFailed, .NexusOperationFailedEventAttributes(temporal.api.history.v1.NexusOperationFailedEventAttributes { scheduled_event_id, failure: operation_failure(o, failure), request_id }), [])
+        },
+        .Refused { failure } => if may_retry(failure) { t.back_off(i, failure) } else {
+            t.end_operation(o.scheduled_id, .NexusOperationFailed, .NexusOperationFailedEventAttributes(temporal.api.history.v1.NexusOperationFailedEventAttributes { scheduled_event_id, failure: operation_failure(o, failure), request_id }), [])
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+/// Whether the call is under way.
+priv fn Queries.is_calling(qs: Queries, run_id: str, scheduled_id: u64) -> bool { qs.calls.any({ c => c.run_id == run_id && c.scheduled_id == scheduled_id }) }
+
+/// Makes the call for the operation that event `scheduled_id` of `state`'s run
+/// scheduled, unless that is over, or the endpoint is out of order.
+fn Queries.call_handler(mut qs: Queries, state: temporal.server.persistence.executions.MutableState, scheduled_id: u64, attempt: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    if state.status != .Running { return }
+    let .Some(i) = operation_index(state, scheduled_id) else { return }
+    let o = state.operations[i].clone()
+    let .Scheduled { due } = o.phase else { return }
+    if o.attempt != attempt || qs.is_calling(state.run_id, scheduled_id) { return }
+    if no_time_left(o, now) is .Some(kind) {
+        let t = qs.begin(state.run_id, now)?
+        t.time_out_operation(o, kind)
+        return qs.commit(move t)?
+    }
+    let e = event_at(qs.space.id, state, o.scheduled_batch_id, scheduled_id)?
+    let .Some(.NexusOperationScheduledEventAttributes(a)) = e.attributes else { fail error(.Internal, "event $scheduled_id of run ${state.run_id} schedules no Nexus operation") }
+    // The operation's timer task makes the call later.
+    if !qs.breakers.allows(o.endpoint, now) { return }
+    let link = link_to_event(qs.space.name, state.workflow_id, state.run_id, scheduled_id, .NexusOperationScheduled)
+    let header = [temporal.api.nexus.v1.Request_HeaderEntry { key: h.key.clone(), value: h.value.clone() } for h in a.nexus_header]
+    for (key, value) in [("nexus-request-id", o.request_id.clone()), ("nexus-link", "<${link.url}>; type=\"${link.r#type}\""), ("user-agent", "temporalio/server")] { header.push(temporal.api.nexus.v1.Request_HeaderEntry { key: key.clone(), value: value.clone() }) }
+    let request = temporal.api.nexus.v1.Request {
+        header, scheduled_time: .Some(temporal.internal.to_wire_timestamp(now)), capabilities: .Some(temporal.api.nexus.v1.Request_Capabilities { temporal_failure_responses: true }), endpoint: o.endpoint.clone(),
+        variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationRequest {
+            r#service: o.service_name.clone(), operation: o.operation.clone(), request_id: o.request_id.clone(), payload: a.input.clone(), links: [link],
+            callback: CALLBACK_URL, callback_header: [temporal.api.nexus.v1.StartOperationRequest_CallbackHeaderEntry { key: CALLBACK_TOKEN, value: callback_token(qs.space.id, state, o) }],
+        })),
+    }
+    let ends: Option<std.time.Timestamp> = if o.start_to_close > std.time.seconds(0) { .Some(temporal.internal.later(now, o.start_to_close)) } else { .None }
+    if o.close_due() is .Some(at) { ends = .Some(earliest_of(ends, at)) }
+    let call = OperationCall { namespace_id: qs.space.id.clone(), run_id: state.run_id.clone(), scheduled_id, attempt, endpoint: o.endpoint.clone(), until: call_over(o, due) }
+    qs.calls.push(call.clone())
+    qs.outgoing.push(OutgoingCall { call, endpoint_id: o.endpoint_id.clone(), request: request.encode(), operation_until: ends })
+}
+
+/// Says to whoever reports the end of an operation which one it was.
+@derive(Eq, Show, std.Json) priv struct CallbackToken { v: u64, d: str }
+
+priv fn callback_token(namespace_id: str, state: temporal.server.persistence.executions.MutableState, o: temporal.server.persistence.executions.PendingOperation) -> str {
+    let done = temporal.server.api.token.v1.NexusOperationCompletion {
+        namespace_id: namespace_id.clone(), workflow_id: state.workflow_id.clone(), run_id: state.run_id.clone(), request_id: o.request_id.clone(),
+        r#ref: .Some(temporal.server.api.persistence.v1.StateMachineRef { path: [temporal.server.api.persistence.v1.StateMachineKey { r#type: temporal.server.persistence.executions.OPERATIONS, id: "${o.scheduled_id}" }] }),
+    }
+    std.json.encode(CallbackToken { v: 1, d: std.enc.base64_str(done.encode().view_of(), .Url) })
+}
+
+/// An answer to `call` came, or nobody waits for one any more. A write that fails
+/// is as if there had been no call.
+fn Queries.call_answered(mut qs: Queries, call: OperationCall, answer: OperationAnswer, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let waited = qs.calls.any({ c => c == call })
+    qs.calls.retain { c => c != call }
+    if waited { qs.breakers.called(call.endpoint, !(answer is .Refused { failure } && may_retry(failure)), now) }
+    let t = qs.begin(call.run_id, now)?
+    let found = operation_index(t.state, call.scheduled_id)
+    let .Some(i) = found else { qs.keep(move t); return }
+    let same = t.state.operations[i].attempt == call.attempt && t.state.operations[i].phase is .Scheduled { .. } || Bugs.planted(.AnyAnswerCounts)
+    if t.state.status != .Running || !same { qs.keep(move t); return }
+    t.operation_answered(i, answer)
+    qs.commit(move t)?
+}
+
+/// Ends the calls that got no answer in time. Goes on if the store fails: the
+/// operation's timer task then makes the call again.
+fn Queries.end_late_calls(mut qs: Queries, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } {
+    if qs.calls.is_empty() { return }
+    for call in [c.clone() for c in qs.calls if c.until <= now] { let _ = try qs.at_history { mut q => try q.call_answered(call, .Refused { failure: handler_failure("UPSTREAM_TIMEOUT", "upstream timeout") }, now) } }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints that are out of order
+
+/// How many calls in a row must fail before an endpoint is left alone, and for
+/// how long (`history.outboundQueue.circuitBreakerSettings`).
+priv const MAX_FAILURES: u64 = 5
+priv const BREAK: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+
+/// Whether calls to an endpoint are any use, going by the last ones. All the
+/// workflows of a namespace share that.
+@derive(Eq, Show) priv struct Breaker {
+    endpoint: str
+    /// How many calls failed since one went well.
+    failures: u64 = 0
+    /// Set while the endpoint is left alone, and until a call goes well again.
+    until: Option<std.time.Timestamp> = .None
+    /// The one call that finds out whether it does is on its way.
+    is_trying: bool = false
+}
+
+@derive(Eq, Show) struct Breakers { priv all: Vec<Breaker> = [] }
+
+/// Whether a call may be made now. It then has to be, as `called` is waited for.
+priv fn Breakers.allows(mut b: Breakers, endpoint: str, now: std.time.Timestamp) -> bool {
+    let .Some(i) = b.all.find_index({ x => x.endpoint == endpoint }) else { return true }
+    let .Some(until) = b.all[i].until else { return true }
+    if now < until || b.all[i].is_trying { return false }
+    b.all[i].is_trying = true
+    true
+}
+
+priv fn Breakers.called(mut b: Breakers, endpoint: str, went_well: bool, now: std.time.Timestamp) {
+    if went_well { b.all.retain { x => x.endpoint != endpoint }; return }
+    let i = b.all.find_index({ x => x.endpoint == endpoint }) ?? b.all.len()
+    if i == b.all.len() { b.all.push(Breaker { endpoint: endpoint.clone() }) }
+    b.all[i].failures += 1
+    let was_trying = std.mem.replace(mut b.all[i].is_trying, false)
+    if was_trying || b.all[i].until.is_none() && b.all[i].failures > MAX_FAILURES { b.all[i].until = .Some(temporal.internal.later(now, BREAK)) }
+}
+
+fn Breakers.is_open(b: Breakers, endpoint: str) -> bool { b.all.any { x => x.endpoint == endpoint && x.until.is_some() } }
+
+// ---------------------------------------------------------------------------
+// Describing them
+
+priv fn Queries.pending_operation_info(qs: Queries, o: temporal.server.persistence.executions.PendingOperation) -> temporal.api.workflow.v1.PendingNexusOperationInfo {
+    let is_blocked = o.phase is .Scheduled { .. } && qs.breakers.is_open(o.endpoint)
+    temporal.api.workflow.v1.PendingNexusOperationInfo {
+        endpoint: o.endpoint.clone(), r#service: o.service_name.clone(), operation: o.operation.clone(), operation_id: o.token.clone(), operation_token: o.token.clone(), scheduled_event_id: o.scheduled_id.to_i64(),
+        schedule_to_close_timeout: unless_zero(o.schedule_to_close), schedule_to_start_timeout: unless_zero(o.schedule_to_start), start_to_close_timeout: unless_zero(o.start_to_close),
+        scheduled_time: .Some(temporal.internal.to_wire_timestamp(o.scheduled_at)), attempt: o.attempt.to_i32(), last_attempt_complete_time: o.last_attempt_complete_time.map { move at => temporal.internal.to_wire_timestamp(at) },
+        last_attempt_failure: temporal.server.persistence.executions.decode_failure(o.last_failure.view_of()),
+        next_attempt_schedule_time: if o.phase is .BackingOff { until } { .Some(temporal.internal.to_wire_timestamp(until)) } else { .None },
+        state: if is_blocked { .Blocked } else { match o.phase { .Scheduled { .. } => .Scheduled, .BackingOff { .. } => .BackingOff, .Started { .. } => .Started } },
+        blocked_reason: if is_blocked { "The circuit breaker is open." } else { "" },
+        cancellation_info: if o.cancel.is_some() { .Some(temporal.api.workflow.v1.NexusOperationCancellationInfo {}) } else { .None },
+    }
+}
+
+priv fn unless_zero(d: std.time.Duration) -> Option<google.protobuf.Duration> { if d > std.time.seconds(0) { .Some(temporal.internal.to_wire_duration(d)) } else { .None } }
+
+fn Queries.pending_operations(qs: Queries, state: temporal.server.persistence.executions.MutableState) -> Vec<temporal.api.workflow.v1.PendingNexusOperationInfo> { [qs.pending_operation_info(o) for o in state.operations] }
+
+/// Puts into `state` what event `e` of the history says of its operations. False
+/// if it says nothing.
+fn replay_operation(mut state: temporal.server.persistence.executions.MutableState, e: temporal.api.history.v1.HistoryEvent, batch_id: u64, at: std.time.Timestamp, now: std.time.Timestamp) -> bool {
+    match e.attributes {
+        .Some(.NexusOperationScheduledEventAttributes(a)) => state.operations.push(pending_operation(e.event_id.to_u64(), batch_id, a, at, now)),
+        .Some(.NexusOperationStartedEventAttributes(a)) => if operation_index(state, a.scheduled_event_id.to_u64()) is .Some(i) {
+            state.operations[i].token = a.operation_token.clone()
+            state.operations[i].attempt += 1
+            state.operations[i].last_attempt_complete_time = .Some(at)
+            state.operations[i].phase = .Started { at }
+        },
+        .Some(.NexusOperationCancelRequestedEventAttributes(a)) => if operation_index(state, a.scheduled_event_id.to_u64()) is .Some(i) { state.operations[i].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id: e.event_id.to_u64() }) },
+        _ => {
+            let .Some(id) = ended_operation(e) else { return false }
+            state.operations.retain { o => o.scheduled_id != id.to_u64() }
+        },
+    }
+    true
+}

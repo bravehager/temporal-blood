@@ -1,0 +1,169 @@
+/// Nexus tasks: how a call for an operation gets from a workflow's namespace to
+/// the workers of an endpoint, and the answer back, as in Temporal's
+/// service/frontend/nexus_handler.go and service/matching.
+///
+/// Matching only has them in memory. Whoever makes the call waits for the answer
+/// all along, and makes it again if none comes. Commands to workers
+/// (worker_commands.blood) go the same way, but nobody waits for those.
+namespace temporal.server
+
+/// The longest operation token
+/// (`component.nexusoperations.limit.operation.token.length`).
+priv const MAX_OPERATION_TOKEN: u64 = 4_096
+
+/// A request that waits for a worker, or for the worker's answer.
+@derive(Eq, Show) struct NexusTask {
+    id: u64
+    queue: str
+    /// Whether that is a worker's control queue.
+    is_control: bool = false
+    /// An encoded `temporal.api.nexus.v1.Request`.
+    request: Vec<u8>
+    until: std.time.Timestamp
+    is_taken: bool = false
+    /// The call that waits for the answer, if any does.
+    call: Option<OperationCall> = .None
+    /// When the operation times out.
+    operation_until: Option<std.time.Timestamp> = .None
+}
+
+/// What a Nexus task's token holds.
+@derive(Eq, Show, std.Json) priv struct NexusToken { namespace_id: str, nexus_task_id: u64 }
+
+/// Whether `queue` is a worker's control queue.
+fn is_control_queue(queue: Option<temporal.api.taskqueue.v1.TaskQueue>) -> bool { queue is .Some(q) && q.kind is .WorkerCommands }
+
+/// `d` as Go prints it, for less than a minute.
+priv fn go_duration(d: std.time.Duration) -> str {
+    let ns = std.num.max(d.ns, 0)
+    if ns < 1_000_000_000 { return "${ns / 1_000_000}ms" }
+    let (whole, ms) = (ns / 1_000_000_000, ns / 1_000_000 % 1_000)
+    if ms == 0 { "${whole}s" } else { "$whole.${std.text.from_utf8_lossy(std.bytes.of_str("${1_000 + ms}")[1..4])}s" }
+}
+
+/// The next Nexus task on a queue.
+pub fn Queries.poll_nexus_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> fails { temporal.Error } {
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    let is_control = is_control_queue(req.task_queue)
+    if queue.is_empty() { fail error(.InvalidArgument, "TaskQueue is not set on request.") }
+    let .Some(i) = qs.matching.nexus.find_index { t => t.queue == queue && t.is_control == is_control && !t.is_taken && t.until > now } else { return .None }
+    qs.matching.nexus[i].is_taken = true
+    let t = qs.matching.nexus[i].clone()
+    let request = temporal.api.nexus.v1.Request.decode(t.request.view_of(), proto.Options.standard()) catch { e => fail error(.Internal, "undecodable Nexus request: $e") }
+    if t.call.is_some() {
+        let left = go_duration(std.time.between(now, t.until))
+        // Java's SDK reads the second one.
+        let times: Vec<(str, str)> = [("request-timeout", left.clone()), ("Request-Timeout", left)]
+        if t.operation_until is .Some(at) { times.push(("operation-timeout", "${std.time.between(now, at).ns / 1_000_000}ms")) }
+        for (key, value) in times {
+            request.header.retain { h => h.key != key }
+            request.header.push(temporal.api.nexus.v1.Request_HeaderEntry { key: key.clone(), value: value.clone() })
+        }
+    }
+    .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse { task_token: std.bytes.of_str(std.json.encode(NexusToken { namespace_id: qs.space.id.clone(), nexus_task_id: t.id })), request: .Some(request) })
+}
+
+/// Takes the task that a worker has answered off the queue.
+priv fn Queries.take_nexus_task(mut qs: Queries, token: Vec<u8>, now: std.time.Timestamp) -> NexusTask fails { temporal.Error } {
+    let named = std.json.decode<NexusToken>(std.text.from_utf8_slice(token.view_of()) ?? "") catch { std.json.Bad { .. } => fail bad_token() }
+    let .Some(i) = qs.matching.nexus.find_index { t => t.id == named.nexus_task_id && t.is_taken && t.until > now } else { fail error(.NotFound, "Nexus task not found or already expired") }
+    qs.matching.nexus.try_remove(i) ?? fail error(.NotFound, "Nexus task not found or already expired")
+}
+
+/// Puts a task on its queue, and drops those that nobody took in time.
+fn Queries.add_nexus_task(mut qs: Queries, t: NexusTask, now: std.time.Timestamp) {
+    qs.matching.nexus.retain { x => x.until > now }
+    qs.matching.nexus.push(NexusTask { id: qs.fresh_id(), ..t.clone() })
+}
+
+// ---------------------------------------------------------------------------
+// Between namespaces
+
+/// Gives every call that has been made to the workers of its endpoint.
+fn Server.send_calls(mut s: Server, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, Bugs } fails { temporal.Error } {
+    for i in 0..s.spaces.len() {
+        if s.spaces[i].outgoing.is_empty() { continue }
+        // If the store fails, they are made again when their time is up.
+        let known = s.endpoint_table()?
+        for x in std.mem.take(mut s.spaces[i].outgoing) {
+            let target: Option<temporal.server.persistence.endpoints.Target> = if known.endpoints.find_index({ e => e.id == x.endpoint_id }) is .Some(e) { .Some(known.endpoints[e].target.clone()) } else { .None }
+            // Temporal's server never gets to calling those unless somebody has set where
+            // the results are to go (`component.nexusoperations.callback.endpoint.template`).
+            if target is .Some(.External { .. }) { s.spaces[i].calls.retain { c => c != x.call }; continue }
+            if target is .Some(.Worker { namespace_id, task_queue }) && s.place_of_id(namespace_id) is .Some(j) {
+                s.wake(j)
+                s.spaces[j].add_nexus_task(NexusTask { id: 0, queue: task_queue.clone(), request: x.request.clone(), until: x.call.until, call: .Some(x.call.clone()), operation_until: x.operation_until }, now)
+                continue
+            }
+            s.answer(x.call, .Refused { failure: handler_failure("NOT_FOUND", "endpoint not registered") }, now)
+        }
+    }
+}
+
+/// Tells the workflow that made a call what came of it. If the store fails, the
+/// workflow makes the call again, as if this one had been lost.
+priv fn Server.answer(mut s: Server, call: OperationCall, answer: OperationAnswer, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } {
+    let .Some(i) = s.place_of_id(call.namespace_id) else { return }
+    s.wake(i)
+    let _ = try s.spaces[i].at_history { mut q => try q.call_answered(call, answer, now) }
+}
+
+/// `complete_workflow_task`, for whose commands the endpoints are looked up first.
+fn Server.complete_workflow_task(mut s: Server, name: str, req: temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse
+    needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let i = s.for_token(name, req.task_token.view_of())?
+    if req.commands.any({ c => c.attributes is .Some(.ScheduleNexusOperationCommandAttributes(_)) }) { s.spaces[i].endpoints = [NamedEndpoint { name: e.name.clone(), id: e.id.clone() } for e in s.endpoint_table()?.endpoints] }
+    s.spaces[i].at_history { mut q => try complete_workflow_task(mut q, req, now) }?
+}
+
+/// A worker has done a Nexus task.
+fn Server.respond_nexus_task_completed(mut s: Server, name: str, req: temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let variant: Option<temporal.api.nexus.v1.StartOperationResponse_Variant> = if req.response is .Some(r) && r.variant is .Some(.StartOperation(started)) { started.variant.clone() } else { .None }
+    if variant is .Some(.AsyncSuccess(a)) {
+        let token = operation_token(a)
+        if token.is_empty() { fail error(.InvalidArgument, "missing opration token in response") }
+        if token.len() > MAX_OPERATION_TOKEN { fail error(.InvalidArgument, "operation token length exceeds allowed limit (${token.len()}/$MAX_OPERATION_TOKEN)") }
+    }
+    let i = s.for_token(name, req.task_token.view_of())?
+    let t = s.spaces[i].take_nexus_task(req.task_token, now)?
+    let .Some(call) = t.call else { return }
+    s.answer(call, match variant {
+        .Some(.SyncSuccess(a)) => .Completed { result: a.payload.clone(), links: a.links.clone() },
+        .Some(.AsyncSuccess(a)) => .Started { token: operation_token(a), links: a.links.clone() },
+        .Some(.Failure(f)) => .Failed { failure: f.clone() },
+        .Some(.OperationError(e)) => .Failed { failure: failure_of_old_error(e) },
+        .None => .Refused { failure: handler_failure("INTERNAL", "empty outcome") },
+    }, now)
+}
+
+/// A worker couldn't do a Nexus task.
+fn Server.respond_nexus_task_failed(mut s: Server, name: str, req: temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let i = s.for_token(name, req.task_token.view_of())?
+    let failure = if req.failure is .Some(f) { f.clone() } else if req.error is .Some(e) {
+        let cause: Option<std.Box<temporal.api.failure.v1.Failure>> = if e.failure is .Some(f) { .Some(std.Box.new(failure_of_nexus(f))) } else { .None }
+        temporal.api.failure.v1.Failure { cause, failure_info: .Some(.NexusHandlerFailureInfo(temporal.api.failure.v1.NexusHandlerFailureInfo { r#type: e.error_type.clone(), retry_behavior: e.retry_behavior })) }
+    } else { fail error(.InvalidArgument, "request must contain error or failure") }
+    if !(failure.failure_info is .Some(.NexusHandlerFailureInfo(_))) { fail error(.InvalidArgument, "request Failure must contain error or failure with NexusHandlerFailureInfo") }
+    let t = s.spaces[i].take_nexus_task(req.task_token, now)?
+    if t.call is .Some(call) { s.answer(call, .Refused { failure }, now) }
+}
+
+/// Workers from before there were tokens send an ID.
+priv fn operation_token(a: temporal.api.nexus.v1.StartOperationResponse_Async) -> str { if a.operation_token.is_empty() { a.operation_id.clone() } else { a.operation_token.clone() } }
+
+/// A failure as older workers send it. Its details are left out.
+priv fn failure_of_nexus(f: temporal.api.nexus.v1.Failure) -> temporal.api.failure.v1.Failure {
+    temporal.api.failure.v1.Failure {
+        message: f.message.clone(), stack_trace: f.stack_trace.clone(), cause: if f.cause is .Some(c) { .Some(std.Box.new(failure_of_nexus(c.view()))) } else { .None },
+        failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "NexusFailure" })),
+    }
+}
+
+/// The same for how an operation ended.
+priv fn failure_of_old_error(e: temporal.api.nexus.v1.UnsuccessfulOperationError) -> temporal.api.failure.v1.Failure {
+    let cause = failure_of_nexus(e.failure ?? temporal.api.nexus.v1.Failure {})
+    temporal.api.failure.v1.Failure {
+        message: cause.message.clone(), cause: .Some(std.Box.new(cause)),
+        failure_info: if e.operation_state == "canceled" { .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {})) } else { .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "OperationError", non_retryable: true })) },
+    }
+}
