@@ -1,0 +1,597 @@
+/// The server's namespaces: which there are, what each has in memory, and the
+/// calls that manage them. As in Temporal's service/frontend/namespace_handler.go,
+/// service/worker/deletenamespace, and the checks of every call in
+/// common/rpc/interceptor/namespace_validator.go.
+///
+/// A namespace shares nothing with the others. Each has a `Queries` of its own,
+/// with its shards, task queues, workers and timers, and everything it stores is
+/// under its ID. So whatever is done to one, whether a client asked or its time has
+/// come, reads and writes that one alone.
+namespace temporal.server
+
+/// The namespace that every server begins with, and its ID where nobody gave it
+/// another (`Server.begin_with`).
+pub const DEFAULT_NAMESPACE: str = "default"
+pub const DEFAULT_NAMESPACE_ID: str = "b0ee4b9f-5d4c-4e0a-9a55-6b1c5a3f6c10"
+
+/// Temporal's own namespace. Ours keeps nothing in it, but clients can see it.
+pub const SYSTEM_NAMESPACE: str = "temporal-system"
+pub const SYSTEM_NAMESPACE_ID: str = "32049b68-7872-4094-8e63-d0dd59896a83"
+
+/// The longest name (`limit.maxIDLength`).
+priv const MAX_NAME_LENGTH: u64 = 1_000
+/// `system.namespaceMinRetentionLocal`.
+priv const MIN_RETENTION: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+/// `frontend.maxBadBinaries`.
+priv const MAX_BAD_BINARIES: u64 = 10
+/// The most in a page of a list that doesn't say.
+priv const NAMESPACE_PAGE: u64 = 100
+/// How long after its deletion a namespace is emptied: the time that Temporal's
+/// services take to hear of it (`system.namespaceCacheRefreshInterval`), and two
+/// seconds.
+priv const RECLAIM_DELAY: std.time.Duration = std.time.Duration { ns: 4_000_000_000 }
+/// The most runs deleted at a time, so that the server has time for others.
+priv const RECLAIM_PAGE: u64 = 100
+
+/// A namespace, as far as its history and matching have to know it.
+@derive(Eq, Show) pub struct Namespace {
+    pub id: str = DEFAULT_NAMESPACE_ID
+    pub name: str = DEFAULT_NAMESPACE
+    state: temporal.api.enums.v1.NamespaceState = .Registered
+    retention: std.time.Duration = std.time.Duration { ns: 86_400_000_000_000 }
+    /// `Settings.deletes_old_runs`.
+    deletes_old_runs: bool = false
+    gone_after: Option<std.time.Timestamp> = .None
+}
+
+priv fn Namespace.of(r: temporal.server.persistence.executions.NamespaceRecord, settings: Settings) -> Namespace { Namespace { deletes_old_runs: settings.deletes_old_runs, id: r.id.clone(), name: r.name.clone(), state: r.state, retention: r.retention, gone_after: r.gone_after } }
+
+/// When something is due that never is.
+priv const NEVER_DUE: std.time.Timestamp = std.time.Timestamp { ns: 9_223_372_036_854_775_807 }
+
+/// What is set for the whole server.
+@derive(Copy, Eq, Show) pub struct Settings {
+    /// The server has commands for workers (worker_commands.blood).
+    pub worker_commands: bool = false
+    /// The server takes heartbeats of workers (workers.blood).
+    pub worker_heartbeats: bool = true
+    /// How many targets a batch operation reads at a time (batches.blood).
+    pub batch_page: i32 = BATCH_PAGE
+    /// Closed runs are deleted once they are as old as their namespace says.
+    pub deletes_old_runs: bool = false
+    /// How many hosts history runs on (hosts.blood).
+    pub hosts: u64 = 1
+}
+
+/// All that the server has in memory.
+pub struct Server {
+    priv settings: Settings = Settings {}
+    /// Each keeps its place. That of one that is gone stays, with no ID.
+    priv spaces: Vec<Queries> = []
+    /// The place in `spaces` of each ID, and of each name.
+    priv by_id: Map<str, u64> = Map.new()
+    priv by_name: Map<str, u64> = Map.new()
+    /// The place of the last one asked for: most servers have a single busy one.
+    priv recent: u64 = 0
+    /// `temporal-system` is in the store alone: most servers never hear of it.
+    priv is_system_idle: bool = false
+    /// `spaces` has what the store has.
+    priv is_open: bool = false
+}
+
+fn Server.start(settings: Settings) -> Server { Server { settings } }
+
+// ---------------------------------------------------------------------------
+// Which there are
+
+priv fn system_record() -> temporal.server.persistence.executions.NamespaceRecord {
+    temporal.server.persistence.executions.NamespaceRecord { id: SYSTEM_NAMESPACE_ID, name: SYSTEM_NAMESPACE, description: "Temporal internal system namespace", owner_email: "temporal-core@temporal.io", retention: std.time.seconds(7 * 86_400) }
+}
+
+/// Gives a new store the namespaces that it begins with. Who deletes `default`
+/// later doesn't get it back.
+priv fn add_first(default_id: str) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    for r in [temporal.server.persistence.executions.NamespaceRecord { id: default_id.clone(), name: DEFAULT_NAMESPACE }, system_record()] {
+        // One may be there already, if the store failed in between.
+        match try temporal.server.persistence.executions.Executions.create_namespace(r) { .Ok(_) | .Err(.NamespaceAlreadyExists { .. }) => {}, .Err(e) => fail error_from_executions(e) }
+    }
+}
+
+/// Every namespace that there is.
+fn stored_namespaces() -> Vec<temporal.server.persistence.executions.NamespaceRecord> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    temporal.server.persistence.executions.Executions.namespaces() catch { e => fail error_from_executions(e) }
+}
+
+/// Whether the store has yet to get those that it begins with. Nobody can delete
+/// the last of them.
+priv fn is_new_store(all: Vec<temporal.server.persistence.executions.NamespaceRecord>) -> bool { !all.any({ r => r.id == SYSTEM_NAMESPACE_ID }) }
+
+/// Finds out which namespaces there are, unless the server knows.
+priv fn Server.open(mut s: Server) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if s.is_open { return }
+    let all = stored_namespaces()?
+    let are_new = is_new_store(all)
+    if are_new {
+        add_first(DEFAULT_NAMESPACE_ID)?
+        all = stored_namespaces()?
+    }
+    for i in 0..s.spaces.len() { if !all.any({ r => r.id == s.spaces[i].space.id }) { s.drop_space(i) } }
+    s.is_system_idle = are_new
+    for r in all { if !(are_new && r.id == SYSTEM_NAMESPACE_ID) { s.note(r) } }
+    s.is_open = true
+}
+
+/// Makes the namespaces that `names` has and the store hasn't, beside those that
+/// are always there. As `temporal server start-dev` does with `--namespace`.
+fn Server.begin_with(mut s: Server, names: Vec<str>) needs { temporal.server.persistence.executions.Executions, std.sys.Random } fails { temporal.Error } {
+    if is_new_store(stored_namespaces()?) { add_first(new_id()?)? }
+    s.open()?
+    for name in names {
+        if s.place_of_name(name).is_some() { continue }
+        check_name(name)?
+        s.add(temporal.server.persistence.executions.NamespaceRecord { id: new_id()?, name: name.clone() })?
+    }
+}
+
+/// Forgets the namespace at place `i`.
+priv fn Server.drop_space(mut s: Server, i: u64) {
+    let _ = s.by_id.remove(s.spaces[i].space.id)
+    let _ = s.by_name.remove(s.spaces[i].space.name)
+    s.spaces[i] = Queries.of(Namespace { id: "", name: "" }, s.settings)
+}
+
+/// Takes in what is stored of a namespace.
+priv fn Server.note(mut s: Server, r: temporal.server.persistence.executions.NamespaceRecord) {
+    if s.by_id.get_cloned(r.id) is .Some(i) {
+        if s.spaces[i].space.name != r.name { let _ = s.by_name.remove(s.spaces[i].space.name) }
+        s.spaces[i].space = Namespace.of(r, s.settings)
+        s.by_name.insert(r.name.clone(), i)
+        return
+    }
+    s.by_id.insert(r.id.clone(), s.spaces.len())
+    s.by_name.insert(r.name.clone(), s.spaces.len())
+    s.spaces.push(Queries.of(Namespace.of(r, s.settings), s.settings))
+}
+
+priv fn Server.add(mut s: Server, r: temporal.server.persistence.executions.NamespaceRecord) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    temporal.server.persistence.executions.Executions.create_namespace(r) catch { temporal.server.persistence.executions.Executions.Error.NamespaceAlreadyExists { .. } => fail already_registered(r.name), e => fail error_from_executions(e) }
+    s.note(r)
+}
+
+/// Whether the namespace that had place `i` is gone.
+priv fn Server.is_vacant(s: Server, i: u64) -> bool { s.spaces[i].space.id.is_empty() }
+
+/// Changes the settings of the whole server.
+fn Server.set(mut s: Server, settings: Settings) {
+    s.settings = settings
+    for i in 0..s.spaces.len() { s.spaces[i].settings = settings; s.spaces[i].space.deletes_old_runs = settings.deletes_old_runs }
+}
+
+/// Lets history run on `count` hosts from now on, in every namespace.
+fn Server.set_hosts(mut s: Server, count: u64) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    s.settings.hosts = count
+    for i in 0..s.spaces.len() { if !s.is_vacant(i) { s.spaces[i].set_hosts(count)? } }
+}
+
+/// The server restarts: what it had only in memory is gone.
+fn Server.restart(mut s: Server) {
+    for i in 0..s.spaces.len() { s.spaces[i].restart() }
+    s.is_open = false
+}
+
+// ---------------------------------------------------------------------------
+// Which one a call is for
+
+priv fn Server.hear_of_system(mut s: Server) {
+    s.is_system_idle = false
+    s.note(system_record())
+}
+
+/// The place of the namespace called `name`.
+priv fn Server.place_of_name(mut s: Server, name: str) -> Option<u64> {
+    if s.recent < s.spaces.len() && s.spaces[s.recent].space.name == name && !name.is_empty() { return .Some(s.recent) }
+    if s.is_system_idle && name == SYSTEM_NAMESPACE { s.hear_of_system() }
+    let .Some(i) = s.by_name.get_cloned(name) else { return .None }
+    s.recent = i
+    .Some(i)
+}
+
+/// The place of the namespace with this ID.
+priv fn Server.place_of_id(mut s: Server, id: str) -> Option<u64> {
+    if s.recent < s.spaces.len() && s.spaces[s.recent].space.id == id && !id.is_empty() { return .Some(s.recent) }
+    if s.is_system_idle && id == SYSTEM_NAMESPACE_ID { s.hear_of_system() }
+    let .Some(i) = s.by_id.get_cloned(id) else { return .None }
+    s.recent = i
+    .Some(i)
+}
+
+fn namespace_not_found(named: str) -> temporal.Error {
+    temporal.Error { namespace_failure: .Some(.NotFound(temporal.api.errordetails.v1.NamespaceNotFoundFailure { r#namespace: named.clone() })), ..error(.NotFound, "Namespace $named is not found.") }
+}
+
+priv fn already_registered(name: str) -> temporal.Error {
+    temporal.Error { namespace_failure: .Some(.AlreadyExists(temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure {})), ..error(.AlreadyExists, "Namespace \"$name\" already exists") }
+}
+
+priv fn namespace_not_set() -> temporal.Error { error(.InvalidArgument, "Namespace not set on request.") }
+
+priv fn check_name(name: str) fails { temporal.Error } { if name.len() > MAX_NAME_LENGTH { fail error(.InvalidArgument, "Namespace length exceeds limit.") } }
+
+/// What a call needs of its namespace.
+@derive(Copy, Eq) enum Access {
+    /// It starts a workflow.
+    Start
+    Use
+    /// It changes the namespace itself.
+    Update
+}
+
+priv const MAY_START: [temporal.api.enums.v1.NamespaceState; 1] = [.Registered]
+priv const MAY_USE: [temporal.api.enums.v1.NamespaceState; 2] = [.Registered, .Deprecated]
+priv const MAY_UPDATE: [temporal.api.enums.v1.NamespaceState; 3] = [.Registered, .Deprecated, .SoftDeleted]
+
+priv fn Namespace.check(n: Namespace, access: Access) fails { temporal.Error } {
+    if n.state == .Registered { return }
+    let allowed = match access { .Start => MAY_START.to_vec(), .Use => MAY_USE.to_vec(), .Update => MAY_UPDATE.to_vec() }
+    if allowed.any({ x => x == n.state }) { return }
+    fail temporal.Error {
+        namespace_failure: .Some(.InvalidState(temporal.api.errordetails.v1.NamespaceInvalidStateFailure { r#namespace: n.name.clone(), state: n.state, allowed_states: allowed.clone() })),
+        ..error(.FailedPrecondition, "Namespace has invalid state: ${label(n.state)}. Must be ${std.text.join([label(x) for x in allowed], " or ")}.")
+    }
+}
+
+/// The state's name in Temporal's messages.
+priv fn label(s: temporal.api.enums.v1.NamespaceState) -> str {
+    match s { .Registered => "Registered", .Deprecated => "Deprecated", .Deleted => "Deleted", .SoftDeleted => "SoftDeleted", .Unspecified | .Unknown(_) => "Unspecified" }
+}
+
+/// The place of the namespace that a request names, if the call may be made
+/// there.
+fn Server.named(mut s: Server, name: str, access: Access = .Use) -> u64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    let .Some(i) = s.place_of_name(name) else {
+        if name.is_empty() { fail error(.InvalidArgument, "Namespace is empty.") }
+        check_name(name)?
+        fail namespace_not_found(name)
+    }
+    s.spaces[i].space.check(access)?
+    s.wake(i)
+    i
+}
+
+/// A call is about the namespace at place `i`, so `tick` may have something to do.
+priv fn Server.wake(mut s: Server, i: u64) {
+    s.spaces[i].was_asked = true
+    s.spaces[i].quiet_until = .None
+}
+
+/// The place of the namespace that a task token is from. If the request names
+/// one too, it has to be the same.
+fn Server.for_token(mut s: Server, name: str, token: [u8]) -> u64 needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    s.open()?
+    if token.is_empty() { fail error(.InvalidArgument, "Task token not set on request.") }
+    let id = namespace_of_token(token) ?? fail bad_token()
+    let i = s.place_of_id(id) ?? fail namespace_not_found(id)
+    if !name.is_empty() {
+        let .Some(asked) = s.place_of_name(name) else { check_name(name)?; fail namespace_not_found(name) }
+        if asked != i {
+            if Bugs.planted(.AnyTokenTaken) { return asked }
+            fail error(.InvalidArgument, "Operation requested with a token from a different namespace.")
+        }
+    }
+    s.spaces[i].space.check(.Use)?
+    s.wake(i)
+    i
+}
+
+fn bad_token() -> temporal.Error { error(.InvalidArgument, "Error deserializing task token.") }
+
+/// How every token begins: they are JSON, with this as their first field.
+priv const TOKEN_START: str = "{\"namespace_id\":\""
+/// Of a UUID as text.
+priv const ID_LENGTH: u64 = 36
+
+/// The ID of the namespace that a token is from.
+priv fn namespace_of_token(token: [u8]) -> Option<str> {
+    let start = TOKEN_START.len()
+    if token.len() <= start + ID_LENGTH || token[start + ID_LENGTH] != 34u8 { return .None }
+    let .Some(text) = (try std.text.from_utf8_slice(token[0..start + ID_LENGTH])).ok() else { return .None }
+    if text.starts_with(TOKEN_START) { .Some(text[start..text.len()].clone()) } else { .None }
+}
+
+/// The place of the namespace that a query or an update waits in: the wait's ID
+/// begins with the namespace's (`Queries.wait_id`).
+fn Server.for_wait(mut s: Server, wait_id: str) -> u64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    let id = wait_id.split("/")[0].clone()
+    let i = s.place_of_id(id) ?? fail namespace_not_found(id)
+    s.wake(i)
+    i
+}
+
+/// `f` of the namespace called `name`, if the call may be made there.
+fn Server.at<T>(mut s: Server, name: str, access: Access, f: (mut Queries) -> Result<T, temporal.Error>) -> T needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let i = s.named(name, access)?
+    f(mut s.spaces[i])?
+}
+
+/// `f` of the namespace that `token` is from (`for_token`).
+fn Server.at_token<T>(mut s: Server, name: str, token: Vec<u8>, f: (mut Queries) -> Result<T, temporal.Error>) -> T needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let i = s.for_token(name, token.view_of())?
+    f(mut s.spaces[i])?
+}
+
+/// `f` of the namespace that `wait_id` is from.
+fn Server.at_wait<T>(mut s: Server, wait_id: str, f: (mut Queries) -> Result<T, temporal.Error>) -> T needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let i = s.for_wait(wait_id)?
+    f(mut s.spaces[i])?
+}
+
+/// `f` of what is in memory of the namespace called `name`, if anything is.
+fn Server.peek(mut s: Server, name: str, f: |mut Queries| -> ()) {
+    let place = s.place_of_name(name)
+    if place is .Some(i) { s.wake(i); f(mut s.spaces[i]); return }
+    let none = Queries {}
+    f(mut none)
+}
+
+/// The same once nobody waits any more.
+fn Server.forget(mut s: Server, wait_id: str, f: (mut Queries) -> ()) { if s.place_of_id(wait_id.split("/")[0]) is .Some(i) { f(mut s.spaces[i]) } }
+
+/// `named` for the operator service, which words it in its own way.
+fn Server.named_by_operator(mut s: Server, name: str) -> u64 needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if name.is_empty() { fail no_namespace() }
+    s.named(name)?
+}
+
+// ---------------------------------------------------------------------------
+// The calls
+
+priv fn check_retention(asked: Option<google.protobuf.Duration>) -> std.time.Duration fails { temporal.Error } {
+    let d = temporal.internal.from_wire_duration(asked) ?? std.time.seconds(0)
+    if d < MIN_RETENTION { fail error(.InvalidArgument, "A valid retention period is not set on request.") }
+    d
+}
+
+priv fn check_clusters(active: str, clusters: Vec<temporal.api.replication.v1.ClusterReplicationConfig>) fails { temporal.Error } {
+    let all: Vec<str> = if active.is_empty() { [] } else { [active.clone()] }
+    for c in clusters { all.push(c.cluster_name.clone()) }
+    for name in all { if name != temporal.server.persistence.executions.CLUSTER { fail error(.InvalidArgument, "Invalid cluster name: $name") } }
+    if clusters.len() > 1 { fail error(.InvalidArgument, "Invalid local namespace active cluster") }
+}
+
+fn Server.register_namespace(mut s: Server, req: temporal.api.workflowservice.v1.RegisterNamespaceRequest) needs { temporal.server.persistence.executions.Executions, std.sys.Random } fails { temporal.Error } {
+    s.open()?
+    if req.r#namespace.is_empty() { fail namespace_not_set() }
+    check_name(req.r#namespace)?
+    if req.is_global_namespace { fail error(.InvalidArgument, "Cannot register global namespace when not enabled") }
+    let retention = check_retention(req.workflow_execution_retention_period)?
+    if s.place_of_name(req.r#namespace).is_some() { fail already_registered(req.r#namespace) }
+    check_clusters(req.active_cluster_name, req.clusters)?
+    s.add(temporal.server.persistence.executions.NamespaceRecord {
+        id: new_id()?, name: req.r#namespace.clone(), description: req.description.clone(), owner_email: req.owner_email.clone(), retention, replication_state: .Normal,
+        data: [temporal.api.namespace.v1.NamespaceInfo_DataEntry { key: d.key.clone(), value: d.value.clone() } for d in req.data],
+    })?
+}
+
+/// The record of the namespace at place `i`, as it is stored.
+priv fn Server.record(s: Server, i: u64) -> temporal.server.persistence.executions.NamespaceRecord needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } { namespace_record(s.spaces[i].space.id)? }
+
+/// What clients see of a namespace.
+priv fn Server.described(s: Server, r: temporal.server.persistence.executions.NamespaceRecord) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse {
+    let d = r.to_description()
+    let info = d.namespace_info ?? temporal.api.namespace.v1.NamespaceInfo {}
+    info.supports_schedules = true
+    // Which of Temporal's newer features a worker can count on there.
+    info.capabilities = .Some(temporal.api.namespace.v1.NamespaceInfo_Capabilities {
+        worker_poll_complete_on_shutdown: true, poller_autoscaling: true, worker_heartbeats: s.settings.worker_heartbeats, worker_commands: s.settings.worker_commands,
+        standalone_activities: true, standalone_activity_start_delay: true,
+    })
+    temporal.api.workflowservice.v1.DescribeNamespaceResponse { namespace_info: .Some(info), ..d }
+}
+
+/// Describes a namespace by its name or its ID, whatever state it is in.
+fn Server.describe_namespace(mut s: Server, req: temporal.api.workflowservice.v1.DescribeNamespaceRequest) -> temporal.api.workflowservice.v1.DescribeNamespaceResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    if req.r#namespace.is_empty() && req.id.is_empty() { fail namespace_not_set() }
+    check_name(req.r#namespace)?
+    if !req.r#namespace.is_empty() && !req.id.is_empty() { fail error(.InvalidArgument, "GetNamespace operation failed.  Both ID and Name specified in request.") }
+    let found = if req.id.is_empty() { s.place_of_name(req.r#namespace) } else {
+        let id = std.Uuid.parse(req.id) catch { _ => fail error(.InvalidArgument, if req.id.len() == 36 { "invalid UUID format" } else { "invalid UUID length: ${req.id.len()}" }) }
+        s.place_of_id(id.text())
+    }
+    let i = found ?? fail namespace_not_found(if req.id.is_empty() { req.r#namespace } else { req.id })
+    s.described(s.record(i)?)
+}
+
+/// A page of the namespaces, by ID. The token is the last one's.
+fn Server.list_namespaces(mut s: Server, req: temporal.api.workflowservice.v1.ListNamespacesRequest) -> temporal.api.workflowservice.v1.ListNamespacesResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    if req.page_size < 0 { fail error(.Unavailable, "ListNamespaces operation failed. Failed to get namespace rows. Error: missing one or more args for API") }
+    let size = if req.page_size == 0 { NAMESPACE_PAGE } else { req.page_size.to_u64() }
+    let after = std.text.from_utf8_slice(req.next_page_token.view_of()) ?? ""
+    let with_deleted = req.namespace_filter is .Some(f) && f.include_deleted
+    let out = temporal.api.workflowservice.v1.ListNamespacesResponse {}
+    let last = ""
+    for r in stored_namespaces()? {
+        if r.id <= after || (r.state is .Deleted && !with_deleted) { continue }
+        out.namespaces.push(s.described(r))
+        last = r.id.clone()
+        if out.namespaces.len() == size { out.next_page_token = std.bytes.of_str(last); break }
+    }
+    out
+}
+
+/// What an update changes of a namespace's record.
+priv fn updated(mut r: temporal.server.persistence.executions.NamespaceRecord, req: temporal.api.workflowservice.v1.UpdateNamespaceRequest, now: std.time.Timestamp) fails { temporal.Error } {
+    if req.update_info is .Some(u) {
+        if !u.description.is_empty() { r.description = u.description.clone() }
+        if !u.owner_email.is_empty() { r.owner_email = u.owner_email.clone() }
+        for d in u.data {
+            r.data.retain { x => x.key != d.key }
+            r.data.push(temporal.api.namespace.v1.NamespaceInfo_DataEntry { key: d.key.clone(), value: d.value.clone() })
+        }
+        if !(u.state is .Unspecified) && u.state != r.state {
+            let may = match r.state { .Registered => u.state is .Deleted | .Deprecated, .Deprecated => u.state is .Deleted, _ => false }
+            if !may { fail error(.InvalidArgument, "Invalid namespace state update.") }
+            r.state = u.state
+        }
+    }
+    if req.config is .Some(c) {
+        if c.workflow_execution_retention_ttl.is_some() { r.retention = check_retention(c.workflow_execution_retention_ttl)? }
+        if c.bad_binaries is .Some(bad) {
+            for b in bad.binaries {
+                r.bad_binaries.retain { x => x.key != b.key }
+                let info = temporal.api.namespace.v1.BadBinaryInfo { create_time: .Some(temporal.internal.to_wire_timestamp(now)), ..(b.value.clone() ?? temporal.api.namespace.v1.BadBinaryInfo {}) }
+                r.bad_binaries.push(temporal.api.namespace.v1.BadBinaries_BinariesEntry { key: b.key.clone(), value: .Some(info) })
+            }
+            if r.bad_binaries.len() > MAX_BAD_BINARIES { fail error(.InvalidArgument, "Total resetBinaries cannot exceed the max limit: $MAX_BAD_BINARIES") }
+        }
+        let before = r.search_attributes.clone()
+        for a in c.custom_search_attribute_aliases {
+            if a.value.is_empty() { r.search_attributes.retain { x => x.column != a.key }; continue }
+            // An alias that is there stays where it is.
+            if before.any({ x => x.alias == a.value }) { continue }
+            if before.any({ x => x.column == a.key }) { fail error(.InvalidArgument, "Custom search attribute field name already allocated.") }
+            r.search_attributes.push(temporal.server.persistence.executions.SearchAttributeAlias { column: a.key.clone(), alias: a.value.clone() })
+        }
+    }
+    if !req.delete_bad_binary.is_empty() {
+        if !r.bad_binaries.any({ b => b.key == req.delete_bad_binary }) { fail error(.InvalidArgument, "Bad binary checksum ${req.delete_bad_binary} doesn't exists.") }
+        r.bad_binaries.retain { b => b.key != req.delete_bad_binary }
+    }
+    if req.replication_config is .Some(c) { check_clusters(c.active_cluster_name, c.clusters)? }
+    if req.promote_namespace { fail error(.InvalidArgument, "global namespace is not enabled on this cluster, cannot update global namespace or promote local namespace: ${r.name}") }
+}
+
+/// Writes a namespace's record, and has the server go by it.
+priv fn Server.put(mut s: Server, move r: temporal.server.persistence.executions.NamespaceRecord) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    r.version += 1
+    temporal.server.persistence.executions.Executions.update_namespace(r) catch { e => fail error_from_executions(e) }
+    s.note(r)
+}
+
+fn Server.update_namespace(mut s: Server, req: temporal.api.workflowservice.v1.UpdateNamespaceRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.UpdateNamespaceResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if req.r#namespace.is_empty() { fail namespace_not_set() }
+    let i = s.named(req.r#namespace, .Update)?
+    let r = s.record(i)?
+    let before = r.clone()
+    updated(mut r, req, now)?
+    let d = s.described(r)
+    if r != before { s.put(move r)? }
+    temporal.api.workflowservice.v1.UpdateNamespaceResponse { namespace_info: d.namespace_info, config: d.config, replication_config: d.replication_config }
+}
+
+/// From then on nobody can start workflows in it.
+fn Server.deprecate_namespace(mut s: Server, req: temporal.api.workflowservice.v1.DeprecateNamespaceRequest) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if req.r#namespace.is_empty() { fail namespace_not_set() }
+    let i = s.named(req.r#namespace)?
+    s.put(temporal.server.persistence.executions.NamespaceRecord { state: .Deprecated, ..s.record(i)? })?
+}
+
+// ---------------------------------------------------------------------------
+// Deletion
+
+/// The name that a deleted namespace gets, which has the start of its ID.
+priv fn Server.name_when_deleted(mut s: Server, n: Namespace) -> str {
+    for length in 5..n.id.len() {
+        let suffix = "-deleted-${n.id[0..length]}"
+        if n.name.ends_with(suffix) { return n.name.clone() }
+        if !s.place_of_name("${n.name}$suffix").is_some() { return "${n.name}$suffix" }
+    }
+    "${n.name}-deleted-${n.id}"
+}
+
+/// Deletes a namespace, as far as clients can see: nobody can use it any more, and
+/// its name is free. What it has goes later (`reclaim`).
+///
+/// On Temporal's server two workflows in `temporal-system` do that. Here the
+/// namespace's own record says that it is being deleted, so nothing of it is in
+/// another one.
+fn Server.delete_namespace(mut s: Server, req: temporal.api.operatorservice.v1.DeleteNamespaceRequest, now: std.time.Timestamp) -> temporal.api.operatorservice.v1.DeleteNamespaceResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    if req.r#namespace.is_empty() && req.namespace_id.is_empty() { fail namespace_not_set() }
+    if !req.r#namespace.is_empty() && !req.namespace_id.is_empty() { fail error(.InvalidArgument, "Only one of namespace name or Id should be set on request.") }
+    check_name(req.r#namespace)?
+    let found = if req.namespace_id.is_empty() { s.place_of_name(req.r#namespace) } else { s.place_of_id(req.namespace_id) }
+    let i = found ?? fail namespace_not_found(if req.namespace_id.is_empty() { req.r#namespace } else { req.namespace_id })
+    let n = s.spaces[i].space.clone()
+    if n.id == SYSTEM_NAMESPACE_ID { fail error(.FailedPrecondition, "unable to delete system namespace") }
+    let name = s.name_when_deleted(n)
+    let delay = temporal.internal.from_wire_duration(req.namespace_delete_delay) ?? std.time.seconds(0)
+    let gone_after = temporal.internal.later(temporal.internal.later(now, RECLAIM_DELAY), delay)
+    s.put(temporal.server.persistence.executions.NamespaceRecord { state: .Deleted, name: name.clone(), gone_after: .Some(gone_after), ..s.record(i)? })?
+    s.spaces[i].reclaim_at = .Some(temporal.internal.later(now, RECLAIM_DELAY))
+    temporal.api.operatorservice.v1.DeleteNamespaceResponse { deleted_namespace: name }
+}
+
+/// Empties the namespace at place `i` if it was deleted, a page of its runs at a
+/// time, and then drops it. Each write is about this namespace alone. If one
+/// fails, the next `tick` goes on.
+priv fn Server.reclaim(mut s: Server, i: u64, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, Bugs } fails { temporal.Error } {
+    // After a restart it goes on at once.
+    if s.spaces[i].reclaim_at is .Some(at) && at > now { return }
+    let id = s.spaces[i].space.id.clone()
+    if s.spaces[i].delete_runs(RECLAIM_PAGE)? { return }
+    if s.spaces[i].space.gone_after is .Some(at) && at > now { return }
+    temporal.server.persistence.tasks.Tasks.delete_namespace(id) catch { e => fail error_from_tasks(e) }
+    temporal.server.persistence.visibility.Visibility.delete_namespace(id) catch { temporal.server.persistence.visibility.Visibility.Error.Unavailable { message } => fail error(.Unavailable, message) }
+    temporal.server.persistence.executions.Executions.delete_namespace(id) catch { e => fail error_from_executions(e) }
+    s.drop_space(i)
+}
+
+// ---------------------------------------------------------------------------
+// All of them
+
+/// `Queries.tick` for each namespace. One that fails doesn't hold up the
+/// others. This then fails with the first one's error.
+fn Server.tick(mut s: Server, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    s.open()?
+    let failed: Option<temporal.Error> = .None
+    for i in 0..s.spaces.len() {
+        if s.is_vacant(i) || s.spaces[i].quiet_until is .Some(at) && now < at { continue }
+        let went = if s.spaces[i].space.gone_after.is_some() { try s.reclaim(i, now) } else { try s.spaces[i].tick(now) }
+        if went is .Err(e) { failed = .Some(failed ?? e); continue }
+        // With many namespaces, most have nothing to do most of the time. With a
+        // single one that isn't worth finding out.
+        if std.mem.replace(mut s.spaces[i].was_asked, false) || s.in_use() < 2 { continue }
+        if (try s.spaces[i].idle_until()) is .Ok(until) { s.spaces[i].quiet_until = until }
+    }
+    if failed is .Some(e) { fail e }
+}
+
+/// How many namespaces may have something to do at some time.
+priv fn Server.in_use(s: Server) -> u64 { s.spaces.count({ q => !q.space.id.is_empty() && q.quiet_until != .Some(NEVER_DUE) }) }
+
+/// `Queries.next_wakeup` of whichever namespace is first.
+fn Server.next_wakeup(mut s: Server, counts: bool) -> Option<std.time.Timestamp> needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    s.open()?
+    let best: Option<std.time.Timestamp> = .None
+    for i in 0..s.spaces.len() {
+        if s.is_vacant(i) || s.spaces[i].space.gone_after.is_some() || s.spaces[i].quiet_until == .Some(NEVER_DUE) { continue }
+        if s.spaces[i].next_wakeup(counts)? is .Some(at) { best = earliest(best, at) }
+    }
+    best
+}
+
+/// Whether visibility may still be behind anywhere.
+fn Server.has_unrecorded(mut s: Server) -> bool needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    s.open()?
+    for i in 0..s.spaces.len() { if !s.is_vacant(i) && s.spaces[i].quiet_until.is_none() && s.spaces[i].has_unrecorded()? { return true } }
+    false
+}
+
+/// Changes when a queued task was done in any of them.
+fn Server.tasks_done(s: Server) -> u64 { s.spaces.fold(0u64, { n, q => n + q.tasks_done() }) }
+
+/// The ID of the namespace called `name`, by the store alone.
+fn id_of_name(name: str) -> str needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let all = stored_namespaces()?
+    if is_new_store(all) {
+        add_first(DEFAULT_NAMESPACE_ID)?
+        all = stored_namespaces()?
+    }
+    let .Some(i) = all.find_index({ r => r.name == name }) else { fail namespace_not_found(name) }
+    all[i].id.clone()
+}

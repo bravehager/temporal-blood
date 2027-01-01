@@ -16,6 +16,8 @@ pub fn error_from_executions(e: temporal.server.persistence.executions.Execution
         .ConditionFailed { message } => error(.Unavailable, "persistence condition failed: $message"),
         .ShardOwnershipLost { .. } => shard_lost(),
         .AlreadyExists { workflow_id, run_id } => error(.AlreadyExists, "Workflow execution is already running. WorkflowId: $workflow_id, RunId: $run_id."),
+        .NamespaceNotFound { named } => namespace_not_found(named),
+        .NamespaceAlreadyExists { name } => error(.AlreadyExists, "name: $name"),
         .Unavailable { message } => error(.Unavailable, "persistence unavailable: $message"),
     }
 }
@@ -24,6 +26,9 @@ pub fn error_from_executions(e: temporal.server.persistence.executions.Execution
 fn error_from_tasks(e: temporal.server.persistence.tasks.Tasks.Error) -> temporal.Error { match e { .Unavailable { message } => error(.Unavailable, "persistence unavailable: $message") } }
 
 @derive(Eq, Show, std.Json) pub struct TaskToken {
+    /// First, so that a token can be told from another namespace's without the
+    /// rest (`Server.for_token`).
+    pub namespace_id: str
     pub run_id: str
     pub scheduled_id: u64
     pub attempt: u64
@@ -39,7 +44,7 @@ pub fn TaskToken.encode(t: TaskToken) -> Vec<u8> { std.bytes.of_str(std.json.enc
 
 pub fn TaskToken.decode(b: [u8]) -> TaskToken fails { temporal.Error } {
     let s = std.text.from_utf8_slice(b) ?? ""
-    std.json.decode<TaskToken>(s) catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed task token") }
+    std.json.decode<TaskToken>(s) catch { std.json.Bad { .. } => fail bad_token() }
 }
 
 /// The event ID of an event that is buffered, and so has none yet.
@@ -62,6 +67,8 @@ priv fn execution(state: temporal.server.persistence.executions.MutableState) ->
 // Transactions: load, mutate, append, conditional write
 
 struct Transaction {
+    /// The namespace that the run is in.
+    space: Namespace
     /// The place in `Queries.shards` of the run's shard.
     shard: u64 = 0
     state: temporal.server.persistence.executions.MutableState
@@ -347,16 +354,16 @@ priv fn check_named(named: Option<temporal.api.common.v1.WorkflowExecution>) -> 
 
 /// The run a client names, by its workflow ID and run ID. Without a run ID
 /// it is the workflow ID's current run.
-priv fn load_named(named: Option<temporal.api.common.v1.WorkflowExecution>) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+priv fn load_named(namespace_id: str, named: Option<temporal.api.common.v1.WorkflowExecution>) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     let ex = check_named(named)?
-    if ex.run_id.is_empty() { return describe_run(ex.workflow_id)? }
-    let state = temporal.server.persistence.executions.Executions.load(ex.run_id) catch { e => fail error_from_executions(e) }
+    if ex.run_id.is_empty() { return run_called(namespace_id, ex.workflow_id)? }
+    let state = temporal.server.persistence.executions.Executions.load(namespace_id, ex.run_id) catch { e => fail error_from_executions(e) }
     if state.workflow_id != ex.workflow_id || state.standalone.is_some() { fail error_from_executions(.NotFound { run_id: ex.run_id.clone() }) }
     state
 }
 
 /// `Queries.load` for the run a client names.
-fn Queries.load_named(mut qs: Queries, named: Option<temporal.api.common.v1.WorkflowExecution>, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } { qs.take(load_named(named)?, now)? }
+fn Queries.load_named(mut qs: Queries, named: Option<temporal.api.common.v1.WorkflowExecution>, now: std.time.Timestamp) -> Transaction needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } { qs.take(load_named(qs.space.id, named)?, now)? }
 
 /// `load_named` to cancel or terminate. A client that gives the ID of the
 /// workflow's first run means whichever run is current now.
@@ -366,8 +373,8 @@ priv fn Queries.load_chain(mut qs: Queries, named: Option<temporal.api.common.v1
     qs.load_named(.Some(ex), now)?
 }
 
-priv fn current_run(workflow_id: str) -> str needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let current = temporal.server.persistence.executions.Executions.current_run(workflow_id) catch { e => fail error_from_executions(e) }
+priv fn current_run(namespace_id: str, workflow_id: str) -> str needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let current = temporal.server.persistence.executions.Executions.current_run(namespace_id, workflow_id) catch { e => fail error_from_executions(e) }
     current ?? fail error(.NotFound, "workflow not found for ID: $workflow_id")
 }
 
@@ -401,7 +408,7 @@ fn unsupported_start(option: str) -> temporal.Error {
 }
 
 pub fn Queries.start_workflow_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
-    let start = checked_workflow_start(req, now)?
+    let start = checked_workflow_start(qs.space.id, req, now)?
     if check_starting_memo(start.request.memo) is .Some(why) { fail error(.InvalidArgument, why) }
     qs.start_checked(start.request, start.policies, start.timeouts, StartedBy {}, .Alone, now)?
 }
@@ -414,7 +421,7 @@ struct CheckedStart {
 }
 
 /// Checks a client's start in the order Temporal's frontend service does.
-fn checked_workflow_start(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> CheckedStart needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+fn checked_workflow_start(namespace_id: str, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, now: std.time.Timestamp) -> CheckedStart needs { temporal.server.persistence.executions.Executions, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     if req.workflow_id.is_empty() { fail error(.InvalidArgument, "WorkflowId is not set on request.") }
     check_length("WorkflowId", req.workflow_id)?
     if system_id(req.workflow_id) is .Some(why) { fail error(.InvalidArgument, why) }
@@ -434,7 +441,7 @@ fn checked_workflow_start(req: temporal.api.workflowservice.v1.StartWorkflowExec
     policies.check()?
     if req.on_conflict_options is .Some(o) && o.attach_completion_callbacks && !o.attach_request_id { fail error(.InvalidArgument, "attaching request ID is required for attaching completion callbacks") }
     let request = req.clone()
-    request.search_attributes = checked_search_attributes(req.search_attributes)?
+    request.search_attributes = checked_search_attributes(namespace_id, req.search_attributes)?
     if wrong_priority(req.priority) is .Some(why) { fail error(.InvalidArgument, why) }
     CheckedStart { request, policies, timeouts }
 }
@@ -459,10 +466,10 @@ struct StartedBy {
 /// the one that is there already.
 fn Queries.start_checked(mut qs: Queries, req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, policies: IdPolicies, timeouts: StartTimeouts, by: StartedBy, with: StartWith, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartWorkflowExecutionResponse needs { temporal.server.persistence.tasks.Tasks, Dispatch, temporal.server.persistence.executions.Executions, Bugs, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     qs.check_override(req.versioning_override, req.task_queue)?
-    let cur = temporal.server.persistence.executions.Executions.current_run(req.workflow_id) catch { e => fail error_from_executions(e) }
+    let cur = temporal.server.persistence.executions.Executions.current_run(qs.space.id, req.workflow_id) catch { e => fail error_from_executions(e) }
     let replaced: Option<temporal.server.persistence.executions.MutableState> = .None
     if cur is .Some(current) {
-        let state = temporal.server.persistence.executions.Executions.load(current) catch { e => fail error_from_executions(e) }
+        let state = temporal.server.persistence.executions.Executions.load(qs.space.id, current) catch { e => fail error_from_executions(e) }
         // A retried start with the same request ID is the same start, even
         // if the run has closed since.
         if !req.request_id.is_empty() && state.start_request_id == req.request_id && !Bugs.planted(.NoStartDedupe) {
@@ -527,9 +534,9 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         // Only a machine has these. A client's are refused.
         last_completion_result: req.last_completion_result.clone(), continued_failure: req.continued_failure.clone(),
     }
-    if by.parent is .Some(p) { set_parent(mut start, p, req.r#namespace) }
+    if by.parent is .Some(p) { set_parent(mut start, p, qs.space) }
     set_origin(mut start, Origin { versioning_override: if req.versioning_override is .Some(o) && !Bugs.planted(.OverrideIgnored) { .Some(current_form(o)) } else { .None }, ..by.origin.clone() })
-    let (created, memory) = new_workflow(req.workflow_id, run_id, req.request_id, move start, req.user_metadata, with, now)
+    let (created, memory) = new_workflow(qs.space, req.workflow_id, run_id, req.request_id, move start, req.user_metadata, with, now)
     memory.id = qs.fresh_id()
     created.state.owner = by.owner.clone()
     if move replaced is .Some(state) {
@@ -543,7 +550,7 @@ fn Queries.start_run(mut qs: Queries, req: temporal.api.workflowservice.v1.Start
         let s = qs.shard_with(req.workflow_id)?
         qs.prepare(s, mut created, now)?
         let at = qs.to_write(s)?
-        qs.wrote(s, try temporal.server.persistence.executions.Executions.create(at, move created))?
+        qs.wrote(s, try temporal.server.persistence.executions.Executions.create(qs.space.id, at, move created))?
     }
     // Only now: an update is never there without its run.
     if qs.open_with(req.workflow_id) is .Some(s) { qs.hold(s, move memory) }
@@ -699,7 +706,7 @@ fn Queries.history_page(qs: Queries, at: PageToken, limit: u64) -> temporal.api.
     let is_last = at.end <= at.from + limit
     // Events may have been written since the first page was read.
     let upto = if !is_last { at.from + limit + 1 } else if at.unwritten { std.i64.MAX.to_u64() } else { at.end + 1 }
-    let read = temporal.server.persistence.executions.Executions.read_events(branch, at.batch, upto) catch { e => fail error_from_executions(e) }
+    let read = temporal.server.persistence.executions.Executions.read_events(qs.space.id, branch, at.batch, upto) catch { e => fail error_from_executions(e) }
     // How many events come before those that were read, and with them.
     let before = at.batch - 1
     let known = before + read.len()
@@ -709,12 +716,12 @@ fn Queries.history_page(qs: Queries, at: PageToken, limit: u64) -> temporal.api.
     let next_page_token: Vec<u8> = []
     if !is_last && to == at.from + limit { next_page_token = std.bytes.of_str(std.json.encode(PageToken { from: to, batch: if known == to { to + 1 } else { last_batch(read, to) ?? at.batch }, ..at.clone() })) }
     else if at.unwritten {
-        let state = temporal.server.persistence.executions.Executions.load(at.run_id) catch { e => fail error_from_executions(e) }
+        let state = temporal.server.persistence.executions.Executions.load(qs.space.id, at.run_id) catch { e => fail error_from_executions(e) }
         to = std.num.max(to, std.num.min(state.next_event_id - 1, known))
         if state.next_event_id == to + 1 { pending = qs.pending_events(state) }
     }
     let events = part_of(move read, at.from - before, to - before)
-    show_search_attributes(mut events)?
+    show_search_attributes(qs.space.id, mut events)?
     for e in move pending { events.push(e) }
     temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }), next_page_token }
 }
@@ -734,36 +741,43 @@ pub fn Queries.get_workflow_execution_history(mut qs: Queries, req: temporal.api
     let close_only = req.history_event_filter_type is .CloseEvent
     if !req.next_page_token.is_empty() && !close_only { return qs.history_page(PageToken.decode(req.next_page_token.view_of())?, limit)? }
     if !close_only {
-        let state = load_named(req.execution)?
+        let state = load_named(qs.space.id, req.execution)?
         return qs.history_page(first_page(state, 0, state.next_event_id - 1, shows_pending), limit)?
     }
     // Whoever waits for a run to close goes on waiting for the same one, even
     // if the workflow has another by now.
-    let state = if req.next_page_token.is_empty() { load_named(req.execution)? } else {
+    let state = if req.next_page_token.is_empty() { load_named(qs.space.id, req.execution)? } else {
         let token = PageToken.decode(req.next_page_token.view_of())?
         if qs.last_event(token.run_id) is .Some(e) { return temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events: [e] }) } }
-        temporal.server.persistence.executions.Executions.load(token.run_id) catch { e => fail error_from_executions(e) }
+        temporal.server.persistence.executions.Executions.load(qs.space.id, token.run_id) catch { e => fail error_from_executions(e) }
     }
     // With the close-event filter, only the close event, or nothing while
     // the run is open (what a real server's long poll returns on timeout).
-    let events: Vec<temporal.api.history.v1.HistoryEvent> = if state.status == .Running { [] } else { [close_event(state)?] }
+    let events: Vec<temporal.api.history.v1.HistoryEvent> = if state.status == .Running { [] } else { [close_event(qs.space.id, state)?] }
     if events.is_empty() && req.wait_new_event { qs.wait_for_close(state.run_id, now) }
     let next_page_token: Vec<u8> = if events.is_empty() && req.wait_new_event { std.bytes.of_str(std.json.encode(PageToken { run_id: state.run_id.clone(), from: 0, end: 0, unwritten: false })) } else { [] }
     temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }), next_page_token }
 }
 
 /// Every event in the history of `workflow_id`'s current run, for tests.
-pub fn whole_history(workflow_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let run_id = current_run(workflow_id)?
-    history_of(run_id)?
+pub fn whole_history(workflow_id: str, namespace_id: str = DEFAULT_NAMESPACE_ID) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let run_id = current_run(namespace_id, workflow_id)?
+    events_of_run(namespace_id, run_id)?
 }
 
 /// The history of run `run_id`, as clients read it.
-pub fn history_of(run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let events = temporal.server.persistence.executions.Executions.history(run_id) catch { e => fail error_from_executions(e) }
-    show_search_attributes(mut events)?
+fn events_of_run(namespace_id: str, run_id: str) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let events = temporal.server.persistence.executions.Executions.history(namespace_id, run_id) catch { e => fail error_from_executions(e) }
+    show_search_attributes(namespace_id, mut events)?
     events
 }
+
+/// `events_of_run`, for tests. In these functions a namespace is `default` unless
+/// the test says another.
+pub fn history_of(run_id: str, namespace_id: str = DEFAULT_NAMESPACE_ID) -> Vec<temporal.api.history.v1.HistoryEvent> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } { events_of_run(namespace_id, run_id)? }
+
+/// The state of a workflow's current run, for tests.
+pub fn describe_run(workflow_id: str, namespace_id: str = DEFAULT_NAMESPACE_ID) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } { run_called(namespace_id, workflow_id)? }
 
 /// A run and its history.
 pub struct ChainRun {
@@ -773,11 +787,11 @@ pub struct ChainRun {
 
 /// The runs of `workflow_id` that led to its current one, each continued by
 /// the next, for tests. The current one is last.
-pub fn whole_chain(workflow_id: str) -> Vec<ChainRun> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+pub fn whole_chain(workflow_id: str, namespace_id: str = DEFAULT_NAMESPACE_ID) -> Vec<ChainRun> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     let runs: Vec<ChainRun> = []
-    let run_id = current_run(workflow_id)?
+    let run_id = current_run(namespace_id, workflow_id)?
     while !run_id.is_empty() {
-        let events = history_of(run_id)?
+        let events = events_of_run(namespace_id, run_id)?
         let before = if events.get_view(0) is .Some(e) && e.attributes is .Some(.WorkflowExecutionStartedEventAttributes(a)) { a.view().continued_execution_run_id.clone() } else { "" }
         runs.push(ChainRun { run_id, events })
         run_id = before
@@ -787,10 +801,10 @@ pub fn whole_chain(workflow_id: str) -> Vec<ChainRun> needs { temporal.server.pe
 }
 
 /// Every run there is, of every workflow, for tests.
-pub fn every_run() -> Vec<ChainRun> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+pub fn every_run(namespace_id: str = DEFAULT_NAMESPACE_ID) -> Vec<ChainRun> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     let out: Vec<ChainRun> = []
-    for run_id in temporal.server.persistence.executions.Executions.runs() catch { e => fail error_from_executions(e) } {
-        let events = history_of(run_id)?
+    for run_id in temporal.server.persistence.executions.Executions.runs(namespace_id) catch { e => fail error_from_executions(e) } {
+        let events = events_of_run(namespace_id, run_id)?
         out.push(ChainRun { run_id: run_id.clone(), events })
     }
     out
@@ -804,9 +818,9 @@ pub fn is_close_event(e: temporal.api.history.v1.HistoryEvent) -> bool {
 }
 
 /// The current run's state, for clients waiting on a result.
-pub fn describe_run(workflow_id: str) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let id = current_run(workflow_id)?
-    temporal.server.persistence.executions.Executions.load(id) catch { e => fail error_from_executions(e) }
+fn run_called(namespace_id: str, workflow_id: str) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let id = current_run(namespace_id, workflow_id)?
+    temporal.server.persistence.executions.Executions.load(namespace_id, id) catch { e => fail error_from_executions(e) }
 }
 
 // ---------------------------------------------------------------------------
@@ -892,7 +906,7 @@ priv fn Transaction.start_workflow_task(mut t: Transaction, request_id: str, req
 fn Transaction.started_response(t: Transaction, messages: [temporal.api.protocol.v1.Message]) -> temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
     let .Started { scheduled_id, started_id, attempt, scheduled_at, started_at, .. } = t.state.workflow_task else { return temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {} }
     temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
-        task_token: TaskToken { run_id: t.state.run_id.clone(), scheduled_id, attempt, started_id, started_ns: started_at.ns }.encode(),
+        task_token: TaskToken { namespace_id: t.space.id.clone(), run_id: t.state.run_id.clone(), scheduled_id, attempt, started_id, started_ns: started_at.ns }.encode(),
         workflow_execution: execution(t.state),
         workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: t.state.workflow_type.clone() }),
         previous_started_event_id: t.state.last_completed_workflow_task_started_event_id.to_i64(),
@@ -1034,7 +1048,7 @@ priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: tempor
     let now = t.now
     let identity = req.identity.clone()
     let cmds = req.commands.view_of()
-    let defined = definitions_for_commands(cmds)?
+    let defined = definitions_for_commands(t.space.id, cmds)?
     for i in 0..cmds.len() {
         let c = cmds[i]
         let wrote = t.events.len()
@@ -1107,13 +1121,13 @@ priv fn Transaction.run_commands(mut t: Transaction, completed: u64, req: tempor
                     return bad(.BadRequestCancelActivityAttributes, "invalid history builder state for action: add-activitytask-cancel-requested-event, ScheduledEventID: ${a.scheduled_event_id}")
                 }
             },
-            .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => if t.start_child(a, completed, req.r#namespace, defined)? is .Some(wrong) { return .Some(wrong) },
+            .Some(.StartChildWorkflowExecutionCommandAttributes(a)) => if t.start_child(a, completed, defined)? is .Some(wrong) { return .Some(wrong) },
             .None if c.command_type == .StartChildWorkflowExecution =>
                 return bad(.BadStartChildExecutionAttributes, "StartChildWorkflowExecutionCommandAttributes is not set on StartChildWorkflowExecutionCommand."),
-            .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(a)) => if t.cancel_other(a, completed, req.r#namespace)? is .Some(wrong) { return .Some(wrong) },
+            .Some(.RequestCancelExternalWorkflowExecutionCommandAttributes(a)) => if t.cancel_other(a, completed)? is .Some(wrong) { return .Some(wrong) },
             .None if c.command_type == .RequestCancelExternalWorkflowExecution =>
                 return bad(.BadRequestCancelExternalWorkflowExecutionAttributes, "RequestCancelExternalWorkflowExecutionCommandAttributes is not set on RequestCancelExternalWorkflowExecutionCommand."),
-            .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) => if t.signal_other(a, completed, req.r#namespace)? is .Some(wrong) { return .Some(wrong) },
+            .Some(.SignalExternalWorkflowExecutionCommandAttributes(a)) => if t.signal_other(a, completed)? is .Some(wrong) { return .Some(wrong) },
             .None if c.command_type == .SignalExternalWorkflowExecution =>
                 return bad(.BadSignalWorkflowExecutionAttributes, "SignalExternalWorkflowExecutionCommandAttributes is not set on SignalExternalWorkflowExecutionCommand."),
             .Some(.CompleteWorkflowExecutionCommandAttributes(a)) => {
@@ -1424,13 +1438,13 @@ priv fn Queries.record_activity_task_started(mut qs: Queries, picked: Picked, re
         t.change_standalone { mut x => x.last_started_at = .Some(now) }
     }
     let a = t.state.activities[i].clone()
-    let resp = if t.is_standalone() { t.standalone_task(a, req.r#namespace) } else { t.activity_task(a, t.scheduled_event(a)?, req.r#namespace, merged_priority(t.state.priority, a.priority)) }
+    let resp = if t.is_standalone() { t.standalone_task(a) } else { t.activity_task(a, t.scheduled_event(a)?, merged_priority(t.state.priority, a.priority)) }
     if again { qs.keep(move t) } else { qs.commit(move t)? }
     .Some(resp)
 }
 
 /// What a worker gets with activity `a`, whose attempt has started.
-fn Transaction.activity_task(t: Transaction, a: temporal.server.persistence.executions.PendingActivity, scheduled: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, temporal_namespace: str, priority: Option<temporal.api.common.v1.Priority>) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
+fn Transaction.activity_task(t: Transaction, a: temporal.server.persistence.executions.PendingActivity, scheduled: temporal.api.history.v1.ActivityTaskScheduledEventAttributes, priority: Option<temporal.api.common.v1.Priority>) -> temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
     temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {
         task_token: t.attempt_token(a).encode(),
         workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: t.state.workflow_type.clone() }),
@@ -1447,7 +1461,7 @@ fn Transaction.activity_task(t: Transaction, a: temporal.server.persistence.exec
         heartbeat_details: temporal.server.persistence.executions.decode_payloads(a.heartbeat_details.view_of()),
         scheduled_time: .Some(temporal.internal.to_wire_timestamp(a.first_scheduled_at)),
         current_attempt_scheduled_time: .Some(temporal.internal.to_wire_timestamp(a.scheduled_at)),
-        workflow_namespace: temporal_namespace.clone(),
+        workflow_namespace: t.space.name.clone(),
         priority: priority.clone(),
         retry_policy: .Some(a.retry.to_wire()),
     }
@@ -1455,7 +1469,7 @@ fn Transaction.activity_task(t: Transaction, a: temporal.server.persistence.exec
 
 /// The event that scheduled an activity. Only it has the input and headers.
 priv fn Transaction.scheduled_event(t: Transaction, a: temporal.server.persistence.executions.PendingActivity) -> temporal.api.history.v1.ActivityTaskScheduledEventAttributes needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let events = temporal.server.persistence.executions.Executions.read_events(t.state.history_branch(), a.scheduled_batch_id, a.scheduled_id + 1) catch { e => fail error_from_executions(e) }
+    let events = temporal.server.persistence.executions.Executions.read_events(t.space.id, t.state.history_branch(), a.scheduled_batch_id, a.scheduled_id + 1) catch { e => fail error_from_executions(e) }
     for e in events {
         if e.event_id.to_u64() == a.scheduled_id && e.attributes is .Some(.ActivityTaskScheduledEventAttributes(x)) { return x.clone() }
     }
@@ -1468,7 +1482,7 @@ priv fn activity_index(state: temporal.server.persistence.executions.MutableStat
 
 /// What a worker with `a`'s attempt has to show for it.
 fn Transaction.attempt_token(t: Transaction, a: temporal.server.persistence.executions.PendingActivity) -> TaskToken {
-    TaskToken { run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt, activity_id: if t.is_standalone() { a.activity_id.clone() } else { "" } }
+    TaskToken { namespace_id: t.space.id.clone(), run_id: t.state.run_id.clone(), scheduled_id: a.scheduled_id, attempt: a.attempt, activity_id: if t.is_standalone() { a.activity_id.clone() } else { "" } }
 }
 
 /// `begin` for an answer of the worker with that token.

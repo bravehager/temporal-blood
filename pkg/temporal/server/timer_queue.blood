@@ -98,7 +98,11 @@ fn Transaction.add_task(mut t: Transaction, due: std.time.Timestamp, work: tempo
 /// ready. Of its timers only the next has one, and of its activities' timeouts
 /// too. Doing that task leads to the one after.
 fn Transaction.timer_tasks(mut t: Transaction) -> Vec<temporal.server.persistence.executions.TimerTask> needs { Bugs } {
-    if t.state.status != .Running { return [] }
+    if t.state.status != .Running {
+        // Temporal adds up to half an hour, so as not to do it all at once.
+        if t.record is .Some(.Close) && t.space.deletes_old_runs { let at = temporal.internal.later(t.now, t.space.retention); t.add_task(at, .Retention) }
+        return std.mem.take(mut t.tasks)
+    }
     let ends = t.state.workflow_run_expiration_time
     // The store has nothing of the run yet.
     if t.state.db_version == 0 {
@@ -206,7 +210,7 @@ priv fn Queries.tick_shard(mut qs: Queries, s: u64, now: std.time.Timestamp) nee
 fn Queries.finished_tasks(qs: Queries) -> FinishedTasks { FinishedTasks { timers: qs.shards.any({ s => s.timers.delete_at.is_some() }), transfers: qs.shards.any({ s => s.transfers.delete_at.is_some() }), visibility: qs.shards.any({ s => s.visibility.delete_at.is_some() }), queued: qs.matching.has_finished() } }
 
 priv fn Queries.read_timer_tasks(mut qs: Queries, s: u64, upto: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let tasks = temporal.server.persistence.executions.Executions.timer_tasks(qs.shards[s].info.id, qs.shards[s].timers.read_to, upto, TASK_PAGE) catch { e => fail error_from_executions(e) }
+    let tasks = temporal.server.persistence.executions.Executions.timer_tasks(qs.space.id, qs.shards[s].info.id, qs.shards[s].timers.read_to, upto, TASK_PAGE) catch { e => fail error_from_executions(e) }
     if tasks.is_empty() { return }
     qs.shards[s].timers.read_to = tasks[tasks.len() - 1].key()
     for t in tasks { let _ = qs.shards[s].timers.outdated.remove(t.id) }
@@ -222,7 +226,7 @@ priv fn Queries.delete_timer_tasks(mut qs: Queries, s: u64, now: std.time.Timest
     if !Bugs.planted(.UnfinishedTaskDeleted) {
         for t in qs.shards[s].timers.unfinished { if t.key().before(last) || t.key() == last { last = temporal.server.persistence.executions.TimerKey { due: t.due, id: t.id - 1 } } }
     }
-    if (try temporal.server.persistence.executions.Executions.complete_timer_tasks(qs.shards[s].info.id, last)).is_err() { return }
+    if (try temporal.server.persistence.executions.Executions.complete_timer_tasks(qs.space.id, qs.shards[s].info.id, last)).is_err() { return }
     qs.shards[s].timers.delete_at = .None
     qs.shards[s].info.timers_done = if Bugs.planted(.PositionPastUnfinished) { qs.shards[s].timers.read_to } else { last }
     qs.tasks_deleted(s, now)
@@ -230,7 +234,11 @@ priv fn Queries.delete_timer_tasks(mut qs: Queries, s: u64, now: std.time.Timest
 
 priv fn Queries.do_timer_task(mut qs: Queries, s: u64, task: temporal.server.persistence.executions.TimerTask, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
     let t = qs.load(task.run_id, now)?
-    if t.state.status != .Running { qs.keep(move t); return }
+    if t.state.status != .Running {
+        if task.work is .Retention { return qs.delete_soon(move t)? }
+        qs.keep(move t)
+        return
+    }
     if task.work is .ActivityRetry { scheduled_id, stamp } {
         let retried = temporal.server.api.TaskRef { run_id: task.run_id.clone(), workflow_id: task.workflow_id.clone(), scheduled_id, stamp }
         let queues = [a.task_queue.clone() for a in t.state.activities if a.scheduled_id == scheduled_id && is_waiting(retried, .Activity, t.state)]
@@ -250,7 +258,7 @@ priv fn Queries.do_timer_task(mut qs: Queries, s: u64, task: temporal.server.per
             if timeout_type is .Heartbeat { next_heartbeat = qs.shards[s].timers.renew_heartbeat(mut t, task, scheduled_id, attempt) }
             t.time_out_activities(task.work, at) || next_heartbeat.is_some()
         },
-        .ActivityRetry { .. } => false,
+        .ActivityRetry { .. } | .Retention => false,
         .RunTimeout => {
             let over = t.state.workflow_run_expiration_time is .Some(ends) && ends <= at && !Bugs.planted(.RunTimeoutNeverFires)
             if over { t.time_out_run()? }
@@ -389,18 +397,18 @@ pub fn Queries.next_wakeup(mut qs: Queries, counts: bool = true) -> Option<std.t
         for m in s.runs { if m.speculative_due() is .Some(at) { best = earliest(best, at) } }
     }
     for run_id in qs.may_have_lost() {
-        let .Some(state) = run_if_there(run_id)? else { continue }
+        let .Some(state) = run_if_there(qs.space.id, run_id)? else { continue }
         if state.status == .Running && qs.lost_some(state) { return .Some(temporal.internal.epoch()) }
     }
     for s in 0..count { if qs.notices_loss(s)? is .Some(at) { best = earliest(best, at) } }
     for s in 0..count {
         if !qs.shards[s].open { continue }
         loop (after: temporal.server.persistence.executions.TimerKey = qs.shards[s].timers.read_to) {
-            let tasks = temporal.server.persistence.executions.Executions.timer_tasks(qs.shards[s].info.id, after, best ?? std.time.Timestamp { ns: i64.MAX }, TASK_PAGE) catch { e => fail error_from_executions(e) }
+            let tasks = temporal.server.persistence.executions.Executions.timer_tasks(qs.space.id, qs.shards[s].info.id, after, best ?? std.time.Timestamp { ns: i64.MAX }, TASK_PAGE) catch { e => fail error_from_executions(e) }
             if tasks.is_empty() { break }
             for t in tasks {
                 if !is_after(t.due, best) && !qs.shards[s].timers.outdated.contains(t.id) {
-                    let .Some(state) = run_if_there(t.run_id)? else { qs.shards[s].timers.outdated.insert(t.id); continue }
+                    let .Some(state) = run_if_there(qs.space.id, t.run_id)? else { qs.shards[s].timers.outdated.insert(t.id); continue }
                     if !counts && t.work is .Machine && is_deployment(state) { continue }
                     if matters_at(t, state) is .Some(at) { best = earliest(best, at) } else { qs.shards[s].timers.outdated.insert(t.id) }
                 }
@@ -411,6 +419,21 @@ pub fn Queries.next_wakeup(mut qs: Queries, counts: bool = true) -> Option<std.t
     best
 }
 
+/// Until when `tick` has nothing to do, unless a call comes in between. `.None`: it
+/// has something now, or may have.
+fn Queries.idle_until(mut qs: Queries) -> Option<std.time.Timestamp> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let done = qs.finished_tasks()
+    if qs.hosts.count > 1 || qs.shards.is_empty() || done.timers || done.transfers || done.visibility || done.queued || qs.has_unstored() || qs.matching.is_behind() { return .None }
+    let first = std.i64.MAX
+    for s in qs.shards {
+        let waits = s.transfers.unread || !s.transfers.unfinished.is_empty() || s.visibility.unread || !s.visibility.unfinished.is_empty() || !s.timers.unfinished.is_empty()
+        if !s.open || s.unsure || waits { return .None }
+        let next = temporal.server.persistence.executions.Executions.timer_tasks(qs.space.id, s.info.id, s.timers.read_to, std.time.Timestamp { ns: std.i64.MAX }, 1) catch { e => fail error_from_executions(e) }
+        for t in next { first = std.num.min(first, t.due.ns) }
+    }
+    .Some(std.time.Timestamp { ns: first })
+}
+
 /// When doing the task has an effect, going by the run's state now. `.None`:
 /// never.
 priv fn matters_at(t: temporal.server.persistence.executions.TimerTask, state: temporal.server.persistence.executions.MutableState) -> Option<std.time.Timestamp> {
@@ -418,6 +441,7 @@ priv fn matters_at(t: temporal.server.persistence.executions.TimerTask, state: t
     let matters = match t.work {
         .BackoffEnd => state.backing_off(),
         .RunTimeout => true,
+        .Retention => false,
         .Machine => state.machine is .Some(m) && m.wake is .Some(at) && at <= t.due,
         .UserTimer { started_id } => state.timers.any { x => x.started_id == started_id },
         .WorkflowTaskTimeout { scheduled_id, stamp, timeout_type } => match state.workflow_task {
