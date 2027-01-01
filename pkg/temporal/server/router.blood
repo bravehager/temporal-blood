@@ -1,0 +1,265 @@
+/// Where the door of a server sends calls (door.blood), without its sockets.
+///
+/// Every server has a door, and a client can use any. It sends each call to the slot that
+/// has the group of its namespace, or to the door of the server that has it. That one may
+/// have let go of it meanwhile, and sends the call on, once. After that the client hears that
+/// it should try again: two servers that each take the other for the owner would pass it to and fro.
+///
+/// Calls for a group that is between two servers wait here, so clients see no errors, only a
+/// pause. There is room for `MOST_HELD` and for `HOLD_TIME`. If that isn't enough,
+/// what workers have to say about work that is done is the last to be refused.
+namespace temporal.server
+
+/// The namespace that a call is for, as SDKs say it (`temporalNamespaceHeaderKey` in
+/// sdk-go's internal/grpc_dialer.go).
+priv const NAMESPACE_HEADER: [u8] = b"temporal-namespace"
+/// How many servers have sent a call on.
+priv const SENT_ON_HEADER: [u8] = b"temporal-blood-sent-on"
+priv const MOST_SENT_ON: u64 = 2
+
+/// Calls between servers themselves.
+const STATION_SERVICE: str = "/temporal.blood.Station/"
+const HELLO_PATH: str = "/temporal.blood.Station/Hello"
+/// Whom the answers to those go to. No client has this number.
+const TO_STATION: u64 = u64.MAX
+
+/// How many calls wait at the door at most, how many bytes of them, and for how long.
+priv const MOST_HELD: u64 = 2_000
+priv const MOST_HELD_BYTES: u64 = 32_000_000
+priv const HOLD_TIME: std.time.Duration = std.time.Duration { ns: 8_000_000_000 }
+
+/// A call, or the end of one, from connection `from`.
+pub struct DoorCall {
+    pub from: u64
+    pub stream: u32
+    headers: Vec<http.H2Field> = []
+    body: Vec<u8> = []
+    /// The client has given up, or is gone. Without a stream, all of its calls are over.
+    pub is_over: bool = false
+    /// The life of the slot that it is for (`Way.Here`).
+    life: u64 = 0
+}
+
+/// What comes of a call.
+pub struct DoorAnswer {
+    pub from: u64
+    pub stream: u32
+    status: grpc.Status
+    payload: Vec<u8> = []
+    /// Nothing was done for it, as the group moves. So it can go elsewhere.
+    back: Option<DoorCall> = .None
+}
+
+/// Between the door and the slots, and back from wherever calls were sent.
+pub shareable service Switchboard {
+    fn call(slot: u64, calls: Vec<DoorCall>);
+    /// Calls for a slot. If there are none, it waits for up to `wait_ns`.
+    fn take(slot: u64, wait_ns: u64) -> Vec<DoorCall>;
+    fn answer(answers: Vec<DoorAnswer>);
+    fn take_answers() -> Vec<DoorAnswer>;
+}
+
+/// Takes calls to the doors of other servers. Their answers come back through
+/// `Switchboard.answer`.
+pub shareable service Post {
+    fn send(server: str, calls: Vec<DoorCall>);
+}
+
+/// A call as a client sends it, whose clock runs out after three seconds.
+pub fn DoorCall.on_the_wire(from: u64, stream: u32, method: str, temporal_namespace: str, payload: Vec<u8>) -> DoorCall {
+    let headers = [header(b":method", "POST"), header(b":scheme", "http"), header(b":path", "$SERVICE$method"), header(b":authority", "here"), header(b"content-type", "application/grpc"), header(b"te", "trailers"), header(b"grpc-timeout", "3S"), header(NAMESPACE_HEADER, temporal_namespace)]
+    DoorCall { from, stream, headers: headers.to_vec(), body: grpc.frame_message(payload.view_of(), .Identity, grpc.EnvelopeLimits.default()) ?? [] }
+}
+
+/// The client has given up on that call.
+pub fn DoorCall.end_of(from: u64, stream: u32) -> DoorCall { DoorCall { from, stream, is_over: true } }
+
+pub fn DoorCall.numbered(c: DoorCall, from: u64, stream: u32) -> DoorCall { DoorCall { from, stream, ..c.clone() } }
+pub fn DoorAnswer.numbered(a: DoorAnswer, from: u64, stream: u32) -> DoorAnswer { DoorAnswer { from, stream, status: a.status.clone(), payload: a.payload.clone() } }
+
+/// What a client hears when the connection is gone.
+pub fn lost_answer() -> DoorAnswer { DoorAnswer { from: 0, stream: 0, status: try_again("the connection is gone") } }
+
+pub fn DoorAnswer.failure(a: DoorAnswer) -> Option<grpc.Code> { if a.status.is_ok() { .None } else { .Some(a.status.code) } }
+pub fn DoorAnswer.message(a: DoorAnswer) -> [u8] { a.payload.view_of() }
+
+@derive(Copy, Eq, Hash) priv struct CallKey { from: u64, stream: u32 }
+
+priv struct Held {
+    call: DoorCall
+    name: str
+    class: Class
+    until: u64
+}
+
+/// The door's part that has no sockets.
+pub struct Router {
+    /// Where each call is that has no answer yet.
+    priv sent: Map<CallKey, Way> = Map.new()
+    priv held: Vec<Held> = []
+    priv held_bytes: u64 = 0
+    /// What to hand over at the end of a turn, by slot and by server.
+    priv for_slots: Vec<Vec<DoorCall>> = []
+    priv for_servers: Map<str, Vec<DoorCall>> = Map.new()
+    /// What clients get.
+    priv answers: Vec<DoorAnswer> = []
+    priv news: u64 = 0
+    priv next: u32 = 1
+    pub refused: u64 = 0
+    /// The most that ever waited.
+    pub most_held: u64 = 0
+}
+
+pub fn Router.new() -> Router { Router {} }
+
+priv fn header_of(headers: [http.H2Field], name: [u8]) -> str {
+    for h in headers { if h.name.view_of() == name { return (std.text.from_utf8_slice(h.value.view_of()) ?? "").clone() } }
+    ""
+}
+
+/// The namespace that a request names in its first field, as nearly all do. For clients that
+/// don't say so in a header.
+fn namespace_in_body(body: [u8]) -> str {
+    // Five bytes of gRPC, then the tag and the length of field 1.
+    if body.len < 7 || body[0] != 0 || body[5] != 10 { return "" }
+    let len = body[6].to_u64()
+    if len >= 128 || body.len < 7 + len { return "" }
+    (std.text.from_utf8_slice(body[7..7 + len]) ?? "").clone()
+}
+
+priv fn DoorCall.path(c: DoorCall) -> str { header_of(c.headers.view_of(), b":path") }
+
+priv fn DoorCall.namespace_name(c: DoorCall) -> str {
+    let name = header_of(c.headers.view_of(), NAMESPACE_HEADER)
+    if name.is_empty() { namespace_in_body(c.body.view_of()) } else { name }
+}
+
+priv fn DoorCall.sent_on(c: DoorCall) -> u64 { std.text.parse_u64(header_of(c.headers.view_of(), SENT_ON_HEADER)) ?? 0 }
+
+fn header(name: [u8], value: str) -> http.H2Field { http.H2Field { name: name.to_vec(), value: std.bytes.of_str(value) } }
+
+priv fn try_again(why: str) -> grpc.Status { grpc.Status.new(.Unavailable, why) }
+
+/// A call has come in. It goes on at the end of the turn.
+pub fn Router.arrives(mut r: Router, call: DoorCall, now: u64) needs { Station } {
+    let path = call.path()
+    if path.starts_with(STATION_SERVICE) { return r.answers.push(station_answer(call)) }
+    let method = last_part(path, "/")
+    let name = call.namespace_name()
+    if method == "RegisterNamespace" { Station.ask_for(name) }
+    r.send(call, name, class_of(method), now + HOLD_TIME.ns.to_u64(), now)
+}
+
+/// Another server says hello.
+priv fn station_answer(call: DoorCall) -> DoorAnswer needs { Station } {
+    let text = std.text.from_utf8_slice(call.body.view_of()[std.num.min(5, call.body.len())..]) ?? ""
+    let said: Option<Hello> = try std.json.decode<Hello>(text)
+    let .Some(h) = said else { return DoorAnswer { from: call.from, stream: call.stream, status: grpc.Status.invalid_argument("no hello") } }
+    Station.hears(h)
+    DoorAnswer { from: call.from, stream: call.stream, status: grpc.Status.ok(), payload: std.bytes.of_str(std.json.encode(Station.hello())) }
+}
+
+/// Sends a call where it has to go, or keeps it.
+priv fn Router.send(mut r: Router, call: DoorCall, name: str, class: Class, until: u64, now: u64) needs { Station } {
+    let key = CallKey { from: call.from, stream: call.stream }
+    let way = Station.way(name, until - HOLD_TIME.ns.to_u64())
+    match way {
+        .Here { slot, life } => {
+            while r.for_slots.len() <= slot { r.for_slots.push([]) }
+            r.for_slots[slot].push(DoorCall { life, ..call.clone() })
+            r.sent.insert(key, way)
+        },
+        .There(server) => {
+            let count = call.sent_on()
+            if count >= MOST_SENT_ON { return r.refuse(call, "the namespace is on the move") }
+            let on = call.clone()
+            on.headers.retain { h => h.name.view_of() != SENT_ON_HEADER }
+            on.headers.push(header(SENT_ON_HEADER, "${count + 1}"))
+            let all = r.for_servers.remove(server) ?? []
+            all.push(on)
+            r.for_servers.insert(server.clone(), all)
+            r.sent.insert(key, way)
+        },
+        .Moving => r.hold(Held { call: call.clone(), name: name.clone(), class, until }, now),
+        // The group says so to the client, in Temporal's words. A new one may get a home first.
+        .Nowhere => if class_is_registration(call) { r.hold(Held { call: call.clone(), name: name.clone(), class, until }, now) } else { r.send(call, "", class, until, now) },
+    }
+}
+
+priv fn class_is_registration(call: DoorCall) -> bool { call.path().ends_with("/RegisterNamespace") }
+
+priv fn Router.refuse(mut r: Router, call: DoorCall, why: str) {
+    r.refused += 1
+    r.answers.push(DoorAnswer { from: call.from, stream: call.stream, status: try_again(why) })
+}
+
+/// Keeps a call until its group is somewhere again. If there is no room, one that matters less
+/// than the work of a worker has to go.
+priv fn Router.hold(mut r: Router, h: Held, now: u64) {
+    if h.until <= now { return r.refuse(h.call, "the namespace took too long to move") }
+    if r.held.len() >= MOST_HELD || r.held_bytes + h.call.body.len() > MOST_HELD_BYTES {
+        let other: Option<u64> = if h.class == .Answer { r.held.find_index({ x => x.class != .Answer }) } else { .None }
+        let .Some(i) = other else { return r.refuse(h.call, "too many calls wait for a namespace on the move") }
+        if (try r.held.remove(i)) is .Ok(x) { r.held_bytes -= x.call.body.len(); r.refuse(x.call, "too many calls wait for a namespace on the move") }
+    }
+    r.held_bytes += h.call.body.len()
+    r.held.push(Held { call: h.call.clone(), name: h.name.clone(), ..h })
+    r.most_held = std.num.max(r.most_held, r.held.len())
+}
+
+/// The client has given up on a call, or is gone if there is no stream.
+pub fn Router.is_over(mut r: Router, from: u64, stream: u32) {
+    let keys = [k for k in r.sent.keys() if k.from == from && (stream == 0 || k.stream == stream)]
+    for k in keys {
+        let end = DoorCall { from, stream: k.stream, is_over: true }
+        match r.sent.remove(k) {
+            .Some(.Here { slot, life }) => r.for_slots[slot].push(DoorCall { life, ..end }),
+            .Some(.There(server)) => { let all = r.for_servers.remove(server) ?? []; all.push(end); r.for_servers.insert(server.clone(), all) },
+            _ => {},
+        }
+    }
+    r.held.retain { h => h.call.from != from || (stream != 0 && h.call.stream != stream) }
+    r.held_bytes = r.held.fold(0u64, { n, h => n + h.call.body.len() })
+}
+
+/// Takes what has come back, lets go of what can go on, and hands everything over. Gives the
+/// answers for clients.
+pub fn Router.turn(mut r: Router, now: u64) -> Vec<DoorAnswer> needs { Station, Switchboard, Post } {
+    for a in Switchboard.take_answers() {
+        if a.from == TO_STATION {
+            let said: Option<Hello> = try std.json.decode<Hello>(std.text.from_utf8_slice(a.payload.view_of()) ?? "")
+            if said is .Some(h) { Station.hears(h) }
+            continue
+        }
+        // The client may have given up since.
+        if r.sent.remove(CallKey { from: a.from, stream: a.stream }).is_none() { continue }
+        if a.back is .Some(call) { r.send(call, call.namespace_name(), class_of(last_part(call.path(), "/")), now + HOLD_TIME.ns.to_u64(), now) } else { r.answers.push(DoorAnswer { from: a.from, stream: a.stream, status: a.status.clone(), payload: a.payload.clone() }) }
+    }
+    let news = Station.news()
+    if news != r.news { r.news = news; r.look_around(now) }
+    else if r.held.any({ h => h.until <= now }) { r.look_around(now) }
+    for server in Station.greets() {
+        r.next += 2
+        let call = DoorCall { from: TO_STATION, stream: r.next, headers: [header(b":path", HELLO_PATH)], body: grpc.frame_message(std.bytes.of_str(std.json.encode(Station.hello())).view_of(), .Identity, grpc.EnvelopeLimits.default()) ?? [] }
+        let all = r.for_servers.remove(server) ?? []
+        all.push(call)
+        r.for_servers.insert(server.clone(), all)
+    }
+    for slot in 0..r.for_slots.len() { if !r.for_slots[slot].is_empty() { Switchboard.call(slot, std.mem.replace(mut r.for_slots[slot], [])) } }
+    if !r.for_servers.is_empty() {
+        for server in r.for_servers.keys_view() { Post.send(server, r.for_servers.get_cloned(server) ?? []) }
+        r.for_servers = Map.new()
+    }
+    std.mem.replace(mut r.answers, [])
+}
+
+/// Something is elsewhere than before. Calls that were held may go, and those that a slot had
+/// when it lost its group have no answer: whether they were done nobody can say.
+priv fn Router.look_around(mut r: Router, now: u64) needs { Station } {
+    let lost: Vec<CallKey> = []
+    for (k, way) in r.sent.entries() { if way is .Here { slot, life } && Station.life(slot) != life { lost.push(k) } }
+    for k in lost { let _ = r.sent.remove(k); r.refuse(DoorCall { from: k.from, stream: k.stream }, "the server has lost the namespace") }
+    let held = std.mem.replace(mut r.held, [])
+    r.held_bytes = 0
+    for h in held { if h.until <= now { r.refuse(h.call, "the namespace took too long to move") } else { r.send(h.call, h.name, h.class, h.until, now) } }
+}

@@ -1,0 +1,464 @@
+/// Three servers on one bucket that share the groups of namespaces, with clients and workers
+/// who use any of them. Groups move, as planned or because their server died; servers are paused
+/// for so long that others take them for gone, and then go on; the bucket loses answers and does
+/// things late. Whatever happens, nothing that a client or a worker was told may be
+/// undone, and every workflow ends as on one server that never stops.
+///
+/// All but the sockets is what a server really runs: its router, station, keeper and slots, with
+/// `serve_group` and the stores. Each is a thread as there, but only one goes at a time
+/// (turns.blood), so a run with the same seed goes the same way. A server can stop in
+/// front of and behind every request to the bucket.
+namespace temporal.tests.groups_sim
+
+priv const SERVERS: u64 = 3
+priv const GROUPS: u64 = 3
+/// Threads of a server: its door, its keeper, and a slot for each group.
+priv const THREADS: u64 = 2 + GROUPS
+/// The first two are in a group of their own, and the next two share one. The others are made
+/// during the run at the same moment, each by one client or two.
+priv const NAMES: [str; 6] = ["default", "ns1", "ns2", "ns3", "late", "later"]
+priv const LATE: u64 = 4
+priv const LATER: u64 = 2
+priv const ACTORS: u64 = temporal.tests.bucket_sim.FLOWS + temporal.tests.bucket_sim.WORKERS
+/// Connections from here on are those of other servers.
+priv const PEERS: u64 = 1_000
+
+@derive(Copy) pub struct Setup {
+    pub store_bug: temporal.server.persistence.records.Bug = .None
+    pub directory_bug: temporal.server.DirectoryBug = .None
+    /// Answers don't wait until what they say is saved.
+    pub answers_early: bool = false
+}
+
+/// A call that an actor waits for.
+priv struct Out { who: u64, ask: temporal.tests.bucket_sim.Ask, seen: u64, server: u64, stream: u32, until: u64 }
+
+/// Something between two servers. It is on its way until `at`.
+priv struct Letter { to: u64, life: u64, from: u64, from_life: u64, call: temporal.server.DoorCall, at: u64 }
+priv struct Back { to: u64, life: u64, answer: temporal.server.DoorAnswer, at: u64 }
+
+priv struct Machine {
+    life: u64 = 0
+    is_up: bool = false
+    /// What clients have sent it.
+    inbox: Vec<temporal.server.DoorCall> = []
+}
+
+pub struct Scene {
+    pub violations: Vec<str> = []
+    worlds: Vec<temporal.tests.bucket_sim.World>
+    out: Vec<Vec<Out>>
+    machines: Vec<Machine>
+    letters: Vec<Letter> = []
+    backs: Vec<Back> = []
+    /// Who sent a call on, and as which: by the number that the other server knows.
+    sent_on: Map<u32, (u64, u64, u64, u32)> = Map.new()
+    next_stream: u32 = 1
+    is_over: bool = false
+    /// Which of those are there, and how many were told that they made them.
+    is_registered: Vec<bool> = [false, false]
+    registered: Vec<u64> = [0, 0]
+    asked_to_register: bool = false
+    pub deaths: u64 = 0
+    pub pauses: u64 = 0
+    pub moves: u64 = 0
+    pub planned: u64 = 0
+    pub sent_on_count: u64 = 0
+    pub unavailable: u64 = 0
+    pub most_held: u64 = 0
+    pub warmed: u64 = 0
+    pub told: u64 = 0
+}
+
+priv fn new_scene() -> std.sync.Mutex<Scene> {
+    std.sync.Mutex.new(Scene { worlds: [temporal.tests.bucket_sim.new_world() for _ in NAMES], out: [[] for _ in NAMES], machines: [Machine {} for _ in 0..SERVERS] })
+}
+
+/// What all threads share.
+pub shareable service Stage { fn with_scene(f: (mut Scene) -> ()); }
+layer Stage.Shared: Stage {
+    let scene: std.sync.Mutex<Scene> = new_scene()
+    fn with_scene(f: (mut Scene) -> ()) { scene.with(f) }
+}
+
+// ---------------------------------------------------------------------------
+// A server's surroundings
+
+priv fn first_thread(server: u64) -> u64 { 1 + server * THREADS }
+
+/// The life `life` of server `server` is over: nothing that it does arrives anywhere.
+priv fn is_dead(server: u64, life: u64) -> bool needs { Stage } {
+    let dead = false
+    Stage.with_scene { mut s => dead = !s.machines[server].is_up || s.machines[server].life != life }
+    dead
+}
+
+/// The bucket as thread `thread` of a server sees it.
+priv layer temporal.server.persistence.objects.Objects.Seen(server: u64, life: u64, thread: u64): temporal.server.persistence.objects.Objects needs { temporal.server.persistence.objects.Objects, Stage, Turns, std.sim.TapeCtrl } {
+    fn get(key: str) -> temporal.server.persistence.objects.Object fails { temporal.server.persistence.objects.Objects.Error } { arrives(server, life, thread)?; let r = try temporal.server.persistence.objects.Objects.get(key); arrives(server, life, thread)?; r? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { temporal.server.persistence.objects.Objects.Error } { arrives(server, life, thread)?; let r = try temporal.server.persistence.objects.Objects.get_range(key, from, len); arrives(server, life, thread)?; r? }
+    fn put(key: str, data: Vec<u8>, condition: temporal.server.persistence.objects.Condition) -> str fails { temporal.server.persistence.objects.Objects.Error } { arrives(server, life, thread)?; let r = try temporal.server.persistence.objects.Objects.put(key, data, condition); arrives(server, life, thread)?; r? }
+    fn list(prefix: str, after: str) -> temporal.server.persistence.objects.Page fails { temporal.server.persistence.objects.Objects.Error } { arrives(server, life, thread)?; let r = try temporal.server.persistence.objects.Objects.list(prefix, after); arrives(server, life, thread)?; r? }
+    fn delete(key: str) fails { temporal.server.persistence.objects.Objects.Error } { arrives(server, life, thread)?; let r = try temporal.server.persistence.objects.Objects.delete(key); arrives(server, life, thread)?; r? }
+}
+
+/// The part of the bucket whose keys start with `part`.
+priv layer temporal.server.persistence.objects.Objects.Below(part: str): temporal.server.persistence.objects.Objects needs { temporal.server.persistence.objects.Objects } {
+    fn get(key: str) -> temporal.server.persistence.objects.Object fails { temporal.server.persistence.objects.Objects.Error } { temporal.server.persistence.objects.Objects.get("$part$key")? }
+    fn get_range(key: str, from: u64, len: u64) -> Vec<u8> fails { temporal.server.persistence.objects.Objects.Error } { temporal.server.persistence.objects.Objects.get_range("$part$key", from, len)? }
+    fn put(key: str, data: Vec<u8>, condition: temporal.server.persistence.objects.Condition) -> str fails { temporal.server.persistence.objects.Objects.Error } { temporal.server.persistence.objects.Objects.put("$part$key", data, condition)? }
+    fn list(prefix: str, after: str) -> temporal.server.persistence.objects.Page fails { temporal.server.persistence.objects.Objects.Error } {
+        let page = temporal.server.persistence.objects.Objects.list("$part$prefix", if after.is_empty() { "" } else { "$part$after" })?
+        temporal.server.persistence.objects.Page { keys: [k[part.len()..k.len()].clone() for k in page.keys], more: page.more }
+    }
+    fn delete(key: str) fails { temporal.server.persistence.objects.Objects.Error } { temporal.server.persistence.objects.Objects.delete("$part$key")? }
+}
+
+priv fn arrives(server: u64, life: u64, thread: u64) needs { Stage, Turns, std.sim.TapeCtrl } fails { temporal.server.persistence.objects.Objects.Error } {
+    if std.sim.TapeCtrl.pick(3) == 0 { Turns.next(thread) }
+    if is_dead(server, life) { fail .Unclear { message: "this server is dead" } }
+}
+
+/// Sleeping lets the others go on.
+priv layer std.sys.Clock.InTurn(server: u64, life: u64, thread: u64): std.sys.Clock needs { std.sys.Clock, Turns, Stage } {
+    fn sleep(d: std.time.Duration) {
+        let until = std.sys.Clock.now() + d.ns.to_u64()
+        while std.sys.Clock.now() < until && !is_dead(server, life) { Turns.next(thread) }
+    }
+    ..
+}
+
+priv layer temporal.server.Bugs.AnswersEarly(on: bool): temporal.server.Bugs { fn planted(bug: temporal.server.Bug) -> bool { on && bug == .AnswersBeforeSafe } }
+
+/// Each pass of a slot is a turn.
+priv layer temporal.server.Switchboard.InTurn(thread: u64): temporal.server.Switchboard needs { temporal.server.Switchboard, Turns } {
+    fn take(slot: u64, wait_ns: u64) -> Vec<temporal.server.DoorCall> { Turns.next(thread); temporal.server.Switchboard.take(slot, 0) }
+    ..
+}
+
+/// The tasks beside a slot's server do some of their work now and then.
+priv layer temporal.server.Commits.Working: temporal.server.Commits needs { temporal.server.Commits, temporal.server.persistence.records.Records, temporal.server.Searches, std.sim.TapeCtrl } {
+    fn begin() fails { temporal.server.Unsaved } {
+        for _ in 0..std.sim.TapeCtrl.pick(6) { let _ = temporal.server.persistence.records.work(if std.sim.TapeCtrl.pick(2) == 0 { .Read } else { .Write }) }
+        if temporal.server.Searches.next(std.time.nanos(0)) is .Some(j) { temporal.server.make_search(j) }
+        temporal.server.Commits.begin()?
+    }
+    ..
+}
+
+/// Calls to other servers take a while, and get lost if one of the two dies.
+priv layer temporal.server.Post.ByLetter(server: u64, life: u64): temporal.server.Post needs { Stage, std.sim.TapeCtrl, std.sys.Clock } {
+    fn send(to: str, calls: Vec<temporal.server.DoorCall>) {
+        let at = std.sys.Clock.now() + std.sim.TapeCtrl.pick(40_000_000)
+        Stage.with_scene { mut s => s.post(server, life, std.text.parse_u64(to) ?? 0, calls, at) }
+    }
+}
+
+priv fn Scene.post(mut s: Scene, from: u64, life: u64, to: u64, calls: Vec<temporal.server.DoorCall>, at: u64) {
+    for c in calls {
+        if c.is_over { continue }
+        s.next_stream += 2
+        let number = s.next_stream
+        s.sent_on.insert(number, (from, life, c.from, c.stream))
+        if c.from < PEERS { s.sent_on_count += 1 }
+        if s.machines[to].is_up { s.letters.push(Letter { to, life: s.machines[to].life, from, from_life: life, call: c.numbered(PEERS + from, number), at }) } else { s.answers_back(number, temporal.server.lost_answer(), at) }
+    }
+}
+
+/// The answer to what another server sent on as `number`.
+priv fn Scene.answers_back(mut s: Scene, number: u32, answer: temporal.server.DoorAnswer, at: u64) {
+    let .Some((from, life, who, stream)) = s.sent_on.remove(number) else { return }
+    s.backs.push(Back { to: from, life, answer: answer.numbered(who, stream), at })
+}
+
+// ---------------------------------------------------------------------------
+// A server
+
+/// The threads of server `server`, one life after another.
+fn live_and_die(server: u64, setup: Setup) needs { Stage, Turns, std.tasks.Tasks, std.sim.TapeCtrl, temporal.server.persistence.objects.Objects, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let me = first_thread(server)
+    Turns.begin(me)
+    loop {
+        let (up, over, life) = (false, false, 0u64)
+        Stage.with_scene { mut s => up = s.machines[server].is_up; over = s.is_over; life = s.machines[server].life }
+        if over { break }
+        if !up { Turns.next(me); continue }
+        let entry = temporal.server.ServerEntry { id: "$server", address: "$server" }
+        provide { temporal.server.Station.Of(entry, GROUPS, setup.directory_bug), temporal.server.Switchboard.Of(GROUPS), temporal.server.Post.ByLetter(server, life) } {
+            scope {
+                let stop = std.tasks.scope_token()
+                Turns.expect(me + 1, THREADS - 1, true)
+                // The door goes on with this thread's turn, and gives it back at the end.
+                let _ = std.tasks.for_n_bounded(THREADS, THREADS, { i =>
+                    if i == 0 {
+                        open_door(server, life, me)
+                        stop.cancel()
+                        while !Turns.are_done(me + 1, THREADS - 1) { Turns.next(me) }
+                    } else {
+                        Turns.begin(me + i)
+                        if i == 1 { keep(server, life, me + 1, setup, stop) } else { work_in_slot(server, life, i - 2, me + i, setup, stop) }
+                        Turns.end(me + i)
+                    }
+                })
+            }
+        }
+        continue
+    }
+    Turns.end(me)
+}
+
+priv fn is_finished(server: u64, life: u64) -> bool needs { Stage } {
+    let over = false
+    Stage.with_scene { mut s => over = s.is_over }
+    over || is_dead(server, life)
+}
+
+/// What `serve_door` does, without sockets.
+priv fn open_door(server: u64, life: u64, thread: u64) needs { Stage, Turns, temporal.server.Station, temporal.server.Switchboard, temporal.server.Post, std.sys.Clock, std.sim.TapeCtrl } {
+    let router = temporal.server.Router.new()
+    while !is_finished(server, life) {
+        let now = std.sys.Clock.now()
+        let (calls, backs): (Vec<temporal.server.DoorCall>, Vec<temporal.server.DoorAnswer>) = ([], [])
+        Stage.with_scene { mut s =>
+            calls = std.mem.replace(mut s.machines[server].inbox, [])
+            for l in move std.mem.replace(mut s.letters, []) { if l.to == server && l.at <= now { if l.life == life { calls.push(l.call) } } else { s.letters.push(move l) } }
+            for b in move std.mem.replace(mut s.backs, []) { if b.to == server && b.at <= now { if b.life == life { backs.push(b.answer) } } else { s.backs.push(move b) } }
+        }
+        temporal.server.Switchboard.answer(backs)
+        for c in calls { if c.is_over { router.is_over(c.from, c.stream) } else { router.arrives(c, now) } }
+        let answers = router.turn(now)
+        let at = now + std.sim.TapeCtrl.pick(40_000_000)
+        Stage.with_scene { mut s =>
+            s.most_held = std.num.max(s.most_held, router.most_held)
+            for a in answers { if a.from >= PEERS { s.answers_back(a.stream, a, at) } else { s.tell(a) } }
+        }
+        Turns.next(thread)
+    }
+}
+
+priv fn keep(server: u64, life: u64, thread: u64, setup: Setup, stop: std.tasks.CancelToken) needs { Stage, Turns, std.tasks.Tasks, temporal.server.Station, temporal.server.persistence.objects.Objects, std.sys.Clock, std.sim.TapeCtrl } {
+    provide { temporal.server.persistence.objects.Objects.Seen(server, life, thread), temporal.server.persistence.objects.Objects.Below("all/"), std.sys.Clock.InTurn(server, life, thread) } {
+        while !stop.is_cancelled() { temporal.server.keep_groups(setup.directory_bug); Turns.next(thread) }
+    }
+}
+
+priv fn work_in_slot(server: u64, life: u64, slot: u64, thread: u64, setup: Setup, stop: std.tasks.CancelToken) needs { Stage, Turns, std.tasks.Tasks, temporal.server.Station, temporal.server.Switchboard, std.sys.Net, std.sys.Poll, temporal.server.persistence.objects.Objects, std.sys.Clock, std.sys.Random, std.sim.TapeCtrl } {
+    while !stop.is_cancelled() {
+        let .Some((group, phase)) = temporal.server.Station.task(slot) else { Turns.next(thread); continue }
+        let names = [h.name.clone() for h in temporal.server.Station.directory().homes if h.group == group && h.name != NAMES[LATE] && h.name != NAMES[LATE + 1]]
+        let options = temporal.server.persistence.records.Options { memory_bytes: 12_000, merge_bytes: [5_000u64, 1_000_000][std.sim.TapeCtrl.pick(2)], cache_bytes: 20_000, most_read_bytes: 20_000, log_writes: 3, seals: 2, give_up: std.time.seconds(5), bug: setup.store_bug }
+        let most_runs = [0u64, 2, 1_000][std.sim.TapeCtrl.pick(3)]
+        let has_saved = provide { std.sys.Clock.InTurn(server, life, thread), temporal.server.persistence.objects.Objects.Seen(server, life, thread), temporal.server.persistence.objects.Objects.Below("g$group/"), temporal.server.persistence.objects.Objects.Warmed, temporal.server.persistence.records.Requests.InTurn } {
+            let is_here = phase != .Warming || warms(slot, thread, options, stop)
+            let went: Option<bool> = if !is_here { .None } else { try {
+                provide { temporal.server.persistence.records.Records.InBucket(options), temporal.server.persistence.executions.Executions.Records(most_runs, .None), temporal.server.persistence.tasks.Tasks.Records, temporal.server.persistence.visibility.Visibility.Records, temporal.server.Commits.InRecords, temporal.server.Searches.Beside, temporal.server.Commits.Working, temporal.server.ColdReads.InRecords, temporal.server.Bugs.AnswersEarly(setup.answers_early), temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.Switchboard.InTurn(thread) } {
+                    temporal.server.persistence.objects.Warmth.forget()
+                    let went = try temporal.server.serve_group(slot, stop, temporal.server.ServeOptions { namespaces: names, only_those: true })
+                    let late = temporal.server.persistence.executions.Executions.unprepared()
+                    if !late.is_empty() { Stage.with_scene { mut s => s.violations.push("not made ahead: $late") } }
+                    went?
+                }
+            } }
+            went == .Some(true)
+        }
+        if has_saved { Stage.with_scene { mut s => s.moves += 1 } }
+        temporal.server.Station.leaves(slot, has_saved)
+    }
+}
+
+/// Reads ahead for a group that is coming. True once it is there.
+priv fn warms(slot: u64, thread: u64, options: temporal.server.persistence.records.Options, stop: std.tasks.CancelToken) -> bool needs { Stage, Turns, std.tasks.Tasks, temporal.server.Station, temporal.server.persistence.objects.Objects, temporal.server.persistence.objects.Warmth, temporal.server.persistence.records.Requests, std.sys.Clock, std.sys.Random } {
+    temporal.server.persistence.objects.Warmth.begin()
+    let _: Option<()> = try { provide { temporal.server.persistence.records.Records.InBucket(temporal.server.persistence.records.Options { only_looks: true, ..options }), temporal.server.persistence.executions.Executions.Records(0, .None), temporal.server.persistence.tasks.Tasks.Records } {} }
+    temporal.server.persistence.objects.Warmth.end()
+    temporal.server.Station.enters(slot, .Warm)
+    Stage.with_scene { mut s => s.warmed += 1 }
+    while temporal.server.Station.order(slot) == .Stay && !stop.is_cancelled() { Turns.next(thread) }
+    temporal.server.Station.order(slot) == .Take
+}
+
+// ---------------------------------------------------------------------------
+// Clients and workers
+
+priv fn kind_of(code: grpc.Code) -> temporal.Error.Kind {
+    match code { .NotFound => .NotFound, .AlreadyExists => .AlreadyExists, .InvalidArgument => .InvalidArgument, .ResourceExhausted => .ResourceExhausted, .FailedPrecondition => .FailedPrecondition, _ => .Unavailable }
+}
+
+/// What an actor makes of an answer.
+priv fn read_answer(ask: temporal.tests.bucket_sim.Ask, a: temporal.server.DoorAnswer) -> temporal.tests.bucket_sim.Told fails { proto.Error } {
+    if a.failure() is .Some(code) { return .Failed(kind_of(code)) }
+    let o = proto.Options.standard()
+    let data = a.message()
+    match ask {
+        .Start(_) => .Run(temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.decode(data, o)?.run_id),
+        .History(_) => .Events((temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.decode(data, o)?.history ?? temporal.api.history.v1.History {}).events),
+        .WorkflowTask => { let t = temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.decode(data, o)?; .Task(if t.task_token.is_empty() { .None } else { .Some(t) }) },
+        .ActivityTask => { let t = temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.decode(data, o)?; .Activity(if t.task_token.is_empty() { .None } else { .Some(t) }) },
+        .Signal(_, _) | .CompleteWorkflowTask(_) | .CompleteActivity(_) => .Done,
+    }
+}
+
+/// Who registers has this number.
+priv const REGISTRAR: u64 = 900
+
+/// A door answers somebody. Connections are numbered by the namespace and the actor.
+priv fn Scene.tell(mut s: Scene, a: temporal.server.DoorAnswer) {
+    if a.from >= REGISTRAR {
+        let k = (a.from - REGISTRAR) / 2
+        if a.failure().is_none() { s.is_registered[k] = true; s.registered[k] += 1; if s.registered[k] > 1 { s.violations.push("two clients were told that they made the same namespace") } }
+        // The answer to the call that made it may be lost.
+        else if a.failure() == .Some(.AlreadyExists) { s.is_registered[k] = true }
+        else { s.asked_to_register = false }
+        return
+    }
+    let (n, who) = (a.from / 100, a.from % 100)
+    let .Some(i) = s.out[n].find_index({ o => o.who == who && o.stream == a.stream }) else { return }
+    let .Ok(o) = try s.out[n].remove(i) else { return }
+    let told = match try read_answer(o.ask, a) { .Ok(t) => t, .Err(_) => { s.violations.push("an answer that is none"); return } }
+    if told is .Failed(.Unavailable) { s.unavailable += 1 }
+    if o.ask is .Start(_) && told is .Failed(.NotFound) { s.violations.push("${NAMES[n]} isn't there, and someone was told that it is") }
+    s.told += 1
+    s.worlds[n].hear(temporal.tests.bucket_sim.Asked { who, ask: o.ask.clone(), seen: o.seen, told })
+}
+
+/// Waiting for a server that is paused, an actor gives up after so long, and asks another.
+priv const PATIENCE: u64 = 4_000_000_000
+
+priv fn Scene.gives_up(mut s: Scene, now: u64) {
+    for n in 0..NAMES.len() {
+        for (who, stream, server) in [(o.who, o.stream, o.server) for o in s.out[n] if o.until < now] {
+            s.tell(temporal.server.lost_answer().numbered(n * 100 + who, stream))
+            s.machines[server].inbox.push(temporal.server.DoorCall.end_of(n * 100 + who, stream))
+        }
+    }
+}
+
+/// An actor asks some server.
+priv fn Scene.asks(mut s: Scene, n: u64, now: u64) needs { std.sim.TapeCtrl } {
+    let who = std.sim.TapeCtrl.pick(ACTORS)
+    if s.worlds[n].actors[who].waits || s.worlds[n].actors[who].ended { return }
+    let server = std.sim.TapeCtrl.pick(SERVERS)
+    if !s.machines[server].is_up { return }
+    let ask = s.worlds[n].next_ask(who)
+    let seen = if ask is .History(k) { s.worlds[n].seen[k].len() } else { 0 }
+    let (method, payload) = temporal.tests.bucket_sim.on_the_wire(ask, NAMES[n])
+    s.next_stream += 2
+    let stream = s.next_stream
+    s.machines[server].inbox.push(temporal.server.DoorCall.on_the_wire(n * 100 + who, stream, method, NAMES[n], payload))
+    s.worlds[n].actors[who].waits = true
+    s.out[n].push(Out { who, ask, seen, server, stream, until: now + PATIENCE })
+}
+
+priv fn Scene.registers(mut s: Scene) needs { std.sim.TapeCtrl } {
+    let up = [i for i in 0..SERVERS if s.machines[i].is_up]
+    if up.is_empty() { return }
+    s.asked_to_register = true
+    for i in 0..2 * LATER {
+        let name = NAMES[LATE + i / 2]
+        if s.is_registered[i / 2] || (i % 2 == 1 && std.sim.TapeCtrl.pick(2) == 0) { continue }
+        s.next_stream += 2
+        let payload = temporal.api.workflowservice.v1.RegisterNamespaceRequest { r#namespace: name.clone(), workflow_execution_retention_period: .Some(google.protobuf.Duration { seconds: 86_400 }) }.encode()
+        s.machines[up[std.sim.TapeCtrl.pick(up.len())]].inbox.push(temporal.server.DoorCall.on_the_wire(REGISTRAR + i, s.next_stream, "RegisterNamespace", name, payload))
+    }
+}
+
+/// Server `i` dies. Who waits for it hears that the connection is gone.
+priv fn Scene.dies(mut s: Scene, i: u64, now: u64) {
+    s.machines[i].is_up = false
+    s.machines[i].inbox = []
+    s.deaths += 1
+    for n in 0..NAMES.len() {
+        for (who, stream) in [(o.who, o.stream) for o in s.out[n] if o.server == i] { s.tell(temporal.server.lost_answer().numbered(n * 100 + who, stream)) }
+    }
+    s.asked_to_register = false
+    for l in move std.mem.replace(mut s.letters, []) { if l.to == i { s.answers_back(l.call.stream, temporal.server.lost_answer(), now) } else { s.letters.push(move l) } }
+    for number in s.sent_on.keys() { if s.sent_on.get_cloned(number) is .Some((from, _, _, _)) && from == i { let _ = s.sent_on.remove(number) } }
+}
+
+/// The clients, and whatever befalls the servers.
+fn direct(steps: u64) needs { Stage, Turns, std.sim.TapeCtrl, temporal.server.persistence.objects.Objects, temporal.server.persistence.objects.Climate, std.sys.Clock } {
+    Turns.begin(0)
+    for i in 0..SERVERS { Turns.expect(first_thread(i) + 1, THREADS - 1, false) }
+    let until: Vec<u64> = Vec.filled(SERVERS, 0)
+    let paused: Vec<bool> = Vec.filled(SERVERS, false)
+    let goes_on = true
+    loop (step: u64 = 0) {
+        let now = std.sys.Clock.now()
+        let calm = step > steps
+        if calm && step == steps + 1 {
+            temporal.server.persistence.objects.Climate.set_outage(false)
+            temporal.server.persistence.objects.Climate.set(temporal.server.persistence.objects.FAIR)
+        }
+        for i in 0..SERVERS {
+            if paused[i] { if calm || now > until[i] { paused[i] = false; Turns.pause(first_thread(i), THREADS, false) }; continue }
+            let up = false
+            Stage.with_scene { mut s => up = s.machines[i].is_up }
+            // Its threads end first.
+            if !up { if now > until[i] && Turns.are_done(first_thread(i) + 1, THREADS - 1) { Stage.with_scene { mut s => s.machines[i].life += 1; s.machines[i].is_up = true } }; continue }
+            if calm { continue }
+            match std.sim.TapeCtrl.pick(700) {
+                0 => { Stage.with_scene { mut s => s.dies(i, now) }; until[i] = now + std.sim.TapeCtrl.pick(6_000_000_000) },
+                1 => { paused[i] = true; Turns.pause(first_thread(i), THREADS, true); until[i] = now + std.sim.TapeCtrl.pick(6_000_000_000); Stage.with_scene { mut s => s.pauses += 1 } },
+                2 => if plans_a_move() { Stage.with_scene { mut s => s.planned += 1 } },
+                _ => {},
+            }
+        }
+        if !calm && std.sim.TapeCtrl.pick(300) == 0 { temporal.server.persistence.objects.Climate.set_outage(true) } else if std.sim.TapeCtrl.pick(20) == 0 { temporal.server.persistence.objects.Climate.set_outage(false) }
+        Stage.with_scene { mut s =>
+            for n in 0..NAMES.len() { if (n < LATE || s.is_registered[n - LATE]) && std.sim.TapeCtrl.pick(2) == 0 { s.asks(n, now) } }
+            if step > steps / 4 && !s.is_registered.all({ r => r }) && !s.asked_to_register { s.registers() }
+            s.gives_up(now)
+            goes_on = !s.worlds.all({ w => w.is_over() })
+            if step > steps + 60_000 { s.violations.push("not every workflow ended: ${[[a.ended for a in w.actors] for w in s.worlds]}"); goes_on = false }
+            if !goes_on { s.is_over = true }
+        }
+        if !goes_on { break }
+        Turns.next(0)
+        continue(step + 1)
+    }
+    for i in 0..SERVERS { if paused[i] { Turns.pause(first_thread(i), THREADS, false) } }
+    Turns.end(0)
+}
+
+/// Somebody has a group go to another server.
+priv fn plans_a_move() -> bool needs { std.sim.TapeCtrl, temporal.server.persistence.objects.Objects, std.sys.Clock } {
+    let (group, to) = (std.sim.TapeCtrl.pick(GROUPS), std.sim.TapeCtrl.pick(SERVERS))
+    let planned = false
+    provide { temporal.server.persistence.objects.Objects.Below("all/") } { let _ = try temporal.server.change_directory(.None) { mut d => { planned = d.plan_move(group, "$to"); planned } } }
+    planned
+}
+
+priv fn begin_directory() needs { temporal.server.persistence.objects.Objects, std.sys.Clock } {
+    let homes = [temporal.server.Home { name: NAMES[n].clone(), group: [0u64, 1, 2, 2][n] } for n in 0..LATE]
+    provide { temporal.server.persistence.objects.Objects.Below("all/") } { let _ = try temporal.server.change_directory(.None) { mut d => d.begin(GROUPS, homes) } }
+}
+
+/// One run: `steps` of the clients with trouble, and then until every workflow has ended.
+pub fn simulate(seed: u64, steps: u64, setup: Setup) -> Scene needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, std.sim.SimRandom, Stage.Shared, temporal.server.persistence.objects.Objects.Simulated(temporal.server.persistence.objects.ROUGH), Turns.Of(1 + SERVERS * THREADS, 12_000_000) } {
+        std.sim.TapeCtrl.seed(seed)
+        temporal.server.persistence.objects.Climate.set(temporal.server.persistence.objects.FAIR)
+        begin_directory()
+        temporal.server.persistence.objects.Climate.set(temporal.server.persistence.objects.ROUGH)
+        let _ = std.tasks.for_n_bounded(1 + SERVERS, 1 + SERVERS, { i => if i == 0 { direct(steps) } else { live_and_die(i - 1, setup) } })
+        let out = Scene.nothing()
+        Stage.with_scene { mut s => for w in s.worlds { for v in w.violations { s.violations.push(v.clone()) } }; out = std.mem.replace(mut s, Scene.nothing()) }
+        out
+    }
+}
+
+pub fn Scene.summary(s: Scene) -> str { "${s.deaths} deaths, ${s.pauses} pauses, ${s.planned} moves planned and ${s.moves} made, ${s.warmed} warmed, ${s.sent_on_count} calls sent on, ${s.most_held} held at most, ${s.unavailable} unavailable of ${s.told}, ${s.registered} told that they made a namespace" }
+
+pub fn Scene.nothing() -> Scene { Scene { worlds: [], out: [], machines: [] } }
+
+/// Counts what another run had too.
+pub fn Scene.adds(mut a: Scene, b: Scene) {
+    a.deaths += b.deaths
+    a.pauses += b.pauses
+    a.planned += b.planned
+    a.moves += b.moves
+    a.warmed += b.warmed
+    a.sent_on_count += b.sent_on_count
+    a.most_held = std.num.max(a.most_held, b.most_held)
+    a.unavailable += b.unavailable
+}

@@ -1,0 +1,326 @@
+/// What one of several servers knows and decides about groups of namespaces.
+///
+/// A server has a few slots. In each it can serve one group, on a thread of its own with
+/// stores of its own. The directory (directory.blood) says which groups it should have. This
+/// has the slots take them and let go of them, knows where calls for a namespace
+/// have to go, and notices when another server is gone.
+///
+/// A planned move of a group from A to B:
+///
+/// 1. The directory says that B is next. B reads what it will need of the group's runs
+///    (`.Warm`), and A writes its changes out as runs, so that its log is short
+///    (`.Prepare`). Clients notice nothing yet.
+/// 2. Once both are ready, or after `PREPARE_TIME`, A lets go (`.Leave`): it ends the waits of
+///    clients with an empty answer, gives calls back that it hasn't begun, and waits
+///    until all is saved. From here on, both doors hold calls for the group.
+/// 3. A writes into the directory that B has it. B takes the stores, which ends A's epoch
+///    there, and the doors let the calls go.
+///
+/// If A dies, B finds that it says nothing for `SILENCE`, writes itself into the
+/// directory, and goes on with what A has saved. If A was only slow, it can't write there any more.
+namespace temporal.server
+
+/// After this long without a word another server is taken for gone.
+pub const SILENCE: std.time.Duration = std.time.Duration { ns: 2_000_000_000 }
+/// How often servers say hello to each other. That also brings news of the directory.
+priv const HELLO_EVERY: std.time.Duration = std.time.Duration { ns: 400_000_000 }
+/// How long a group is prepared before it moves, at most.
+priv const PREPARE_TIME: std.time.Duration = std.time.Duration { ns: 5_000_000_000 }
+/// How often to look at the directory if nobody brings any news.
+priv const LOOK_AGAIN: std.time.Duration = std.time.Duration { ns: 10_000_000_000 }
+/// How often to look at most, whatever names clients ask for.
+priv const LOOK_LEAST: std.time.Duration = std.time.Duration { ns: 100_000_000 }
+/// How long a slot waits before it takes a group again that it has lost.
+priv const AFTER_LOSS: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// What a slot is at.
+@derive(Copy, Eq, Show) pub enum Phase {
+    Free
+    /// It reads what the group's next owner will need. The group is still elsewhere.
+    Warming
+    Warm
+    /// It takes the stores.
+    Opening
+    Serving
+    /// It serves, and has written its changes out.
+    Prepared
+    Leaving
+}
+
+/// What a slot should do next.
+@derive(Copy, Eq, Show) pub enum Order {
+    Stay
+    /// It is warm, and can have the group now.
+    Take
+    Prepare
+    /// Save everything, and go.
+    Leave
+    /// Go at once: another server has the group, or it isn't needed here.
+    Drop
+}
+
+priv struct Slot {
+    group: Option<u64> = .None
+    phase: Phase = .Free
+    /// Another one with each group that it gets, so that calls for an earlier one are known.
+    life: u64 = 0
+    /// When it began to prepare.
+    prepares_since: Option<u64> = .None
+    /// The slot said so. Until the directory does too, nobody here takes it again.
+    has_left: bool = false
+    not_before: u64 = 0
+}
+
+/// Where a call for a namespace has to go.
+@derive(Eq, Show) pub enum Way {
+    Here { slot: u64, life: u64 }
+    /// To this server.
+    There(str)
+    /// The group is between two servers, or nobody knows yet where it is.
+    Moving
+    /// There is no such namespace.
+    Nowhere
+}
+
+/// What servers tell each other.
+@derive(Eq, Show, std.Json) pub struct Hello {
+    pub from: str
+    /// Of the directory that it knows.
+    pub version: u64 = 0
+    /// The groups that it is ready to take.
+    pub warm: Vec<u64> = []
+}
+
+pub struct StationState {
+    me: ServerEntry
+    directory: Directory = Directory {}
+    /// The groups of `directory.homes`, by name.
+    homes: Map<str, u64> = Map.new()
+    slots: Vec<Slot>
+    /// When each other server was last heard of.
+    heard: Map<str, u64> = Map.new()
+    /// The groups that others are ready to take, with who said so.
+    warm: Vec<(str, u64)> = []
+    greeted_at: Option<u64> = .None
+    greets_now: bool = false
+    /// When to read the directory again.
+    look_at: u64 = 0
+    looked_at: u64 = 0
+    /// Names that someone wants to give to a new namespace.
+    asked: Vec<str> = []
+    /// The time of the last `turn`.
+    now: u64 = 0
+    /// Changes whenever calls may have to go elsewhere than before.
+    news: u64 = 0
+    /// Calls wait for the next look at the directory.
+    awaits_news: bool = false
+}
+
+pub fn StationState.new(me: ServerEntry, slots: u64) -> StationState { StationState { me: me.clone(), slots: [Slot {} for _ in 0..slots] } }
+
+priv fn StationState.slot_of(s: StationState, group: u64) -> Option<u64> { s.slots.find_index({ x => x.group == .Some(group) }) }
+
+/// Where a call goes that came at `since`.
+fn StationState.way(mut s: StationState, name: str, since: u64) -> Way {
+    if s.directory.version == 0 { return .Moving }
+    // Calls that name none are for any group.
+    let group = if name.is_empty() { s.directory.groups[0].id } else { if s.homes.get_cloned(name) is .Some(g) { g } else { return s.way_to_unknown(since) } }
+    s.way_to(group)
+}
+
+/// The namespace may be new, and another server the one that made it. So only a look at the directory
+/// after the call came says that there is none.
+priv fn StationState.way_to_unknown(mut s: StationState, since: u64) -> Way {
+    if s.looked_at > since { return .Nowhere }
+    s.look_at = std.num.min(s.look_at, std.num.max(s.now, s.looked_at + LOOK_LEAST.ns.to_u64()))
+    s.awaits_news = true
+    .Moving
+}
+
+fn StationState.way_to(s: StationState, group: u64) -> Way {
+    if s.slot_of(group) is .Some(i) && s.slots[i].phase is .Serving | .Prepared { return .Here { slot: i, life: s.slots[i].life } }
+    let .Some(g) = s.directory.group(group) else { return .Moving }
+    if g.owner == s.me.id || g.owner.is_empty() || !s.is_there(g.owner) { .Moving } else { .There(g.owner.clone()) }
+}
+
+/// A server that is new to this one counts as there, until it has been silent for a while.
+fn StationState.is_there(s: StationState, server: str) -> bool { server == s.me.id || (s.heard.get_cloned(server) ?? s.now) + SILENCE.ns.to_u64() > s.now }
+
+/// Takes in a directory that was read or written. That began at `now`.
+fn StationState.learn(mut s: StationState, d: Directory, now: u64) {
+    s.looked_at = now
+    s.look_at = now + LOOK_AGAIN.ns.to_u64()
+    if std.mem.replace(mut s.awaits_news, false) { s.news += 1 }
+    if d.version <= s.directory.version { return }
+    s.directory = d.clone()
+    s.homes = Map.new()
+    for h in d.homes { let _ = s.homes.insert(h.name.clone(), h.group) }
+    s.asked.retain { name => !s.homes.contains(name) }
+    for id in s.heard.keys() { if d.server(id).is_none() { let _ = s.heard.remove(id) } }
+    for x in d.servers { if !s.heard.contains(x.id) { s.heard.insert(x.id.clone(), now) } }
+    s.greets_now = true
+    s.news += 1
+}
+
+/// The time goes on. Who was away for a while itself can't say that others were silent.
+fn StationState.turn(mut s: StationState, now: u64) {
+    if s.now > 0 && now > s.now + SILENCE.ns.to_u64() / 2 {
+        for id in s.heard.keys() { s.heard.insert(id.clone(), now) }
+        s.look_at = now
+    }
+    let before = [s.is_there(x.id) for x in s.directory.servers]
+    s.now = now
+    if before != [s.is_there(x.id) for x in s.directory.servers] { s.news += 1 }
+    s.plan()
+}
+
+/// Gives slots what they should do by the directory.
+priv fn StationState.plan(mut s: StationState) {
+    for i in 0..s.slots.len() {
+        let .Some(group) = s.slots[i].group else { continue }
+        let .Some(g) = s.directory.group(group) else { continue }
+        if s.slots[i].has_left && g.owner != s.me.id { s.free(i) }
+    }
+    for g in s.directory.groups {
+        let wanted = g.owner == s.me.id || g.next == s.me.id
+        if !wanted || s.slot_of(g.id).is_some() { continue }
+        let .Some(i) = s.slots.find_index { x => x.group.is_none() && x.not_before <= s.now } else { continue }
+        s.slots[i] = Slot { group: .Some(g.id), phase: if g.owner == s.me.id { .Opening } else { .Warming }, life: s.slots[i].life + 1 }
+    }
+}
+
+priv fn StationState.free(mut s: StationState, i: u64) { s.slots[i] = Slot { life: s.slots[i].life + 1, not_before: s.slots[i].not_before }; s.news += 1 }
+
+/// What slot `i` should do.
+fn StationState.order(mut s: StationState, i: u64) -> Order {
+    let .Some(group) = s.slots[i].group else { return .Drop }
+    let .Some(g) = s.directory.group(group) else { return .Drop }
+    if g.owner != s.me.id { return if g.next == s.me.id && s.slots[i].phase is .Warming | .Warm { .Stay } else { .Drop } }
+    if s.slots[i].phase is .Warm | .Warming { return .Take }
+    if g.next.is_empty() || !(s.slots[i].phase is .Serving | .Prepared | .Leaving) { return .Stay }
+    if s.slots[i].phase == .Leaving { return .Leave }
+    let since = s.slots[i].prepares_since ?? s.now
+    s.slots[i].prepares_since = .Some(since)
+    let is_ready = s.slots[i].phase == .Prepared && s.warm.contains((g.next.clone(), group))
+    if !is_ready && s.now < since + PREPARE_TIME.ns.to_u64() { return .Prepare }
+    s.slots[i].phase = .Leaving
+    s.news += 1
+    .Leave
+}
+
+/// The group that slot `i` has to see to now: to read ahead for, or to serve.
+fn StationState.task(s: StationState, i: u64) -> Option<(u64, Phase)> { if s.slots[i].has_left { .None } else { .Some((s.slots[i].group?, s.slots[i].phase)) } }
+
+fn StationState.enters(mut s: StationState, i: u64, phase: Phase) {
+    if phase == .Warm { s.greets_now = true }
+    s.slots[i].phase = phase
+    s.news += 1
+}
+
+/// Slot `i` has stopped. If it `has_saved` everything, the group can go on to the next.
+fn StationState.leaves(mut s: StationState, i: u64, has_saved: bool) {
+    if has_saved && s.slots[i].phase == .Leaving { s.slots[i].has_left = true; s.slots[i].life += 1; s.news += 1; return }
+    // Most likely another server has it, and the directory says so by now.
+    s.look_at = s.now
+    s.slots[i].not_before = s.now + AFTER_LOSS.ns.to_u64()
+    s.free(i)
+}
+
+/// The groups that this server has let go of and that the directory still says it has.
+priv fn StationState.left(s: StationState) -> Vec<u64> { [x.group ?? 0 for x in s.slots if x.has_left] }
+
+fn StationState.hello(s: StationState) -> Hello { Hello { from: s.me.id.clone(), version: s.directory.version, warm: [x.group ?? 0 for x in s.slots if x.phase == .Warm] } }
+
+/// Another server says something, or answers.
+fn StationState.hears(mut s: StationState, h: Hello) {
+    s.heard.insert(h.from.clone(), s.now)
+    s.warm.retain { w => w.0 != h.from }
+    for g in h.warm { s.warm.push((h.from.clone(), g)) }
+    if h.version > s.directory.version { s.look_at = s.now }
+}
+
+/// To whom to say hello now.
+fn StationState.greets(mut s: StationState) -> Vec<str> {
+    if !s.greets_now && s.greeted_at is .Some(at) && s.now < at + HELLO_EVERY.ns.to_u64() { return [] }
+    s.greeted_at = .Some(s.now)
+    s.greets_now = false
+    [x.id.clone() for x in s.directory.servers if x.id != s.me.id]
+}
+
+/// What this server would change in `d`.
+fn StationState.improves(s: StationState, mut d: Directory) -> bool {
+    let changed = false
+    for group in s.left() { if d.hand_on(group, s.me.id) { changed = true } }
+    if d.improve(s.me, { id => s.is_there(id) }) { changed = true }
+    for name in s.asked { if d.give_home(name) { changed = true } }
+    changed
+}
+
+fn StationState.has_to_look(s: StationState) -> bool { s.now >= s.look_at }
+
+priv fn new_station(me: ServerEntry, slots: u64) -> std.sync.Mutex<StationState> { std.sync.Mutex.new(StationState.new(me, slots)) }
+
+priv fn StationState.asks_for(mut s: StationState, name: str, bug: DirectoryBug) {
+    if s.homes.contains(name) || s.asked.contains(name) { return }
+    s.asked.push(name.clone())
+    if bug == .TwoHomes && s.directory.groups.find_index({ g => g.owner == s.me.id }) is .Some(i) { s.homes.insert(name.clone(), s.directory.groups[i].id) }
+}
+
+/// What the door, the slots and the keeper of one server have in common.
+pub shareable service Station {
+    /// Where calls for a namespace go.
+    fn way(name: str, since: u64) -> Way;
+    fn news() -> u64;
+    /// Someone registers a namespace with this name.
+    fn ask_for(name: str);
+    fn life(slot: u64) -> u64;
+    fn hello() -> Hello;
+    fn hears(h: Hello);
+    fn greets() -> Vec<str>;
+    fn address_of(server: str) -> Option<str>;
+    fn slots() -> u64;
+    fn task(slot: u64) -> Option<(u64, Phase)>;
+    fn order(slot: u64) -> Order;
+    fn enters(slot: u64, phase: Phase);
+    fn leaves(slot: u64, has_saved: bool);
+    fn directory() -> Directory;
+    /// The keeper's: the time goes on, a directory was read, whether to read it, and
+    /// what to change there.
+    fn turn(now: u64);
+    fn learn(d: Directory, now: u64);
+    fn has_to_look() -> bool;
+    fn improves(d: Directory) -> Option<Directory>;
+}
+
+pub layer Station.Of(me: ServerEntry, slots: u64, bug: DirectoryBug): Station {
+    let st: std.sync.Mutex<StationState> = new_station(me, slots)
+    fn way(name: str, since: u64) -> Way { st.with { mut s => s.way(name, since) } }
+    fn news() -> u64 { st.with { s => s.news } }
+    fn ask_for(name: str) { st.with { mut s => s.asks_for(name, bug) } }
+    fn life(slot: u64) -> u64 { st.with { s => s.slots[slot].life } }
+    fn hello() -> Hello { st.with { s => s.hello() } }
+    fn hears(h: Hello) { st.with { mut s => s.hears(h) } }
+    fn greets() -> Vec<str> { st.with { mut s => s.greets() } }
+    fn address_of(server: str) -> Option<str> { st.with { s => .Some(s.directory.server(server)?.address) } }
+    fn slots() -> u64 { slots }
+    fn task(slot: u64) -> Option<(u64, Phase)> { st.with { s => s.task(slot) } }
+    fn order(slot: u64) -> Order { st.with { mut s => s.order(slot) } }
+    fn enters(slot: u64, phase: Phase) { st.with { mut s => s.enters(slot, phase) } }
+    fn leaves(slot: u64, has_saved: bool) { st.with { mut s => s.leaves(slot, has_saved) } }
+    fn directory() -> Directory { st.with { s => s.directory.clone() } }
+    fn turn(now: u64) { st.with { mut s => s.turn(now) } }
+    fn learn(d: Directory, now: u64) { st.with { mut s => s.learn(d, now) } }
+    fn has_to_look() -> bool { st.with { s => s.has_to_look() } }
+    fn improves(d: Directory) -> Option<Directory> { st.with { s => let out = d.clone(); if s.improves(mut out) { .Some(out) } else { .None } } }
+}
+
+/// What the keeper of a server does again and again: it reads the directory if there may
+/// be news, and changes it if it should be otherwise.
+pub fn keep_groups(bug: DirectoryBug) needs { Station, temporal.server.persistence.objects.Objects, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Station.turn(now)
+    if Station.has_to_look() { if (try read_directory()) is .Ok(found) { Station.learn(found.0, now) } else { return } }
+    if Station.improves(Station.directory()).is_none() { return }
+    let went = try change_directory(bug) { mut d => match Station.improves(d) { .Some(better) => { d = better; true }, .None => false } }
+    if went is .Ok(d) { Station.learn(d, now) }
+}

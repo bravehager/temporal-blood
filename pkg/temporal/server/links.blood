@@ -1,0 +1,147 @@
+/// Connections to the doors of other servers, for calls that have to go there and for what
+/// the servers tell each other. A thread of its own has them, so that a server that is slow or gone holds up
+/// nobody here.
+namespace temporal.server
+
+/// How long to wait for a connection.
+priv const CONNECT_NS: u64 = 300_000_000
+/// How long the links wait for something to send before they look for answers.
+priv const LINKS_WAIT: std.time.Duration = std.time.Duration { ns: 500_000 }
+
+priv struct Letter { server: str, call: DoorCall }
+
+pub layer Post.Of: Post, Letters {
+    let waiting: std.sync.Mutex<Vec<Letter>> = std.sync.Mutex.new([])
+    let bell: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    fn send(server: str, calls: Vec<DoorCall>) {
+        let was_empty = waiting.with { mut w => { let e = w.is_empty(); for c in calls { w.push(Letter { server: server.clone(), call: c.clone() }) }; e } }
+        if was_empty { bell.release(1) }
+    }
+    fn take_letters(wait: std.time.Duration) -> Vec<Letter> {
+        let _ = bell.acquire_timeout(1, wait)
+        waiting.with { mut w => std.mem.replace(mut w, []) }
+    }
+}
+
+/// The other end of `Post`.
+pub shareable service Letters { fn take_letters(wait: std.time.Duration) -> Vec<Letter>; }
+
+/// A call that another server has yet to answer, and what has come of the answer.
+priv struct Expected {
+    at: u32
+    from: u64
+    stream: u32
+    body: Vec<u8> = []
+}
+
+/// A connection to another server. Its socket is in `Links.sockets`.
+priv struct Link {
+    server: str
+    expected: Vec<Expected> = []
+    is_gone: bool = false
+}
+
+priv struct Links {
+    links: Vec<Link> = []
+    sockets: Vec<http.H2Socket> = []
+}
+
+priv fn lost_way() -> grpc.Status { grpc.Status.new(.Unavailable, "the server that has the namespace can't be reached") }
+
+priv fn answer_of(from: u64, stream: u32, move status: grpc.Status) -> DoorAnswer { DoorAnswer { from, stream, status } }
+
+/// The connection to `server`, which is made if there is none.
+priv fn Links.to(mut l: Links, server: str) -> Option<u64> needs { Station, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    if l.links.find_index({ x => x.server == server && !x.is_gone }) is .Some(i) { return .Some(i) }
+    let address = Station.address_of(server)?
+    let url: Option<http.Url> = try http.parse_url("http://$address/")
+    let socket: Option<http.H2Socket> = try http.H2Socket.connect(url?, http.H2Policy { allow_http: true, allow_private_ips: true }, tls.TrustStore.new(), CLIENTS, std.sys.Clock.now() + CONNECT_NS)
+    l.sockets.push(move socket?)
+    l.links.push(Link { server: server.clone() })
+    .Some(l.links.len() - 1)
+}
+
+/// What a call of a server of its own needs in front.
+priv fn with_start(call: DoorCall, address: str) -> Vec<http.H2Field> {
+    if call.from != TO_STATION { return call.headers.clone() }
+    [header(b":method", "POST"), header(b":scheme", "http"), header(b":path", HELLO_PATH), header(b":authority", address), header(b"content-type", "application/grpc"), header(b"te", "trailers")]
+}
+
+priv fn Links.send(mut l: Links, letter: Letter) needs { Station, Switchboard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let call = letter.call
+    if call.is_over {
+        let .Some(i) = l.links.find_index({ x => x.server == letter.server && !x.is_gone }) else { return }
+        let .Some(k) = l.links[i].expected.find_index({ e => e.from == call.from && e.stream == call.stream }) else { return }
+        l.sockets[i].cancel(l.links[i].expected[k].at)
+        let _ = try l.links[i].expected.remove(k)
+        return
+    }
+    let .Some(i) = l.to(letter.server) else { return Switchboard.answer([answer_of(call.from, call.stream, lost_way())]) }
+    let at: Option<u32> = try {
+        let at = l.sockets[i].open_stream(with_start(call, Station.address_of(letter.server) ?? ""), false)?
+        l.sockets[i].send_data(at, call.body.view_of(), true)?
+        at
+    }
+    if at is .Some(at) { l.links[i].expected.push(Expected { at, from: call.from, stream: call.stream }) } else { l.links[i].is_gone = true; Switchboard.answer([answer_of(call.from, call.stream, lost_way())]) }
+}
+
+/// The message in what came of an answer.
+priv fn message_in(body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<Vec<u8>> = []
+    let d = grpc.Deframer.new(.Identity, grpc.EnvelopeLimits { max_recv_message_bytes: MAX_ANSWER })
+    if (try d.feed(body.view_of(), mut out)).is_err() || out.len() != 1 { return [] }
+    out[0].clone()
+}
+
+/// An answer is complete.
+priv fn Link.ends(mut l: Link, at: u32, status: grpc.Status, mut out: Vec<DoorAnswer>) {
+    let .Some(k) = l.expected.find_index({ e => e.at == at }) else { return }
+    let .Ok(e) = try l.expected.remove(k) else { return }
+    out.push(DoorAnswer { from: e.from, stream: e.stream, status: status.clone(), payload: if status.is_ok() { message_in(e.body) } else { [] } })
+}
+
+priv fn status_in(fields: Vec<http.H2Field>) -> grpc.Status { match try grpc.parse_trailers(fields) { .Ok(t) => t.status.clone() ?? lost_way(), .Err(e) => e.clone() } }
+
+/// Reads what link `i` has. False once it is gone.
+priv fn Links.read(mut l: Links, i: u64, mut out: Vec<DoorAnswer>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
+    l.sockets[i].flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
+    for _ in 0..PER_PASS {
+        let event = match l.sockets[i].poll_stream(std.sys.Clock.now())? { .Event(e) => move e, .Progress => continue, .Timeout => return true, .Eof => return false }
+        match move event {
+            .Headers { stream, headers, end_stream } => if end_stream { l.links[i].ends(stream, status_in(headers), mut out) },
+            .Data { stream, bytes, end_stream } => {
+                let .Some(k) = l.links[i].expected.find_index({ e => e.at == stream }) else { continue }
+                l.links[i].expected[k].body.push_bytes(bytes.view_of())
+                if end_stream { l.links[i].ends(stream, lost_way(), mut out) }
+            },
+            .Trailers { stream, trailers } => l.links[i].ends(stream, status_in(trailers), mut out),
+            .Reset { stream, .. } => l.links[i].ends(stream, lost_way(), mut out),
+            .GoAway { .. } => return false,
+            .Informational { .. } => {},
+        }
+    }
+    true
+}
+
+/// Has the connections to other servers until `stop` is cancelled.
+pub fn serve_links(stop: std.tasks.CancelToken) needs { Station, Switchboard, Letters, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    provide { tls.Disabled } {
+        let l = Links {}
+        defer { let Links { sockets, .. } = move l; for s in move sockets { s.close() } }
+        while !stop.is_cancelled() {
+            for letter in Letters.take_letters(LINKS_WAIT) { l.send(letter) }
+            let out: Vec<DoorAnswer> = []
+            for i in 0..l.links.len() {
+                if l.links[i].is_gone { continue }
+                let went: Option<bool> = try l.read(i, mut out)
+                if went != .Some(true) { l.links[i].is_gone = true }
+            }
+            while l.links.find_index({ x => x.is_gone }) is .Some(i) {
+                for e in l.links[i].expected { out.push(answer_of(e.from, e.stream, lost_way())) }
+                let _ = try l.links.remove(i)
+                match try l.sockets.remove(i) { .Ok(s) => s.close(), .Err(_) => {} }
+            }
+            if !out.is_empty() { Switchboard.answer(out) }
+        }
+    }
+}
