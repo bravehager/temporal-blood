@@ -30,7 +30,7 @@ request -> server's memory -> one record group for everything that it changed
 
 Built so far: all four. Visibility has filters and counts for each block of records instead of columns and an index.
 
-There is one bucket, one log for each server, one fence, one manifest and one garbage collection. Only the layouts for reading differ.
+There is one bucket, and for each group of namespaces one log, one fence, one manifest and one garbage collection. Only the layouts for reading differ.
 
 What can't follow it (reasoned): a change that concerns two units of ownership, such as a signal to another workflow or the start of a child, when another server has that one. It stays two writes with a task between them, as in Temporal. While one server has everything, the task that history gives to matching can be in the same write, and then no crash can leave one without the other. The recovery for that stays for the stores in memory and SQLite.
 
@@ -53,7 +53,7 @@ For a workflow with 10 activities in turn:
 | Start with a database of 115 MB, after a quiet time | | 0.2 s, measured |
 | The same right after a load | | 9 s, measured |
 | Start with 1.5 GB in 78 runs and some hundreds of schedules | 2.2, 2.6 and 2.7 s with S3 Standard's latency, 0.3 s with a bucket close by, measured | |
-| Move a part of the work to another server | a group of runs, reasoned | only the whole database |
+| Move a part of the work to another server | 0.5 to 0.8 s, measured | only the whole database |
 
 At the same load records send about a ninth of the bytes. PUTs don't favor records: they depend on how many commits share an object, which is the same for both. Visibility is part of them.
 
@@ -312,6 +312,76 @@ The same loop serves a server in memory, and it broke down there too. With 500 w
 
 **When S3 is slow.** Passes that wait for a free write share the next object, so there are fewer and larger ones. *Proven* in the simulation with outages: after 30 seconds without an answer the server starts again.
 
+## Many namespaces, many servers
+
+A namespace belongs to a group. A group has a log, a manifest, memory and runs of its own, at its own place in the bucket (`g3/`), and one server at a time has it. A server has several, each on a thread, behind one door for all connections. Nothing but the bucket keeps any of this.
+
+*Simulated*: three servers with everything but the sockets, `tests/groups_sim.blood`. Groups move, as planned and because servers die; servers are paused until others take them for gone, and then go on; namespaces get groups of their own; the bucket loses answers. Nothing that anyone was told was undone in 350 such worlds, and every workflow ended as on one server in memory. Eleven planted mistakes are found, such as an old owner that still writes, an object deleted too early and a namespace in two groups.
+
+Two real mistakes came out of that. A server that was late could find the number free where a seal had been tidied away, and told clients of changes that nobody else would ever see. And a namespace could be lent without what was still in memory, if the bucket was away at that moment.
+
+The times below are of two server processes on one machine, MinIO with S3 Standard's latency added, one or two runs each, and our own load generator, not Temporal's.
+
+**Who has which group.** One object, `all/directory`, replaced by compare-and-set: servers, groups with their owner and the next one, and the group of each namespace's name. So no two groups have a namespace of the same name. Every server takes its part by the same rule, and no one leads. It decides nothing about safety: that is the epoch in the group's manifest. A server with an old directory only loses time.
+
+**Any server takes any call.** One that isn't for its own groups goes on to the owner, over one connection between each two servers. The owner sends it on once more if it has just let go of the group, and then it is refused, so nothing goes in circles. At 100 workflows a second for each of two groups, the clients used the wrong server for all calls, and then the right one: 46% of a core for each server instead of 39%, and no difference in a start's median time. At 300 it was 75 to 78% instead of 67%, and 94 ms instead of 75.
+
+**A group moves.** While it does, the doors hold its calls: 2,000 at most, 32 MB, 8 seconds. What workers say about finished work is the last to be refused.
+
+| At 200 workflows a second in two groups | No start was answered for | Calls that failed |
+|---|---|---|
+| Planned move, with its counter-move, five runs | 0.5 to 0.8 s | none |
+| The owner is killed, four runs | 1.3 to 1.7 s | 3 to 15, in the first 0.15 s |
+| The same without any move, as a measure | 0.2 s | none |
+
+A planned move is short because the next owner has read the indexes ahead and the last one has written its memory out. What is left is a few requests one after the other. After a kill, half a second goes by until a server to which nobody can connect counts as gone. One that is silent but not closed, such as a machine without power, counts as gone after 2 seconds. That wasn't measured.
+
+**A namespace gets a group of its own** without a copy. The old store writes its memory out, and its next manifest says that it lends the namespace, with the runs that have any of it. The new store begins with a manifest that names the same objects and a range of keys that it sees of each. Its first merges write what it needs into runs of its own. Only the store that wrote an object deletes it, once neither manifest names it, and it finds that out by reading the other one. So there is no count to keep, and nothing that two servers would have to agree on. If the namespace is deleted meanwhile, its store lets go of the runs at once.
+
+*Simulated* in 4,200 worlds, half of them with a namespace that is lent: servers of both stores die at any request, and eight planted mistakes are found. *Measured* with four namespaces in two groups, two runs: no call failed, the namespace paused for 2.0 s and its neighbor for 1.5 and 1.7.
+
+**What a group costs at rest.** None at all in the bucket: no PUT in half a minute. A worker that waits for tasks makes it one a minute, $0.22 a month. Each server reads the directory every 3 seconds, $0.35 a month. One group takes 2.6% of a core at rest, 16 take 8.1%, and each new one less than 1 MB. Most of that is the door, which looks for answers every 5 ms.
+
+**What it costs in use** (PUTs measured with three activities for each workflow, prices calculated):
+
+| Workflows a second in a group | PUTs a second | for each workflow | a month without a pause |
+|---|---|---|---|
+| 1 | 10.5 | 10.5 | $137 |
+| 10 | 66 | 6.6 | $860 |
+| 100 | 74 | 0.74 | $960 |
+| 300 | 80 | 0.27 | $1,040 |
+
+So many quiet groups are cheap, many medium ones are dear, and a busy one costs hardly more than a medium one. For namespaces with one workflow a minute each (calculated):
+
+| Namespaces | Each in a group of its own | All in one group |
+|---|---|---|
+| 1 | $2.30 | $2.30 |
+| 10 | $23 | $23 |
+| 100 | $230 | some $200 |
+| 1,000 | $2,300 | some $880 |
+
+That is the reason for groups of many namespaces, and for splitting one off only when it is busy. Groups that share a server could also share the objects of its log, as WarpStream's agents do (reported), and then a server would never make more than some 80 PUTs a second. We leave that: to move one group, its next owner would have to read the log of all, and a server could only lose all groups together.
+
+**Two servers do more than one.** With two groups and more work than it can do, one server on one core did 352 to 448 workflows a second, at 97% of it. Two did 552 to 590. They weren't at their limit, at 67 to 83% of a core each: the load generator and the bucket used what was left of the machine.
+
+**Small groups cost more of a core too.** One server did 120 workflows a second in twelve groups at 84%, and 200 in two at 68%. Less goes into each pass and each object.
+
+**A slow part of the bucket stays with its group.** With ten times the latency for one of three, a start there took 517 ms, and 62 in the others, as before. But one thread that crashes takes the whole process with it, and all groups move. Blood has no way to contain that, other than a process for each group.
+
+**Threads are the limit for groups in one server.** Blood has 254 for tasks, and a group wants 56: 48 to read. They get fewer the more groups there are, and a server takes twenty at most. Beyond that, reading would have to be one pool for all groups.
+
+**Memory is the process's.** Each group looks at all of it and refuses new workflows when it is nearly used up, whichever group has used it. So a busy group can have others refused. Shares for each group aren't built.
+
+**Deleting what is over costs little.** With a retention of 20 seconds, 100 workflows were deleted in each second while 100 others ran: 1% more PUTs, as they share objects, 5% more bytes, and a third more reads for merging. After 9,000 workflows the bucket had 12 MB instead of 46. On an idle server 2,000 deletions took some 500 PUTs.
+
+**What isn't built.**
+
+- A namespace that is too large for one core. Keys would need a hash of the workflow ID before the rest, and a lent run already has a range of keys, so a half of a namespace could be lent as a whole one is. Queues and the list of workflows would then be in several places.
+- Load decides nothing. Servers even out the number of groups, and someone has to say which namespace gets its own.
+- Joining two groups, and removing one that is empty.
+- A list of all namespaces: each group only knows its own. A deleted one keeps its name in the directory.
+- Limits for each namespace. Within a group, one can take all of the server's time.
+
 ## What we take, and what we leave
 
 | | Take | Leave |
@@ -333,7 +403,6 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 - Nothing here ran against S3 itself. All times come from MinIO on the same machine, most of them with S3's latency added.
 - Only the server in `harness/bucket` has its state in a bucket. The command line has no option for it.
 - All schedules, and all state machines that are open, are in memory all the time.
-- What it costs to delete workflows once their retention is over isn't measured.
 
 ## Verdict so far
 
