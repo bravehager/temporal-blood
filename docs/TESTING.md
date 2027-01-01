@@ -876,6 +876,21 @@ blood test tests -k 'activities without a workflow under faults' --seeds 0:250  
 
 It has the same two tests of the checks, with the planted bugs in `standalone_bugs`.
 
+### Nexus operations
+
+`tests/nexus_sim.blood` has workflows in two namespaces that call operations of both. Their handlers do them, refuse them, start something, hang and die, or answer after the server has given up. The faults, shards and hosts are those of parents and children, and history can restart while matching goes on. Every run is checked for these:
+
+- Every operation ends once, and the workflow doesn't wait for it after that. Then the workflow can end too.
+- It ends with what a handler said, or because one of its timeouts was over, and not before.
+- What a handler says of a call that the server has given up no longer counts.
+- All calls for an operation have the same request ID, and after one that failed the next waits.
+
+```sh
+blood test tests -k 'Nexus operations under faults' --seeds 0:250   # 2000 runs
+```
+
+It has the same two tests of the checks, with the planted bugs in `nexus_bugs`.
+
 ### Schedules
 
 `tests/machine_sim.blood` runs one schedule, which is a workflow of the server's own. It starts a workflow every few seconds, sometimes with jitter, an end or a limited number of actions, under each overlap policy. What it starts completes, fails, continues as new or waits to be stopped. A client triggers, backfills, pauses, resumes and changes the schedule, and cancels, terminates and resets what it started. The faults, shards and hosts are those of parents and children. Every run is checked for these:
@@ -945,6 +960,10 @@ Another test plants twelve mistakes, each a namespace left out of one key: of th
 ### Endpoints
 
 `tests/endpoint_scenarios.blood` has the calls that manage Nexus endpoints, and a real server's answers are in `tests/fixtures/endpoints`. `tests/endpoint_store_tests.blood` does the same to the store in memory and to the one in a file.
+
+### Operations
+
+`tests/nexus_scenarios.blood` plays both workers of Nexus operations by hand: the caller's answers workflow tasks, and the handler's answers Nexus tasks. What a real server sent and answered, and the histories, are in `tests/fixtures/nexus`. Our server has to do the same in memory, from a file and over gRPC.
 
 ### The worker's loops
 

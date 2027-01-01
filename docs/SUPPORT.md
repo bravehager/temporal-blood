@@ -230,7 +230,7 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 
 | Feature | Status | Notes |
 |---|---|---|
-| Describing a workflow | partial | `WorkflowHandle.describe` ([DEFINITIONS.md](DEFINITIONS.md#describing-a-workflow)), `pkg/temporal/server/describe.blood`, and `temporal workflow describe` works. Four things differ. Temporal still lists the activities that a run had when it closed, and we don't keep them. The time a workflow task was first scheduled is that of the last one if a worker asked for more time. State transitions are counted by writes. A run that isn't there is named by its run ID only. Callbacks, Nexus operations and a pause are never there, as nothing makes them |
+| Describing a workflow | partial | `WorkflowHandle.describe` ([DEFINITIONS.md](DEFINITIONS.md#describing-a-workflow)), `pkg/temporal/server/describe.blood`, and `temporal workflow describe` works. Four things differ. Temporal still lists the activities that a run had when it closed, and we don't keep them. The time a workflow task was first scheduled is that of the last one if a worker asked for more time. State transitions are counted by writes. A run that isn't there is named by its run ID only. Callbacks and a pause are never there, as nothing makes them |
 | Listing workflows | yes | `temporal.Client.list_workflows` ([DEFINITIONS.md](DEFINITIONS.md#finding-workflows)), and `temporal workflow list` works |
 | Counting workflows | yes | `temporal.Client.count_workflows`, with `GROUP BY ExecutionStatus` or `TemporalNamespaceDivision` |
 | The query language | yes | as on Temporal's SQLite: no `ORDER BY`, and `GROUP BY` only for `ExecutionStatus`. In a `Text` attribute, accents are ignored on Latin letters up to U+017F, where SQLite knows more |
@@ -259,8 +259,13 @@ Every call is for one namespace, and sees nothing of the others.
 | Feature | Status | Notes |
 |---|---|---|
 | Endpoints: creating, updating, deleting, getting, listing | server only | `pkg/temporal/server/endpoints.blood`. `temporal operator nexus endpoint` works. The checks, defaults and errors are those that a real server gave (`tests/fixtures/endpoints`). A namespace that an endpoint leads to can't be deleted, as on Temporal's server |
-| Endpoints that lead to a URL | partial | stored and listed. Nothing is sent there |
-| Operations | no | a command for one is refused |
+| Endpoints that lead to a URL | partial | stored and listed. Nothing is sent there, and an operation waits until its timeout. Temporal's server does the same unless it is set up for callbacks |
+| Operations of workflows: calls, results, failures, retries, timeouts | server only | `pkg/temporal/server/operations.blood`, `pkg/temporal/server/nexus_tasks.blood`, also between two namespaces. `tests/fixtures/nexus` has what a real server told both workers, and the histories. Defaults are Temporal's: 10 seconds for an answer, retries after 1 second and up to an hour, 30 operations at once, and a minute's rest for an endpoint after six failures in a row. Retries have no jitter |
+| Operations that go on after their handler has answered | no | the workflow hears that one has started, and its timeouts hold. Its result can't be reported yet |
+| Canceling an operation | no | the request is in the history, and no handler hears of it |
+| Resetting a workflow with operations | partial | those that hadn't ended by then are called again. What ended later isn't told again |
+| Failures in the format that SDKs used before Temporal's own | partial | without their details |
+| Workers with versions | no | any worker of the queue gets a Nexus task |
 
 ## Persistence layout
 
