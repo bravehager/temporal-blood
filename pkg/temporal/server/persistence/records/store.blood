@@ -31,7 +31,7 @@
 /// whose records are all deleted goes without being read (`State.finished_runs`).
 ///
 /// What nobody needs any more is deleted once the manifest says so, but never a
-/// log's first seal: the former server may still be about to write that number,
+/// seal: a former server may still be about to write that number,
 /// however long it has been paused.
 ///
 ///     manifest                the epoch, the runs, the logs since
@@ -58,6 +58,8 @@ namespace temporal.server.persistence.records
     DeletesEarly
     /// The seal goes with the rest of an old log.
     SealDeleted
+    /// A seal goes with what is left of an old log, later.
+    SealSwept
     /// What comes after a seal is read.
     ReadsPastSeal
     /// An older run counts more than a newer one.
@@ -119,8 +121,8 @@ namespace temporal.server.persistence.records
     pub cache_bytes: u64 = 268_435_456
     /// How many objects of the log can be on their way at once.
     pub log_writes: u64 = 4
-    /// How many of them a server that takes the store reads at once.
-    pub log_reads: u64 = 16
+    /// How many of them a server that takes the store has in memory at once.
+    pub log_reads: u64 = 256
     /// How many seals a server that takes the store writes at once.
     pub seals: u64 = 16
     /// A number for this server, for as long as it runs.
@@ -585,9 +587,12 @@ shareable service Requests {
     fn create_all(keys: Vec<str>, data: Vec<u8>, options: Options) -> Vec<Result<Created, Lost>>;
 }
 
-/// All at the same time.
+/// So many of them at the same time.
+priv const MOST_AT_ONCE: u64 = 64
+
+/// All at the same time, or nearly.
 pub layer Requests.AtOnce: Requests needs { temporal.server.persistence.objects.Objects, std.sys.Clock, std.tasks.Tasks } {
-    fn read_all(keys: Vec<str>, options: Options) -> Vec<Result<Option<temporal.server.persistence.objects.Object>, Lost>> { std.tasks.for_n_bounded(keys.len(), keys.len(), { i => try read(keys[i], options) }) }
+    fn read_all(keys: Vec<str>, options: Options) -> Vec<Result<Option<temporal.server.persistence.objects.Object>, Lost>> { std.tasks.for_n_bounded(keys.len(), std.num.clamp(keys.len(), 1, MOST_AT_ONCE), { i => try read(keys[i], options) }) }
     fn read_parts(parts: Vec<(str, u64, u64)>, options: Options) -> Vec<Result<Option<Vec<u8>>, Lost>> { std.tasks.for_n_bounded(parts.len(), std.num.max(parts.len(), 1), { i => try read_range(parts[i].0, parts[i].1, parts[i].2, options) }) }
     fn create_all(keys: Vec<str>, data: Vec<u8>, options: Options) -> Vec<Result<Created, Lost>> { std.tasks.for_n_bounded(keys.len(), keys.len(), { i => try create(keys[i], data, options) }) }
 }
@@ -613,7 +618,7 @@ priv fn delete(keys: Vec<str>) needs { temporal.server.persistence.objects.Objec
 /// The server that writes the log may be busy, so by the time that a seal gets
 /// to the first number that is missing, it may be taken. So there is one for
 /// each of the next numbers, all at once. The one in the first gap ends the log,
-/// and the others say nothing.
+/// and the others say nothing. Most often nobody writes any more, so a single one is tried first.
 priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs { temporal.server.persistence.objects.Objects, std.sys.Clock, Requests } fails { Lost } {
     let after = if from == 0 { log_prefix(epoch) } else { log_key(epoch, from - 1) }
     let n = from
@@ -625,8 +630,7 @@ priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs {
     if options.bug == .NoSeal { return n }
     // The last of them may be a seal.
     if n > from { n -= 1 }
-    let count = std.num.max(options.seals, 1)
-    loop (first: u64 = n) {
+    loop (first: u64 = n, count: u64 = 1) {
         let went = Requests.create_all([log_key(epoch, first + i) for i in 0..count], LogObject.Seal.encode(nonce), options)
         for i in 0..count {
             match went[i] {
@@ -638,7 +642,7 @@ priv fn seal(epoch: u64, from: u64, nonce: u64, options: Options) -> u64 needs {
                 .Err(e) => fail e.clone(),
             }
         }
-        continue(first + count)
+        continue(first + count, std.num.max(options.seals, 1))
     }
 }
 
@@ -1765,6 +1769,10 @@ priv fn epoch_of(key: str, prefix: str) -> u64 { std.num.parse_u64(key[prefix.le
 /// Looks for objects of older servers that nobody needs: runs that were written
 /// before their server died, or deletes that failed. Once for each server, and
 /// only among those since the last that did.
+///
+/// Seals stay, all of them. An old server that was only slow may still come to the number
+/// of one, and that has to end it. Which it will come to isn't always the first: whoever wants the store may
+/// have read an old manifest, and sealed the log where its server had already tidied up.
 priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.server.persistence.objects.Objects, std.sys.Clock } fails { Lost } {
     let (mine, from) = state.with { s => (s.epoch, s.swept) }
     let runs = keys_after("runs/", "runs/${padded(from)}", options)?
@@ -1773,8 +1781,6 @@ priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.s
     let m = state.with { s => s.manifest.clone() }
     let used = [run_key(r.id) for r in m.runs]
     let garbage = [k.clone() for k in runs if epoch_of(k, "runs/") < mine && !used.contains(k)]
-    // The keys come in order, so the first seal of a log comes before others.
-    let sealed: Vec<u64> = []
     for k in logs {
         let epoch = epoch_of(k, "log/")
         if epoch >= mine { continue }
@@ -1782,11 +1788,7 @@ priv fn sweep(state: std.sync.Mutex<State>, options: Options) needs { temporal.s
         let is_needed = m.logs.any { p => p.epoch == epoch && n >= p.from && n < (p.upto ?? std.u64.MAX) }
         if is_needed { continue }
         let .Some(o) = read(k, options)? else { continue }
-        if (try LogObject.decode(o.data, k)) is .Ok(.Seal) {
-            // One can come before the part that the manifest names, and then the
-            // next one ends that. So those stay until runs have it all.
-            if m.logs.any({ p => p.epoch == epoch }) || !sealed.contains(epoch) { sealed.push(epoch); continue }
-        }
+        if (try LogObject.decode(o.data, k)) is .Ok(.Seal) && options.bug != .SealSwept { continue }
         garbage.push(k.clone())
     }
     delete(garbage)

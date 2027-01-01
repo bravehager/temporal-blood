@@ -15,9 +15,12 @@
 //!         they can if it is 0
 //!     temporal-perf-rust flood ADDRESS QUEUE KIND N PHASE...
 //!         how a server does with more than it can take (`flood.rs`)
+//!     temporal-perf-rust pulse ADDRESS,... NAMESPACE,... SECONDS
+//!         what clients see while something happens to the servers (`pulse.rs`)
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
 mod flood;
+mod pulse;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -168,6 +171,9 @@ async fn calls(c: &Client, queue: &str, id: String) -> anyhow::Result<[Duration;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args[0] == "pulse" {
+        return pulse::run(&args[1], &args[2], args[3].parse()?).await;
+    }
     let c = client(&args[1]).await?;
     match args[0].as_str() {
         "worker" => {

@@ -8,6 +8,9 @@ priv const CONNECT_NS: u64 = 300_000_000
 /// How long the links wait for something to send before they look for answers.
 priv const LINKS_WAIT: std.time.Duration = std.time.Duration { ns: 500_000 }
 
+/// How long to wait for what another server may have sent.
+priv const READ_LINK_NS: u64 = 50_000
+
 priv struct Letter { server: str, call: DoorCall }
 
 pub layer Post.Of: Post, Letters {
@@ -61,10 +64,10 @@ priv fn Links.to(mut l: Links, server: str) -> Option<u64> needs { Station, std.
     .Some(l.links.len() - 1)
 }
 
-/// What a call of a server of its own needs in front.
+/// What goes in front of a call to the server at `address`.
 priv fn with_start(call: DoorCall, address: str) -> Vec<http.H2Field> {
-    if call.from != TO_STATION { return call.headers.clone() }
-    [header(b":method", "POST"), header(b":scheme", "http"), header(b":path", HELLO_PATH), header(b":authority", address), header(b"content-type", "application/grpc"), header(b"te", "trailers")]
+    if call.from == TO_STATION { return [header(b":method", "POST"), header(b":scheme", "http"), header(b":path", HELLO_PATH), header(b":authority", address), header(b"content-type", "application/grpc"), header(b"te", "trailers")] }
+    [if h.name.view_of() == b":authority" { header(b":authority", address) } else if h.name.view_of() == b":scheme" { header(b":scheme", "http") } else { h.clone() } for h in call.headers]
 }
 
 priv fn Links.send(mut l: Links, letter: Letter) needs { Station, Switchboard, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
@@ -76,13 +79,21 @@ priv fn Links.send(mut l: Links, letter: Letter) needs { Station, Switchboard, s
         let _ = try l.links[i].expected.remove(k)
         return
     }
-    let .Some(i) = l.to(letter.server) else { return Switchboard.answer([answer_of(call.from, call.stream, lost_way())]) }
-    let at: Option<u32> = try {
+    // Nothing was done for it, so it can wait for another server to have the group.
+    let .Some(i) = l.to(letter.server) else { Station.misses(letter.server); return Switchboard.answer([DoorAnswer { back: .Some(call.clone()), ..answer_of(call.from, call.stream, lost_way()) }]) }
+    let went = try {
         let at = l.sockets[i].open_stream(with_start(call, Station.address_of(letter.server) ?? ""), false)?
         l.sockets[i].send_data(at, call.body.view_of(), true)?
         at
     }
-    if at is .Some(at) { l.links[i].expected.push(Expected { at, from: call.from, stream: call.stream }) } else { l.links[i].is_gone = true; Switchboard.answer([answer_of(call.from, call.stream, lost_way())]) }
+    match went {
+        .Ok(at) => l.links[i].expected.push(Expected { at, from: call.from, stream: call.stream }),
+        .Err(e) => {
+            // It may only have as many calls open as the other server takes.
+            if !(e.code is .RefusedStream) || l.sockets[i].draining() { l.links[i].is_gone = true }
+            Switchboard.answer([answer_of(call.from, call.stream, lost_way())])
+        },
+    }
 }
 
 /// The message in what came of an answer.
@@ -104,9 +115,11 @@ priv fn status_in(fields: Vec<http.H2Field>) -> grpc.Status { match try grpc.par
 
 /// Reads what link `i` has. False once it is gone.
 priv fn Links.read(mut l: Links, i: u64, mut out: Vec<DoorAnswer>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { http.FetchError, http.H2Error } {
-    l.sockets[i].flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
-    for _ in 0..PER_PASS {
-        let event = match l.sockets[i].poll_stream(std.sys.Clock.now())? { .Event(e) => move e, .Progress => continue, .Timeout => return true, .Eof => return false }
+    for n in 0..PER_PASS {
+        // All there is to send goes first, so the read has nothing to write.
+        l.sockets[i].flush(std.sys.Clock.now() + WRITE_WAIT_NS)?
+        // Without any wait it wouldn't look at the connection at all. The rest is what came with the first.
+        let event = match l.sockets[i].poll_stream(std.sys.Clock.now() + (if n == 0 { READ_LINK_NS } else { 0 }))? { .Event(e) => move e, .Progress => continue, .Timeout => return true, .Eof => return false }
         match move event {
             .Headers { stream, headers, end_stream } => if end_stream { l.links[i].ends(stream, status_in(headers), mut out) },
             .Data { stream, bytes, end_stream } => {
