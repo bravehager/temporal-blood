@@ -118,11 +118,30 @@ The medians are about the same. The 99th percentiles are higher with merging in 
 | the SDK's default | in memory | 360 | 184 s | 10 s |
 | the SDK's default | the bucket | 160 | 661 s | 83 s |
 | Temporal's autoscaling, up to 100 of each kind | the bucket | 96 | 139 s | 29 s |
-| 40 of each kind | the bucket | 140 | 136 s | 19 s |
+| 40 of each kind | the bucket | 140 | 130 s | 19 s |
 
 - **All passed**, also with no state of open runs kept in memory between requests. No read was forgotten, in some 6,400 workflows.
 - **A worker needs more pollers with a store that is far away.** A poll gives its task only once the start is saved, so a poller gets some 8 tasks a second (calculated). The server isn't what waits: with the default it used a third of a core. One iteration alone takes 15 s, and 11 s in memory.
-- With 40 pollers each workflow took 4.5 PUTs, 176 KB sent and 64 ms of CPU. In memory it is 8 ms of CPU. What the rest goes to isn't measured. Merging is part of it.
+
+**How much one server carries.** With 150 iterations at a time and 200 pollers of each kind, on a machine with 4 cores that also runs the worker, omes and the bucket:
+
+| Store | Workflows a second | CPU for each | PUTs | GETs | Sent |
+|---|---|---|---|---|---|
+| in memory | 91 | 11 ms | | | |
+| the bucket | 58 | 19 ms | 1.2 | 1.3 | 145 KB |
+
+- At first it was 32 a second and 36 ms, and 64 ms with 20 iterations at a time. A profile showed why: the server read far more than it used. Each waiting update had its run's history read again in every pass. Each timeout of a run that has closed read both ends of its history. Each touch of a run read how all its updates ever ended. A query read the whole history, and so did every poll that couldn't even take the query. And machines counted for the limit of runs in memory, so with many schedules all other runs were thrown out in each pass.
+- Now a server keeps the first and the last events of open runs, up to 32 MB, and the rest of these reads are gone. The simulations run with and without runs in memory.
+- One thread serves everything, here as in memory. It is the limit in the end.
+
+**Does a poll have to wait for its write?** Temporal's own server waits: it saves the start of a workflow task or an activity before the worker gets it ([for workflow tasks](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/recordworkflowtaskstarted/api.go), [for activities](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/recordactivitytaskstarted/api.go)). The exception are speculative workflow tasks, whose start stays in memory. What it promises allows less (reasoned):
+
+- *An activity has to wait.* Temporal [documents](https://docs.temporal.io/encyclopedia/retry-policies#maximum-attempts) that at most one attempt means at most once. If a server gave the task out and forgot that in a crash, the next one would give it out again. Activities with more attempts could go without, but then a crash can have two attempts run at once and count as one.
+- *A workflow task needn't.* If its start is lost, the task is given out again, and the answer to the first is refused, as it names another start. That is as if the task had timed out. But all that is in the history that the worker gets has to be saved. Or a worker could act on a signal that, after a crash, nobody has sent.
+- *What it would bring*: a workflow task that waited for a poller for a while would go out at once. One that was just scheduled gains little, as it waits for the write before in any case. Most of the delay above is for lack of pollers, so the setting comes first. Not built.
+
+Also:
+
 - These passed too: `ebb_and_flow` with a backlog of up to 2,000 (8,600 activities at least), `out_of_order_signals`, `workflow_with_many_timers`, `workflow_with_single_noop_activity`, `scheduler_stress`, and `state_transitions_steady` with 100 workflows a second for 2 minutes. `workflow_with_many_actions` passes with one iteration at a time. With more it gives different workflows children with the same ID, and fails in memory as well.
 - Two things were left out, as our server has neither with any store: Nexus, and starting a workflow with an update (`ExecuteMultiOperation`). omes starts half of its workflows so. We changed it to start them all the usual way.
 

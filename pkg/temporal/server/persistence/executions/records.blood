@@ -151,6 +151,8 @@ priv struct Held {
 /// The batches of one branch, without those of its ancestors.
 priv struct HeldBranch {
     priv batches: Map<u64, Vec<temporal.api.history.v1.HistoryEvent>>
+    /// How many bytes each has in the store.
+    priv sizes: Map<u64, u64>
     /// Between which nodes that is all there is.
     priv known: Vec<(u64, u64)> = []
 }
@@ -166,13 +168,21 @@ priv struct AtHand {
     priv runs: Map<str, Option<Held>>
     /// Those that were read since the last `let_go` that had to choose.
     priv used: Map<str, bool>
+    /// Those of machines, which always stay.
+    priv machines: Map<str, bool>
     /// By workflow ID.
     priv current: Map<str, Option<str>>
     /// By activity ID.
     priv current_activities: Map<str, Option<str>>
     /// By tree ID, the branches that resets have made.
     priv forks: Map<str, Vec<temporal.server.api.persistence.v1.HistoryBranch>>
+    /// By branch ID, which is the ID of the run that it was made for.
     priv branches: Map<str, HeldBranch>
+    /// Those that something was read of or written to in this pass.
+    priv touched: Vec<str> = []
+    /// How many bytes of each have stayed from an earlier pass, and of all.
+    priv kept: Map<str, u64> = Map.new()
+    priv kept_bytes: u64 = 0
     priv pages: Vec<(Ask, Page)> = []
     priv shards: Map<u64, ShardInfo>
     priv shard_count: Option<u64> = .None
@@ -184,7 +194,7 @@ priv struct AtHand {
     priv damage: Option<Executions.Error> = .None
 }
 
-priv fn new_at_hand() -> AtHand { AtHand { runs: Map.new(), used: Map.new(), current: Map.new(), current_activities: Map.new(), forks: Map.new(), branches: Map.new(), shards: Map.new(), first: Map.new() } }
+priv fn new_at_hand() -> AtHand { AtHand { runs: Map.new(), used: Map.new(), machines: Map.new(), current: Map.new(), current_activities: Map.new(), forks: Map.new(), branches: Map.new(), shards: Map.new(), first: Map.new() } }
 
 /// The error of a read that wasn't made ahead.
 priv fn AtHand.unprepared(mut a: AtHand, what: str) -> Executions.Error {
@@ -229,6 +239,37 @@ priv fn with_first(tree_id: str, forks: Vec<temporal.server.api.persistence.v1.H
     all
 }
 
+priv fn new_held() -> HeldBranch { HeldBranch { batches: Map.new(), sizes: Map.new() } }
+
+priv fn HeldBranch.keeps(mut b: HeldBranch, node: u64, events: Vec<temporal.api.history.v1.HistoryEvent>, size: u64) { b.batches.insert(node, events.clone()); b.sizes.insert(node, size) }
+
+/// How many bytes of history, as they are in the store, stay from one pass to the
+/// next.
+priv const MOST_KEPT: u64 = 32 * 1_048_576
+
+/// A history of so many bytes stays whole.
+priv const SHORT: u64 = 16_384
+
+priv fn HeldBranch.bytes(b: HeldBranch) -> u64 {
+    let sum: u64 = 0
+    for n in b.sizes.values_view() { sum += n }
+    sum
+}
+
+/// The first batch, and those from node `last` on, as far as they are here. That
+/// is what nearly every use of an open run reads (`ahead_of_run`).
+priv fn HeldBranch.ends(b: HeldBranch, last: u64) -> HeldBranch {
+    if b.knows(1, i64.MAX.to_u64()) && b.bytes() <= SHORT { return b.clone() }
+    let out = new_held()
+    for (from, upto) in [(1u64, 2u64), (std.num.max(last, 1), i64.MAX.to_u64())] {
+        let nodes = [n for n in b.batches.keys_view() if n >= from && n < upto]
+        if !b.knows(from, upto) { continue }
+        for n in nodes { if b.batches.get_view(n) is .Some(events) { out.keeps(n, events, b.sizes.get_cloned(n) ?? 0) } }
+        out.learns(from, upto)
+    }
+    out
+}
+
 priv fn HeldBranch.knows(b: HeldBranch, from: u64, upto: u64) -> bool { from >= upto || b.known.any { k => k.0 <= from && upto <= k.1 } }
 
 /// All there is from `from` on and before `upto` is there now.
@@ -266,19 +307,38 @@ priv fn AtHand.keep_first(mut a: AtHand, run_id: str) {
     if a.first.get_cloned(run_id) is .Some(h) { a.runs.insert(run_id.clone(), .Some(h)) } else if a.runs.get_cloned(run_id) is .Some(.Some(h)) { a.first.insert(run_id.clone(), h) }
 }
 
-/// Forgets what was only for this pass, and runs beyond `most` that nobody has
-/// used lately. Those of machines always stay.
+priv fn AtHand.drops_branch(mut a: AtHand, id: str) -> Option<HeldBranch> {
+    a.kept_bytes -= a.kept.remove(id) ?? 0
+    a.branches.remove(id)
+}
+
+/// Forgets what was only for this pass. Of the histories of open runs that stay,
+/// the ends do too (`HeldBranch.ends`). If there are more than `most` runs, only
+/// half as many stay, and those that nobody has used lately go first. Runs of
+/// machines always stay, and don't count.
 priv fn AtHand.let_go(mut a: AtHand, most: u64) {
     a.pages.clear()
-    a.branches = Map.new()
     a.forks = Map.new()
-    if a.runs.len() <= most { return }
+    for id in std.mem.replace(mut a.touched, []) {
+        let .Some(b) = a.drops_branch(id) else { continue }
+        let last: Option<u64> = if most > 0 && a.runs.get_view(id) is .Some(.Some(h)) && h.state.status == .Running { .Some(h.state.last_first_event_id) } else { .None }
+        let .Some(n) = last else { continue }
+        let ends = b.ends(n)
+        let size = ends.bytes()
+        if a.kept_bytes + size > MOST_KEPT { continue }
+        a.kept_bytes += size
+        a.kept.insert(id.clone(), size)
+        a.branches.insert(id.clone(), ends)
+    }
+    let ordinary = a.runs.len() - a.machines.len()
+    if ordinary <= most { return }
     let gone: Vec<str> = []
     for i in 0..a.runs.len() {
+        if gone.len() == ordinary - most / 2 { break }
         let stays = if a.runs.values_view()[i] is .Some(h) { h.state.machine.is_some() || (most > 0 && a.used.contains(h.state.run_id)) } else { false }
         if !stays { gone.push(a.runs.keys_view()[i].clone()) }
     }
-    for id in gone { let _ = a.runs.remove(id) }
+    for id in gone { let _ = a.runs.remove(id); let _ = a.drops_branch(id) }
     a.used = Map.new()
     a.current = still_current(a.current, a.runs)
     a.current_activities = still_current(a.current_activities, a.runs)
@@ -319,6 +379,7 @@ priv fn AtHand.takes_run(mut a: AtHand, run_id: str, found: [temporal.server.per
             let m: Map<Vec<u8>, Vec<u8>> = Map.new()
             for (k, v) in parts { m.insert(k.clone(), v.clone()) }
             a.used.insert(run_id.clone(), true)
+            if state.machine.is_some() { a.machines.insert(run_id.clone(), true) }
             a.runs.insert(run_id.clone(), .Some(Held { state, parts: m }))
         },
         .Err(e) => a.damage = .Some(e),
@@ -378,15 +439,16 @@ priv fn read_branch(hand: std.sync.Mutex<AtHand>, branch: temporal.server.api.pe
         if hand.with({ a => if a.branches.get_view(r.branch_id) is .Some(b) { b.knows(lo, hi) } else { lo >= hi } }) { continue }
         let .Ok(found) = try temporal.server.persistence.records.Records.scan(node_key(r.branch_id, lo), node_key(r.branch_id, hi), ALL) else { misses = true; continue }
         hand.with { mut a =>
-            let b = a.branches.remove(r.branch_id) ?? HeldBranch { batches: Map.new() }
+            let b = a.branches.remove(r.branch_id) ?? new_held()
             for x in found {
                 match try events_in(value_of(x)) {
-                    .Ok(events) => b.batches.insert(std.bytes.load_u64_be(x.key.view_of(), x.key.len() - 8), events),
+                    .Ok(events) => b.keeps(std.bytes.load_u64_be(x.key.view_of(), x.key.len() - 8), events, value_of(x).len()),
                     .Err(e) => a.damage = .Some(e),
                 }
             }
             b.learns(lo, hi)
             a.branches.insert(r.branch_id.clone(), b)
+            a.touched.push(r.branch_id.clone())
         }
     }
     if misses { fail Missing {} }
@@ -452,6 +514,7 @@ priv fn put_run(mut a: AtHand, state: MutableState) needs { temporal.server.pers
     let old = if a.runs.remove(state.run_id) is .Some(.Some(h)) { h.parts } else { Map.new() }
     for k in parts.keys_view() { if parts.get_cloned(k) is .Some(v) && old.get_cloned(k) != .Some(v.clone()) { temporal.server.persistence.records.Records.put(part_key(state.run_id, k), v.clone()) } }
     for k in old.keys_view() { if !parts.contains(k) { temporal.server.persistence.records.Records.delete(part_key(state.run_id, k)) } }
+    if state.machine.is_some() { a.machines.insert(state.run_id.clone(), true) }
     a.runs.insert(state.run_id.clone(), .Some(Held { state: state.clone(), parts }))
 }
 
@@ -465,15 +528,17 @@ priv fn put_rest(mut a: AtHand, shard_id: u64, state: MutableState, events: Vec<
     put_queued(shard_id, transfers, if visibility is .Some(t) { [t.clone()] } else { [] })
     if events.is_empty() { return }
     let id = state.history_branch().branch_id
-    let b = a.branches.remove(id) ?? HeldBranch { batches: Map.new() }
+    let b = a.branches.remove(id) ?? new_held()
     let first = events[0].event_id.to_u64()
     for batch in cut_batches(events.clone()) {
         let node = batch[0].event_id.to_u64()
-        temporal.server.persistence.records.Records.put(node_key(id, node), temporal.api.history.v1.History { events: batch.clone() }.encode())
-        b.batches.insert(node, batch.clone())
+        let data = temporal.api.history.v1.History { events: batch.clone() }.encode()
+        b.keeps(node, batch, data.len())
+        temporal.server.persistence.records.Records.put(node_key(id, node), data)
     }
     // Nothing is written after what is newest.
     b.learns(first, i64.MAX.to_u64())
+    a.touched.push(id.clone())
     a.branches.insert(id, b)
 }
 
@@ -558,6 +623,7 @@ priv fn delete_run_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run_id: str
         }
         for k in h.parts.keys_view() { temporal.server.persistence.records.Records.delete(part_key(run_id, k)) }
         if h.state.machine.is_some() { temporal.server.persistence.records.Records.delete(machine_key(run_id)) }
+        let _ = a.machines.remove(run_id)
         a.runs.insert(run_id.clone(), .None)
         for r in ranges {
             let .Some(b) = a.branches.remove(r.branch_id) else { continue }
@@ -566,6 +632,7 @@ priv fn delete_run_in(hand: std.sync.Mutex<AtHand>, shard: ShardRef, run_id: str
                 let _ = b.batches.remove(n)
             }
             a.branches.insert(r.branch_id.clone(), b)
+            a.touched.push(r.branch_id.clone())
         }
         let unused = [b.0.branch_id.clone() for b in others if !b.1]
         unused.push(branch.branch_id.clone())
