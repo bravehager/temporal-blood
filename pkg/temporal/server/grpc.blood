@@ -105,6 +105,35 @@ priv enum Parked {
 /// The calls that wait for an update: their answers differ.
 @derive(Copy) priv enum UpdateCall { Update, Poll, WithStart }
 
+/// A call that waits, and whether it is worth another look.
+///
+/// Most of them wait for a run to end, and there can be thousands. They are looked at
+/// again once someone has written to the run. Before, all were in each pass, so a
+/// server with more to do than it could take did less and less.
+priv struct Waiting {
+    call: Parked
+    /// The run that it waits for. Without one, it is looked at whenever the server
+    /// has done something.
+    run_id: Option<str> = .None
+    is_due: bool = false
+}
+
+/// The run that `p` waits for, if it says so.
+priv fn Parked.run_id(p: Parked) -> Option<str> {
+    let run_id = match p {
+        .History { req, .. } => if (try PageToken.decode(req.next_page_token.view_of())) is .Ok(at) { at.run_id.clone() } else if req.execution is .Some(ex) { ex.run_id.clone() } else { "" },
+        .ActivityChange { req, .. } => req.run_id.clone(),
+        .ActivityEnd { req, .. } => req.run_id.clone(),
+        _ => "",
+    }
+    if run_id.is_empty() { .None } else { .Some(run_id) }
+}
+
+/// When its time is up. Queries and updates end in another way.
+priv fn Parked.until(p: Parked) -> u64 {
+    match p { .Workflow { until, .. } => until, .Activity { until, .. } => until, .Commands { until, .. } => until, .History { until, .. } => until, .ActivityChange { until, .. } => until, .ActivityEnd { until, .. } => until, .Query { .. } | .Update { .. } => std.u64.MAX }
+}
+
 priv fn Parked.stream(p: Parked) -> u32 {
     match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .Commands { stream, .. } => stream, .History { stream, .. } => stream, .ActivityChange { stream, .. } => stream, .ActivityEnd { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
 }
@@ -126,7 +155,7 @@ priv struct Conn {
     /// Whether it may have something to read.
     ready: bool = true
     arriving: Vec<Arriving> = []
-    parked: Vec<Parked> = []
+    parked: Vec<Waiting> = []
     /// What to send once the pass is committed.
     replies: Vec<Reply> = []
 }
@@ -577,7 +606,7 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, requ
     }
     match outcome {
         .Ok(.Reply(out)) => c.reply(stream, out),
-        .Ok(.Park(p)) => c.parked.push(p),
+        .Ok(.Park(p)) => { let run_id = p.run_id(); c.parked.push(Waiting { call: p, run_id }) },
         .Err(status) => c.refuse(stream, status),
     }
 }
@@ -586,19 +615,22 @@ priv fn handle(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns, requ
 /// worker has shut down, and queries and updates that have an answer.
 priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mono_now: u64) needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } {
     let now = std.sys.Clock.wall()
-    let waiting: Vec<Parked> = []
-    for p in move std.mem.replace(mut c.parked, []) {
+    let waiting: Vec<Waiting> = []
+    for w in move std.mem.replace(mut c.parked, []) {
+        if w.run_id is .Some(run_id) && !w.is_due && !queries.has_changed(run_id) && mono_now < w.call.until() { waiting.push(move w); continue }
+        w.is_due = false
+        let p = w.call.clone()
         if p is .Query { stream, query_id } {
             match try query_outcome(mut queries, query_id, now) {
                 .Ok(.Done(resp)) => c.reply(stream, temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp)),
-                .Ok(.Waiting { .. }) => waiting.push(p.clone()),
+                .Ok(.Waiting { .. }) => waiting.push(move w),
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
         }
         if p is .Update { stream, wait_id, call } {
             match try outcome_of(mut queries, wait_id, now) {
-                .Ok(went) => match went.update { .Done(resp) => c.reply(stream, update_reply(call, went.start, resp)), .Waiting { .. } => waiting.push(p.clone()) },
+                .Ok(went) => match went.update { .Done(resp) => c.reply(stream, update_reply(call, went.start, resp)), .Waiting { .. } => waiting.push(move w) },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
@@ -606,7 +638,7 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
         if p is .ActivityChange { stream, req, until } {
             match try queries.describe_activity_execution(req, true, now) {
                 .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
+                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {})) } else { waiting.push(move w) },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
@@ -614,11 +646,13 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
         if p is .ActivityEnd { stream, req, until } {
             match try queries.wait_for_activity(req, true, now) {
                 .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
+                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {})) } else { waiting.push(move w) },
                 .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
             }
             continue
         }
+        // If the store is down, nobody writes either, so it is looked at again.
+        let failed = false
         let reply: Option<Vec<u8>> = match p {
             .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } => .None,
             .Workflow { req, .. } if shutdowns.has(req.worker_instance_key, mono_now) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})),
@@ -641,12 +675,12 @@ priv fn retry_parked(mut c: Conn, mut queries: Queries, shutdowns: Shutdowns, mo
                     let closed = !(resp.history ?? temporal.api.history.v1.History {}).events.is_empty()
                     if closed || mono_now >= until { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)) } else { .None }
                 },
-                .Err(_) => if mono_now >= until { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { next_page_token: req.next_page_token.clone() })) } else { .None },
+                .Err(_) => { failed = true; if mono_now >= until { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { next_page_token: req.next_page_token.clone() })) } else { .None } },
             },
         }
         match reply {
             .Some(out) => c.reply(p.stream(), out),
-            .None => waiting.push(move p),
+            .None => { w.is_due = failed; waiting.push(move w) },
         }
     }
     c.parked = waiting
@@ -691,11 +725,12 @@ priv fn serve_conn(mut c: Conn, mut queries: Queries, mut shutdowns: Shutdowns) 
                 // The client gave up. A query it was waiting on is dropped too.
                 // An update goes on, and only the wait ends.
                 let _ = c.arrived(stream)
-                for p in c.parked {
+                for w in c.parked {
+                    let p = w.call
                     if p is .Query { stream: s, query_id } && s == stream { forget_query(mut queries, query_id) }
                     if p is .Update { stream: s, wait_id, .. } && s == stream { forget_update_wait(mut queries, wait_id) }
                 }
-                c.parked.retain { p => p.stream() != stream }
+                c.parked.retain { w => w.call.stream() != stream }
                 c.replies.retain { r => r.stream != stream }
             },
             .GoAway { .. } => return false,
@@ -727,7 +762,9 @@ priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executi
     let _ = try s.queries.tick(std.sys.Clock.wall())
     let mono_now = std.sys.Clock.now()
     s.shutdowns.until.retain { _, until => until > mono_now }
-    let looks = s.busy || s.queries.tasks_done() != s.tasks_done || mono_now >= s.look_at
+    let changed = s.queries.take_changed()
+    if !changed.is_empty() { for i in 0..s.conns.len() { for j in 0..s.conns[i].parked.len() { if s.conns[i].parked[j].run_id is .Some(id) && changed.contains(id) { s.conns[i].parked[j].is_due = true } } } }
+    let looks = !changed.is_empty() || s.busy || s.queries.tasks_done() != s.tasks_done || mono_now >= s.look_at
     if looks { s.look_at = mono_now + LOOK_NS }
     s.tasks_done = s.queries.tasks_done()
     s.busy = false
@@ -777,7 +814,7 @@ priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, opt
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let last_id: u64 = 0
-    let s = Serving { queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats } }
+    let s = Serving { queries: Queries { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, notes_changes: true } }
     defer {
         let Serving { conns, .. } = move s
         for c in move conns { c.close() }
