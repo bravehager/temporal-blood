@@ -105,6 +105,61 @@ priv enum Parked {
 /// The calls that wait for an update: their answers differ.
 @derive(Copy) priv enum UpdateCall { Update, Poll, WithStart }
 
+/// A call that waits, and whether it is worth another look.
+///
+/// Most of them wait for a run to change, mostly for its end, and there can be
+/// thousands. Each is looked at again once its run has been written to. With a look in
+/// every pass, a server with more to do than it can take does less and less.
+priv struct Waiting {
+    call: Parked
+    /// The place of its namespace (`Server.spaces`), which it keeps whatever becomes
+    /// of the namespace or its name.
+    place: u64
+    /// The run that it waits for. Without one, it is looked at whenever the server has
+    /// done something.
+    run_id: Option<str> = .None
+    is_due: bool = false
+}
+
+/// The run that `p` waits for, if it says so.
+priv fn Parked.run_id(p: Parked) -> Option<str> {
+    let run_id = match p {
+        // A wait for history is parked with the token of an answer, which says so.
+        .History { req, .. } => if (try PageToken.decode(req.next_page_token.view_of())) is .Ok(at) { at.run_id.clone() } else { "" },
+        .ActivityChange { req, .. } => req.run_id.clone(),
+        .ActivityEnd { req, .. } => req.run_id.clone(),
+        .Workflow { .. } | .Activity { .. } | .Commands { .. } | .Query { .. } | .Update { .. } => "",
+    }
+    if run_id.is_empty() { .None } else { .Some(run_id) }
+}
+
+/// When its time is up. Queries and updates end in another way.
+priv fn Parked.until(p: Parked) -> u64 {
+    match p { .Workflow { until, .. } => until, .Activity { until, .. } => until, .Commands { until, .. } => until, .History { until, .. } => until, .ActivityChange { until, .. } => until, .ActivityEnd { until, .. } => until, .Query { .. } | .Update { .. } => std.u64.MAX }
+}
+
+/// Whether `w` may have an answer by now. Who waits in a namespace that is gone has one.
+priv fn Waiting.is_worth_a_look(w: Waiting, server: Server, mono_now: u64) -> bool { w.is_due || w.run_id.is_none() || mono_now >= w.call.until() || server.is_vacant(w.place) }
+
+/// The answer when its time is up: nothing yet, ask again. Queries and updates have
+/// none such.
+priv fn Parked.nothing_yet(p: Parked) -> Vec<u8> {
+    match p {
+        .Workflow { .. } => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}),
+        .Activity { .. } => temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {}),
+        .Commands { .. } => temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}),
+        .History { req, .. } => temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { next_page_token: req.next_page_token.clone() }),
+        .ActivityChange { .. } => temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {}),
+        .ActivityEnd { .. } => temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {}),
+        .Query { .. } | .Update { .. } => [],
+    }
+}
+
+/// The instance key of the worker whose poll for tasks this is, with its namespace.
+priv fn Parked.poller(p: Parked) -> Option<(str, str)> {
+    match p { .Workflow { req, .. } => .Some((req.r#namespace.clone(), req.worker_instance_key.clone())), .Activity { req, .. } => .Some((req.r#namespace.clone(), req.worker_instance_key.clone())), .Commands { req, .. } => .Some((req.r#namespace.clone(), req.worker_instance_key.clone())), _ => .None }
+}
+
 priv fn Parked.stream(p: Parked) -> u32 {
     match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .Commands { stream, .. } => stream, .History { stream, .. } => stream, .ActivityChange { stream, .. } => stream, .ActivityEnd { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
 }
@@ -126,7 +181,7 @@ priv struct Conn {
     /// Whether it may have something to read.
     ready: bool = true
     arriving: Vec<Arriving> = []
-    parked: Vec<Parked> = []
+    parked: Vec<Waiting> = []
     /// What to send once the pass is committed.
     replies: Vec<Reply> = []
 }
@@ -142,10 +197,10 @@ priv fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Cloc
     socket.close()
 }
 
-/// What a request comes to: a reply now, or a parked poll.
+/// What a request comes to: a reply now, or a parked call in the namespace at a place.
 priv enum Answer {
     Reply(Vec<u8>)
-    Park(Parked)
+    Park(u64, Parked)
 }
 
 priv fn decode_failed(e: proto.Error) -> grpc.Status { grpc.Status.invalid_argument("malformed request: $e") }
@@ -382,7 +437,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             match server.spaces[i].describe_activity_execution(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp),
-                .None => return .Park(.ActivityChange { stream, req, until: mono_now + wait_ns(timeout_ns) }),
+                .None => return .Park(i, .ActivityChange { stream, req, until: mono_now + wait_ns(timeout_ns) }),
             }
         },
         "PollActivityExecution" => {
@@ -390,7 +445,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             match server.spaces[i].wait_for_activity(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp),
-                .None => return .Park(.ActivityEnd { stream, req, until: mono_now + wait_ns(timeout_ns) }),
+                .None => return .Park(i, .ActivityEnd { stream, req, until: mono_now + wait_ns(timeout_ns) }),
             }
         },
         "ListActivityExecutions" => {
@@ -432,7 +487,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let waits = req.wait_new_event && req.history_event_filter_type is .CloseEvent
             if waits && (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() {
                 req.next_page_token = resp.next_page_token.clone()
-                return .Park(.History { stream, req, until: mono_now + LONG_POLL_NS })
+                return .Park(i, .History { stream, req, until: mono_now + LONG_POLL_NS })
             }
             temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)
         },
@@ -442,7 +497,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})) }
             match poll_workflow_or_query(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task),
-                .None => return .Park(.Workflow { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
+                .None => return .Park(i, .Workflow { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
             }
         },
         "RespondWorkflowTaskCompleted" => {
@@ -464,7 +519,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let limit = std.num.min(timeout_ns ?? LONG_POLL_NS, LONG_POLL_NS)
             match query_workflow(mut server.spaces[i], req, std.time.nanos(limit), now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Done(resp) => temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp),
-                .Waiting { query_id } => return .Park(.Query { stream, query_id: query_id.clone() }),
+                .Waiting { query_id } => return .Park(i, .Query { stream, query_id: query_id.clone() }),
             }
         },
         "UpdateWorkflowExecution" => {
@@ -472,7 +527,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             match update_workflow_execution(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Done(resp) => update_reply(.Update, .None, resp),
-                .Waiting { wait_id } => return .Park(.Update { stream, wait_id: wait_id.clone(), call: .Update }),
+                .Waiting { wait_id } => return .Park(i, .Update { stream, wait_id: wait_id.clone(), call: .Update }),
             }
         },
         "ExecuteMultiOperation" => {
@@ -481,7 +536,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let went = server.spaces[i].execute_multi_operation(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             match went.update {
                 .Done(resp) => update_reply(.WithStart, went.start, resp),
-                .Waiting { wait_id } => return .Park(.Update { stream, wait_id: wait_id.clone(), call: .WithStart }),
+                .Waiting { wait_id } => return .Park(i, .Update { stream, wait_id: wait_id.clone(), call: .WithStart }),
             }
         },
         "PollWorkflowExecutionUpdate" => {
@@ -489,7 +544,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             match poll_workflow_execution_update(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Done(resp) => update_reply(.Poll, .None, resp),
-                .Waiting { wait_id } => return .Park(.Update { stream, wait_id: wait_id.clone(), call: .Poll }),
+                .Waiting { wait_id } => return .Park(i, .Update { stream, wait_id: wait_id.clone(), call: .Poll }),
             }
         },
         "RespondQueryTaskCompleted" => {
@@ -504,7 +559,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})) }
             match server.spaces[i].poll_activity_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task),
-                .None => return .Park(.Activity { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
+                .None => return .Park(i, .Activity { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
             }
         },
         "PollNexusTaskQueue" => {
@@ -516,7 +571,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {})) }
             match server.spaces[i].poll_nexus_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(task),
-                .None => return .Park(.Commands { stream, req, until: mono_now + LONG_POLL_NS }),
+                .None => return .Park(i, .Commands { stream, req, until: mono_now + LONG_POLL_NS }),
             }
         },
         "RecordWorkerHeartbeat" => {
@@ -665,92 +720,58 @@ priv fn handle(mut c: Conn, mut server: Server, mut shutdowns: Shutdowns, reques
     }
     match outcome {
         .Ok(.Reply(out)) => c.reply(stream, out),
-        .Ok(.Park(p)) => c.parked.push(p),
+        .Ok(.Park(place, call)) => { let run_id = call.run_id(); c.parked.push(Waiting { call, place, run_id }) },
         .Err(status) => c.refuse(stream, status),
     }
 }
 
-/// The answer for a poll that waits, if there is a task or it waited long enough.
-priv fn workflow_poll_reply(mut server: Server, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp, since: std.time.Timestamp, is_late: bool) -> Option<Vec<u8>> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } {
-    match (try server.at(req.r#namespace, .Use) { mut q => try poll_workflow_or_query(mut q, req, now, .Some(since)) }) {
-        .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)),
-        _ => if is_late { .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})) } else { .None },
+/// The answer to `p`, which waits in the namespace at `place`, if there is one yet.
+priv fn look(p: Parked, mut server: Server, place: u64, now: std.time.Timestamp) -> Option<Vec<u8>> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    // A poll may take a task, which then has timeouts.
+    server.wake(place)
+    match p {
+        .Workflow { req, since, .. } => if poll_workflow_or_query(mut server.spaces[place], req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)) } else { .None },
+        .Activity { req, since, .. } => if server.spaces[place].poll_activity_task_queue(req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task)) } else { .None },
+        .Commands { req, .. } => if server.spaces[place].poll_nexus_task_queue(req, now)? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(task)) } else { .None },
+        .History { req, .. } => {
+            let resp = server.spaces[place].get_workflow_execution_history(req, now)?
+            if (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() { .None } else { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)) }
+        },
+        .ActivityChange { req, .. } => if server.spaces[place].describe_activity_execution(req, true, now)? is .Some(resp) { .Some(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp)) } else { .None },
+        .ActivityEnd { req, .. } => if server.spaces[place].wait_for_activity(req, true, now)? is .Some(resp) { .Some(temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp)) } else { .None },
+        .Query { query_id, .. } => match query_outcome(mut server.spaces[place], query_id, now)? { .Done(resp) => .Some(temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp)), .Waiting { .. } => .None },
+        .Update { wait_id, call, .. } => {
+            let went = outcome_of(mut server.spaces[place], wait_id, now)?
+            match went.update { .Done(resp) => .Some(update_reply(call, went.start, resp)), .Waiting { .. } => .None }
+        },
     }
 }
 
-priv fn activity_poll_reply(mut server: Server, req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, now: std.time.Timestamp, since: std.time.Timestamp, is_late: bool) -> Option<Vec<u8>> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } {
-    match (try server.at(req.r#namespace, .Use) { mut q => try q.poll_activity_task_queue(req, now, .Some(since)) }) {
-        .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task)),
-        _ => if is_late { .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})) } else { .None },
-    }
-}
-
-priv fn command_poll_reply(mut server: Server, req: temporal.api.workflowservice.v1.PollNexusTaskQueueRequest, now: std.time.Timestamp, is_late: bool) -> Option<Vec<u8>> needs { temporal.server.persistence.executions.Executions } {
-    match (try server.at(req.r#namespace, .Use) { mut q => try q.poll_nexus_task_queue(req, now) }) {
-        .Ok(.Some(task)) => .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(task)),
-        _ => if is_late { .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {})) } else { .None },
-    }
-}
-
-/// The answer for who waits for a run's events, if there are any or it waited
-/// long enough.
-priv fn history_reply(mut server: Server, req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, now: std.time.Timestamp, is_late: bool) -> Option<Vec<u8>> needs { temporal.server.persistence.executions.Executions } {
-    match (try server.at(req.r#namespace, .Use) { mut q => try q.get_workflow_execution_history(req, now) }) {
-        .Ok(resp) => if is_late || !(resp.history ?? temporal.api.history.v1.History {}).events.is_empty() { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)) } else { .None },
-        .Err(_) => if is_late { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { next_page_token: req.next_page_token.clone() })) } else { .None },
-    }
-}
-
-/// Answers parked polls that now have a task, or whose minute is up or
-/// worker has shut down, and queries and updates that have an answer.
+/// Answers the parked calls that now have an answer, or whose time is up or worker
+/// has shut down. Of those that wait for a run, it looks at those that are due.
 priv fn retry_parked(mut c: Conn, mut server: Server, shutdowns: Shutdowns, mono_now: u64) needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.scheduler.TimeZones } {
+    if !c.parked.any({ w => w.is_worth_a_look(server, mono_now) }) { return }
     let now = std.sys.Clock.wall()
-    let waiting: Vec<Parked> = []
-    for p in move std.mem.replace(mut c.parked, []) {
-        if p is .Query { stream, query_id } {
-            match (try server.at_wait(query_id) { mut q => try query_outcome(mut q, query_id, now) }) {
-                .Ok(.Done(resp)) => c.reply(stream, temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp)),
-                .Ok(.Waiting { .. }) => waiting.push(p.clone()),
-                .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
-            }
-            continue
+    let waiting: Vec<Waiting> = []
+    for w in move std.mem.replace(mut c.parked, []) {
+        if !w.is_worth_a_look(server, mono_now) { waiting.push(move w); continue }
+        let stream = w.call.stream()
+        let is_late = mono_now >= w.call.until()
+        // A worker that has shut down or can't use the namespace any more gets no task.
+        let is_over = match w.call {
+            .Query { .. } | .Update { .. } => false,
+            .History { .. } | .ActivityChange { .. } | .ActivityEnd { .. } => server.is_vacant(w.place),
+            .Workflow { .. } | .Activity { .. } | .Commands { .. } => !server.is_usable(w.place) || w.call.poller() is .Some((temporal_namespace, key)) && shutdowns.has(temporal_namespace, key, mono_now),
         }
-        if p is .Update { stream, wait_id, call } {
-            match (try server.at_wait(wait_id) { mut q => try outcome_of(mut q, wait_id, now) }) {
-                .Ok(went) => match went.update { .Done(resp) => c.reply(stream, update_reply(call, went.start, resp)), .Waiting { .. } => waiting.push(p.clone()) },
-                .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
-            }
-            continue
-        }
-        if p is .ActivityChange { stream, req, until } {
-            match (try server.at(req.r#namespace, .Use) { mut q => try q.describe_activity_execution(req, true, now) }) {
-                .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
-                .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
-            }
-            continue
-        }
-        if p is .ActivityEnd { stream, req, until } {
-            match (try server.at(req.r#namespace, .Use) { mut q => try q.wait_for_activity(req, true, now) }) {
-                .Ok(.Some(resp)) => c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp)),
-                .Ok(.None) => if mono_now >= until { c.reply(stream, temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {})) } else { waiting.push(p.clone()) },
-                .Err(e) => c.refuse(stream, temporal.internal.Error.to_status(e)),
-            }
-            continue
-        }
-        let reply: Option<Vec<u8>> = match p {
-            .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } => .None,
-            .Workflow { req, .. } if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) => .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})),
-            .Workflow { req, until, since, .. } => workflow_poll_reply(mut server, req, now, since, mono_now >= until),
-            .Activity { req, .. } if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) => .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})),
-            .Activity { req, until, since, .. } => activity_poll_reply(mut server, req, now, since, mono_now >= until),
-            .Commands { req, .. } if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) => .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {})),
-            .Commands { req, until, .. } => command_poll_reply(mut server, req, now, mono_now >= until),
-            .History { req, until, .. } => history_reply(mut server, req, now, mono_now >= until),
-        }
-        match reply {
-            .Some(out) => c.reply(p.stream(), out),
-            .None => waiting.push(move p),
+        if is_over { c.reply(stream, w.call.nothing_yet()); continue }
+        w.is_due = false
+        match try look(w.call, mut server, w.place, now) {
+            .Ok(.Some(out)) => c.reply(stream, out),
+            .Err(e) if w.call is .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } => c.refuse(stream, temporal.internal.Error.to_status(e)),
+            _ if is_late => c.reply(stream, w.call.nothing_yet()),
+            .Ok(.None) => waiting.push(move w),
+            // While the store is down nobody writes, so no change would bring the next look.
+            .Err(_) => { w.is_due = true; waiting.push(move w) },
         }
     }
     c.parked = waiting
@@ -795,11 +816,12 @@ priv fn serve_conn(mut c: Conn, mut server: Server, mut shutdowns: Shutdowns) ->
                 // The client gave up. A query it was waiting on is dropped too.
                 // An update goes on, and only the wait ends.
                 let _ = c.arrived(stream)
-                for p in c.parked {
+                for w in c.parked {
+                    let p = w.call
                     if p is .Query { stream: s, query_id } && s == stream { server.forget(query_id) { mut q => forget_query(mut q, query_id) } }
                     if p is .Update { stream: s, wait_id, .. } && s == stream { server.forget(wait_id) { mut q => forget_update_wait(mut q, wait_id) } }
                 }
-                c.parked.retain { p => p.stream() != stream }
+                c.parked.retain { w => w.call.stream() != stream }
                 c.replies.retain { r => r.stream != stream }
             },
             .GoAway { .. } => return false,
@@ -824,6 +846,15 @@ priv struct Serving {
     look_at: u64 = 0
 }
 
+/// Has those who wait for a run that has changed since the last pass look at it again.
+/// False if none has.
+priv fn Serving.tell_waiting(mut s: Serving) -> bool {
+    if !s.server.has_changes() { return false }
+    for i in 0..s.conns.len() { for j in 0..s.conns[i].parked.len() { if s.conns[i].parked[j].run_id is .Some(run_id) && s.server.spaces[s.conns[i].parked[j].place].changed.contains(run_id) { s.conns[i].parked[j].is_due = true } } }
+    s.server.forget_changes()
+    true
+}
+
 /// Does what is due and what the clients ask for. A connection gets a share of
 /// the pass (`PER_PASS`), so that a busy one doesn't hold up the others' answers.
 priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones, tls.Tls } {
@@ -831,7 +862,8 @@ priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executi
     let _ = try s.server.tick(std.sys.Clock.wall())
     let mono_now = std.sys.Clock.now()
     s.shutdowns.until.retain { _, until => until > mono_now }
-    let looks = s.busy || s.server.tasks_done() != s.tasks_done || mono_now >= s.look_at
+    let has_changes = s.tell_waiting()
+    let looks = has_changes || s.busy || s.server.tasks_done() != s.tasks_done || mono_now >= s.look_at
     if looks { s.look_at = mono_now + LOOK_NS }
     s.tasks_done = s.server.tasks_done()
     s.busy = false
@@ -884,7 +916,7 @@ priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, opt
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let last_id: u64 = 0
-    let server = Server.start(Settings { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, deletes_old_runs: true })
+    let server = Server.start(Settings { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, deletes_old_runs: true, notes_changes: true })
     Commits.begin()?
     server.begin_with(options.namespaces) catch { e => fail Unsaved { message: e.message.clone() } }
     Commits.commit()?
