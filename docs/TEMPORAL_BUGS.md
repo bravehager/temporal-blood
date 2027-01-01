@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the last two we looked in those of the Rust SDK.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change we looked on 2027-01-01, and for the last two in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -18,6 +18,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A time isn't equal to itself in a query](#a-time-isnt-equal-to-itself-in-a-query) | none found |
 | [A schedule can't be described once a search attribute is gone](#a-schedule-cant-be-described-once-a-search-attribute-is-gone) | none found |
 | [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | none found |
+| [A deployment's change may name the wrong version as the one before](#a-deployments-change-may-name-the-wrong-version-as-the-one-before) | none found |
 | [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
@@ -210,6 +211,24 @@ We counted with `temporal server start-dev`, with server and client on one machi
 How often each comes up is a matter of timing, and differs from one machine to the next.
 
 **Cause.** The write that terminates the activity also adds the task that deletes it. It wakes whoever waits, and `pollComponent` (`service/history/chasm_engine.go`) then loads the activity again to see how it ended. If the task was faster, the activity is gone.
+
+## A deployment's change may name the wrong version as the one before
+
+Seen on v1.33.0. Ours doesn't do this.
+
+`SetWorkerDeploymentRampingVersion` answers with the version that was ramping before. Now and then it names the new one, as if nothing had changed, though the change was made by this very call. `SetWorkerDeploymentCurrentVersion` takes the same path. The deployment is right afterwards, and a client that tells people what it replaced isn't.
+
+It is rare: it came up once in some 1,200 changes, and once in our CI. It can be brought about:
+
+1. Poll as versions 1 and 2 of a new deployment, and make version 1 current.
+2. From now on, call `RespondActivityTaskCompletedById` every 4 ms for the workflow `temporal-sys-worker-deployment:NAME` and an activity that isn't there. Each call fails.
+3. Ramp version 2 to 25%, with a client that sends each request once.
+
+55 of 57 answers then named version 2 as the one before, and 4 more calls failed with `ResourceExhausted`.
+
+**Cause.** The change is an update of the deployment's workflow. A call that fails while it has the workflow clears what history has of it in memory, also the updates that somebody waits for (`makeReleaseFunc` in `service/history/workflow/cache/cache.go`). An update that was accepted is then answered as accepted, without an outcome (`WaitLifecycleStage` in `service/history/workflow/update/update.go`), and `updateWorkflow` (`service/worker/workerdeployment/util.go`) sends it again after about 100 ms. By then the workflow has made the change and continued as new. The new run doesn't know the update's ID, and finds that the version is ramping already. `SetRampingVersion` in `client.go` makes the new version the previous one in that case.
+
+**How we found it.** A test on a real server in `tests/worker_deployment_tests.blood` failed once.
 
 ## A list of workers hides a mistake in its query
 
