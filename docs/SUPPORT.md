@@ -99,8 +99,8 @@ A start option that asks for something not modeled is refused the same way (`uns
 | Event groups of any command | server only | copied to its event. The SDK sets none |
 | `CompleteWorkflowExecution`, `FailWorkflowExecution` | yes | must be the last command |
 | `CancelTimer`, `RequestCancelActivityTask`, `CancelWorkflowExecution` | yes | [DEFINITIONS.md](DEFINITIONS.md#cancellation) says when the SDK sends them |
-| `StartChildWorkflowExecution` | yes | our server refuses one that sets another namespace |
-| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for another namespace. The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
+| `StartChildWorkflowExecution` | yes | our server refuses one for [another namespace](#namespaces) |
+| `RequestCancelExternalWorkflowExecution` | yes | our server refuses one for [another namespace](#namespaces). The SDK sends it for children and for any other workflow ([DEFINITIONS.md](DEFINITIONS.md#other-workflows)) |
 | `SignalExternalWorkflowExecution` | yes | the same. The SDK can't name another namespace |
 | `ContinueAsNewWorkflowExecution` | yes | must be the last command. The next run gets the search attributes that this one ends with, unless the command has some |
 | `RecordMarker` | yes | the SDK sends it for patches and local activities |
@@ -238,6 +238,22 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | `ScanWorkflowExecutions`, `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions` | no | Older calls. Temporal answers them with the same lists |
 | Batch operations | yes | terminating, canceling, signaling, deleting and resetting the workflows of a query or a list, and changing their options (`pkg/temporal/server/batches.blood`, `batch_requests.blood`), with `temporal.BatchOperations` in the SDK. A job is a state machine, so its history has only a start and an end, and `DescribeWorkflowExecution` shows no activity of it ([DESIGN.md](DESIGN.md#the-server)). A client can only stop, terminate or delete it. It can't do anything to activities. The event that starts it has no input. A job ID can't begin with `temporal-sys-` | a workflow of the server's own worker (`service/worker/batcher`) |
 
+## Namespaces
+
+Every call is for one namespace, and sees nothing of the others.
+
+| Feature | Status | Notes |
+|---|---|---|
+| Registering, describing by name or ID, listing, updating, deprecating | yes | `pkg/temporal/server/namespaces.blood`, and `temporal.Namespaces` in the SDK ([DEFINITIONS.md](DEFINITIONS.md#namespaces)), where deprecating is an update of the state. The checks, defaults and errors are those that a real server gave (`tests/fixtures/namespaces`) |
+| Deleting | yes | as on Temporal's server: the name is free at once, and what was in it goes within seconds. `default` can be deleted too, and `temporal-system` can't |
+| A name that nobody has | yes | `NamespaceNotFound` with its details, for every call |
+| Retention | yes | **The server program deletes closed runs**, with their histories, once they are as old as their namespace says: a day for `default` and for those of `--namespace`, as in `temporal server start-dev`, and at least an hour. To keep them longer, update the namespace: `temporal operator namespace update --namespace default --retention 720h`. It counts for runs that close from then on. A test's own server keeps everything. Temporal adds up to half an hour to each |
+| At the start | yes | `--namespace NAME` or `-n NAME` makes one beside `default`, as often as wanted, like `temporal server start-dev`'s |
+| Children, signals and cancels in another namespace | no | refused with Temporal's own error. There it is off by default (`system.enableCrossNamespaceCommands`) |
+| Bad binaries | partial | stored and listed. Neither server looks at them any more |
+| Global namespaces, clusters, archival | no | refused as by a Temporal server with one cluster. `DescribeNamespace` says that there is no archival |
+| `SoftDeleteNamespace`, `RestoreNamespace` | no | v1.33.0 answers `Unimplemented` too |
+
 ## Persistence layout
 
 | Feature | Status | Notes |
@@ -253,8 +269,8 @@ A schedule is a workflow of the server's own, called `temporal-sys-scheduler:` a
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
 | Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
-| What the namespace defines | yes | `namespaces`, with the API's `NamespaceConfig` in the row, where Temporal has its own `NamespaceDetail` |
-| Shards, range IDs | yes | `shards`. A workflow is in the shard that Temporal would put it in. There is one shard unless a program that embeds the server asks for more |
+| Namespaces | differs | `namespaces` has the API's `DescribeNamespaceResponse` in the row, where Temporal has its own `NamespaceDetail`, and a column for when a deleted one goes |
+| Shards, range IDs | differs | `shards`. Each namespace has its own, so six tables have a `namespace_id` that Temporal's don't ([DESIGN.md](DESIGN.md#storage)). A workflow's hash is Temporal's. There is one shard for each namespace unless a program that embeds the server asks for more |
 | Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
 | Number of shards | yes | in `cluster_metadata_info`, decided when the database is new |
 | Crash consistency | yes | `tests/crash_tests.blood`, on `std.sim`'s simulated disk |
