@@ -12,9 +12,9 @@
 ///   that task's completion. If the running task leaves nothing for another
 ///   to do, the query goes out directly after all.
 ///
-/// Whoever serves the RPCs holds the `Queries` and passes it to these
-/// functions: `Frontend.InProcess` and `serve_grpc` each have one. It also
-/// has what else history keeps in memory (run_memory.blood).
+/// Whoever serves the RPCs holds a `Queries` for each namespace (namespaces.blood)
+/// and passes it to these functions. It also has what else history keeps in
+/// memory (run_memory.blood).
 namespace temporal.server
 
 /// How many queries one run may have buffered, as Temporal's default is.
@@ -78,10 +78,13 @@ fn HeldQuery.get_ready(mut q: HeldQuery, state: temporal.server.persistence.exec
     q.sticky = if state.sticky_task_queue.is_empty() { .None } else { .Some((state.sticky_task_queue.clone(), temporal.internal.later(now, state.sticky_timeout))) }
 }
 
-/// What the server has in memory only: the queries clients are waiting on,
+/// What the server has in memory only, of one namespace: the queries clients are waiting on,
 /// oldest first, the calls that wait for an update, and what history knows of
 /// runs that isn't stored.
 pub struct Queries {
+    /// The namespace that all of this is in.
+    space: Namespace = Namespace {}
+    settings: Settings = Settings {}
     priv held: Vec<HeldQuery> = []
     priv updates: Vec<UpdateWait> = []
     /// Clients that wait for a run to close (deletion.blood).
@@ -90,48 +93,55 @@ pub struct Queries {
     /// used.
     shards: Vec<Shard> = []
     hosts: Hosts = Hosts {}
-    matching: Matching = Matching {}
-    /// The server has commands for workers (worker_commands.blood).
-    worker_commands: bool = false
-    /// The server takes heartbeats of workers (workers.blood).
-    worker_heartbeats: bool = true
-    /// How many targets a batch operation reads at a time (batches.blood).
-    batch_page: i32 = BATCH_PAGE
-    /// Lists and counts are made by a task beside the server. What it has found
-    /// for whoever comes next, and what the server's own tasks want.
-    searches_beside: bool = false
+    matching: Matching = Matching { namespace_id: DEFAULT_NAMESPACE_ID }
+    /// What searches have found for whoever comes next, and what the server's own tasks
+    /// want (`Settings.searches_beside`).
     found: Vec<(Search, Result<Found, temporal.Error>)> = []
     wanted: Vec<Search> = []
     /// Runs that were written to since `take_changed`, for those who wait for them.
     priv changed: Set<str> = Set.new()
-    /// Whether anyone takes them.
-    notes_changes: bool = false
-    /// Whether a task whose run has to be read is set aside, and those that are
-    /// (cold_tasks.blood). Someone has to call `bring_back` then.
-    sets_aside: bool = false
+    /// Tasks that are set aside while their runs are read (cold_tasks.blood).
     cold: Vec<ColdTask> = []
     newly_cold: Option<u64> = .None
     /// How long tasks waited for the server since `take_waits` (admission.blood).
     priv waits: TaskWaits = TaskWaits {}
-    /// Polls get tasks (admission.blood).
-    hands_out: bool = true
     priv next: u64 = 1
     /// What had an ID below this was lost in a restart.
     priv lost_below: u64 = 0
+    /// When to empty the namespace, if it was deleted (namespaces.blood).
+    reclaim_at: Option<std.time.Timestamp> = .None
+    /// A call was about it since the last `tick`.
+    was_asked: bool = false
+    /// Until then `tick` has nothing to do here, if no call comes (`idle_until`).
+    quiet_until: Option<std.time.Timestamp> = .None
 }
 
 fn Queries.has_changed(qs: Queries, run_id: str) -> bool { qs.changed.contains(run_id) }
-fn Queries.changes(mut qs: Queries, run_id: str) { if !qs.notes_changes { return }; let _ = qs.changed.insert(run_id.clone()) }
+fn Queries.changes(mut qs: Queries, run_id: str) { if !qs.settings.notes_changes { return }; let _ = qs.changed.insert(run_id.clone()) }
 fn Queries.take_changed(mut qs: Queries) -> Set<str> { std.mem.replace(mut qs.changed, Set.new()) }
 
-/// What a server that has just started has in memory.
+/// The same of all namespaces. Run IDs are never the same.
+fn Server.has_changed(s: Server, run_id: str) -> bool { s.spaces.any { q => q.has_changed(run_id) } }
+fn Server.take_changed(mut s: Server) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..s.spaces.len() { for id in s.spaces[i].changed.items_view() { let _ = out.insert(id.clone()) }; if !s.spaces[i].changed.is_empty() { let _ = s.spaces[i].take_changed() } }
+    out
+}
+
+/// What a server that has just started has in memory of `default`.
 pub fn Queries.new() -> Queries { Queries {} }
+
+/// The same for any namespace.
+fn Queries.of(space: Namespace, settings: Settings) -> Queries { Queries { matching: Matching { namespace_id: space.id.clone() }, space: space.clone(), settings, hosts: Hosts { count: settings.hosts } } }
 
 /// What follows the last `sep` in `s`, or all of it.
 fn last_part(s: str, sep: str) -> str {
     let parts = s.split(sep)
     parts[parts.len() - 1].clone()
 }
+
+/// The ID of what a client waits for, which says in which namespace (`Server.for_wait`).
+fn Queries.wait_id(qs: Queries, what: str, n: u64) -> str { "${qs.space.id}/$what-$n" }
 
 /// Why nothing is known of `id`.
 fn Queries.unknown(qs: Queries, what: str, id: str) -> temporal.Error {
@@ -140,7 +150,7 @@ fn Queries.unknown(qs: Queries, what: str, id: str) -> temporal.Error {
 }
 
 /// What a query task's token holds.
-@derive(Eq, Show, std.Json) priv struct QueryToken { query_id: str }
+@derive(Eq, Show, std.Json) priv struct QueryToken { namespace_id: str, query_id: str }
 
 /// A response for `run`, linked to it as Temporal's are.
 priv fn query_response(q: HeldQuery, reason: str, resp: temporal.api.workflowservice.v1.QueryWorkflowResponse) -> temporal.QueryProgress {
@@ -157,11 +167,11 @@ pub fn query_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.Quer
     qs.held.retain { q => q.until > now }
     let query = req.query ?? fail error(.InvalidArgument, "WorkflowQuery is not set on request.")
     if query.query_type.is_empty() { fail error(.InvalidArgument, "QueryType is not set on request.") }
-    let state = load_named(req.execution)?
+    let state = load_named(qs.space.id, req.execution)?
     if state.machine.is_some() { fail not_for_clients(state) }
     let run_id = state.run_id.clone()
     let held = HeldQuery {
-        id: "query-${qs.next}", run_id: run_id.clone(), workflow_id: state.workflow_id.clone(), temporal_namespace: req.r#namespace.clone(),
+        id: qs.wait_id("query", qs.next), run_id: run_id.clone(), workflow_id: state.workflow_id.clone(), temporal_namespace: qs.space.name.clone(),
         task_queue: state.task_queue.clone(), query: query.clone(), until: temporal.internal.later(now, limit), state: .Buffered, version: task_version(state),
     }
     let open = state.status == .Running
@@ -181,7 +191,7 @@ pub fn query_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.Quer
     if Bugs.planted(.QueryWritesState) {
         let s = qs.shard_with(state.workflow_id)?
         let written = temporal.server.persistence.executions.MutableState { db_version: state.db_version + 1, ..state.clone() }
-        temporal.server.persistence.executions.Executions.update(qs.shards[s].info.at(), temporal.server.persistence.executions.RunWrite { state: written, events: [] }) catch { e => fail error_from_executions(e) }
+        temporal.server.persistence.executions.Executions.update(qs.space.id, qs.shards[s].info.at(), temporal.server.persistence.executions.RunWrite { state: written, events: [] }) catch { e => fail error_from_executions(e) }
     }
     let settled = !open || !qs.has_workflow_task(state) || Bugs.planted(.QuerySkipsPendingTask)
     if has_run && settled { held.get_ready(state, now) } else {
@@ -266,7 +276,7 @@ pub fn forget_query(mut qs: Queries, query_id: str) { qs.held.retain { q => q.id
 /// attaches the run's buffered queries to its workflow task. `since` is when the
 /// poll came, if it has waited.
 pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp, since: Option<std.time.Timestamp> = .None) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
-    if !qs.hands_out { return .None }
+    if !qs.settings.hands_out { return .None }
     let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
     let version = qs.polling_version(req.deployment_options, req.worker_version_capabilities, req.task_queue.clone(), .Workflow, now)?
     let own = is_sticky(req.task_queue)
@@ -279,13 +289,13 @@ pub fn poll_workflow_or_query(mut qs: Queries, req: temporal.api.workflowservice
         if !(q.state is .Ready) || q.until <= now || !mine { continue }
         if !own && q.sticky is .Some((name, until)) && until > now && qs.stays_with(name, q.task_queue, q.workflow_id, q.version, now)? { continue }
         // It stays ready, for the next poll.
-        if (try ahead_of_query(q.run_id, own)).is_err() { continue }
+        if (try ahead_of_query(qs.space.id, q.run_id, own)).is_err() { continue }
         if !own && q.sticky.is_some() {
             // Its worker is gone, or too slow for the run to stay with it.
             let t = qs.load(q.run_id, now)?
             if t.state.status == .Running { t.clear_sticky(); qs.commit(move t)? } else { qs.keep(move t) }
         }
-        let .Some(task) = query_task(qs.held[i], sticky)? else { continue }
+        let .Some(task) = query_task(qs.space.id, qs.held[i], sticky)? else { continue }
         qs.held[i].state = .Dispatched
         task.poller_scaling_decision = qs.matching.advise_on_query(queue, req.identity, since ?? now, if own { .None } else { version.clone() }, q.priority, q.since, now)
         return .Some(task)
@@ -309,12 +319,12 @@ priv fn Queries.with_queries(qs: Queries, move task: temporal.api.workflowservic
 /// The query task for `q`: the run's history so far, and the question. The
 /// worker whose sticky queue has the run has the history already. `.None` if
 /// `sticky` isn't the run's.
-priv fn query_task(q: HeldQuery, sticky: Option<str>) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
-    let state = temporal.server.persistence.executions.Executions.load(q.run_id) catch { e => fail error_from_executions(e) }
+priv fn query_task(namespace_id: str, q: HeldQuery, sticky: Option<str>) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let state = temporal.server.persistence.executions.Executions.load(namespace_id, q.run_id) catch { e => fail error_from_executions(e) }
     if sticky is .Some(own) && state.sticky_task_queue != own { return .None }
-    let page = if sticky.is_some() { temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History {}) } } else { Queries {}.history_page(first_page(state, 0, state.next_event_id - 1, false), MAX_PAGE)? }
+    let page = if sticky.is_some() { temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History {}) } } else { Queries { space: Namespace { id: namespace_id.clone() } }.history_page(first_page(state, 0, state.next_event_id - 1, false), MAX_PAGE)? }
     .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {
-        task_token: std.bytes.of_str(std.json.encode(QueryToken { query_id: q.id.clone() })),
+        task_token: std.bytes.of_str(std.json.encode(QueryToken { namespace_id: namespace_id.clone(), query_id: q.id.clone() })),
         workflow_execution: execution(state),
         workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: state.workflow_type.clone() }),
         previous_started_event_id: state.last_completed_workflow_task_started_event_id.to_i64(),
@@ -328,7 +338,7 @@ priv fn query_task(q: HeldQuery, sticky: Option<str>) -> Option<temporal.api.wor
 
 /// A worker answers a query task.
 pub fn respond_query_task_completed(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest, now: std.time.Timestamp) fails { temporal.Error } {
-    let token = std.json.decode<QueryToken>(std.text.from_utf8_slice(req.task_token.view_of()) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed task token") }
+    let token = std.json.decode<QueryToken>(std.text.from_utf8_slice(req.task_token.view_of()) ?? "") catch { std.json.Bad { .. } => fail bad_token() }
     let .Some(i) = qs.held.find_index { q => q.id == token.query_id && q.state is .Dispatched && q.until > now } else {
         fail error(.NotFound, "query task not found, or already expired")
     }
@@ -351,7 +361,7 @@ pub fn complete_workflow_task(mut qs: Queries, req: temporal.api.workflowservice
         fail e
     } }
     for r in rejected { qs.end_waits(r.memory, r.update_id, .Rejected(r.failure.clone())) }
-    let state = match try temporal.server.persistence.executions.Executions.load(run_id) { .Ok(s) => s, .Err(_) => { drop_buffered(mut qs, run_id); return resp } }
+    let state = match try temporal.server.persistence.executions.Executions.load(qs.space.id, run_id) { .Ok(s) => s, .Err(_) => { drop_buffered(mut qs, run_id); return resp } }
     for r in req.query_results {
         let .Some(i) = qs.held.find_index { q => q.id == r.key && q.run_id == run_id && q.state is .Buffered } else { continue }
         let result = r.value ?? temporal.api.query.v1.WorkflowQueryResult {}
@@ -382,7 +392,7 @@ fn Queries.lose_direct_queries(mut qs: Queries) {
 /// The same for all runs of shard `id`, which a host has lost.
 fn Queries.clear_buffered(mut qs: Queries, id: u64) {
     let total = qs.shard_total()
-    for run_id in [q.run_id.clone() for q in qs.held if q.state is .Buffered && temporal.server.persistence.executions.shard_of(q.workflow_id, total) == id] { drop_buffered(mut qs, run_id) }
+    for run_id in [q.run_id.clone() for q in qs.held if q.state is .Buffered && temporal.server.persistence.executions.shard_of(qs.space.id, q.workflow_id, total) == id] { drop_buffered(mut qs, run_id) }
 }
 
 /// Ends the queries of run `run_id` that no worker has yet with `e`.

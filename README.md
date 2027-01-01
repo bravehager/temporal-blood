@@ -99,6 +99,7 @@ The [survey](docs/survey/testing.md) has the details and sources. [`docs/TESTING
 blood build temporal.server.cmd.main -o build/temporal-blood-server
 build/temporal-blood-server 7243                             # in memory
 build/temporal-blood-server 7243 --db-filename temporal.db   # in an SQLite file
+build/temporal-blood-server 7243 --namespace billing         # with another namespace
 ```
 
 It speaks Temporal's gRPC API, so the `temporal` CLI can use it:

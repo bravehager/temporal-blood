@@ -118,7 +118,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
     }
     let orders = temporal.testing.each_order()
     while orders.next() {
-        provide { temporal.testing.AnyOrder, hello.Greetings.Live, hello.Greetings.Worker } {
+        provide { temporal.testing.WorkflowEnvironment, hello.Greetings.Live, hello.Greetings.Worker } {
             let h = start(twice_workflow, "Ann")?
             orders.finish(worker(), "wrapped")?
             assert h.result()? == said()
@@ -126,7 +126,7 @@ test "wrapped functions work" (seed: u64, mut tape: std.Tape) {
     }
     let visits = temporal.testing.each_order()
     while visits.next() {
-        provide { temporal.testing.AnyOrder } {
+        provide { temporal.testing.WorkflowEnvironment } {
             let h = start_with(visit_workflow, "Ann", Guest { visits: .Some(4) })?
             visits.finish(temporal.Worker.new("wrapped").register_workflow(visit_workflow), "wrapped")?
             assert h.result()? == 5

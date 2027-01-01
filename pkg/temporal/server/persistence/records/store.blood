@@ -84,6 +84,11 @@ namespace temporal.server.persistence.records
     FinishedTooEarly
     /// A run goes although it is being merged.
     FinishedWhileMerged
+    /// The manifest forgets that a namespace is deleted while a run may have
+    /// something of it.
+    EndForgotten
+    /// The next server doesn't hear which namespaces are deleted.
+    EndNotRead
 }
 
 @derive(Copy) pub struct Options {
@@ -165,6 +170,9 @@ pub shareable service Records {
     /// order needs no more. By itself it isn't a reason for a cut: it goes with the
     /// next one. If that never comes, someone does those tasks again.
     fn delete_before(key: Vec<u8>);
+    /// Deletes all that a namespace has in any table (`key_of_space`), for good: nothing can
+    /// be written there again. That too is one small write.
+    fn delete_space(space: Vec<u8>);
     /// Up to where that has deleted the key's group: the last such key.
     fn deleted_before(key: Vec<u8>) -> Option<Vec<u8>>;
     /// What reads since the last call didn't find in memory, if anything. It
@@ -681,7 +689,7 @@ priv fn State.read_log(mut s: State, options: Options) needs { Requests } fails 
                 .Seal => if options.bug != .ReadsPastSeal { s.manifest.logs[part].upto = .Some(number) },
                 .Changes(records) => {
                     s.since_snapshot += weight(bytes_in(records.view_of()), options)
-                    for r in records { s.takes_in(r.clone()) }
+                    for r in records { if !(options.bug == .EndNotRead && is_end(r.key.view_of())) { s.takes_in(r.clone()) } }
                 },
             }
         }
@@ -913,6 +921,7 @@ fn State.look(mut s: State, from: [u8], limit: u64, x: Sought, options: Options)
     let first = if s.floors.get_cloned(group_in(from).to_vec()) is .Some(f) && is_before(from, f.view_of()) { f } else { from.to_vec() }
     if limit == 0 || !is_before(first.view_of(), upto) { return out }
     let is_one_group = group_in(from) == group_in(upto)
+    if is_one_group && has_end(s.floors, from) { return out }
     let heads: Vec<Head> = []
     let misses = false
     for source in s.sources_between(from[0], upto[0], options) { match try s.head(source, first.view_of(), is_one_group, x) { .Ok(h) => heads.push(h), .Err(_) => misses = true } }
@@ -1237,7 +1246,27 @@ priv fn floors_of(keys: [Vec<u8>]) -> Map<Vec<u8>, Vec<u8>> {
 }
 
 /// Whether `floors` have the group of `key` deleted up to a later one.
-priv fn is_below(floors: Map<Vec<u8>, Vec<u8>>, key: [u8]) -> bool { if floors.get_view(group_in(key).to_vec()) is .Some(f) { is_before(key, f.view_of()) } else { false } }
+priv fn is_below(floors: Map<Vec<u8>, Vec<u8>>, key: [u8]) -> bool {
+    if floors.get_view(group_in(key).to_vec()) is .Some(f) && is_before(key, f.view_of()) { return true }
+    has_end(floors, key)
+}
+
+/// Whether the namespace of `key` is deleted.
+priv fn has_end(floors: Map<Vec<u8>, Vec<u8>>, key: [u8]) -> bool { key.len > SPACE && floors.contains(end_of(space_in(key))) }
+
+/// The floor of a namespace that is deleted. It is a group of its own, in the
+/// table that has no records.
+priv fn end_of(space: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [FLOORS]
+    for b in space { out.push(b) }
+    out
+}
+
+/// Whether a record of the log says that a namespace is deleted.
+priv fn is_end(key: [u8]) -> bool { key.len == 2 + SPACE && key[0] == FLOORS && key[1] == FLOORS }
+
+/// The namespace that a key is of.
+priv fn space_in(key: [u8]) -> [u8] { key[1..std.num.min(key.len, 1 + SPACE)] }
 
 priv fn State.is_deleted(s: State, key: [u8]) -> bool { is_below(s.floors, key) }
 
@@ -1451,7 +1480,7 @@ priv fn write_runs(state: std.sync.Mutex<State>, snapshot: Snapshot, options: Op
         m.runs.retain { r => !finished.contains(r.id) }
         for x in runs { m.runs.push(x) }
         m.logs = [LogPart { epoch, from: snapshot.log_from, upto: .None }]
-        m.floors = state.with { s => s.floors_needed(snapshot.floors, m.runs.view_of()) }
+        m.floors = state.with { s => s.floors_needed(snapshot.floors, m.runs.view_of(), options) }
     })?
     state.with { mut s => s.drops_floors(snapshot.floors) }
     let (from, upto) = state.with { mut s => s.trim_log(snapshot.log_from) }
@@ -1471,20 +1500,39 @@ priv fn State.finished_runs(mut s: State, floors: Map<Vec<u8>, Vec<u8>>, options
     for r in s.manifest.runs {
         if s.is_in_merge(r) && options.bug != .FinishedWhileMerged { continue }
         let .Some(x) = s.indexes.get_view(r.id) else { continue }
-        if s.is_one_group(r) && is_below(floors, x.last.view_of()) { out.push(r.id) }
+        let (first, last) = (x.blocks[0].first.view_of(), x.last.view_of())
+        if is_below(floors, last) && (s.is_one_group(r) || (space_in(first) == space_in(last) && has_end(floors, last))) { out.push(r.id) }
     }
     s.finished = out.clone()
     out
+}
+
+/// Whether `r` can have anything of a namespace.
+priv fn State.may_have_space(s: State, r: RunRef, space: [u8]) -> bool {
+    let .Some(x) = s.indexes.get_view(r.id) else { return true }
+    let (from, upto) = space_range(r.table, space)
+    for i in 0..x.blocks.len() {
+        if !is_before(x.blocks[i].first.view_of(), upto.view_of()) { return false }
+        let next = if i + 1 < x.blocks.len() { x.blocks[i + 1].first.view_of() } else { x.last.view_of() }
+        if is_before(from.view_of(), next) || next == from.view_of() { return true }
+    }
+    false
 }
 
 /// Which of `floors` have to be kept. Those of workers' tasks only say what is
 /// deleted, and there is one for each queue that ever was. Once no run can have
 /// anything of its group, such a floor has nothing to say: what comes later is all
 /// after it. Those of other tables also say how far a queue is done.
-priv fn State.floors_needed(s: State, floors: Vec<Vec<u8>>, runs: [RunRef]) -> Vec<Vec<u8>> {
+priv fn State.floors_needed(s: State, floors: Vec<Vec<u8>>, runs: [RunRef], options: Options) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     for f in floors {
         let group = group_in(f.view_of()).to_vec()
+        // All that a deleted namespace had is deleted by one of them.
+        if f[0] == FLOORS {
+            if options.bug != .EndForgotten && runs.any({ r => s.may_have_space(r, space_in(f.view_of())) }) { out.push(f.clone()) }
+            continue
+        }
+        if floors.contains(end_of(space_in(f.view_of()))) { continue }
         let is_needed = f[0] != temporal.server.persistence.tasks.TASKS || runs.any({ r => r.table == f[0] && !(s.indexes.get_view(r.id) is .Some(x) && !x.filter.may_have(group.view_of())) })
         if is_needed { out.push(f.clone()) }
     }
@@ -1786,6 +1834,7 @@ pub layer Records.InBucket(options: Options): Records needs { temporal.server.pe
     fn put(key: Vec<u8>, value: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .Some(value.clone()) }) } }
     fn delete(key: Vec<u8>) { state.with { mut s => s.change(Record { key: key.clone(), value: .None }) } }
     fn delete_before(key: Vec<u8>) { state.with { mut s => s.deletes_before(key) } }
+    fn delete_space(space: Vec<u8>) { state.with { mut s => s.deletes_before(end_of(space.view_of())) } }
     fn deleted_before(key: Vec<u8>) -> Option<Vec<u8>> { state.with { s => s.floors.get_cloned(group_in(key.view_of()).to_vec()) } }
     fn missed() -> Option<u64> {
         let (n, count) = state.with { mut s => let before = s.wanted.len(); (s.missed(), s.wanted.len() - before) }

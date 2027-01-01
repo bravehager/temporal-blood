@@ -2939,6 +2939,31 @@ open workflow is pinned to it. Stop its workers only then. `drainage_info` in
 `version_summaries` says how far it is. A test can check that this happens in
 time ([TESTING.md](TESTING.md#rainbow-deploys)).
 
+### Namespaces
+
+A client and its workers work in one namespace, `temporal_namespace`, and see
+nothing of the others. A server without a namespace of that name answers
+`NotFound`, "Namespace orders is not found.", and a worker stops.
+
+`temporal.Namespaces` manages them, and `Client.Live` provides it. As in the Rust
+SDK, its calls take the server's own requests:
+
+```blood
+temporal.Namespaces.register_namespace(temporal.api.workflowservice.v1.RegisterNamespaceRequest {
+    r#namespace: "orders", workflow_execution_retention_period: .Some(google.protobuf.Duration { seconds: 7 * 86_400 }),
+})?
+```
+
+| Call | |
+|---|---|
+| `register_namespace` | Makes one. It has to say how long closed workflows are kept, at least an hour |
+| `list_namespaces` | A page of them |
+| `update_namespace` | Changes what the request sets, such as the description or the retention |
+| `delete_namespace` | Deletes one with all its workflows. The name is free at once |
+| `temporal.Frontend.describe_namespace` | Describes one by its name or its ID |
+
+On a real server a change takes some seconds to reach every call.
+
 ## Payload codecs
 
 A payload codec changes every value that a program sends, and changes it back

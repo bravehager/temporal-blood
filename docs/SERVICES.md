@@ -52,6 +52,10 @@ Persistence is a separate interface for each owner, as in [Temporal's](https://g
 | `add_tasks` | Writes tasks alone, without a change to a run | `AddHistoryTasks` |
 | `tasks`, `complete_tasks` | Reads the tasks due in one queue of a shard, and deletes a range of finished ones | `GetHistoryTasks`, `RangeCompleteHistoryTasks` |
 | `shard`, `update_shard` | Reads what is stored of a [shard](#shards), and replaces it | `GetOrCreateShard`, `UpdateShard` |
+| `namespaces`, `namespace_record` | Reads what is stored of every namespace, or of one | `ListNamespaces`, `GetNamespace` |
+| `create_namespace`, `update_namespace`, `delete_namespace` | Makes, changes or removes one. The last also deletes all that is left of it here | `CreateNamespace`, `UpdateNamespace`, `DeleteNamespace` |
+
+All but those that find, make or change namespaces take a namespace's ID first, and so do the operations of the other two stores.
 
 A run's state and its tasks are written together. That is what makes the rest safe: once a workflow task is scheduled, the task that brings it to matching exists too, whatever crashes next.
 
@@ -71,7 +75,7 @@ A task that no longer matters usually stays until its turn comes. Temporal delet
 
 ### Shards
 
-History's runs are divided into shards, so that several hosts can share them. A workflow ID's hash says which shard it is in, and all its runs and their tasks are there too. Each shard has its own queues, and one owner.
+A namespace's runs are divided into shards, so that several hosts can share them. Each namespace has shards of its own, unlike in Temporal ([why](DESIGN.md#namespaces)). The hash of the namespace's ID and the workflow's says which shard it is in, and all its runs and their tasks are there too. Each shard has its own queues, and one owner.
 
 Whoever takes a shard raises its **range ID**. A write names the shard and the range ID it was made under, and the store refuses it if the shard has another one by now. So an owner that has lost its shard without knowing can't change anything. It learns it from the refusal, and forgets all it had in memory of the shard.
 

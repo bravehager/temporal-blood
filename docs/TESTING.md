@@ -675,7 +675,7 @@ Without it, the test fails with a message that names the attribute. It works in 
 A test with [`each_order`](#try-every-order-of-signals-and-updates) has a client of its own, and defines them as a program does:
 
 ```blood
-provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+provide { temporal.testing.WorkflowEnvironment, Desk.Live, Desk.Worker } {
     temporal.Client.add_search_attributes<OrderFields>()?
     ..
 }
@@ -689,7 +689,7 @@ A workflow with handlers can fail because of when a signal arrives. `each_order`
 test "no guest is lost" {
     let orders = temporal.testing.each_order()
     while orders.next() {
-        provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+        provide { temporal.testing.WorkflowEnvironment, Desk.Live, Desk.Worker } {
             let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
             let h = temporal.Client.start_workflow(party_workflow, true, id: "p", task_queue: "q")?
             orders.meanwhile(w)?      // the worker may do any number of tasks here
@@ -702,6 +702,8 @@ test "no guest is lost" {
     }
 }
 ```
+
+`WorkflowEnvironment` is a Temporal server in the test's process, a worker, and a clock that the test moves. The server has the namespace `default`, and never deletes a closed workflow for its age, however far the clock moves.
 
 Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for its `outcome()` after `finish`. [update_orders_tests.blood](../tests/update_orders_tests.blood) crosses updates with signals, a cancel and a termination.
 
@@ -854,6 +856,8 @@ blood test tests -k 'deleting workflows under faults' --seeds 0:250   # 2000 run
 
 It has the same two tests of the checks, with the planted bugs in `deletion_bugs`.
 
+Another test has every run go by itself ten seconds after it closed, under the same faults: while its parent waits to hear of its end, after a reset made another from it, or as the server restarts. `tests/namespace_life_tests.blood` has what else may refer to such a run: a query, a reset, a schedule and a batch operation.
+
 ### Activities that clients start
 
 `tests/standalone_sim.blood` has clients that start activities without a workflow under three IDs, again and again, with every ID policy, and then cancel, terminate, finish and delete them. Their workers fail, hang and die. The faults, shards and hosts are those of parents and children. Every run is checked for these:
@@ -927,6 +931,12 @@ blood test tests -k 'worker deployment under faults' --seeds 0:250   # 2000 runs
 ```
 
 It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
+
+### Namespaces
+
+`tests/namespaces_sim.blood` has clients and workers of three namespaces on one server. They use the same three workflow IDs, two task queues, schedule, deployment, batch jobs and search attribute on purpose. Each has to see what it would see alone: the run is played again for each of them, on a server where the other two do nothing, and every answer is compared, with the random IDs numbered as they come. In between time passes and the server restarts, and now and then somebody answers with a token from another namespace. It also runs in SQLite, over three servers that share a file.
+
+Another test plants twelve mistakes, each a namespace left out of one key: of the current runs, the history, each queue, matching's tasks and so on. All are found within a few runs. `tests/namespace_scenarios.blood` has the calls that manage namespaces, and what each other call says of an unknown one. A real server's answers are recorded in `tests/fixtures/namespaces`.
 
 ### The worker's loops
 
