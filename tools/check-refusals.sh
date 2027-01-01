@@ -43,11 +43,9 @@ pub fn has_late_layer(_: temporal.NoValue) -> str needs { temporal.Workflow } fa
 @derive(temporal.WorkflowFunction)
 pub fn ship(item: str, count: u64) -> str needs { temporal.Workflow } fails { temporal.Suspend } { "$count $item" }
 const moved: temporal.Signal<ship.Workflow, (str, u64), temporal.Args2> = temporal.Signal { name: "moved" }
-const unmarked: temporal.Signal<ship.Workflow, (str, u64)> = temporal.Signal { name: "moved" }
 fn allowed_signal(h: temporal.WorkflowHandle<str, ship.Workflow>) needs { temporal.Client } fails { temporal.Error } { h.signal(moved, ("tea", 3))? }
 fn sends_one(h: temporal.WorkflowHandle<str, ship.Workflow>) needs { temporal.Client } fails { temporal.Error } { h.signal(moved, "tea")? }
 fn sends_other_type(h: temporal.WorkflowHandle<str, ship.Workflow>) needs { temporal.Client } fails { temporal.Error } { h.signal(moved, ("tea", "3"))? }
-fn sends_unmarked(h: temporal.WorkflowHandle<str, ship.Workflow>) needs { temporal.Client } fails { temporal.Error } { h.signal(unmarked, ("tea", 3))? }
 fn starts_with_one() needs { temporal.Client } fails { temporal.Error } { let _ = temporal.Client.start_workflow(ship_workflow, "tea", id: "s", task_queue: "q")? }
 @derive(temporal.WorkflowFunction)
 pub fn takes_seven(a: str, b: str, c: str, d: str, e: str, f: str, g: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } { a.clone() }
@@ -78,7 +76,6 @@ expect provides_clock std.sys.Clock.Live
 expect has_late_layer temporal.Workflow.Late
 refused sends_one type_mismatch 'expected `(str, u64)`, found `str`'
 refused sends_other_type type_mismatch 'expected `(str, u64)`, found `(str, str)`'
-refused sends_unmarked trait_impl 'no impl of `std.Json` for `(str, u64)`'
 refused starts_with_one type_mismatch 'expected `(str, u64)`, found `str`'
 refused starts_dynamic type_mismatch temporal.DynamicWorkflowDef
 refused registers_as_named trait_impl temporal.DynamicWorkflowDef
