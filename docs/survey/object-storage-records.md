@@ -45,7 +45,7 @@ For a workflow with 10 activities in turn:
 | The same without merging | 53 KB, measured before visibility was in it | |
 | PUTs, the same load | 7.2 to 7.4, measured | 6.9, measured |
 | GETs and bytes read, the same load | 0.3 and 28 KB, measured. All of it is merging | |
-| How long one takes there, median and 99th percentile | 1.6 to 1.7 s and 2.1 to 3.0 s in six runs, measured | |
+| How long one takes there, median and 99th percentile | 1.6 to 1.7 s and 2.1 to 3.2 s in six runs, measured | |
 | Sent with a bucket close by, so that hardly any commits share an object | 75 KB in 28 PUTs, measured | 1,359 KB in 32 PUTs, measured |
 | As fast as it goes, 20 at a time, a bucket close by | 135 workflows a second, 56 KB each, measured | 60 a second, 712 KB each, measured |
 | Over an hour, with more merging | 82 KB, modeled | not measured |
