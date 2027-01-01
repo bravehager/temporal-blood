@@ -932,6 +932,10 @@ blood test tests -k 'worker deployment under faults' --seeds 0:250   # 2000 runs
 
 It has the same two tests of the checks, with the planted bugs in `deployment_bugs`. One bug needs a partition that is behind at just the right moment, and `tests/version_routing_tests.blood` brings that about. Its other tests, and those in `tests/version_override_tests.blood`, run the same stories on our server and on a real one.
 
+### Waiting calls
+
+`tests/waiting_calls_tests.blood` has clients wait over gRPC for a run that ends in each possible way: also by a reset, by its deletion, and with its namespace, whose name somebody takes again at once. Each has to hear of it in time. Another test counts how often the server reads the runs that are waited for while it does other work, rather than how long that takes. With the planted bug `ChangeUnnoticed` a client hears nothing, and that has to be caught.
+
 ### Namespaces
 
 `tests/namespaces_sim.blood` has clients and workers of three namespaces on one server. They use the same three workflow IDs, two task queues, schedule, deployment, batch jobs and search attribute on purpose. Each has to see what it would see alone: the run is played again for each of them, on a server where the other two do nothing, and every answer is compared, with the random IDs numbered as they come. In between time passes and the server restarts, and now and then somebody answers with a token from another namespace. It also runs in SQLite, over three servers that share a file.

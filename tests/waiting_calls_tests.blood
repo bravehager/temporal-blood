@@ -1,0 +1,282 @@
+/// Clients that wait for a run over gRPC: each is answered in time, however what it
+/// waits for ends, and the server looks at a run again only once it has changed. What
+/// a real server answers when a namespace is deleted is in docs/DESIGN.md.
+namespace temporal.tests.waiting_calls_tests
+
+priv layer Connected = { http.LiteralLookup, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled, std.tasks.PoolTasks }
+
+/// How much faster the server's wall clock runs. The waits themselves are measured by
+/// the other one.
+priv const HASTE: i64 = 20
+
+priv layer Clock.Hasty(since: std.time.Timestamp): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: since.ns + (std.sys.Clock.wall().ns - since.ns) * HASTE } }
+    ..
+}
+
+/// What a test sees of the server's reads of runs, and does to them.
+priv shareable service Reads {
+    /// Notes a read of run `run_id`. False if it is to fail.
+    fn note(run_id: str, has_closed: bool) -> bool;
+    /// How often that run was read.
+    fn count(run_id: str) -> u64;
+}
+
+priv struct Noted { by_run: Map<str, u64> = Map.new(), failed: u64 = 0 }
+priv fn none_noted() -> std.sync.Mutex<Noted> { std.sync.Mutex.new(Noted {}) }
+
+/// The first `failures` reads of runs that have closed fail.
+priv layer Reads.Counted(failures: u64): Reads {
+    let noted: std.sync.Mutex<Noted> = none_noted()
+    fn note(run_id: str, has_closed: bool) -> bool {
+        noted.with { mut n =>
+            n.by_run.insert(run_id.clone(), (n.by_run.lookup(run_id) ?? 0) + 1)
+            let fails_now = has_closed && n.failed < failures
+            if fails_now { n.failed += 1 }
+            !fails_now
+        }
+    }
+    fn count(run_id: str) -> u64 { noted.with { mut n => n.by_run.lookup(run_id) ?? 0 } }
+}
+
+priv layer Executions.Watched: temporal.server.persistence.executions.Executions needs { temporal.server.persistence.executions.Executions, Reads } {
+    fn load(namespace_id: str, run_id: str) -> temporal.server.persistence.executions.MutableState fails { temporal.server.persistence.executions.Executions.Error } {
+        let state = temporal.server.persistence.executions.Executions.load(namespace_id, run_id)?
+        if !Reads.note(run_id, state.status != .Running) { fail temporal.server.persistence.executions.Executions.Error.Unavailable { message: "the disk is away" } }
+        state
+    }
+    ..
+}
+
+priv fn rest(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+
+/// `f` of a connection of its own.
+priv fn with_client<T>(port: u16, f: (mut temporal.api.workflowservice.v1.WorkflowServiceClient) -> Result<T, grpc.Status>) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let c = temporal.api.workflowservice.v1.WorkflowServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?)
+    defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
+    f(mut c)?
+}
+
+/// For a call of a client that waits for so many milliseconds. By default that is
+/// far longer than any should have to.
+priv fn patience(ms: u64 = 10_000) -> grpc.CallOptions { grpc.CallOptions { deadline: .Timeout { ns: ms * 1_000_000 } } }
+
+priv fn run_of(id: str, run_id: str = "") -> Option<temporal.api.common.v1.WorkflowExecution> { .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run_id.clone() }) }
+
+priv fn start(mut c: temporal.api.workflowservice.v1.WorkflowServiceClient, name: str, id: str, timeout: i64 = 0) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    c.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        r#namespace: name.clone(), workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: temporal.internal.task_queue("q"), request_id: "r",
+        workflow_run_timeout: if timeout == 0 { .None } else { .Some(google.protobuf.Duration { seconds: timeout }) },
+    })?.run_id
+}
+
+/// Answers the next workflow task as a worker.
+priv fn work(mut c: temporal.api.workflowservice.v1.WorkflowServiceClient, name: str, commands: Vec<temporal.api.command.v1.Command>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let task = c.poll_workflow_task_queue_with(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { r#namespace: name.clone(), task_queue: temporal.internal.task_queue("q") }, patience())?
+    let _ = c.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { r#namespace: name.clone(), task_token: task.task_token, commands: commands.clone() })?
+}
+
+/// The event that closes the run, as soon as there is one.
+priv fn wait_for_close(port: u16, name: str, id: str, run_id: str, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let r = with_client(port) { mut c => try c.get_workflow_execution_history_with(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { r#namespace: name.clone(), execution: run_of(id, run_id), wait_new_event: true, history_event_filter_type: .CloseEvent }, patience(ms)) }?
+    std.text.join(["${e.event_type}".replace("EventType.WorkflowExecution", "") for e in (r.history ?? temporal.api.history.v1.History {}).events], " ")
+}
+
+priv fn register(mut c: temporal.api.workflowservice.v1.WorkflowServiceClient, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
+    let _ = c.register_namespace(temporal.api.workflowservice.v1.RegisterNamespaceRequest { r#namespace: name.clone(), workflow_execution_retention_period: .Some(google.protobuf.Duration { seconds: 86_400 }) })?
+}
+
+priv fn delete_namespace(port: u16, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let o = temporal.api.operatorservice.v1.OperatorServiceClient.new(grpc.Channel.open(grpc.ChannelConfig.cleartext("127.0.0.1", port)?.with_private_ips())?)
+    defer temporal.api.operatorservice.v1.OperatorServiceClient.close(move o)
+    let _ = o.delete_namespace(temporal.api.operatorservice.v1.DeleteNamespaceRequest { r#namespace: name.clone() })?
+}
+
+/// How a run that somebody waits for can end.
+@derive(Copy, Eq, Show) priv enum End { Completed, Terminated, TimedOut, ContinuedAsNew, Reset, Deleted, NamespaceDeleted, NamespaceReplaced }
+
+priv const ENDS: [End; 8] = [.Completed, .Terminated, .TimedOut, .ContinuedAsNew, .Reset, .Deleted, .NamespaceDeleted, .NamespaceReplaced]
+
+/// Runs "w" in a namespace of its own, and ends it while a client waits for that.
+/// What the client hears.
+priv fn told(port: u16, end: End, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+    let name = "n-$end"
+    let run_id = with_client(port) { mut c => try { register(mut c, name)?; let id = start(mut c, name, "w", if end == .TimedOut { HASTE } else { 0 })?; if end == .Reset { work(mut c, name, [])? }; id } }?
+    scope {
+        let waiter = fork { wait_for_close(port, name, "w", run_id, ms)? }
+        rest(300)
+        let went = try with_client(port) { mut c => try {
+            match end {
+                .Completed => work(mut c, name, [temporal.tests.complete()])?,
+                .Terminated => { let _ = c.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { r#namespace: name.clone(), workflow_execution: run_of("w") })? },
+                .TimedOut => {},
+                .ContinuedAsNew => work(mut c, name, [temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }])?,
+                .Reset => { let _ = c.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { r#namespace: name.clone(), workflow_execution: run_of("w", run_id), workflow_task_finish_event_id: 4, request_id: "again" })? },
+                .Deleted => { let _ = c.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { r#namespace: name.clone(), workflow_execution: run_of("w") })? },
+                .NamespaceDeleted => delete_namespace(port, name)?,
+                // Its name is another's by the time that it is emptied.
+                .NamespaceReplaced => { delete_namespace(port, name)?; register(mut c, name)?; let _ = start(mut c, name, "w")? },
+            }
+        } }
+        let said = waiter.join()
+        went?
+        said?
+    }
+}
+
+/// `f` of our server over gRPC, on a clock in haste.
+priv fn on_ours<T>(f: (u16) -> Result<T, grpc.Status>) -> T needs { temporal.server.Bugs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status, std.sys.IoError } {
+    provide { temporal.server.Persistence.Memory } { on_stores(f)? }
+}
+
+priv fn on_stores<T>(f: (u16) -> Result<T, grpc.Status>) -> T needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Commits, temporal.server.Bugs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { provide { Clock.Hasty(std.sys.Clock.wall()), temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.ColdReads.None } { temporal.server.serve_grpc(listener, stop) catch { temporal.server.Unsaved { message, .. } => fail std.sys.io_of(std.os.EIO, message), _ => ? } } }
+        let went = f(port)
+        stop.cancel()
+        server.join()?
+        went?
+    }
+}
+
+priv fn hear_all(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+    scope {
+        let all = [fork { told(port, ENDS[i])? } for i in 0..ENDS.len()]
+        let heard: Vec<Result<str, grpc.Status>> = []
+        for t in move all { heard.push(t.join()) }
+        [h.clone()? for h in heard]
+    }
+}
+
+@timeout(ms: 30_000)
+test "who waits for a run hears of its end, however it ends" {
+    provide { Connected, temporal.server.Bugs.None } {
+        let said = on_ours { port => try hear_all(port) }?
+        std.test.assert_eq("what they heard: $said", said, ["Completed", "Terminated", "TimedOut", "ContinuedAsNew", "Terminated", "Terminated", "Terminated", "Terminated"])
+    }
+}
+
+test "a waiting client that isn't told of a change is found" {
+    provide { Connected, temporal.server.Bugs.Planted(.ChangeUnnoticed) } {
+        let said = on_ours { port => .Ok(try told(port, .Terminated, 1_500)) }?
+        assert said is .Err(grpc.Status { code: .DeadlineExceeded, .. })
+    }
+}
+
+/// What the clients hear that wait for other things in a namespace, "n", that is
+/// deleted.
+priv fn hear_deletion(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+    let (run_id, seen) = with_client(port) { mut c => try {
+        register(mut c, "n")?
+        for id in ["updated", "queried"] { let _ = start(mut c, "n", id)? }
+        let run_id = c.start_activity_execution(temporal.api.workflowservice.v1.StartActivityExecutionRequest { r#namespace: "n", activity_id: "a", activity_type: .Some(temporal.api.common.v1.ActivityType { name: "t" }), task_queue: temporal.internal.task_queue("a"), request_id: "r", start_to_close_timeout: .Some(google.protobuf.Duration { seconds: 5_000 }) })?.run_id
+        let seen = c.describe_activity_execution(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { r#namespace: "n", activity_id: "a", run_id: run_id.clone() })?.long_poll_token
+        (run_id, seen)
+    } }?
+    scope {
+        let end = fork { with_client(port) { mut c => try c.poll_activity_execution_with(temporal.api.workflowservice.v1.PollActivityExecutionRequest { r#namespace: "n", activity_id: "a", run_id: run_id.clone() }, patience()) }? }
+        let change = fork { with_client(port) { mut c => try c.describe_activity_execution_with(temporal.api.workflowservice.v1.DescribeActivityExecutionRequest { r#namespace: "n", activity_id: "a", run_id: run_id.clone(), long_poll_token: seen.clone() }, patience()) }? }
+        let update = fork { with_client(port) { mut c => try c.update_workflow_execution_with(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { r#namespace: "n", workflow_execution: run_of("updated"), request: .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { update_id: "u" }), input: .Some(temporal.api.update.v1.Input { name: "u" }) }) }, patience()) }? }
+        let query = fork { with_client(port) { mut c => try c.query_workflow_with(temporal.api.workflowservice.v1.QueryWorkflowRequest { r#namespace: "n", execution: run_of("queried"), query: .Some(temporal.api.query.v1.WorkflowQuery { query_type: "q" }) }, patience()) }? }
+        let poll = fork { with_client(port) { mut c => try c.poll_workflow_task_queue_with(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { r#namespace: "n", task_queue: temporal.internal.task_queue("empty") }, patience()) }? }
+        let activity_poll = fork { with_client(port) { mut c => try c.poll_activity_task_queue_with(temporal.api.workflowservice.v1.PollActivityTaskQueueRequest { r#namespace: "n", task_queue: temporal.internal.task_queue("empty") }, patience()) }? }
+        rest(300)
+        let went = try delete_namespace(port, "n")
+        let said = [
+            match end.join() { .Ok(r) => "terminated: ${r.outcome is .Some(_)}", .Err(e) => "$e" },
+            match change.join() { .Ok(r) => "${(r.info ?? temporal.api.activity.v1.ActivityExecutionInfo {}).status}", .Err(e) => "$e" },
+            match update.join() { .Ok(_) => "updated", .Err(e) => e.message.clone() },
+            match query.join() { .Ok(_) => "answered", .Err(e) => e.message.split(":")[0].clone() },
+            match poll.join() { .Ok(r) => "a task: ${!r.task_token.is_empty()}", .Err(e) => "$e" },
+            match activity_poll.join() { .Ok(r) => "a task: ${!r.task_token.is_empty()}", .Err(e) => "$e" },
+        ]
+        went?
+        said
+    }
+}
+
+@timeout(ms: 30_000)
+test "whatever a client waits for in a namespace that is deleted, it is answered" {
+    provide { Connected, temporal.server.Bugs.None } {
+        let said = on_ours { port => try hear_deletion(port) }?
+        std.test.assert_eq("what they heard: $said", said, ["terminated: true", "ActivityExecutionStatus.Terminated", "workflow update was aborted by closing workflow", "workflow execution not found", "a task: false", "a task: false"])
+    }
+}
+
+/// `f` of our server on a bucket, which has hardly anything else in memory.
+priv fn on_bucket<T>(f: (u16) -> Result<T, grpc.Status>) -> T needs { temporal.server.Bugs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { provide { Clock.Hasty(std.sys.Clock.wall()), temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc, temporal.server.persistence.objects.Objects.Memory } { temporal.tests.serve_on_bucket(listener, stop)? } }
+        let went = f(port)
+        stop.cancel()
+        server.join()?
+        went?
+    }
+}
+
+@timeout(ms: 30_000)
+test "whatever a client waits for in a namespace that is deleted, it is answered from a bucket too" {
+    provide { Connected, temporal.server.Bugs.None } {
+        let said = on_bucket { port => try hear_deletion(port) }?
+        std.test.assert_eq("what they heard: $said", said, ["terminated: true", "ActivityExecutionStatus.Terminated", "workflow update was aborted by closing workflow", "workflow execution not found", "a task: false", "a task: false"])
+    }
+}
+
+@timeout(ms: 30_000)
+test "who waits for a run hears of its end from a bucket too" {
+    provide { Connected, temporal.server.Bugs.None } {
+        let said = on_bucket { port => try hear_all(port) }?
+        std.test.assert_eq("what they heard: $said", said, ["Completed", "Terminated", "TimedOut", "ContinuedAsNew", "Terminated", "Terminated", "Terminated", "Terminated"])
+    }
+}
+
+/// How many wait, and how many runs the server starts and ends meanwhile.
+priv const WAITERS: u64 = 20
+priv const OTHERS: u64 = 300
+
+/// The most that the server read any of the runs that are waited for.
+priv fn most_reads(port: u16) -> u64 needs { Reads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+    let runs = with_client(port) { mut c => try { [start(mut c, "default", "w-$i")? for i in 0..WAITERS] } }?
+    scope {
+        let all = [fork { wait_for_close(port, "default", "w-$i", runs[i])? } for i in 0..WAITERS]
+        rest(300)
+        let went = try with_client(port) { mut c => try {
+            for i in 0..OTHERS + WAITERS {
+                let id = if i < OTHERS { "other-$i" } else { "w-${i - OTHERS}" }
+                if i < OTHERS { let _ = start(mut c, "default", id)? }
+                let _ = c.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { r#namespace: "default", workflow_execution: run_of(id) })?
+            }
+        } }
+        let heard: Vec<Result<str, grpc.Status>> = []
+        for t in move all { heard.push(t.join()) }
+        went?
+        for h in heard { let _ = h.clone()? }
+        let most: u64 = 0
+        for i in 0..WAITERS { most = std.num.max(most, Reads.count(runs[i])) }
+        most
+    }
+}
+
+@timeout(ms: 30_000)
+test "the server looks at a run that is waited for only when it has changed" {
+    provide { Connected, temporal.server.Bugs.None, temporal.server.Persistence.Memory, Reads.Counted(0), Executions.Watched } {
+        let most = on_stores { port => try most_reads(port) }?
+        std.test.assert_eq("$most reads of one run while $OTHERS others changed", most < 20, true)
+    }
+}
+
+@timeout(ms: 30_000)
+test "a look that fails is made again" {
+    provide { Connected, temporal.server.Bugs.None, temporal.server.Persistence.Memory, Reads.Counted(50), Executions.Watched } {
+        let said = on_stores { port => try told(port, .Terminated) }?
+        std.test.assert_eq("the client heard", said, "Terminated")
+    }
+}
