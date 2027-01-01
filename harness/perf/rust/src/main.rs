@@ -17,8 +17,11 @@
 //!         how a server does with more than it can take (`flood.rs`)
 //!     temporal-perf-rust pulse ADDRESS,... NAMESPACE,... SECONDS
 //!         what clients see while something happens to the servers (`pulse.rs`)
+//!     temporal-perf-rust audit ADDRESS,... NAMESPACE,... QUEUE CLIENTS SECONDS
+//!         whether servers keep their promises whatever happens to them (`audit.rs`)
 //!     temporal-perf-rust replay ADDRESS WORKFLOW_ID ROUNDS FILE
 #![allow(unreachable_pub)]
+mod audit;
 mod flood;
 mod pulse;
 use std::{
@@ -50,6 +53,11 @@ impl Acts {
     #[activity(name = "echo")]
     pub async fn echo(_ctx: ActivityContext, text: String) -> Result<String, ActivityError> {
         Ok(text)
+    }
+    /// `audit` does it without an SDK.
+    #[activity(name = "confirm")]
+    pub async fn confirm(_ctx: ActivityContext, name: String) -> Result<String, ActivityError> {
+        Ok(name)
     }
 }
 
@@ -173,6 +181,23 @@ async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args[0] == "pulse" {
         return pulse::run(&args[1], &args[2], args[3].parse()?).await;
+    }
+    if args[0] == "audit" {
+        // So that a broken promise isn't taken for a checker that couldn't run.
+        std::process::exit(match audit::run(&args[1..]).await {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(e) => {
+                eprintln!("{e:?}");
+                2
+            }
+        });
+    }
+    if args[0] == "audit-read" {
+        std::process::exit(if audit::read(&args[1], &args[2], &args[3]).await? { 0 } else { 1 });
+    }
+    if args[0] == "audit-worker" {
+        return audit::work(&args[1], &args[2]).await;
     }
     let c = client(&args[1]).await?;
     match args[0].as_str() {
