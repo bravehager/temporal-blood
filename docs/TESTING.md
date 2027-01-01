@@ -942,6 +942,10 @@ It has the same two tests of the checks, with the planted bugs in `deployment_bu
 
 Another test plants twelve mistakes, each a namespace left out of one key: of the current runs, the history, each queue, matching's tasks and so on. All are found within a few runs. `tests/namespace_scenarios.blood` has the calls that manage namespaces, and what each other call says of an unknown one. A real server's answers are recorded in `tests/fixtures/namespaces`.
 
+### Endpoints
+
+`tests/endpoint_scenarios.blood` has the calls that manage Nexus endpoints, and a real server's answers are in `tests/fixtures/endpoints`. `tests/endpoint_store_tests.blood` does the same to the store in memory and to the one in a file.
+
 ### The worker's loops
 
 The simulations above call the server for their workers, one step at a time. So they never enter the loops a real worker runs (`pkg/temporal/run.blood`): polling, retrying, reading long histories in pages, running workflow tasks and activities at once, and stopping. `tests/worker_sim.blood` does. It runs two real workers as Blood tasks, against the same in-memory server and faults, and replaces each with a new one now and then. In most runs the server also can't be reached for a while.

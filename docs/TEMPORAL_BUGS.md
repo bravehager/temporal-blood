@@ -20,6 +20,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A client may not hear how a deleted activity ended](#a-client-may-not-hear-how-a-deleted-activity-ended) | none found |
 | [A deployment's change may name the wrong version as the one before](#a-deployments-change-may-name-the-wrong-version-as-the-one-before) | none found |
 | [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
+| [A change to an endpoint loses what it should keep](#a-change-to-an-endpoint-loses-what-it-should-keep) | not looked for |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
@@ -248,6 +249,23 @@ Nor does a query find a text with a quote or a backslash in it. For a worker on 
 **Cause.** A query is only parsed before the workers are looked at. The rest is checked for each worker, and `buildQueryPredicate` (`service/matching/workers/registry_impl.go`) takes an error there for a no. The comment above `newWorkerQueryEngine` says that a query that isn't supported is an error. A text is compared as the parser writes it, which is with its escapes (`ExtractStringValue` in `common/sqlquery`).
 
 **How we found it.** By asking a real server the same queries as ours (`tests/workers_tests.blood`).
+
+## A change to an endpoint loses what it should keep
+
+Seen on v1.33.0. These are four mistakes in the calls that manage Nexus endpoints:
+
+1. An update takes away the time at which the endpoint was made. From then on, `created_time` is unset.
+2. An update can give an endpoint the name of another. Both then have it, though a name is meant to be unique. Making a second one with that name is refused.
+3. After an endpoint got another name, nobody can make one with the name that it had. `CreateNexusEndpoint` fails with `AlreadyExists`, although no list has it.
+4. `DeleteNexusEndpoint` needs a version above 0, but deletes the endpoint whatever version it has.
+
+`temporal operator nexus endpoint update` shows the first. It can't change a name, so the second and the third need a request of one's own.
+
+**Cause.** `UpdateNexusEndpoint` (`service/matching/nexus_endpoint_client.go`) makes a new record without `CreatedTime`. It doesn't look for the new name in `endpointsByName`, and doesn't take the old one out. `Delete` (`service/frontend/nexus_endpoint_client.go`) doesn't pass the version on.
+
+Our server copies all but the third.
+
+**How we found it.** By asking a real server the same as ours (`tests/endpoint_tests.blood`).
 
 ## The Rust SDK hides the last worker of an activity
 

@@ -1,0 +1,85 @@
+/// `Endpoints` on SQLite: the `nexus_endpoints` table of Temporal's SQL store, and
+/// `nexus_endpoints_partition_status`, which has the table's version
+/// (schema/sqlite/v3/temporal). It can use the same file as the other stores.
+namespace temporal.server.sqlite.endpoints
+
+priv const ENCODING: str = "Proto3"
+
+priv fn schema() -> str {
+    """
+    CREATE TABLE IF NOT EXISTS nexus_endpoints (id TEXT NOT NULL, data BLOB NOT NULL, data_encoding TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (id));
+    CREATE TABLE IF NOT EXISTS nexus_endpoints_partition_status (id INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (id));
+    """
+}
+
+priv fn sql_err(e: bsqlite.Error) -> temporal.server.persistence.endpoints.Endpoints.Error { temporal.server.persistence.endpoints.Endpoints.Error.Unavailable { message: "sqlite: $e" } }
+priv fn corrupt() -> temporal.server.persistence.endpoints.Endpoints.Error { temporal.server.persistence.endpoints.Endpoints.Error.Unavailable { message: "corrupt record: undecodable endpoint" } }
+
+priv fn exec(mut db: bsqlite.Database, sql: str, move params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    let _ = db.exec_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+}
+priv fn query(mut db: bsqlite.Database, sql: str, move params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    db.query_params(sql, params.view_of()) catch { e => fail sql_err(e) }
+}
+
+priv fn int(v: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(v) }
+priv fn txt(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+priv fn cell_int(r: bsqlite.RowSet, row: u64, col: u64) -> i64 { if r.cell(row, col) is .Some(.Int(v)) { v } else { 0 } }
+priv fn cell_blob(r: bsqlite.RowSet, row: u64, col: u64) -> Vec<u8> { if r.cell(row, col) is .Some(.Blob(b)) { b.clone() } else { [] } }
+
+priv fn table_version(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    let rows = query(mut db, "SELECT version FROM nexus_endpoints_partition_status WHERE id = 0", [])?
+    if rows.len() == 0 { 0 } else { cell_int(rows, 0, 0).to_u64() }
+}
+
+priv fn sqlite_table(mut db: bsqlite.Database) -> temporal.server.persistence.endpoints.Table needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    let t = temporal.server.persistence.endpoints.Table { version: table_version(mut db)? }
+    let rows = query(mut db, "SELECT data, version FROM nexus_endpoints ORDER BY id", [])?
+    for i in 0..rows.len() { t.endpoints.push(temporal.server.persistence.endpoints.Endpoint.from_record(cell_blob(rows, i, 0), cell_int(rows, i, 1)) ?? fail corrupt()) }
+    t
+}
+
+/// Runs `change` and raises the table's version, both or neither.
+priv fn changing(mut db: bsqlite.Database, known: u64, change: (mut bsqlite.Database) -> Result<(), temporal.server.persistence.endpoints.Endpoints.Error>) needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    exec(mut db, "SAVEPOINT w", [])?
+    errdefer rollback(mut db)
+    temporal.server.persistence.endpoints.check_table(table_version(mut db)?, known)?
+    change(mut db)?
+    exec(mut db, "INSERT OR REPLACE INTO nexus_endpoints_partition_status (id, version) VALUES (0, ?)", [int(known.to_i64() + 1)])?
+    exec(mut db, "RELEASE w", [])?
+}
+
+priv fn rollback(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _ = try db.exec("ROLLBACK TO w")
+    let _ = try db.exec("RELEASE w")
+}
+
+priv fn sqlite_put(mut db: bsqlite.Database, known: u64, e: temporal.server.persistence.endpoints.Endpoint) needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    let rows = query(mut db, "SELECT version FROM nexus_endpoints WHERE id = ?", [txt(e.id)])?
+    temporal.server.persistence.endpoints.check_put(table_version(mut db)?, known, if rows.len() == 0 { .None } else { .Some(cell_int(rows, 0, 0)) }, e.version)?
+    let row: Vec<bsqlite.OwnedVal> = [txt(e.id), bsqlite.OwnedVal.blob(e.to_record().view_of()), txt(ENCODING), int(e.version + 1)]
+    changing(mut db, known) { mut d => try exec(mut d, "INSERT OR REPLACE INTO nexus_endpoints (id, data, data_encoding, version) VALUES (?, ?, ?, ?)", row.clone()) }?
+}
+
+priv fn sqlite_delete(mut db: bsqlite.Database, known: u64, id: str) needs { std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    if query(mut db, "SELECT 1 FROM nexus_endpoints WHERE id = ?", [txt(id)])?.len() == 0 {
+        temporal.server.persistence.endpoints.check_table(table_version(mut db)?, known)?
+        fail .NotFound { id: id.clone() }
+    }
+    changing(mut db, known) { mut d => try exec(mut d, "DELETE FROM nexus_endpoints WHERE id = ?", [txt(id)]) }?
+}
+
+/// The connection, once it has this store's tables.
+priv fn opened() -> std.sync.Shared<std.sync.Mutex<bsqlite.Database>> needs { temporal.server.sqlite.Connection } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    temporal.server.sqlite.Connection.exec(schema()) catch { e => fail sql_err(e) }
+    temporal.server.sqlite.Connection.share()
+}
+
+/// `Endpoints` in the file that `Connection` has open.
+pub layer temporal.server.sqlite.Endpoints: temporal.server.persistence.endpoints.Endpoints needs { temporal.server.sqlite.Connection, std.sys.Fs } fails { temporal.server.persistence.endpoints.Endpoints.Error } {
+    let db: std.sync.Shared<std.sync.Mutex<bsqlite.Database>> = opened()?
+    defer temporal.server.sqlite.release(move db)
+    fn table() -> temporal.server.persistence.endpoints.Table fails { temporal.server.persistence.endpoints.Endpoints.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_table(mut d)? } }
+    fn put(table_version: u64, endpoint: temporal.server.persistence.endpoints.Endpoint) fails { temporal.server.persistence.endpoints.Endpoints.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_put(mut d, table_version, endpoint)? } }
+    fn delete(table_version: u64, id: str) fails { temporal.server.persistence.endpoints.Endpoints.Error } { std.sync.Shared.with_mutex(db) { mut d => sqlite_delete(mut d, table_version, id)? } }
+}

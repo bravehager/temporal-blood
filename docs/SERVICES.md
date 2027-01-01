@@ -107,6 +107,16 @@ How many shards there are is decided once, when the database is new. Temporal ke
 
 Finished tasks are deleted in ranges here too, about every 15 seconds. Temporal also notes how far each partition has been read. We don't, for the same reason as in history.
 
+### Endpoints, for matching
+
+| Operation | What it does | In Temporal |
+|---|---|---|
+| `table` | Reads every Nexus endpoint, and the version of the table | `ListNexusEndpoints` |
+| `put` | Adds or replaces one | `CreateOrUpdateNexusEndpoint` |
+| `delete` | Deletes one | `DeleteNexusEndpoint` |
+
+Endpoints belong to the whole server, not to a namespace. A write names the version of the table that it knows, and raises it. So no write is made by somebody who hasn't seen all the others.
+
 ### Records, for visibility
 
 | Operation | What it does | Temporal's |
@@ -189,7 +199,7 @@ Each service is a package, and Blood refuses code that uses a package its `packa
 | Package | Holds | May use |
 |---|---|---|
 | `temporal.server.api` | The interfaces between services, and Temporal's records | nothing below |
-| `temporal.server.persistence.executions`, `.tasks`, `.visibility` | One store each, in memory | `api` |
+| `temporal.server.persistence.executions`, `.tasks`, `.endpoints`, `.visibility` | One store each, in memory | `api` |
 | `temporal.server.sqlite` | The same stores in an SQLite file, and the connection to it, which they share | `api`, `persistence` |
 | `temporal.server.history` | Runs, history's queues, queries, updates | `api`, `persistence.executions` |
 | `temporal.server.matching` | Partitions, forwarding, polls, `Dispatch` | `api`, `persistence.tasks` |

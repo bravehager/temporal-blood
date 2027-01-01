@@ -1,0 +1,205 @@
+/// Nexus endpoints: the calls that manage them, as in Temporal's
+/// service/frontend/nexus_endpoint_client.go and
+/// service/matching/nexus_endpoint_client.go.
+///
+/// The server keeps all of them in memory once it has read them, as Temporal's
+/// matching does. After a write that failed it reads them again, since that may
+/// have been made all the same.
+namespace temporal.server
+
+/// `limit.endpointNameMaxLength`.
+priv const MAX_ENDPOINT_NAME: u64 = 200
+/// `limit.endpointExternalURLMaxLength`.
+priv const MAX_ENDPOINT_URL: u64 = 4 * 1024
+/// `limit.endpointDescriptionMaxSize`, of the whole payload.
+priv const MAX_ENDPOINT_DESCRIPTION: u64 = 20_000
+/// `limit.endpointListDefaultPageSize` and `limit.endpointListMaxPageSize`.
+priv const ENDPOINT_PAGE: u64 = 100
+priv const MAX_ENDPOINT_PAGE: u64 = 1_000
+/// What a name has to look like, as Temporal's message has it.
+priv const ENDPOINT_NAME: str = r#""^[a-zA-Z][a-zA-Z0-9\\-]*[a-zA-Z0-9]$""#
+
+priv fn error_from_endpoints(e: temporal.server.persistence.endpoints.Endpoints.Error) -> temporal.Error {
+    match e {
+        .Conflict { message } => error(.Unavailable, message),
+        .NotFound { id } => error(.NotFound, "Nexus endpoint with ID `$id` not found"),
+        .Unavailable { message } => error(.Unavailable, message),
+    }
+}
+
+/// Every endpoint there is, by ID.
+fn Server.endpoint_table(mut s: Server) -> temporal.server.persistence.endpoints.Table needs { temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    if s.endpoints is .Some(t) { return t.clone() }
+    let t = temporal.server.persistence.endpoints.Endpoints.table() catch { e => fail error_from_endpoints(e) }
+    s.endpoints = .Some(t.clone())
+    t
+}
+
+/// A write to the table went like this. What the server has in memory is then out
+/// of date.
+priv fn Server.wrote_endpoints(mut s: Server, went: Result<(), temporal.server.persistence.endpoints.Endpoints.Error>) fails { temporal.Error } {
+    s.endpoints = .None
+    if went is .Err(e) { fail error_from_endpoints(e) }
+}
+
+// ---------------------------------------------------------------------------
+// What is wrong with a request
+
+priv fn is_latin(c: u8) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) }
+
+priv fn is_endpoint_name(name: str) -> bool {
+    let all = std.bytes.of_str(name)
+    if all.len() < 2 || !is_latin(all[0]) { return false }
+    let last = all[all.len() - 1]
+    (is_latin(last) || is_digit(last)) && all.all { c => is_latin(c) || is_digit(c) || c == 45 }
+}
+
+/// The scheme of `url` in small letters, or nothing if it has none.
+priv fn scheme_of(url: str) -> str {
+    let parts = url.split(":")
+    if parts.len() < 2 { return "" }
+    let all = std.bytes.of_str(parts[0])
+    let is_scheme = !all.is_empty() && is_latin(all[0]) && all.all { c => is_latin(c) || is_digit(c) || c == 43 || c == 45 || c == 46 }
+    if is_scheme { parts[0].lower() } else { "" }
+}
+
+/// Fails with all that is wrong, in one message.
+priv fn refuse(issues: Vec<str>) fails { temporal.Error } { if !issues.is_empty() { fail error(.InvalidArgument, std.text.join(issues, ", ")) } }
+
+/// Checks what a client wants an endpoint to be, and gives where that leads.
+priv fn Server.checked_target(mut s: Server, spec: temporal.api.nexus.v1.EndpointSpec) -> temporal.server.persistence.endpoints.Target fails { temporal.Error } {
+    let issues: Vec<str> = []
+    if spec.name.is_empty() { issues.push("endpoint name not set") } else {
+        if spec.name.len() > MAX_ENDPOINT_NAME { issues.push("endpoint name exceeds length limit of $MAX_ENDPOINT_NAME") }
+        if !is_endpoint_name(spec.name) { issues.push("endpoint name must match the regex: $ENDPOINT_NAME") }
+    }
+    let variant: Option<temporal.api.nexus.v1.EndpointTarget_Variant> = if spec.target is .Some(t) { t.variant.clone() } else { .None }
+    let .Some(to) = variant else { issues.push("empty target variant"); fail error(.InvalidArgument, std.text.join(issues, ", ")) }
+    let target = match to {
+        .Worker(w) => {
+            let namespace_id = ""
+            if w.r#namespace.is_empty() { issues.push("target namespace not set") } else {
+                let i = s.place_of_name(w.r#namespace) ?? fail error(.FailedPrecondition, "could not verify namespace referenced by target exists: Namespace ${w.r#namespace} is not found.")
+                namespace_id = s.spaces[i].space.id.clone()
+            }
+            if bad_queue_name(w.task_queue) is .Some(why) { issues.push("invalid target task queue: \"$why\"") }
+            temporal.server.persistence.endpoints.Target.Worker { namespace_id, task_queue: w.task_queue.clone() }
+        },
+        .External(x) => {
+            let scheme = scheme_of(x.url)
+            if x.url.is_empty() { issues.push("empty target URL") } else if x.url.len() > MAX_ENDPOINT_URL { issues.push("target URL length exceeds limit of $MAX_ENDPOINT_URL") } else if scheme != "http" && scheme != "https" { issues.push("invalid target URL scheme: \"$scheme\", expected http or https") }
+            temporal.server.persistence.endpoints.Target.External { url: x.url.clone() }
+        },
+    }
+    if spec.description is .Some(d) && d.encoded_len() > MAX_ENDPOINT_DESCRIPTION { issues.push("description size exceeds limit of $MAX_ENDPOINT_DESCRIPTION") }
+    refuse(issues)?
+    target
+}
+
+priv fn bad_queue_name(name: str) -> Option<str> {
+    if name.is_empty() { .Some("taskQueue is not set") } else if name.len() > MAX_ID_LENGTH { .Some("taskQueue length exceeds limit") } else if name.starts_with("/_sys/") { .Some("task queue name cannot start with reserved prefix /_sys/") } else { .None }
+}
+
+/// What is wrong with an endpoint's ID, or nothing.
+priv fn endpoint_id_issues(id: str) -> Vec<str> {
+    if id.is_empty() { return ["endpoint ID not set"] }
+    if (try std.Uuid.parse(id)).is_ok() { return [] }
+    ["malformed endpoint ID: \"${if id.len() == 36 { "invalid UUID format" } else { "invalid UUID length: ${id.len()}" }}\""]
+}
+
+// ---------------------------------------------------------------------------
+// The calls
+
+/// What clients see of an endpoint.
+priv fn Server.shown(mut s: Server, e: temporal.server.persistence.endpoints.Endpoint) -> temporal.api.nexus.v1.Endpoint fails { temporal.Error } {
+    let to = match e.target {
+        .Worker { namespace_id, task_queue } => {
+            let i = s.place_of_id(namespace_id) ?? fail error(.Internal, "internal error")
+            temporal.api.nexus.v1.EndpointTarget_Variant.Worker(temporal.api.nexus.v1.EndpointTarget_Worker { r#namespace: s.spaces[i].space.name.clone(), task_queue: task_queue.clone() })
+        },
+        .External { url } => temporal.api.nexus.v1.EndpointTarget_Variant.External(temporal.api.nexus.v1.EndpointTarget_External { url: url.clone() }),
+    }
+    temporal.api.nexus.v1.Endpoint {
+        id: e.id.clone(), version: e.version, url_prefix: "/nexus/endpoints/${e.id}/services",
+        spec: .Some(temporal.api.nexus.v1.EndpointSpec { name: e.name.clone(), description: e.description.clone(), target: .Some(temporal.api.nexus.v1.EndpointTarget { variant: .Some(to) }) }),
+        created_time: e.created.map { move at => temporal.internal.to_wire_timestamp(at) },
+        last_modified_time: if e.version > 1 { .Some(temporal.internal.to_wire_timestamp(std.time.Timestamp { ns: e.changed.wall_ms * 1_000_000 })) } else { .None },
+    }
+}
+
+/// Stores `e`, and gives what clients see of it then.
+priv fn Server.put_endpoint(mut s: Server, table_version: u64, e: temporal.server.persistence.endpoints.Endpoint) -> Option<temporal.api.nexus.v1.Endpoint> needs { temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    s.wrote_endpoints(try temporal.server.persistence.endpoints.Endpoints.put(table_version, e))?
+    .Some(s.shown(temporal.server.persistence.endpoints.Endpoint { version: e.version + 1, ..e.clone() })?)
+}
+
+fn Server.create_nexus_endpoint(mut s: Server, req: temporal.api.operatorservice.v1.CreateNexusEndpointRequest, now: std.time.Timestamp) -> temporal.api.operatorservice.v1.CreateNexusEndpointResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Random } fails { temporal.Error } {
+    s.open()?
+    let spec = req.spec ?? temporal.api.nexus.v1.EndpointSpec {}
+    let target = s.checked_target(spec)?
+    let t = s.endpoint_table()?
+    if t.endpoints.any({ e => e.name == spec.name }) { fail error(.AlreadyExists, "error creating Nexus endpoint. Endpoint with name ${spec.name} already registered") }
+    let e = temporal.server.persistence.endpoints.Endpoint { id: new_id()?, name: spec.name.clone(), description: spec.description.clone(), target, created: .Some(now) }
+    temporal.api.operatorservice.v1.CreateNexusEndpointResponse { endpoint: s.put_endpoint(t.version, e)? }
+}
+
+/// Replaces all that is said of an endpoint. As on Temporal's server, the time of
+/// its creation is lost, and nobody looks whether another has its new name
+/// (docs/TEMPORAL_BUGS.md).
+fn Server.update_nexus_endpoint(mut s: Server, req: temporal.api.operatorservice.v1.UpdateNexusEndpointRequest, now: std.time.Timestamp) -> temporal.api.operatorservice.v1.UpdateNexusEndpointResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    s.open()?
+    let spec = req.spec ?? temporal.api.nexus.v1.EndpointSpec {}
+    let target = s.checked_target(spec)?
+    let t = s.endpoint_table()?
+    let .Some(before) = t.endpoints.find({ e => e.id == req.id }) else { fail error(.NotFound, "error updating Nexus endpoint. endpoint ID ${req.id} not found") }
+    if req.version != before.version { fail error(.FailedPrecondition, "nexus endpoint version mismatch. received: ${req.version} expected ${before.version}") }
+    let e = temporal.server.persistence.endpoints.Endpoint { id: before.id.clone(), version: before.version, name: spec.name.clone(), description: spec.description.clone(), target, changed: before.changed.after(now) }
+    temporal.api.operatorservice.v1.UpdateNexusEndpointResponse { endpoint: s.put_endpoint(t.version, e)? }
+}
+
+/// Deletes an endpoint. The request has to name a version, but as on Temporal's
+/// server any will do (docs/TEMPORAL_BUGS.md).
+fn Server.delete_nexus_endpoint(mut s: Server, req: temporal.api.operatorservice.v1.DeleteNexusEndpointRequest) needs { temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    let issues = endpoint_id_issues(req.id)
+    if req.version <= 0 { issues.push("endpoint version is non-positive") }
+    refuse(issues)?
+    let t = s.endpoint_table()?
+    if !t.endpoints.any({ e => e.id == req.id }) { fail error(.NotFound, "error deleting nexus endpoint with ID: ${req.id}") }
+    s.wrote_endpoints(try temporal.server.persistence.endpoints.Endpoints.delete(t.version, req.id))?
+}
+
+fn Server.get_nexus_endpoint(mut s: Server, req: temporal.api.operatorservice.v1.GetNexusEndpointRequest) -> temporal.api.operatorservice.v1.GetNexusEndpointResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    s.open()?
+    refuse(endpoint_id_issues(req.id))?
+    let .Some(e) = s.endpoint_table()?.endpoints.find({ e => e.id == req.id.lower() }) else { fail error(.NotFound, "Nexus endpoint with ID `${req.id}` not found") }
+    temporal.api.operatorservice.v1.GetNexusEndpointResponse { endpoint: .Some(s.shown(e)?) }
+}
+
+/// The endpoint with a name, or a page of all of them, by ID. The token is the last
+/// one's ID.
+fn Server.list_nexus_endpoints(mut s: Server, req: temporal.api.operatorservice.v1.ListNexusEndpointsRequest) -> temporal.api.operatorservice.v1.ListNexusEndpointsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    s.open()?
+    let out = temporal.api.operatorservice.v1.ListNexusEndpointsResponse {}
+    if !req.name.is_empty() {
+        if s.endpoint_table()?.endpoints.find({ e => e.name == req.name }) is .Some(e) { out.endpoints.push(s.shown(e)?) }
+        return out
+    }
+    if req.page_size < 0 { fail error(.InvalidArgument, "page_size is negative") }
+    let size = if req.page_size == 0 { ENDPOINT_PAGE } else { req.page_size.to_u64() }
+    if size > MAX_ENDPOINT_PAGE { fail error(.InvalidArgument, "page_size exceeds limit of $MAX_ENDPOINT_PAGE") }
+    let after = std.text.from_utf8_slice(req.next_page_token.view_of()) ?? ""
+    if !req.next_page_token.is_empty() && !(try std.Uuid.parse(after)).is_ok() { fail error(.Internal, "error listing Nexus endpoints") }
+    for e in s.endpoint_table()?.endpoints {
+        if e.id <= after { continue }
+        if out.endpoints.len() == size { out.next_page_token = std.bytes.of_str(out.endpoints[size - 1].id); break }
+        out.endpoints.push(s.shown(e)?)
+    }
+    out
+}
+
+/// Fails if an endpoint leads to this namespace, which then can't be deleted.
+fn Server.check_no_endpoint(mut s: Server, namespace_id: str) needs { temporal.server.persistence.endpoints.Endpoints } fails { temporal.Error } {
+    for e in s.endpoint_table()?.endpoints {
+        if e.target is .Worker { namespace_id: id, .. } && id == namespace_id { fail error(.FailedPrecondition, "cannot delete a namespace that is a target of a Nexus endpoint ${e.name}") }
+    }
+}

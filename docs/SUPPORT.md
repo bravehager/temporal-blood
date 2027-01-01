@@ -254,6 +254,14 @@ Every call is for one namespace, and sees nothing of the others.
 | Global namespaces, clusters, archival | no | refused as by a Temporal server with one cluster. `DescribeNamespace` says that there is no archival |
 | `SoftDeleteNamespace`, `RestoreNamespace` | no | v1.33.0 answers `Unimplemented` too |
 
+## Nexus
+
+| Feature | Status | Notes |
+|---|---|---|
+| Endpoints: creating, updating, deleting, getting, listing | server only | `pkg/temporal/server/endpoints.blood`. `temporal operator nexus endpoint` works. The checks, defaults and errors are those that a real server gave (`tests/fixtures/endpoints`). A namespace that an endpoint leads to can't be deleted, as on Temporal's server |
+| Endpoints that lead to a URL | partial | stored and listed. Nothing is sent there |
+| Operations | no | a command for one is refused |
+
 ## Persistence layout
 
 | Feature | Status | Notes |
@@ -269,6 +277,7 @@ Every call is for one namespace, and sees nothing of the others.
 | A poll when matching can't reach history | differs | It fails with `Unavailable`, and the worker polls again. In Temporal the poll goes on waiting. Either way the task stays in matching |
 | Timer, transfer and visibility queues | yes | `timer_tasks`, `transfer_tasks` and `visibility_tasks`. Each shard has its own of each. How far they are is stored with the shard |
 | Visibility's records | yes | `executions_visibility`, without the columns that Temporal's database makes from the search attributes |
+| Nexus endpoints | differs | `nexus_endpoints` has the API's `Endpoint` in the row, with the namespace's ID for its name, where Temporal has a `NexusEndpoint` of its own. The table's version is in `nexus_endpoints_partition_status`, as there |
 | Namespaces | differs | `namespaces` has the API's `DescribeNamespaceResponse` in the row, where Temporal has its own `NamespaceDetail`, and a column for when a deleted one goes |
 | Shards, range IDs | differs | `shards`. Each namespace has its own, so six tables have a `namespace_id` that Temporal's don't ([DESIGN.md](DESIGN.md#storage)). A workflow's hash is Temporal's. There is one shard for each namespace unless a program that embeds the server asks for more |
 | Shards that move between hosts | in tests | a server is one process with one history host. In simulations it can have more, with Temporal's rules for who may write and where a request goes next |
