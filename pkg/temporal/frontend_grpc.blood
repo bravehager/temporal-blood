@@ -46,6 +46,35 @@ priv fn activity_already_started_in(s: grpc.Status) -> Option<temporal.api.error
     .Some(run)
 }
 
+/// The type of the details that say how each operation of a call went, and of
+/// those of one that only failed because the other did.
+priv const MULTI_OPERATION: str = "type.googleapis.com/temporal.api.errordetails.v1.MultiOperationExecutionFailure"
+pub const temporal.internal.OPERATION_ABORTED: str = "type.googleapis.com/temporal.api.failure.v1.MultiOperationExecutionAborted"
+
+priv fn multi_operation_in(s: grpc.Status) -> Option<temporal.api.errordetails.v1.MultiOperationExecutionFailure> {
+    let .Some(d) = detail_in(s, MULTI_OPERATION) else { return .None }
+    let f = temporal.api.errordetails.v1.MultiOperationExecutionFailure.decode(d.view_of(), proto.Options {}) catch { proto.Error { .. } => return .None }
+    .Some(f)
+}
+
+/// The operation that failed by itself, by its place. Not one that went well, or
+/// was aborted because of the other.
+priv fn failed_operation(f: temporal.api.errordetails.v1.MultiOperationExecutionFailure) -> Option<u64> {
+    f.statuses.find_index { s => s.code != grpc.Code.Ok.to_u8().to_i32() && !s.details.any({ d => d.type_url == internal.OPERATION_ABORTED }) }
+}
+
+/// The failure of the one operation that failed, for one of a call with several.
+pub fn temporal.internal.failure_of_operation(e: Error) -> Error {
+    let .Some(f) = e.multi_operation else { return e.clone() }
+    let .Some(i) = failed_operation(f) else { return e.clone() }
+    internal.Error.from_status(internal.status_of_operation(f.statuses[i]))
+}
+
+/// The status that the operation would have had by itself.
+pub fn temporal.internal.status_of_operation(s: temporal.api.errordetails.v1.MultiOperationExecutionFailure_OperationStatus) -> grpc.Status {
+    with_details(grpc.Code.from_u8(s.code.to_u8()) ?? .Unknown, s.message, [grpc.Status.Detail { type_url: d.type_url.clone(), value: d.value.clone() } for d in s.details])
+}
+
 priv fn is_query_failure(s: grpc.Status) -> bool { detail_in(s, QUERY_FAILED).is_some() }
 
 pub fn temporal.internal.Error.from_status(s: grpc.Status) -> Error {
@@ -64,6 +93,7 @@ pub fn temporal.internal.Error.from_status(s: grpc.Status) -> Error {
         kind, message: if kind == .QueryFailed { s.message.clone() } else { "${s.code}: ${s.message}" },
         already_started: if kind == .AlreadyExists { already_started_in(s) } else { .None },
         activity_already_started: if kind == .AlreadyExists { activity_already_started_in(s) } else { .None },
+        multi_operation: multi_operation_in(s),
     }
 }
 
@@ -260,6 +290,23 @@ priv fn poll_activities_at(at: ClientOptions, waits: std.sync.Mutex<Lines>, many
     if resp.task_token.is_empty() { .None } else { .Some(resp) }
 }
 
+/// `request`, sent by `identity` unless it says by whom.
+priv fn with_identity(request: Option<temporal.api.update.v1.Request>, identity: str) -> Option<temporal.api.update.v1.Request> {
+    if request is .Some(asked) && asked.meta is .Some(m) && m.identity.is_empty() {
+        return .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { identity: identity.clone(), ..m.clone() }), ..asked.clone() })
+    }
+    request.clone()
+}
+
+/// What came of a start and of the update that went with it.
+priv fn both_answers(r: temporal.api.workflowservice.v1.ExecuteMultiOperationResponse) -> MultiOperationProgress fails { Error } {
+    let wrong = error(.Internal, "the server didn't answer a start and an update with one answer to each")
+    if r.responses.len() != 2 { fail wrong }
+    let .Some(.StartWorkflow(start)) = r.responses[0].response else { fail wrong }
+    let .Some(.UpdateWorkflow(update)) = r.responses[1].response else { fail wrong }
+    MultiOperationProgress { start: .Some(start.clone()), update: .Done(update.clone()) }
+}
+
 /// Connects the client to a server, over gRPC and in the clear. Fails if it
 /// can't.
 ///
@@ -399,10 +446,25 @@ pub layer Client.Live(options: ClientOptions): Frontend, Schedules, BatchOperati
     fn update_workflow_execution(req: temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest) -> UpdateProgress fails { Error } {
         let r = req.clone()
         r.r#namespace = at.temporal_namespace.clone()
-        if r.request is .Some(asked) && asked.meta is .Some(m) && m.identity.is_empty() {
-            r.request = .Some(temporal.api.update.v1.Request { meta: .Some(temporal.api.update.v1.Meta { identity: identity.clone(), ..m.clone() }), ..asked.clone() })
-        }
+        r.request = with_identity(r.request, identity)
         .Done(on_a_line(internal.ServerCall { operation: "UpdateWorkflowExecution", temporal_namespace: at.temporal_namespace.clone(), is_long: true }, waits, many, server, once()) { mut c => provide { tls.Disabled } { try c.update_workflow_execution_with(r, once_updated()) } }?)
+    }
+    fn execute_multi_operation(req: temporal.api.workflowservice.v1.ExecuteMultiOperationRequest) -> MultiOperationProgress fails { Error } {
+        let r = req.clone()
+        r.r#namespace = at.temporal_namespace.clone()
+        let queue = ""
+        for i in 0..r.operations.len() {
+            r.operations[i].operation = match r.operations[i].operation {
+                .Some(.StartWorkflow(s)) => {
+                    queue = named(s.task_queue)
+                    .Some(.StartWorkflow(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest { r#namespace: r.r#namespace.clone(), identity: if s.identity.is_empty() { identity.clone() } else { s.identity.clone() }, ..s.clone() }))
+                },
+                .Some(.UpdateWorkflow(u)) => .Some(.UpdateWorkflow(temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest { r#namespace: r.r#namespace.clone(), request: with_identity(u.request, identity), ..u.clone() })),
+                .None => .None,
+            }
+        }
+        let resp = on_a_line(internal.ServerCall { operation: "ExecuteMultiOperation", temporal_namespace: at.temporal_namespace.clone(), task_queue: queue, is_long: true }, waits, many, server, once()) { mut c => provide { tls.Disabled } { try c.execute_multi_operation_with(r, once_updated()) } }?
+        both_answers(resp)?
     }
     fn poll_workflow_execution_update(req: temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest) -> UpdateProgress fails { Error } {
         let r = req.clone()
@@ -657,6 +719,11 @@ pub fn temporal.internal.Error.to_status(e: Error) -> grpc.Status {
         .ResourceExhausted => .ResourceExhausted,
         .PayloadConversion | .Internal => .Internal,
     }
+    if e.multi_operation is .Some(f) {
+        // `kind` has no name for `Aborted`, which one of them may have.
+        if failed_operation(f) is .Some(i) { code = grpc.Code.from_u8(f.statuses[i].code.to_u8()) ?? code }
+        return with_details(code, e.message, [grpc.Status.Detail { type_url: MULTI_OPERATION, value: f.encode() }])
+    }
     let details: Vec<grpc.Status.Detail> = if e.kind == .QueryFailed {
         // These tell other SDKs that a query failed, not that the request is bad.
         [grpc.Status.Detail { type_url: QUERY_FAILED, value: temporal.api.errordetails.v1.QueryFailedFailure { failure: .Some(Failure.application(e.message).to_wire()) }.encode() }]
@@ -665,7 +732,11 @@ pub fn temporal.internal.Error.to_status(e: Error) -> grpc.Status {
     } else if e.activity_already_started is .Some(run) {
         [grpc.Status.Detail { type_url: ACTIVITY_ALREADY_STARTED, value: run.encode() }]
     } else { [] }
-    let status = grpc.Status.new(code, e.message)
+    with_details(code, e.message, details)
+}
+
+priv fn with_details(code: grpc.Code, message: str, details: Vec<grpc.Status.Detail>) -> grpc.Status {
+    let status = grpc.Status.new(code, message)
     if details.is_empty() { return status }
-    grpc.Status { details_bin: .Some(grpc.Status.Details { code: code.to_u8().to_i32(), message: e.message.clone(), details }.encode()), ..status }
+    grpc.Status { details_bin: .Some(grpc.Status.Details { code: code.to_u8().to_i32(), message: message.clone(), details: details.clone() }.encode()), ..status }
 }
