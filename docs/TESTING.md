@@ -878,10 +878,10 @@ It has the same two tests of the checks, with the planted bugs in `standalone_bu
 
 ### Nexus operations
 
-`tests/nexus_sim.blood` has workflows in two namespaces that call operations of both. Their handlers do them, refuse them, start something, hang and die, or answer after the server has given up. The faults, shards and hosts are those of parents and children, and history can restart while matching goes on. Every run is checked for these:
+`tests/nexus_sim.blood` has workflows in two namespaces that call operations of both. Their handlers do them, refuse them, start something, hang and die, or answer after the server has given up. Some have a workflow do it, which may continue as new and may be done before the handler has answered. The callers cancel operations, and clients reset the callers. The faults, shards and hosts are those of parents and children, and history can restart while matching goes on. Every run is checked for these:
 
 - Every operation ends once, and the workflow doesn't wait for it after that. Then the workflow can end too.
-- It ends with what a handler said, or because one of its timeouts was over, and not before.
+- It ends with what a handler or its workflow said, or because one of its timeouts was over, and not before.
 - What a handler says of a call that the server has given up no longer counts.
 - All calls for an operation have the same request ID, and after one that failed the next waits.
 
@@ -963,7 +963,7 @@ Another test plants twelve mistakes, each a namespace left out of one key: of th
 
 ### Operations
 
-`tests/nexus_scenarios.blood` plays both workers of Nexus operations by hand: the caller's answers workflow tasks, and the handler's answers Nexus tasks. What a real server sent and answered, and the histories, are in `tests/fixtures/nexus`. Our server has to do the same in memory, from a file and over gRPC.
+`tests/nexus_scenarios.blood` plays both workers of Nexus operations by hand: the caller's answers workflow tasks, and the handler's answers Nexus tasks. What a real server sent and answered, and the histories, are in `tests/fixtures/nexus`. Our server has to do the same in memory, from a file and over gRPC. `tests/nexus_async_scenarios.blood` adds the handler's workflow as a third side, with its callbacks, cancellations and resets (`tests/fixtures/nexus_async`).
 
 ### The worker's loops
 

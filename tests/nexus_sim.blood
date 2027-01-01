@@ -1,6 +1,7 @@
 /// A simulation of Nexus operations (docs/TESTING.md#simulator): workflows in two
-/// namespaces call operations of both, and handlers do them, refuse them, hang,
-/// die and answer too late, with the same faults as family_sim.blood.
+/// namespaces call operations of both, and handlers do them, have a workflow do
+/// them, refuse them, hang, die and answer too late. The workflows cancel some, and
+/// clients reset the workflows. The faults are those of family_sim.blood.
 namespace temporal.tests.nexus
 
 @derive(Copy, Eq, Show) pub enum Invariant {
@@ -28,13 +29,17 @@ namespace temporal.tests.nexus
     /// By each of its timeouts.
     TookTooLong, StartedTooLate, RanTooLong
     Refused, Retried, Unanswered, LateAnswerRefused, CancelAsked, EndedWhileBusy
+    /// A workflow does the operation. Its result came before the handler's answer.
+    Backed, BackedEarly, BackedByMany
+    CancelHeard, CancelRefused
+    ResetWhileCalled
     /// The workflow and the handler are in different namespaces.
     Across
     HistoryRestarted, ServerRestarted
 }
 
-pub fn all_coverage() -> [Coverage; 16] {
-    [.Completed, .Failed, .Canceled, .Started, .TookTooLong, .StartedTooLate, .RanTooLong, .Refused, .Retried, .Unanswered, .LateAnswerRefused, .CancelAsked, .EndedWhileBusy, .Across, .HistoryRestarted, .ServerRestarted]
+pub fn all_coverage() -> [Coverage; 22] {
+    [.Completed, .Failed, .Canceled, .Started, .TookTooLong, .StartedTooLate, .RanTooLong, .Refused, .Retried, .Unanswered, .LateAnswerRefused, .CancelAsked, .EndedWhileBusy, .Backed, .BackedEarly, .BackedByMany, .CancelHeard, .CancelRefused, .ResetWhileCalled, .Across, .HistoryRestarted, .ServerRestarted]
 }
 
 pub struct Violation { pub invariant: Invariant, pub detail: str }
@@ -60,13 +65,21 @@ pub fn Report.show(r: Report) -> str {
 }
 
 /// What a handler says.
-@derive(Copy, Eq, Show) enum Verdict { Complete, Fail, Cancel, Start, Refuse, RefuseForGood }
+@derive(Copy, Eq, Show) enum Verdict { Complete, Fail, Cancel, Start, Back, Refuse, RefuseForGood }
+
+/// What a handler's workflow does.
+@derive(Copy, Eq, Show) enum Step { Complete, Fail, Cancel, Continue }
 
 enum Deed {
     Begin(u64)
     /// Answers a workflow task of a workflow.
     Decide { workflow: u64, token: Vec<u8>, seen: u64 }
     /// Answers a call, which was made at `made`.
+    /// A handler's workflow goes on with an operation.
+    Work { space: str, token: Vec<u8>, operation: str, step: Step }
+    /// Answers a request to cancel.
+    Hear { space: str, token: Vec<u8>, operation: str, agrees: bool }
+    Reset(u64)
     Say { space: str, token: Vec<u8>, operation: str, verdict: Verdict, made: std.time.Timestamp }
 }
 
@@ -76,6 +89,7 @@ struct Pending { due: std.time.Timestamp, what: Deed }
 struct Known {
     operation: str
     request_id: str
+    callbacks: Vec<temporal.api.common.v1.Callback>
     /// What was said, and may have been heard.
     said: Vec<str> = []
     /// An answer failed on the way, so the server may have it all the same.
@@ -100,9 +114,13 @@ struct Sim {
     slack: std.time.Duration = std.time.Duration { ns: 100_000_000 }
 }
 
-/// How much later than its time something may be, once the server has been late,
-/// or down, or its shards may be on the move.
+/// How much later than its time something may be, once the server has been late or
+/// down.
 priv const LATE: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+
+/// The same while shards may be on the move. A host can take 300 seconds to notice
+/// each time that it has lost one.
+priv const ON_THE_MOVE: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
 
 priv const SPACES: [str; 2] = ["default", "shop"]
 
@@ -117,6 +135,8 @@ fn Sim.violate(mut s: Sim, inv: Invariant, detail: str) needs { std.sys.Clock } 
     s.note("FAIL $inv: $detail")
     s.violations.push(Violation { invariant: inv, detail: detail.clone() })
 }
+
+priv fn Sim.be_late(mut s: Sim) { s.slack = std.num.max(s.slack, LATE) }
 
 fn Sim.cover(mut s: Sim, c: Coverage) { let _ = s.covered.insert(c) }
 
@@ -230,6 +250,12 @@ priv fn Sim.poll_handlers(mut s: Sim, space: str) -> bool needs { temporal.serve
         .Err(e) => { let _ = s.again("poll for Nexus tasks", e); return false },
     }
     let request = task.request ?? temporal.api.nexus.v1.Request {}
+    if request.variant is .Some(.CancelOperation(c)) {
+        s.note("request to cancel ${c.operation}")
+        if temporal.testing.internal.Chaos.strikes(.WorkerCrashActivity) { return true }
+        s.pending.push(Pending { due: soon(0, 1_500), what: .Hear { space: space.clone(), token: task.task_token.clone(), operation: c.operation.clone(), agrees: temporal.testing.internal.Chaos.pick(3) > 0 } })
+        return true
+    }
     let .Some(.StartOperation(start)) = request.variant else { s.violate(.NoUnexpectedErrors, "a Nexus task without an operation"); return true }
     let made = temporal.internal.from_wire_timestamp(request.scheduled_time) ?? now()
     let operation = start.operation.clone()
@@ -237,14 +263,14 @@ priv fn Sim.poll_handlers(mut s: Sim, space: str) -> bool needs { temporal.serve
     if start.links.any({ l => l.url.contains("/namespaces/") && !l.url.contains("/namespaces/$space/") }) { s.cover(.Across) }
     if s.known.any({ k => (k.operation == operation) != (k.request_id == start.request_id) }) { s.violate(.SameRequest, "$operation has request ID ${start.request_id} now") }
     let i = s.known.find_index({ k => k.operation == operation }) ?? s.known.len()
-    if i == s.known.len() { s.known.push(Known { operation: operation.clone(), request_id: start.request_id.clone() }) } else { s.cover(.Retried) }
+    if i == s.known.len() { s.known.push(Known { operation: operation.clone(), request_id: start.request_id.clone(), callbacks: [temporal.tests.callback_of(start)] }) } else { s.cover(.Retried) }
     if s.pending_of(operation) is .Some(o) && o.last_attempt_complete_time is .Some(at) && made > at {
         let wait = temporal.internal.RetryPolicy.backoff(temporal.RetryPolicy { initial_interval: std.time.seconds(1), maximum_interval: .Some(std.time.seconds(3_600)) }, o.attempt)
         if made < temporal.internal.later(at, wait) { s.violate(.BackoffHolds, "$operation is called ${std.time.between(at, made).ns} ns after try ${o.attempt}, and has to wait ${wait.ns}") }
     }
     if temporal.testing.internal.Chaos.strikes(.WorkerCrashActivity) { s.note("the handler of $operation died"); s.cover(.Unanswered); return true }
     let lasts = start_lasts(request)
-    let verdict: Verdict = match temporal.testing.internal.Chaos.pick(8) { 0 => .Fail, 1 => .Cancel, 2 | 3 if lasts => .Start, 4 | 5 => .Refuse, 6 => .RefuseForGood, _ => .Complete }
+    let verdict: Verdict = match temporal.testing.internal.Chaos.pick(12) { 8 | 9 | 10 | 11 => .Back, 0 => .Fail, 1 => .Cancel, 2 | 3 if lasts => .Start, 4 | 5 => .Refuse, 6 => .RefuseForGood, _ => .Complete }
     let due = if temporal.testing.internal.Chaos.strikes(.WorkerSlowActivity) { soon(5_000, 9_000) } else { soon(0, 1_500) }
     s.pending.push(Pending { due, what: .Say { space: space.clone(), token: task.task_token.clone(), operation, verdict, made } })
     true
@@ -275,6 +301,7 @@ priv fn Sim.say(mut s: Sim, space: str, token: Vec<u8>, operation: str, verdict:
         .Fail => .Some(.Failure(temporal.Failure.application(said).to_wire())),
         .Cancel => .Some(.Failure(temporal.api.failure.v1.Failure { message: said.clone(), failure_info: .Some(.CanceledFailureInfo(temporal.api.failure.v1.CanceledFailureInfo {})) })),
         .Start => .Some(.AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async { operation_token: said.clone() })),
+        .Back => { if !s.back(space, operation) { return }; .Some(.AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async { operation_token: said.clone() })) },
         .Refuse | .RefuseForGood => .None,
     }
     let went: Result<(), temporal.Error> = match variant {
@@ -290,6 +317,73 @@ priv fn Sim.say(mut s: Sim, space: str, token: Vec<u8>, operation: str, verdict:
     }
 }
 
+/// Starts the workflow for an operation. Another call for the same one finds it there.
+priv fn Sim.back(mut s: Sim, space: str, operation: str) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    let .Some(k) = s.known.find({ k => k.operation == operation }) else { return false }
+    let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        r#namespace: space.clone(), workflow_id: "for-$operation", workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "handler" }), task_queue: temporal.internal.task_queue("p"), request_id: k.request_id.clone(),
+        completion_callbacks: k.callbacks.clone(), workflow_id_conflict_policy: .UseExisting, on_conflict_options: .Some(temporal.api.workflow.v1.OnConflictOptions { attach_request_id: true, attach_completion_callbacks: true }),
+    }
+    for _ in 0..MAX_TRIES {
+        match try temporal.Frontend.start_workflow_execution(req) { .Ok(x) => { s.note("${x.run_id} does $operation, new ${x.started}"); s.cover(.Backed); return true }, .Err(e) => if !s.again("start for $operation", e) { return false } }
+    }
+    false
+}
+
+priv fn Sim.poll_backing(mut s: Sim, space: str) -> bool needs { temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
+    let task = match try temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { r#namespace: space.clone(), task_queue: temporal.internal.task_queue("p"), identity: "worker" }) {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => { let _ = s.again("poll for handlers' workflows", e); return false },
+    }
+    let operation = (task.workflow_execution ?? temporal.api.common.v1.WorkflowExecution {}).workflow_id.replace("for-", "")
+    let step: Step = match temporal.testing.internal.Chaos.pick(8) { 0 => .Fail, 1 => .Cancel, 2 | 3 => .Continue, _ => .Complete }
+    s.pending.push(Pending { due: soon(0, if temporal.testing.internal.Chaos.pick(3) == 0 { 8_000 } else { 500 }), what: .Work { space: space.clone(), token: task.task_token.clone(), operation, step } })
+    true
+}
+
+priv fn Sim.work(mut s: Sim, space: str, token: Vec<u8>, operation: str, step: Step) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    let .Some(i) = s.known.find_index({ k => k.operation == operation }) else { return }
+    s.count += 1
+    let said = "said-${s.count}"
+    if step != .Continue { s.known[i].said.push(said.clone()) }
+    let command = match step {
+        .Complete => temporal.api.command.v1.Command { command_type: .CompleteWorkflowExecution, attributes: .Some(.CompleteWorkflowExecutionCommandAttributes(temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes { result: temporal.internal.to_wire_args([temporal.text(said)]) })) },
+        .Fail => temporal.api.command.v1.Command { command_type: .FailWorkflowExecution, attributes: .Some(.FailWorkflowExecutionCommandAttributes(temporal.api.command.v1.FailWorkflowExecutionCommandAttributes { failure: .Some(temporal.Failure.application(said).to_wire()) })) },
+        .Cancel => { s.known[i].said.push("operation canceled"); temporal.api.command.v1.Command { command_type: .CancelWorkflowExecution, attributes: .Some(.CancelWorkflowExecutionCommandAttributes(temporal.api.command.v1.CancelWorkflowExecutionCommandAttributes {})) } },
+        .Continue => temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes { workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "handler" }), task_queue: temporal.internal.task_queue("p") })) },
+    }
+    match try temporal.Frontend.respond_workflow_task_completed(temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest { r#namespace: space.clone(), task_token: token.clone(), commands: [command] }) {
+        .Ok(_) => { s.note("the workflow for $operation: $step, $said"); if step == .Continue { s.cover(.BackedByMany) } },
+        // Another call attached to it meanwhile. It gets another workflow task.
+        .Err(e) if e.message == "UnhandledCommand" => {},
+        .Err(e) => { let _ = s.again("$step of the workflow for $operation", e) },
+    }
+}
+
+priv fn Sim.hear(mut s: Sim, space: str, token: Vec<u8>, operation: str, agrees: bool) needs { temporal.Frontend, temporal.tests.NexusCalls, temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
+    let went: Result<(), temporal.Error> = if agrees {
+        try temporal.Frontend.respond_nexus_task_completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { r#namespace: space.clone(), task_token: token.clone(), response: .Some(temporal.api.nexus.v1.Response { variant: .Some(.CancelOperation(temporal.api.nexus.v1.CancelOperationResponse {})) }) })
+    } else { try temporal.tests.NexusCalls.respond_failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: token.clone(), failure: failure("INTERNAL", "not now", .Unspecified) }) }
+    match went { .Ok(_) => { s.note("$operation may be canceled: $agrees"); s.cover(if agrees { .CancelHeard } else { .CancelRefused }) }, .Err(e) => { let _ = s.again("answer about canceling $operation", e) } }
+}
+
+/// A client resets workflow `w` to one of its workflow tasks.
+priv fn Sim.reset(mut s: Sim, w: u64) needs { temporal.Frontend, temporal.testing.internal.Chaos, temporal.server.Memory, temporal.server.persistence.executions.Executions, std.sys.Clock } {
+    for n in 0..MAX_TRIES {
+        let .Ok(id) = try temporal.server.id_of_name(space_of(w)) else { continue }
+        let .Ok(events) = try temporal.server.whole_history("w$w", id) else { continue }
+        let points = [e.event_id for e in events if e.event_type is .WorkflowTaskCompleted]
+        if points.is_empty() { return }
+        let at = points[temporal.testing.internal.Chaos.pick(points.len())]
+        let has_called = state_of(w) is .Some(x) && !x.operations.is_empty()
+        match try temporal.Frontend.reset_workflow_execution(temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest { r#namespace: space_of(w), workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: "w$w" }), reason: "again", workflow_task_finish_event_id: at, request_id: "reset-$w-$n" }) {
+            .Ok(_) => { s.note("w$w is reset to $at"); if has_called { s.cover(.ResetWhileCalled) }; return },
+            .Err(e) => if !s.again("reset w$w", e) { return },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The run
 
@@ -297,15 +391,15 @@ priv fn Sim.deliver_due(mut s: Sim) -> bool needs { temporal.Frontend, temporal.
     let t = now()
     let .Some(i) = s.pending.find_index { p => p.due <= t } else { return false }
     let .Some(p) = s.pending.try_remove(i) else { return false }
-    match p.what { .Begin(w) => s.begin(w), .Decide { workflow, token, seen } => s.decide(workflow, token, seen), .Say { space, token, operation, verdict, made } => s.say(space, token, operation, verdict, made) }
+    match p.what { .Begin(w) => s.begin(w), .Reset(w) => s.reset(w), .Work { space, token, operation, step } => s.work(space, token, operation, step), .Hear { space, token, operation, agrees } => s.hear(space, token, operation, agrees), .Decide { workflow, token, seen } => s.decide(workflow, token, seen), .Say { space, token, operation, verdict, made } => s.say(space, token, operation, verdict, made) }
     true
 }
 
 priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.server.persistence.executions.Executions, temporal.Frontend, temporal.testing.internal.Chaos, std.sys.Clock, temporal.server.Memory } {
-    let first = temporal.testing.internal.Chaos.pick(4)
-    for n in 0..4 {
-        let space = SPACES[(first + n) % 2].clone()
-        if (if (first + n) / 2 % 2 == 0 { s.poll_workflows(space) } else { s.poll_handlers(space) }) { return true }
+    let first = temporal.testing.internal.Chaos.pick(6)
+    for n in first..first + 6 {
+        let space = SPACES[n % 2].clone()
+        if (match n / 2 % 3 { 0 => s.poll_workflows(space), 1 => s.poll_handlers(space), _ => s.poll_backing(space) }) { return true }
     }
     false
 }
@@ -315,16 +409,16 @@ priv fn Sim.poll(mut s: Sim) -> bool needs { temporal.server.persistence.executi
 priv fn Sim.advance(mut s: Sim, limit: std.time.Timestamp) -> bool needs { temporal.server.persistence.endpoints.Endpoints, temporal.testing.internal.Chaos, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } {
     let target = std.num.min(temporal.internal.later(now(), std.time.seconds(10)), limit)
     let asked = try temporal.server.next_wakeup()
-    if asked.is_err() { s.slack = LATE }
+    if asked.is_err() { s.be_late() }
     let next: Option<std.time.Timestamp> = asked.ok() ?? .None
     if target <= now() && !(next is .Some(at) && at <= now()) { return false }
     if next is .Some(at) { target = std.num.min(target, at) }
     for p in s.pending { target = std.num.min(target, p.due) }
     let late = if temporal.testing.internal.Chaos.strikes(.LateTimers) { std.time.millis(temporal.testing.internal.Chaos.pick(8_000).to_i64()) } else { std.time.seconds(0) }
-    if late.ns > 0 { s.slack = LATE }
+    if late.ns > 0 { s.be_late() }
     std.sys.Clock.Test.advance(std.time.between(now(), temporal.internal.later(std.num.max(now(), target), late)))
     if (try temporal.server.tick(now())) is .Err(e) {
-        s.slack = LATE
+        s.be_late()
         if e.kind != .Unavailable { s.violate(.NoUnexpectedErrors, "tick: ${e.kind}: ${e.message}") }
     }
     true
@@ -333,7 +427,7 @@ priv fn Sim.advance(mut s: Sim, limit: std.time.Timestamp) -> bool needs { tempo
 priv fn Sim.may_restart(mut s: Sim) needs { temporal.testing.internal.Chaos, temporal.server.Memory, std.sys.Clock } {
     let done = temporal.server.finished_tasks()
     if !(temporal.server.has_unstored() || done.timers || done.transfers || done.queued) || !temporal.testing.internal.Chaos.strikes(.ServerRestart) { return }
-    s.slack = LATE
+    s.be_late()
     if temporal.testing.internal.Chaos.pick(2) == 0 { temporal.server.restart(); s.cover(.ServerRestarted); s.note("the server restarted") } else { temporal.server.restart_history(); s.cover(.HistoryRestarted); s.note("history restarted") }
 }
 
@@ -341,9 +435,9 @@ pub fn run(chaos_steps: u64, max_steps: u64) -> Report needs { temporal.server.p
     let s = Sim {}
     let faults = temporal.testing.internal.Chaos.describe()
     let moves = temporal.tests.moves.begin()
-    if moves.hosts > 1 { s.slack = LATE }
+    if moves.hosts > 1 { s.slack = ON_THE_MOVE }
     for (name, space) in [("pay", SPACES[0]), ("ship", SPACES[1])] { if !s.make_endpoint(name, space) { return Report { faults, steps: 0, violations: s.violations.clone(), covered: s.covered.clone(), log: s.log.clone() } } }
-    for w in 0..1 + temporal.testing.internal.Chaos.pick(3) { s.left.push(1 + temporal.testing.internal.Chaos.pick(5)); s.pending.push(Pending { due: soon(0, 10_000), what: .Begin(w) }) }
+    for w in 0..1 + temporal.testing.internal.Chaos.pick(3) { s.left.push(1 + temporal.testing.internal.Chaos.pick(5)); s.pending.push(Pending { due: soon(0, 10_000), what: .Begin(w) }); if temporal.testing.internal.Chaos.pick(3) == 0 { s.pending.push(Pending { due: soon(5_000, 40_000), what: .Reset(w) }) } }
     let end = temporal.internal.later(temporal.internal.epoch(), std.time.seconds(100_000))
     loop {
         if s.step >= max_steps { s.violate(.Liveness, "work remains after $max_steps steps"); break }
@@ -406,32 +500,34 @@ priv fn Sim.check(mut s: Sim, w: u64) needs { temporal.server.persistence.execut
     let id: Option<str> = (try temporal.server.id_of_name(space_of(w))).ok()
     let .Ok(events) = try temporal.server.whole_history("w$w", id ?? "") else { s.violate(.Liveness, "w$w has no history"); return }
     let (all, ended) = operations_in(events.view_of(), std.u64.MAX)
+    // A reset writes what came after it again, with another time.
+    let is_reset = events.any({ e => e.attributes is .Some(.WorkflowTaskFailedEventAttributes(a)) && a.cause is .ResetWorkflow })
     for (scheduled_id, a, at) in all {
         if ended.count({ x => x == scheduled_id }) > 1 { s.violate(.EndsOnce, "${a.operation} ended ${ended.count({ x => x == scheduled_id })} times") }
         let started: Option<std.time.Timestamp> = .None
         for e in events {
-            if e.attributes is .Some(.NexusOperationStartedEventAttributes(b)) && b.scheduled_event_id == scheduled_id { started = temporal.internal.from_wire_timestamp(e.event_time); s.cover(.Started) }
-            if temporal.server.ended_operation(e) == .Some(scheduled_id) { s.check_end(a, at, started, e) }
+            if e.attributes is .Some(.NexusOperationStartedEventAttributes(b)) && b.scheduled_event_id == scheduled_id { if b.operation_token.is_empty() { s.cover(.BackedEarly) } else { started = temporal.internal.from_wire_timestamp(e.event_time); s.cover(.Started) } }
+            if temporal.server.ended_operation(e) == .Some(scheduled_id) { s.check_end(a, at, started, e, is_reset) }
         }
     }
 }
 
 /// Checks how an operation ended that was scheduled at `at`.
-priv fn Sim.check_end(mut s: Sim, a: temporal.api.history.v1.NexusOperationScheduledEventAttributes, at: std.time.Timestamp, started: Option<std.time.Timestamp>, e: temporal.api.history.v1.HistoryEvent) needs { std.sys.Clock } {
+priv fn Sim.check_end(mut s: Sim, a: temporal.api.history.v1.NexusOperationScheduledEventAttributes, at: std.time.Timestamp, started: Option<std.time.Timestamp>, e: temporal.api.history.v1.HistoryEvent, is_reset: bool) needs { std.sys.Clock } {
     let when = temporal.internal.from_wire_timestamp(e.event_time) ?? now()
     let limits: Vec<(temporal.api.enums.v1.TimeoutType, std.time.Timestamp)> = []
     let (whole, to_start, to_close) = (temporal.internal.from_wire_duration(a.schedule_to_close_timeout), temporal.internal.from_wire_duration(a.schedule_to_start_timeout), temporal.internal.from_wire_duration(a.start_to_close_timeout))
     if whole is .Some(d) { limits.push((.ScheduleToClose, temporal.internal.later(at, d))) }
     if to_start is .Some(d) && started.is_none() { limits.push((.ScheduleToStart, temporal.internal.later(at, d))) }
     if to_close is .Some(d) && started is .Some(from) { limits.push((.StartToClose, temporal.internal.later(from, d))) }
-    for (kind, limit) in limits { if when > temporal.internal.later(limit, s.slack) { s.violate(.TimeoutsHold, "${a.operation} ended at ${when.ns}, and had until ${limit.ns} by $kind") } }
+    for (kind, limit) in limits { if !is_reset && when > temporal.internal.later(limit, s.slack) { s.violate(.TimeoutsHold, "${a.operation} ended at ${when.ns}, and had until ${limit.ns} by $kind") } }
     if e.attributes is .Some(.NexusOperationTimedOutEventAttributes(b)) {
         let kind: Option<temporal.api.enums.v1.TimeoutType> = if b.failure is .Some(f) && f.cause is .Some(c) && c.view().failure_info is .Some(.TimeoutFailureInfo(i)) { .Some(i.timeout_type) } else { .None }
         s.cover(match kind { .Some(.ScheduleToClose) => .TookTooLong, .Some(.ScheduleToStart) => .StartedTooLate, _ => .RanTooLong })
         let .Some(i) = limits.find_index({ x => kind == Option.Some(x.0) }) else { s.violate(.TimeoutsHold, "${a.operation} has no $kind"); return }
         // With less time than another call may take, it is over.
         let margin: i64 = if started.is_some() { 0 } else { 1_500_000_000 }
-        if when.ns < limits[i].1.ns - margin { s.violate(.TimeoutsHold, "${a.operation} timed out at ${when.ns}, and had until ${limits[i].1.ns}") }
+        if !is_reset && when.ns < limits[i].1.ns - margin { s.violate(.TimeoutsHold, "${a.operation} timed out at ${when.ns}, and had until ${limits[i].1.ns}") }
         return
     }
     let said = said_in(e)

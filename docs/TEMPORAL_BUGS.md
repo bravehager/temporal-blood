@@ -267,6 +267,18 @@ Our server copies all but the third.
 
 **How we found it.** By asking a real server the same as ours (`tests/endpoint_tests.blood`).
 
+## A reset loses the links of a Nexus operation
+
+Seen on v1.33.0.
+
+A workflow calls a Nexus operation that another workflow does. Its `NexusOperationStarted` event has a link to that workflow. If the caller is then reset to a point before that event, the new run gets the event again, without the link. So from the new run's history nobody can find the workflow that did the work.
+
+**Cause.** The event is added to the new run with its type and its attributes, and nothing else (`reapplyEvents` in `service/history/ndc/workflow_resetter.go`). For a signal and a changed option the links are passed on. By the same lines, the event that a handler has heard of a cancellation loses `worker_may_ignore`, which tells older SDKs to skip it. We haven't seen that one.
+
+To see it, play `reset_after_end` of `tests/nexus_async_scenarios.blood`. Ours leaves the links out too, so that both histories are the same.
+
+**How we found it.** Our first version kept the links, and its history differed from the recorded one.
+
 ## The Rust SDK hides the last worker of an activity
 
 Seen with temporalio-client 1.4.0, on v1.33.0 and on our server.
