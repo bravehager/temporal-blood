@@ -675,7 +675,7 @@ Without it, the test fails with a message that names the attribute. It works in 
 A test with [`each_order`](#try-every-order-of-signals-and-updates) has a client of its own, and defines them as a program does:
 
 ```blood
-provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+provide { temporal.testing.WorkflowEnvironment, Desk.Live, Desk.Worker } {
     temporal.Client.add_search_attributes<OrderFields>()?
     ..
 }
@@ -689,7 +689,7 @@ A workflow with handlers can fail because of when a signal arrives. `each_order`
 test "no guest is lost" {
     let orders = temporal.testing.each_order()
     while orders.next() {
-        provide { temporal.testing.AnyOrder, Desk.Live, Desk.Worker } {
+        provide { temporal.testing.WorkflowEnvironment, Desk.Live, Desk.Worker } {
             let w = temporal.Worker.new("q").register_workflow(party_workflow).register_activities(Desk.activities())
             let h = temporal.Client.start_workflow(party_workflow, true, id: "p", task_queue: "q")?
             orders.meanwhile(w)?      // the worker may do any number of tasks here
@@ -702,6 +702,8 @@ test "no guest is lost" {
     }
 }
 ```
+
+`WorkflowEnvironment` is a Temporal server in the test's process, a worker, and a clock that the test moves. The server has the namespace `default`.
 
 Send an update with `h.handle.send_update(..)`, which doesn't wait, and ask for its `outcome()` after `finish`. [update_orders_tests.blood](../tests/update_orders_tests.blood) crosses updates with signals, a cancel and a termination.
 
