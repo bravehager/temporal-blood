@@ -202,7 +202,7 @@ The log writes as fast as it may, some 66 objects a second, whatever the polls d
 
 **The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss doesn't stop the server: see above.
 
-**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. For queues it is sixteen, see below. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A merge holds its output in memory until it is written, so runs of more than 64 MB aren't merged further. A closed history of many GB is therefore in many runs of that size. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
+**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. For queues it is sixteen, see below. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A run can be larger than the memory. A merge writes it in parts of 64 MB and has only one of them in memory, and the next manifest names all of them at once. A merge of more than 64 MB can take long, so it goes on beside the smaller ones. Only runs of a quarter of that or more wait for it. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
 **Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one small record that goes with the commit that has the work, and everything before it is gone. So no task leaves a tombstone, and a server that starts does nothing again that is saved. *Simulated*: at the end of each world of whole servers another one looks, and finds nothing left to do. By itself such a record never causes a commit. At first it did, and a new server that went through 200 timeouts of workflows long closed made as many PUTs.
 
@@ -229,17 +229,18 @@ Before that, all of them were in memory. Measured with workflows that are starte
 | A window of tasks | 240,000 | it was killed | 107 MB, answers after 2 s |
 | The same, and one part of the memory for all threads | 1,010,000 | it was killed in a merge | 107 MB |
 | The same, and it keeps to its limit | 1,720,000 | it takes no new ones, and goes on with the rest | 116 MB, answers within a second |
+| The same, and large runs are merged in parts | 2,020,000 | nothing: the measurement ended, with the server at 353 MB and 478 at most | 95 MB, answers after 2 s |
 
 - **Most of the memory was waste.** The C library gives each thread its own part of the memory, and what one thread takes and another gives back isn't used again for long. With one part for all (`mallopt`), a server with 120,000 waiting workflows takes 127 MB instead of 306. The bucket server sets this itself.
 - **A server can be told how much memory it may take.** It then merges less at once, and from four fifths of that on it refuses new workflows and activities with `ResourceExhausted`, which SDKs try again. Signals, answers and timers go on. Temporal has nothing like it.
 - Starts stay at 4,000 to 5,500 a second all the way.
 - A count of all 1.7 million open workflows takes 2.5 s. Blocks of open runs have no counts.
 
-**What queues leave behind** isn't solved. How far each queue is done stays in the manifest for good, some 40 bytes for each. A worker has a queue of its own for as long as it runs, so a million workers that start one after the other would leave 40 MB (calculated), written again with every new manifest.
+**What queues leave behind.** How far each queue is done is in the manifest, some 40 bytes for each. A worker has a queue of its own for as long as it runs, so a million workers that start one after the other would leave 40 MB (calculated), written again with every new manifest. So it goes from there once no run can have a task of that queue, which the filters in memory say. *Simulated*: of 3,000 queues with one task each, fewer than 1,000 are left at the end. Before, it was all of them.
 
 **Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
-**Deleting a run.** Each of its records gets a mark that hides the older one until merging drops both. That takes a read of its history first, for the keys. A reset leaves a record of its branch, so that a deletion knows which other runs read the same history, and leaves them their part. *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Runs of more than 64 MB aren't merged further, so what is deleted from those stays in the bucket for now. Retention could delete a run with one mark for its whole history.
+**Deleting a run.** Each of its records gets a mark that hides the older one until merging drops both. That takes a read of its history first, for the keys. A reset leaves a record of its branch, so that a deletion knows which other runs read the same history, and leaves them their part. *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Once half of a table's records are such marks, all of it is merged into one run, and nothing of what was deleted is left. *Simulated*: 1,500 records written again and again, and then nearly all deleted. Before that rule, 327 KB stayed for 5 KB that were still there. Retention could delete a run with one mark for its whole history.
 
 **Visibility.** Its records come with history's commit, so it costs no write of its own. Open runs are one table and closed ones another, the last closed first. Each block of closed runs says which types, statuses, IDs and attributes are in it, as a filter, and how many runs of each status it has. A search leaves out blocks that can't have what it wants, reads up to 512 others at once, and doesn't read those that it only has to count. Two tasks beside the server's make searches, so one that takes long stops nobody.
 
@@ -282,6 +283,13 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 - **More code.** SQLite gives transactions, indexes and queries. Records need a memory table, four layouts, merging, a cache with misses set aside, and a query planner for visibility.
 - **More risk.** Every one of these can lose or resurrect a row. Against that stand the stores in memory and SQLite, which every test can be compared with.
+
+## What is missing
+
+- Nothing here ran against S3 itself. All times come from MinIO on the same machine, most of them with S3's latency added.
+- Only the server in `harness/bucket` has its state in a bucket. The command line has no option for it.
+- All schedules, and all state machines that are open, are in memory all the time.
+- What it costs to delete workflows once their retention is over isn't measured.
 
 ## Verdict so far
 
