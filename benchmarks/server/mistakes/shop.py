@@ -26,6 +26,7 @@ class World:
             self.charges[order] += 1
 
     def check(self, order, end):
+        assert self.charges[order] <= 1, f"{end}: charged {self.charges[order]} times"
         paid = 0 if order in self.refunded else self.charges[order]
         gone = 0 if order in self.recalled else self.parcels[order]
         assert (paid, gone) == ((1, 1) if end == "shipped" else (0, 0)), f"{end}: the customer paid {paid} times and has {gone} parcels"

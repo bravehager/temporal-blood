@@ -2,7 +2,8 @@
 """In how many runs is each mistake of shop.py found?
 
 usage: find.py SERVER_BINARY [--faults "workers_fail=often ..."] [--seeds N] [--first N] [--story]
-Without --faults it is an ordinary test that skips time."""
+Without --faults it is an ordinary test that skips time. With --plain, SERVER_BINARY is
+Temporal's test server, which has one clock and no faults, so one run comes after another."""
 
 import argparse
 import asyncio
@@ -31,9 +32,7 @@ async def try_out(env, workflow, seed, faults):
         namespace=name, workflow_execution_retention_period=Duration(seconds=86_400), data={"faults": f"seed={seed} {faults}"} if faults else {}))
     client = Client(**{**env.client.config(), "namespace": name})
     world = World()
-    a = Activities(world)
-    async with Worker(client, task_queue="shop", workflows=[workflow], workflow_runner=UnsandboxedWorkflowRunner(),
-                      activities=[a.price, a.charge, a.charge_without_key, a.refund, a.ship, a.recall]):
+    async with worker(client, workflow, world):
         try:
             end = await asyncio.wait_for(client.execute_workflow(workflow.run, name, id=name, task_queue="shop"), 20)
             world.check(name, end)
@@ -44,6 +43,26 @@ async def try_out(env, workflow, seed, faults):
     return wrong, story
 
 
+def worker(client, workflow, world):
+    a = Activities(world)
+    return Worker(client, task_queue="shop", workflows=[workflow], workflow_runner=UnsandboxedWorkflowRunner(),
+                  activities=[a.price, a.charge, a.charge_without_key, a.refund, a.ship, a.recall])
+
+
+async def plain(args):
+    async with await WorkflowEnvironment.start_time_skipping(test_server_existing_path=args.server) as env:
+        for workflow in WORKFLOWS:
+            world, found, begun = World(), 0, time.perf_counter()
+            async with worker(env.client, workflow, world):
+                for n in range(args.seeds):
+                    name = f"{workflow.__name__}-{n}"
+                    try:
+                        world.check(name, await env.client.execute_workflow(workflow.run, name, id=name, task_queue="shop"))
+                    except Exception:
+                        found += 1
+            print(f"{workflow.__name__}: found in {found} of {args.seeds} runs, {args.seeds / (time.perf_counter() - begun):.0f} runs a second", flush=True)
+
+
 async def main():
     p = argparse.ArgumentParser()
     p.add_argument("server")
@@ -52,7 +71,10 @@ async def main():
     p.add_argument("--first", type=int, default=0)
     p.add_argument("--at-once", type=int, default=20)
     p.add_argument("--story", action="store_true")
+    p.add_argument("--plain", action="store_true")
     args = p.parse_args()
+    if args.plain:
+        return await plain(args)
     async with await WorkflowEnvironment.start_local(dev_server_existing_path=args.server, dev_server_extra_args=["--time-skipping"]) as env:
         for workflow in WORKFLOWS:
             begun, turns, found = time.perf_counter(), asyncio.Semaphore(args.at_once), []
