@@ -7,7 +7,8 @@ Three small models for docs/OBJECT_STORAGE.md, each with the rule and without. N
 
 - Poison: a call or a task makes each server die that does it. The client sends it again, or the
   next owner of the shard finds the task again. What goes on while a server dies is noted by its
-  parent process, which outlives it. Work that was under way at two deaths is set aside.
+  parent process, which outlives it. Work that was under way at two deaths is set aside, or first
+  gets a process of its own, where only what kills dies. The rest comes back.
 - Time: a server knows the machine's time of day, what a clock that only counts says since it last
   knew the time, and what the bucket says with each answer. One of them goes wrong at a time. The
   rule: what two of the three say. A new server has the last time in the log in place of the
@@ -31,6 +32,8 @@ def poison(rule, kind, r, servers=12, others=15, keys=50_000):
             t = min(up.values())
             continue
         if "poison" in aside:
+            if rule == "own":
+                return deaths, 0, len(aside) - 1  # its own process dies, and no server
             break
         # It is done, and the server dies. Others' work was under way as well, some of it often.
         deaths += 1
@@ -38,7 +41,7 @@ def poison(rule, kind, r, servers=12, others=15, keys=50_000):
         under_way = {"poison"} | {min(int(r.paretovariate(0.3)), keys) for _ in range(others)}
         for k in under_way:
             seen[k] = seen.get(k, 0) + 1
-            if rule and seen[k] >= rule:
+            if rule and seen[k] >= (2 if rule == "own" else rule):
                 aside.add(k)
         if kind == "a task":
             t += 2  # as soon as the shard has an owner again
@@ -49,10 +52,10 @@ def poison(rule, kind, r, servers=12, others=15, keys=50_000):
 
 
 print("A call or task that kills: servers lost of 12 in ten minutes, and innocent work set aside (mean of 300)\n")
-print("| | No rule | Aside after 1 death | after 2 | after 3 |\n|---|---|---|---|---|")
+print("| | No rule | Aside after 1 death | after 2 | after 3 | A process of its own after 2 |\n|---|---|---|---|---|---|")
 for kind in ("a call that is sent again", "a task"):
     row = []
-    for rule in (0, 1, 2, 3):
+    for rule in (0, 1, 2, 3, "own"):
         got = [poison(rule, kind, random.Random(i)) for i in range(300)]
         row.append(f"{sum(g[0] for g in got) / 300:.0f}" + (f", {sum(g[1] for g in got) / 300:.1f} innocent" if rule else ""))
     print(f"| {kind} | " + " | ".join(row) + " |")
