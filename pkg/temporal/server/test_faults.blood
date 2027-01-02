@@ -1,0 +1,333 @@
+/// Faults that a test asks for, for workers in any language (docs/TEST_SERVER.md). They
+/// are those of `temporal.testing.simulate` that the server can bring about by itself: it
+/// gives out a task late or to nobody, doesn't hear an answer, or takes it for a failure.
+///
+/// A namespace has them if its data says so when it is registered:
+///
+///     data: { "faults": "seed=7 workers_fail=often activities_fail=sometimes" }
+///
+/// The workers are real, so in which order things reach the server isn't ours to say. So
+/// no fault depends on it: whether one strikes follows from the seed and from what it would
+/// strike, such as attempt 2 of the first `charge` of the first `Order`. As long as the
+/// workflow does the same, the same seed does the same to it.
+namespace temporal.server
+
+/// How often something goes wrong. How often exactly differs from seed to seed.
+@derive(Copy, Eq, Show) priv enum HowOften { Never, Sometimes, Often }
+
+/// An attempt or a workflow task that a worker has.
+@derive(Eq, Show) priv struct Given {
+    token: Vec<u8>
+    run_id: str
+    scheduled_id: u64
+    attempt: u64
+    /// What decides about it, and how the story calls it.
+    key: str
+    name: str
+    /// It went on after it had hung, and nobody waits for its answer.
+    is_late: bool = false
+}
+
+/// When an attempt that hangs goes on.
+@derive(Copy, Eq, Show) priv enum GoesOn { AfterTimeout, AfterNextAttempt, AfterWorkflow }
+
+@derive(Eq, Show) priv struct HungTask { task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, when: GoesOn, given: Given }
+
+/// What goes wrong in a namespace, and what has.
+@derive(Eq, Show) struct Faults {
+    priv asked: str = ""
+    priv seed: u64 = 0
+    priv workers_fail: HowOften = .Never
+    priv activities_fail: HowOften = .Never
+    priv timers_late: HowOften = .Never
+    priv calls_fail: HowOften = .Never
+    priv terminated: HowOften = .Never
+    /// Workers are made to forget every workflow after each task, so the next one replays
+    /// all of it.
+    replays: bool = false
+    priv given: Vec<Given> = []
+    priv hung: Vec<HungTask> = []
+    /// The name of each run, such as `Order#1`, and how many there are of each type.
+    priv names: Map<str, str> = Map.new()
+    priv counts: Map<str, u64> = Map.new()
+    /// The place of each activity among those of its type in its run.
+    priv places: Map<str, u64> = Map.new()
+    /// How many attempts of each run's workflow task were lost here.
+    priv lost_tasks: Map<str, u64> = Map.new()
+    /// Attempts that nobody has any more, by run and scheduled event.
+    priv gone: Map<str, u64> = Map.new()
+    priv jumps: u64 = 0
+    /// The runs whose code doesn't get on, and why.
+    priv stuck: Map<str, str> = Map.new()
+    priv began: Option<std.time.Timestamp> = .None
+    priv story: Vec<str> = []
+}
+
+/// What the server does with a task for a worker.
+enum Dealing { Give, Keep, Fail(str) }
+
+/// What it makes of a worker's answer.
+enum Hearing { Hears, Misses, TakesForFailure(str) }
+
+fn Faults.are_asked(f: Faults) -> bool { !f.asked.is_empty() }
+
+priv fn how_often(text: str) -> Option<HowOften> { match text { "never" => .Some(.Never), "sometimes" => .Some(.Sometimes), "often" => .Some(.Often), _ => .None } }
+
+/// The faults that `text` asks for, or why it can't be read.
+fn Faults.parse(text: str) -> Faults fails { temporal.Error } {
+    let f = Faults { asked: text.clone() }
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let pair = part.split("=")
+        let value = if pair.len() == 2 { pair[1].clone() } else { "" }
+        let wrong = error(.InvalidArgument, "faults: can't read \"$part\". Write for example: seed=7 workers_fail=often activities_fail=sometimes timers_late=often calls_fail=sometimes terminated=sometimes replay=always")
+        match pair[0] {
+            "seed" => { let n: Option<u64> = try std.text.parse_u64(value); f.seed = n ?? fail wrong },
+            "workers_fail" => { f.workers_fail = how_often(value) ?? fail wrong },
+            "activities_fail" => { f.activities_fail = how_often(value) ?? fail wrong },
+            "timers_late" => { f.timers_late = how_often(value) ?? fail wrong },
+            "calls_fail" => { f.calls_fail = how_often(value) ?? fail wrong },
+            "terminated" => { f.terminated = how_often(value) ?? fail wrong },
+            "replay" => { if value != "always" { fail wrong }; f.replays = true },
+            _ => fail wrong,
+        }
+    }
+    f
+}
+
+/// A number that `text` and the seed decide, which looks random: FNV-1a, stirred as in
+/// SplitMix64.
+@overflow(wrap) priv fn Faults.draw(f: Faults, text: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ (f.seed * 0x9e3779b97f4a7c15)
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+    h ^ (h >> 31)
+}
+
+/// Whether `fault` strikes at `key`. Each fault is off for a quarter of the seeds.
+priv fn Faults.strikes(f: Faults, rate: HowOften, fault: str, key: str) -> bool {
+    let levels: [u64; 4] = match rate { .Never => return false, .Sometimes => [0, 5, 10, 20], .Often => [0, 15, 30, 60] }
+    f.draw("$fault $key") % 100 < levels[f.draw("rate of $fault") % 4]
+}
+
+priv fn Faults.tell(mut f: Faults, now: std.time.Timestamp, what: str) {
+    let began = f.began ?? now
+    f.began = .Some(began)
+    let ms = std.time.between(began, now).ns / 1_000_000
+    let fraction = "${1000 + ms % 1000}"
+    f.story.push("${ms / 1000}.${fraction[1..4]}s $what")
+}
+
+/// What has happened in the namespace, for who looks at a test that failed.
+fn Faults.told(f: Faults) -> str { "faults: ${f.asked}\n${std.text.join(f.story, "\n")}" }
+
+/// `Order#1` for the first run of `Order`.
+priv fn Faults.name_of(mut f: Faults, run_id: str, workflow_type: str) -> str {
+    if f.names.lookup(run_id) is .Some(name) { return name }
+    let n = (f.counts.lookup(workflow_type) ?? 0) + 1
+    f.counts.insert(workflow_type.clone(), n)
+    f.names.insert(run_id.clone(), "$workflow_type#$n")
+    "$workflow_type#$n"
+}
+
+priv fn gone_key(run_id: str, scheduled_id: u64) -> str { "$run_id/$scheduled_id" }
+
+/// Whether nobody has this attempt any more, although it isn't over.
+fn Faults.is_gone(f: Faults, run_id: str, scheduled_id: u64, attempt: u64) -> bool { f.gone.lookup(gone_key(run_id, scheduled_id)) == .Some(attempt) }
+
+/// Whether an attempt that hung has still to do its work, in run `run_id` or in any.
+fn Faults.is_unsettled(f: Faults, run_id: Option<str>) -> bool {
+    f.hung.any({ h => run_id is .Some(id) && h.given.run_id == id }) || f.given.any({ g => g.is_late && (run_id.is_none() || run_id == .Some(g.run_id.clone())) })
+}
+
+/// The attempt of its workflow task that a run's worker is told: those that were lost here
+/// don't count. SDKs say why they can't do a task only the first time, and then let it time
+/// out. So a workflow that can't be replayed would look as if it hung.
+fn Faults.told_attempt(f: Faults, run_id: str, attempt: i32) -> i32 { std.num.max(attempt - (f.lost_tasks.lookup(run_id) ?? 0).to_i32(), 1) }
+
+priv fn Faults.lose_task(mut f: Faults, g: Given) { f.lost_tasks.insert(g.run_id.clone(), if g.attempt == 1 { 1 } else { (f.lost_tasks.lookup(g.run_id) ?? 0) + 1 }) }
+
+/// Nobody has the attempt `g` any more, so time may jump to its timeout.
+priv fn Queries.lose(mut qs: Queries, g: Given) needs { temporal.server.persistence.executions.Executions } {
+    qs.faults.gone.insert(gone_key(g.run_id, g.scheduled_id), g.attempt)
+    if (try run_if_there(qs.space.id, g.run_id)) is .Ok(.Some(state)) { qs.note_work(state) }
+}
+
+/// What to do with an activity task that a worker of `queue` is about to get.
+fn Queries.deal_activity(mut qs: Queries, task: temporal.api.workflowservice.v1.PollActivityTaskQueueResponse, queue: str, now: std.time.Timestamp) -> Dealing needs { temporal.server.persistence.executions.Executions } {
+    if qs.faults.asked.is_empty() { return .Give }
+    let run_id = if task.workflow_execution is .Some(x) { x.run_id.clone() } else { task.activity_run_id.clone() }
+    let activity = if task.activity_type is .Some(t) { t.name.clone() } else { "" }
+    let .Ok(.Some(state)) = try run_if_there(qs.space.id, run_id) else { return .Give }
+    let .Some(i) = state.activities.find_index({ a => a.activity_id == task.activity_id }) else { return .Give }
+    let scheduled_id = state.activities[i].scheduled_id
+    let attempt = task.attempt.to_u64()
+    let run = qs.faults.name_of(run_id, state.workflow_type)
+    let place = gone_key(run_id, scheduled_id)
+    let nth = qs.faults.places.lookup(place) ?? {
+        let n = (qs.faults.counts.lookup("$run_id $activity") ?? 0) + 1
+        qs.faults.counts.insert("$run_id $activity", n)
+        qs.faults.places.insert(place, n)
+        n
+    }
+    let g = Given { token: task.task_token.clone(), run_id, scheduled_id, attempt, key: "$run $activity#$nth $attempt", name: "$activity${if nth > 1 { " (number $nth)" } else { "" }}, attempt $attempt" }
+    // Faults end, so that what is right finishes.
+    let f = qs.faults
+    let rate: HowOften = if attempt <= 3 { f.workers_fail } else { .Never }
+    if attempt <= 3 && f.strikes(f.activities_fail, "fails before", g.key) {
+        qs.faults.tell(now, "${g.name}, failed before it did anything")
+        return .Fail("the test server made $activity fail before it did anything")
+    }
+    if f.strikes(rate, "dies before", g.key) {
+        qs.faults.tell(now, "a worker took ${g.name}, and died")
+        qs.lose(g)
+        return .Keep
+    }
+    if f.strikes(rate, "hangs", g.key) {
+        let when: GoesOn = match f.draw("goes on ${g.key}") % 4 { 0 => .AfterTimeout, 1 => .AfterNextAttempt, _ => .AfterWorkflow }
+        qs.faults.tell(now, "a worker took ${g.name}, and hung")
+        qs.lose(g)
+        qs.faults.hung.push(HungTask { task: task.clone(), queue: queue.clone(), when, given: g })
+        return .Keep
+    }
+    qs.faults.given.push(g)
+    .Give
+}
+
+/// An attempt that hung and goes on now, for a worker that polls `queue`.
+fn Queries.goes_on(mut qs: Queries, queue: str, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.server.persistence.executions.Executions } {
+    for i in 0..qs.faults.hung.len() {
+        let h = qs.faults.hung[i]
+        if h.queue != queue { continue }
+        let .Ok(found) = try run_if_there(qs.space.id, h.given.run_id) else { continue }
+        let is_due = if found is .Some(state) && state.status == .Running {
+            let on: Option<u64> = .None
+            for a in state.activities { if a.scheduled_id == h.given.scheduled_id { on = .Some(a.attempt) } }
+            match h.when { .AfterTimeout => on != .Some(h.given.attempt), .AfterNextAttempt => on.is_none(), .AfterWorkflow => false }
+        } else { true }
+        if !is_due { continue }
+        let .Some(h) = qs.faults.hung.try_remove(i) else { return .None }
+        qs.faults.tell(now, "${h.given.name}, goes on, although it has timed out")
+        qs.faults.given.push(Given { is_late: true, ..h.given.clone() })
+        return .Some(h.task.clone())
+    }
+    .None
+}
+
+/// What to make of a worker's answer: that it did an activity, or couldn't.
+fn Queries.hear_activity(mut qs: Queries, token: [u8], failed: Option<str>, now: std.time.Timestamp) -> Hearing needs { temporal.server.persistence.executions.Executions, Bugs } {
+    let .Some(i) = qs.faults.given.find_index({ g => g.token.view_of() == token }) else { return .Hears }
+    let .Some(g) = qs.faults.given.try_remove(i) else { return .Hears }
+    if g.is_late {
+        qs.faults.tell(now, "${g.name}, ${if failed.is_some() { "failed" } else { "did its work" }}, which nobody hears")
+        // Who waits for the workflow's end may have it now.
+        qs.note_change(g.run_id)
+        return .Misses
+    }
+    if failed is .Some(why) { qs.faults.tell(now, "${g.name}, failed: $why"); return .Hears }
+    let f = qs.faults
+    if g.attempt <= 3 && f.strikes(f.activities_fail, "fails after", g.key) {
+        qs.faults.tell(now, "${g.name}, did its work, then failed")
+        return .TakesForFailure("the test server made this fail after it did its work")
+    }
+    if g.attempt <= 3 && f.strikes(f.workers_fail, "dies after", g.key) {
+        qs.faults.tell(now, "${g.name}, did its work, but its worker died before it said so")
+        qs.lose(g)
+        return .Misses
+    }
+    qs.faults.tell(now, "a worker ran ${g.name}")
+    .Hears
+}
+
+/// What to do with a workflow task that a worker is about to get.
+fn Queries.deal_workflow(mut qs: Queries, task: temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, now: std.time.Timestamp) -> Dealing needs { temporal.server.persistence.executions.Executions, Bugs } {
+    if qs.faults.asked.is_empty() || task.query.is_some() { return .Give }
+    let run_id = if task.workflow_execution is .Some(x) { x.run_id.clone() } else { "" }
+    let workflow_type = if task.workflow_type is .Some(t) { t.name.clone() } else { "" }
+    let .Ok(.Some(state)) = try run_if_there(qs.space.id, run_id) else { return .Give }
+    let .Started { scheduled_id, attempt, .. } = state.workflow_task else { return .Give }
+    let run = qs.faults.name_of(run_id, workflow_type)
+    if attempt == 1 { qs.faults.counts.insert("$run_id tasks", (qs.faults.counts.lookup("$run_id tasks") ?? 0) + 1) }
+    let nth = qs.faults.counts.lookup("$run_id tasks") ?? 0
+    let g = Given { token: task.task_token.clone(), run_id, scheduled_id, attempt, key: "$run task#$nth $attempt", name: "workflow task $nth of $run${if attempt > 1 { ", attempt $attempt" } else { "" }}" }
+    let f = qs.faults
+    if f.strikes(f.terminated, "is terminated", g.key) { qs.faults.tell(now, "somebody terminated $run"); return .Fail(g.run_id.clone()) }
+    if attempt <= 2 && f.strikes(f.workers_fail, "drops", g.key) {
+        qs.faults.tell(now, "a worker took ${g.name}, and died")
+        qs.faults.lose_task(g)
+        qs.lose(g)
+        return .Keep
+    }
+    if attempt == 1 { let _ = qs.faults.lost_tasks.remove(g.run_id) }
+    qs.faults.given.push(g)
+    .Give
+}
+
+/// What to make of a worker's answer to a workflow task.
+fn Queries.hear_workflow(mut qs: Queries, token: [u8], now: std.time.Timestamp) -> Hearing needs { temporal.server.persistence.executions.Executions } {
+    let .Some(i) = qs.faults.given.find_index({ g => g.token.view_of() == token }) else { return .Hears }
+    let .Some(g) = qs.faults.given.try_remove(i) else { return .Hears }
+    let f = qs.faults
+    if g.attempt > 2 || !f.strikes(f.workers_fail, "answers late", g.key) { return .Hears }
+    qs.faults.tell(now, "the answer to ${g.name} came too late")
+    qs.faults.lose_task(g)
+    qs.lose(g)
+    .Misses
+}
+
+/// A worker says why it can't do a workflow task. Temporal has it try again for as long as
+/// it takes somebody to mend the code. In a test nobody will, so who waits for the
+/// workflow is told (`held_back`).
+fn Queries.note_failed_task(mut qs: Queries, req: temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest, now: std.time.Timestamp) needs { Bugs } {
+    let .Some(i) = qs.faults.given.find_index({ g => g.token == req.task_token }) else { return }
+    let .Some(g) = qs.faults.given.try_remove(i) else { return }
+    let why = if req.failure is .Some(f) { f.message.clone() } else { "${req.cause}" }
+    qs.faults.tell(now, "${g.name} failed: $why")
+    if req.cause is .NonDeterministicError | .WorkflowWorkerUnhandledFailure | .Unspecified {
+        qs.faults.stuck.insert(g.run_id.clone(), why)
+        qs.note_change(g.run_id)
+    }
+}
+
+/// Whether a client that waits for the end of a run has to wait on, because an attempt that
+/// hung has still to do its work. Fails if the run will never end.
+fn Queries.held_back(qs: Queries, req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest) -> bool needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    if qs.faults.asked.is_empty() || !(req.history_event_filter_type is .CloseEvent) { return false }
+    let state = load_named(qs.space.id, req.execution)?
+    if state.status == .Running && qs.faults.stuck.lookup(state.run_id) is .Some(why) { fail error(.FailedPrecondition, "the workflow can't go on: $why\n${qs.faults.told()}") }
+    qs.faults.is_unsettled(.Some(state.run_id))
+}
+
+/// How a call to the server goes: it gets there, or not, or its answer is lost.
+enum CallFate { Goes, NeverArrives, LosesAnswer }
+
+fn Queries.fate_of(mut qs: Queries, method: str, now: std.time.Timestamp) -> CallFate {
+    if qs.faults.calls_fail is .Never || method.starts_with("Poll") || method.starts_with("Describe") { return .Goes }
+    let n = (qs.faults.counts.lookup("call $method") ?? 0) + 1
+    qs.faults.counts.insert("call $method", n)
+    let f = qs.faults
+    if f.strikes(f.calls_fail, "never arrives", "$method $n") { qs.faults.tell(now, "$method didn't reach the server"); return .NeverArrives }
+    if f.strikes(f.calls_fail, "loses its answer", "$method $n") { qs.faults.tell(now, "$method reached the server, but its answer was lost"); return .LosesAnswer }
+    .Goes
+}
+
+/// How much too late the next timer fires.
+fn Queries.lateness(mut qs: Queries, now: std.time.Timestamp) -> std.time.Duration {
+    qs.faults.jumps += 1
+    let n = qs.faults.jumps
+    let f = qs.faults
+    if !f.strikes(f.timers_late, "is late", "$n") { return std.time.seconds(0) }
+    let most: [u64; 3] = [1_000, 30_000, 600_000]
+    let by = std.time.millis((f.draw("how late $n") % most[f.draw("how late at most $n") % 3]).to_i64() + 1)
+    qs.faults.tell(now, "the next timer is ${by.ns / 1_000_000} ms late")
+    by
+}
+
+test "a seed decides the same again, and faults can be read" {
+    let a = Faults.parse("seed=7 workers_fail=often replay=always")?
+    assert a == Faults.parse("seed=7 workers_fail=often replay=always")? && a.replays
+    let struck = [n for n in 0..1000 if Faults { seed: n, ..a.clone() }.strikes(.Often, "dies after", "Order#1 charge#1 1")].len()
+    assert struck > 200 && struck < 330
+    assert (try Faults.parse("workers_fail=rarely")).is_err()
+}

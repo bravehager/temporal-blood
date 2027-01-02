@@ -218,6 +218,38 @@ priv enum Answer {
     Park(u64, Parked)
 }
 
+/// `poll_activity_task_queue`, and what goes wrong with it (test_faults.blood).
+priv fn Queries.next_activity(mut qs: Queries, req: temporal.api.workflowservice.v1.PollActivityTaskQueueRequest, now: std.time.Timestamp, since: Option<std.time.Timestamp>) -> Option<temporal.api.workflowservice.v1.PollActivityTaskQueueResponse> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    let queue = if req.task_queue is .Some(q) { q.name.clone() } else { "" }
+    if qs.goes_on(queue, now) is .Some(task) { return .Some(task) }
+    loop {
+        let .Some(task) = qs.poll_activity_task_queue(req, now, since)? else { return .None }
+        match qs.deal_activity(task, queue, now) {
+            .Give => return .Some(task),
+            .Keep => {},
+            .Fail(why) => qs.respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: task.task_token.clone(), identity: req.identity.clone(), failure: .Some(simulated_failure(why)) }, now)?,
+        }
+    }
+}
+
+/// `poll_workflow_or_query`, and what goes wrong with it.
+priv fn Queries.next_workflow(mut qs: Queries, req: temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest, now: std.time.Timestamp, since: Option<std.time.Timestamp>) -> Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> needs { temporal.server.persistence.visibility.Visibility, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Random, temporal.server.scheduler.TimeZones } fails { temporal.Error } {
+    loop {
+        let .Some(task) = poll_workflow_or_query(mut qs, req, now, since)? else { return .None }
+        match qs.deal_workflow(task, now) {
+            .Give => {
+                if qs.faults.are_asked() && task.workflow_execution is .Some(x) { task.attempt = qs.faults.told_attempt(x.run_id, task.attempt) }
+                return .Some(task)
+            },
+            .Keep => {},
+            .Fail(run_id) => qs.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: if task.workflow_execution is .Some(x) { x.workflow_id.clone() } else { "" }, run_id }), reason: "the test server terminated it" }, now)?,
+        }
+    }
+}
+
+/// How an activity fails that the test server makes fail. It is tried again like any.
+priv fn simulated_failure(why: str) -> temporal.api.failure.v1.Failure { temporal.api.failure.v1.Failure { message: why.clone(), source: "TestServer", failure_info: .Some(.ApplicationFailureInfo(temporal.api.failure.v1.ApplicationFailureInfo { r#type: "SimulatedFailure" })) } }
+
 priv fn decode_failed(e: proto.Error) -> grpc.Status { grpc.Status.invalid_argument("malformed request: $e") }
 
 /// Sends what this connection's requests came to. Only `serve_grpc` calls this,
@@ -626,6 +658,8 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             now = server.time(i, now)
             // Temporal's CLI and UI don't expect events that aren't in history yet.
             let resp = server.spaces[i].get_workflow_execution_history(req, now, client != "temporal-cli" && client != "temporal-ui") catch { e => fail temporal.internal.Error.to_status(e) }
+            let held_back = req.wait_new_event && try { server.spaces[i].held_back(req)? } catch { e => fail temporal.internal.Error.to_status(e) }
+            if held_back { return .Park(i, .History { stream, req, until: mono_now + longest_poll(timeout_ns, HISTORY_WAIT_NS) }) }
             if req.wait_new_event && (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() {
                 req.next_page_token = resp.next_page_token.clone()
                 return .Park(i, .History { stream, req, until: mono_now + longest_poll(timeout_ns, HISTORY_WAIT_NS) })
@@ -643,20 +677,31 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})) }
-            match poll_workflow_or_query(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
+            match server.spaces[i].next_workflow(req, now, .None) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task),
                 .None => return .Park(i, .Workflow { stream, req, until: mono_now + longest_poll(timeout_ns), since: wall }),
             }
         },
         "RespondWorkflowTaskCompleted" => {
             let req = temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+            let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            if server.spaces[i].faults.are_asked() {
+                if !(server.spaces[i].hear_workflow(req.task_token.view_of(), server.time(i, now)) is .Hears) { fail grpc.Status.not_found("Workflow task not found.") }
+                if server.spaces[i].faults.replays { req.sticky_attributes = .None; req.return_new_workflow_task = false }
+                // An activity that comes with the answer would get past all this.
+                for c in 0..req.commands.len() { if req.commands[c].attributes is .Some(.ScheduleActivityTaskCommandAttributes(a)) { req.commands[c].attributes = .Some(.ScheduleActivityTaskCommandAttributes(temporal.api.command.v1.ScheduleActivityTaskCommandAttributes { request_eager_execution: false, ..a.clone() })) } }
+            }
             let resp = server.complete_workflow_task(req.r#namespace, req, now) catch { e => fail temporal.internal.Error.to_status(e) }
+            // As for a worker that sends its answer again because it heard nothing. It then
+            // forgets the workflow. With the whole history alone it wouldn't.
+            if server.spaces[i].faults.replays { fail grpc.Status.not_found("Workflow task not found.") }
             temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedResponse.encode(resp)
         },
         "RespondWorkflowTaskFailed" => {
             let req = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
+            server.spaces[i].note_failed_task(req, now)
             server.spaces[i].respond_workflow_task_failed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {})
         },
@@ -711,7 +756,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})) }
-            match server.spaces[i].poll_activity_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
+            match server.spaces[i].next_activity(req, now, .None) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task),
                 .None => return .Park(i, .Activity { stream, req, until: mono_now + longest_poll(timeout_ns), since: wall }),
             }
@@ -788,21 +833,25 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
-            server.spaces[i].respond_activity_task_completed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
+            match server.spaces[i].hear_activity(req.task_token.view_of(), .None, now) {
+                .Hears => server.spaces[i].respond_activity_task_completed(req, now) catch { e => fail temporal.internal.Error.to_status(e) },
+                .Misses => {},
+                .TakesForFailure(why) => server.spaces[i].respond_activity_task_failed(temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest { task_token: req.task_token.clone(), identity: req.identity.clone(), failure: .Some(simulated_failure(why)) }, now) catch { e => fail temporal.internal.Error.to_status(e) },
+            }
             temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {})
         },
         "RespondActivityTaskCanceled" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
-            server.spaces[i].respond_activity_task_canceled(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
+            if server.spaces[i].hear_activity(req.task_token.view_of(), .Some("canceled"), now) is .Hears { server.spaces[i].respond_activity_task_canceled(req, now) catch { e => fail temporal.internal.Error.to_status(e) } }
             temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse {})
         },
         "RespondActivityTaskFailed" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
             now = server.time(i, now)
-            server.spaces[i].respond_activity_task_failed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
+            if server.spaces[i].hear_activity(req.task_token.view_of(), .Some(if req.failure is .Some(f) { f.message.clone() } else { "" }), now) is .Hears { server.spaces[i].respond_activity_task_failed(req, now) catch { e => fail temporal.internal.Error.to_status(e) } }
             temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {})
         },
         "RecordActivityTaskHeartbeatById" => {
@@ -916,6 +965,13 @@ priv fn method_of(path: str) -> str fails { grpc.Status } {
     path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
 }
 
+/// How a call in the namespace called `name` goes, if the test server has it fail.
+priv fn Server.fate_of(mut s: Server, name: str, method: str) -> CallFate needs { std.sys.Clock } {
+    if name.is_empty() { return .Goes }
+    let .Some(i) = s.place_of_name(name) else { return .Goes }
+    s.spaces[i].fate_of(method, s.time(i, std.sys.Clock.wall()))
+}
+
 /// Decodes and answers one request message; a parked poll goes on `parked`.
 priv fn handle(mut c: Conn, mut server: Server, mut shutdowns: Shutdowns, request: Arriving, mono_now: u64)
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.persistence.endpoints.Endpoints, temporal.server.scheduler.TimeZones } {
@@ -927,7 +983,12 @@ priv fn handle(mut c: Conn, mut server: Server, mut shutdowns: Shutdowns, reques
         d.feed(request.body.view_of(), mut payloads)?
         d.finish()?
         if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
-        answer(mut server, mut shutdowns, method_of(head.path)?, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", head.metadata.get("temporal-namespace") ?? "", mono_now)?
+        let (method, asked) = (method_of(head.path)?, head.metadata.get("temporal-namespace") ?? "")
+        let fate = server.fate_of(asked, method)
+        if fate is .NeverArrives { fail grpc.Status.unavailable("the test server lost the call") }
+        let out = answer(mut server, mut shutdowns, method, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", asked, mono_now)?
+        if fate is .LosesAnswer && out is .Reply(_) { fail grpc.Status.unavailable("the test server lost the answer") }
+        out
     }
     match outcome {
         .Ok(.Reply(out)) => c.reply(stream, out),
@@ -941,10 +1002,11 @@ priv fn look(p: Parked, mut server: Server, place: u64, now: std.time.Timestamp)
     // A poll may take a task, which then has timeouts.
     server.wake(place)
     match p {
-        .Workflow { req, since, .. } => if poll_workflow_or_query(mut server.spaces[place], req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)) } else { .None },
-        .Activity { req, since, .. } => if server.spaces[place].poll_activity_task_queue(req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task)) } else { .None },
+        .Workflow { req, since, .. } => if server.spaces[place].next_workflow(req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task)) } else { .None },
+        .Activity { req, since, .. } => if server.spaces[place].next_activity(req, now, .Some(since))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task)) } else { .None },
         .Nexus { req, .. } => if server.spaces[place].poll_nexus_task_queue(req, now, .Some(now))? is .Some(task) { .Some(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(task)) } else { .None },
         .History { req, .. } => {
+            if server.spaces[place].held_back(req)? { return .None }
             let resp = server.spaces[place].get_workflow_execution_history(req, now)?
             if (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() { .None } else { .Some(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse.encode(resp)) }
         },
@@ -982,7 +1044,7 @@ priv fn retry_parked(mut c: Conn, mut server: Server, shutdowns: Shutdowns, mono
         match try look(w.call, mut server, w.place, server.time(w.place, now)) {
             .Ok(.Some(out)) => c.reply(stream, out),
             // The run that is waited for may be gone.
-            .Err(e) if e.kind == .NotFound && w.call is .History { .. } || w.call is .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } | .OperationChange { .. } | .OperationStage { .. } => c.refuse(stream, temporal.internal.Error.to_status(e)),
+            .Err(e) if e.kind is .NotFound | .FailedPrecondition && w.call is .History { .. } || w.call is .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } | .OperationChange { .. } | .OperationStage { .. } => c.refuse(stream, temporal.internal.Error.to_status(e)),
             _ if is_late => c.reply(stream, w.call.nothing_yet()),
             .Ok(.None) => waiting.push(move w),
             // While the store is down nobody writes, so no change would bring the next look.
