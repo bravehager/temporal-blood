@@ -8,6 +8,7 @@ priv enum LateReply {
     Task(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, u64)
     Workflow(temporal.internal.WorkflowReply)
     Activity(temporal.internal.ActivityReply)
+    Nexus(temporal.internal.NexusReply)
 }
 
 priv struct Late {
@@ -360,6 +361,7 @@ priv fn send(move reply: LateReply, mut late: Vec<Late>, mut log: internal.Story
     let worker = match reply {
         .Workflow(.Completed(r)) => r.identity.clone(), .Workflow(.Failed(r)) => r.identity.clone(),
         .Activity(.Completed(r)) => r.identity.clone(), .Activity(.Failed(r)) => r.identity.clone(), .Activity(.Canceled(r)) => r.identity.clone(),
+        .Nexus(.Completed(r)) => r.identity.clone(), .Nexus(.Failed(r)) => r.identity.clone(),
         _ => "",
     }
     provide { temporal.internal.Frontend.OfVersion(log.fleet.options_of(worker)) } { send_as_version(move reply, mut late, mut log)? }
@@ -382,10 +384,12 @@ priv fn send_as_version(move reply: LateReply, mut late: Vec<Late>, mut log: int
             .Activity(.Failed(r)) => (try temporal.Frontend.respond_activity_task_failed(r)).err(),
             .Activity(.Canceled(r)) => (try temporal.Frontend.respond_activity_task_canceled(r)).err(),
             .Activity(.WillCompleteAsync) => .None,
+            .Nexus(.Completed(r)) => (try temporal.Frontend.respond_nexus_task_completed(r)).err(),
+            .Nexus(.Failed(r)) => (try temporal.Frontend.respond_nexus_task_failed(r)).err(),
         }
         let .Some(e) = sent else { break }
         if e.kind == .Unavailable {
-            log.unavailable(match reply { .Activity(_) => "reporting an activity", _ => "reporting a workflow task" }, e)
+            log.unavailable(match reply { .Activity(_) => "reporting an activity", .Nexus(_) => "reporting a Nexus operation", _ => "reporting a workflow task" }, e)
             let .Some(back) = internal.Chaos.down_until(.Server) else { continue }
             late.push(Late { due: temporal.internal.later(back, std.time.millis(internal.Chaos.detail(2_000).to_i64())), reply: move reply })
             return
@@ -488,16 +492,18 @@ priv fn simulate_run<W: temporal.WorkflowSet>(w: W, job: internal.Job, mut log: 
         let down = workers_are_down(news, mut worker.holder, mut late, mut log)
         if !down && go_on_if_due(mut worker.holder, mut late, mut log)? { news = true; continue(step + 1) }
         let before = std.sys.Clock.wall()
-        let acted = if down { false } else if internal.Chaos.pick(2) == 0 {
+        let nexus_first = !down && log.family.has_operations && internal.Chaos.pick(2) == 0
+        let acted = if down { false } else if nexus_first && simulate_nexus_task(mut late, mut log)? { true } else if internal.Chaos.pick(2) == 0 {
             simulate_either(w, mut worker, mut late, mut log)? || simulate_activity_task(mut late, mut log)?
         } else {
             simulate_activity_task(mut late, mut log)? || simulate_either(w, mut worker, mut late, mut log)?
         }
+        if !acted && !down && !nexus_first && log.family.has_operations { acted = simulate_nexus_task(mut late, mut log)? }
         if !acted {
             // A poll can miss a task that waits in another partition, in any of
             // the family's queues. A real worker's next poll comes long before
             // the next timer.
-            if !down && log.fleet.unclaimed < MAX_UNCLAIMED && internal.Chaos.down_until(.Server) is .None && (temporal.server.has_queued_task(.Activity) || (worker.holder.is_free() && temporal.server.has_queued_task(.Workflow))) {
+            if !down && log.fleet.unclaimed < MAX_UNCLAIMED && internal.Chaos.down_until(.Server) is .None && (temporal.server.has_queued_task(.Activity) || (log.family.has_operations && temporal.server.has_nexus_task(log.family.own_queue)) || (worker.holder.is_free() && temporal.server.has_queued_task(.Workflow))) {
                 // One for a version without workers stays for good, and one in
                 // the queue of a worker that is gone until its time is up.
                 if log.fleet.is_versioned() || log.keeping.most > 0 { log.fleet.unclaimed += 1 }
@@ -554,7 +560,7 @@ priv fn nothing_is_left(late: Vec<Late>) -> bool needs { temporal.server.persist
 
 /// `simulate_workflow_task`, by a worker with one of the versions.
 priv fn simulate_either<W: temporal.WorkflowSet>(w: W, mut worker: SimulatedWorker, mut late: Vec<Late>, mut log: internal.Story) -> bool
-    needs { internal.Telling, temporal.server.persistence.executions.Executions, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    needs { internal.Telling, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Random, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     // All at once: the old worker is gone, with the task it held.
     if log.fleet.replaced { worker.holder.crash(); log.keeping.crashed(worker.version); log.fleet.replaced = false }
     // One after another: who has a task keeps it.
@@ -572,7 +578,7 @@ priv fn simulate_either<W: temporal.WorkflowSet>(w: W, mut worker: SimulatedWork
 /// strikes. While the task waits for local activities, it runs one of them
 /// instead. False if there is nothing to do now.
 priv fn simulate_workflow_task<W: temporal.WorkflowSet>(w: W, version: u64, mut holder: internal.Holder, mut late: Vec<Late>, mut log: internal.Story) -> bool
-    needs { internal.Telling, temporal.server.persistence.executions.Executions, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    needs { internal.Telling, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Random, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     if !holder.is_free() { return simulate_held_task(w, version, mut holder, mut late, mut log)? }
     let with_answer = late.any { l => l.reply is .Task(_, _) }
     let polled: Result<Option<(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse, str)>, temporal.Error> = if late.find_index({ l => l.reply is .Task(_, _) }) is .Some(i) && late.try_remove(i) is .Some(l) && l.reply is .Task(t, _) { .Ok(.Some((t.clone(), ""))) } else {
@@ -632,7 +638,7 @@ priv fn temporal.testing.internal.Story.keeps_after(mut log: internal.Story, rep
 /// The next thing a worker does for the workflow task that it holds. False if
 /// it waits.
 priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, version: u64, mut holder: internal.Holder, mut late: Vec<Late>, mut log: internal.Story) -> bool
-    needs { internal.Telling, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    needs { internal.Telling, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Random, temporal.Activities, temporal.Activity, temporal.Frontend, temporal.server.Memory, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     let child = holder.child_suffix()
     let noted: Option<temporal.internal.NotedTask> = .None
     // An attempt that has ended may be heard of before the others begin.
@@ -655,6 +661,7 @@ priv fn simulate_held_task<W: temporal.WorkflowSet>(w: W, version: u64, mut hold
         if !log.old_worker_failed(attempt, child) { holder.crash(); return true }
     } else if reply is .Failed(r) { fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message) }
     log.family.note(reply)
+    if log.family.has_operations { internal.make_endpoints_for(reply, log.family.own_queue)? }
     log.fleet.note(reply)
     let _ = may_stop("while the worker held a workflow task$child", mut log)?
     if internal.closes_run(reply) { log.may_move("just before the worker closed the run$child", true)? }

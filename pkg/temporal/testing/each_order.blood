@@ -16,11 +16,12 @@ pub struct EachOrder {
 
 /// What a worker can do before the client's next call. `Nothing` is last, so
 /// a choice that has come to it has been through all.
-@derive(Copy) priv enum Choice { WorkflowTask, ActivityTask, Nothing }
-priv fn choice(n: u64) -> Choice { if n == 0 { .WorkflowTask } else if n == 1 { .ActivityTask } else { .Nothing } }
+@derive(Copy) priv enum Choice { WorkflowTask, ActivityTask, NexusTask, Nothing }
+/// Nexus tasks are one only for a worker that does any.
+priv fn ways_to_go_on(has_nexus: bool) -> Vec<Choice> { if has_nexus { [.WorkflowTask, .ActivityTask, .NexusTask, .Nothing] } else { [.WorkflowTask, .ActivityTask, .Nothing] } }
 
-/// Runs a test once for each order in which signals, workflow tasks and
-/// activities can fall. A workflow task that waits for local activities
+/// Runs a test once for each order in which signals, workflow tasks,
+/// activities and Nexus operations can fall. A workflow task that waits for local activities
 /// counts once for its start and once for each of them. Call `meanwhile` wherever others may get ahead of
 /// the client, and `finish` at the end:
 ///
@@ -70,13 +71,18 @@ priv fn EachOrder.pick(mut o: EachOrder, of: u64) -> u64 {
 }
 
 /// Lets the worker do any number of tasks before the client's next call.
-pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>) needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>)
+    needs { temporal.server.persistence.endpoints.Endpoints, temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error, temporal.Failure } {
+    let has_nexus = !w.nexus_services.is_empty()
+    let all = ways_to_go_on(has_nexus)
     loop {
+        if has_nexus { temporal.server.hand_over_calls() }
         let at = o.at
-        let done = match choice(o.pick(3)) {
+        let done = match all[o.pick(all.len())] {
             .Nothing => break,
             .WorkflowTask => o.one_workflow_task(w, true)?,
             .ActivityTask => one_activity_task(w)?,
+            .NexusTask => one_nexus_task(w)?,
         }
         // There was none, so this isn't a way to go on.
         if !done { o.at = at; o.picks[at].n += 1 }
@@ -88,9 +94,11 @@ pub fn EachOrder.meanwhile<W: temporal.WorkflowSet + temporal.Registrable>(mut o
 pub fn EachOrder.finish<W: temporal.WorkflowSet + temporal.Registrable>(o: EachOrder, w: temporal.Worker<W>, id: str)
     needs { temporal.server.persistence.endpoints.Endpoints, temporal.Frontend, temporal.Activities, temporal.Activity, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.Memory, temporal.server.Bugs, temporal.server.Dispatch, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.scheduler.TimeZones } fails { temporal.Error, temporal.Failure } {
     let rest = o.clone()
+    let has_nexus = !w.nexus_services.is_empty()
     let namespace_id = temporal.server.own_namespace_id()?
     loop {
-        if rest.one_workflow_task(w, false)? || one_activity_task(w)? { continue }
+        if has_nexus { temporal.server.hand_over_calls() }
+        if rest.one_workflow_task(w, false)? || one_activity_task(w)? || (has_nexus && one_nexus_task(w)?) { continue }
         if temporal.server.describe_run(id, namespace_id)?.status != .Running { break }
         let due = temporal.server.next_wakeup()?
         if rest.holder.waits_until() is .Some(t) { due = .Some(std.num.min(due ?? t, t)) }
@@ -105,7 +113,7 @@ pub fn EachOrder.finish<W: temporal.WorkflowSet + temporal.Registrable>(o: EachO
 /// Takes a workflow task, or runs a local activity of the one that is held:
 /// any of those that wait if this is a choice. Then it goes on until the task
 /// is answered or waits for more of them. False if there is nothing to do.
-priv fn EachOrder.one_workflow_task<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>, choose: bool) -> bool needs { temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+priv fn EachOrder.one_workflow_task<W: temporal.WorkflowSet + temporal.Registrable>(mut o: EachOrder, w: temporal.Worker<W>, choose: bool) -> bool needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Random, temporal.Frontend, temporal.Activities, temporal.Activity, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
     let now = std.sys.Clock.wall()
     let began = o.holder.is_free()
     if began {
@@ -125,6 +133,7 @@ priv fn EachOrder.one_workflow_task<W: temporal.WorkflowSet + temporal.Registrab
                 continue(true, true)
             },
             .Answer(reply) => {
+                internal.make_endpoints_for(reply, w.task_queue)?
                 match reply {
                     .Completed(r) => if temporal.Frontend.respond_workflow_task_completed(r)?.workflow_task is .Some(next) { o.holder.take(w.workflows, temporal.internal.with_full_history(next)?, "w", true, now) },
                     .Failed(r) => fail temporal.Failure.from_kind("WorkflowTaskFailed", (r.failure ?? temporal.api.failure.v1.Failure {}).message),
@@ -134,6 +143,15 @@ priv fn EachOrder.one_workflow_task<W: temporal.WorkflowSet + temporal.Registrab
             },
         }
     }
+}
+
+priv fn one_nexus_task<W>(w: temporal.Worker<W>) -> bool needs { temporal.Frontend, temporal.Activities, std.sys.Clock } fails { temporal.Error } {
+    let .Some(task) = temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue(w.task_queue), identity: "w" })? else { return false }
+    match temporal.internal.handle_nexus_task(w.nexus_services, task, w.task_queue, "w", std.sys.Clock.wall()) {
+        .Completed(r) => temporal.Frontend.respond_nexus_task_completed(r)?,
+        .Failed(r) => temporal.Frontend.respond_nexus_task_failed(r)?,
+    }
+    true
 }
 
 priv fn one_activity_task<W>(w: temporal.Worker<W>) -> bool needs { temporal.Frontend, temporal.Activities, temporal.Activity } fails { temporal.Error } {

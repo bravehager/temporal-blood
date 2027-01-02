@@ -60,7 +60,7 @@ fn HandlerError.to_wire(e: HandlerError) -> temporal.api.failure.v1.Failure {
 /// workflow does lists it in its `fails` row.
 pub struct WorkflowOperation {
     /// Asks for the workflow, or says why it can't be asked for.
-    priv start: Result<temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, HandlerError>
+    start: Result<temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, HandlerError>
 }
 
 /// An operation failed, with a failure that it declares.
@@ -190,13 +190,6 @@ priv fn request_to_back<A: SearchAttributes>(workflow_type: str, args: Vec<Paylo
     req
 }
 
-/// Starts the workflow that is to do an operation, and says so to the caller.
-priv fn start_backing(req: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest) -> temporal.api.nexus.v1.StartOperationResponse_Async needs { Frontend } fails { HandlerError } {
-    let resp = Frontend.start_workflow_execution(req) catch { e => fail HandlerError.from_error(e) }
-    let token = operation_token(Frontend.temporal_namespace(), req.workflow_id)
-    temporal.api.nexus.v1.StartOperationResponse_Async { operation_id: token.clone(), operation_token: token, links: if resp.link is .Some(l) && internal.nexus_link(l) is .Some(x) { [x] } else { [] } }
-}
-
 priv fn operation_token(temporal_namespace: str, workflow_id: str) -> str { internal.OperationToken { temporal_namespace: temporal_namespace.clone(), workflow_id: workflow_id.clone() }.encode() }
 
 // ---------------------------------------------------------------------------
@@ -208,20 +201,74 @@ pub enum temporal.internal.NexusReply {
     Failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest)
 }
 
+/// What a worker has of a Nexus task once its handler is done.
+pub enum temporal.internal.NexusStep {
+    Answer(internal.NexusReply)
+    /// The handler wants this workflow to do the operation. See `internal.NexusStart.started`.
+    Start(internal.NexusStart)
+    /// This cancels the operation. See `internal.NexusCancel.canceled`.
+    Cancel(internal.NexusCancel)
+}
+
+pub struct temporal.internal.NexusStart { pub request: temporal.api.workflowservice.v1.StartWorkflowExecutionRequest, to: internal.NexusSender }
+
+pub struct temporal.internal.NexusCancel { pub request: temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest, to: internal.NexusSender }
+
+/// Where the answer to a task goes, and whose it is.
+struct temporal.internal.NexusSender { task_token: Vec<u8>, identity: str, temporal_namespace: str }
+
+priv fn temporal.internal.NexusSender.reply(to: internal.NexusSender, move went: Result<temporal.api.nexus.v1.Response_Variant, HandlerError>) -> internal.NexusReply {
+    match went {
+        .Ok(variant) => .Completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: to.task_token.clone(), identity: to.identity.clone(), response: .Some(temporal.api.nexus.v1.Response { variant: .Some(variant.clone()) }) }),
+        .Err(e) => .Failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: to.task_token.clone(), identity: to.identity.clone(), failure: .Some(e.to_wire()) }),
+    }
+}
+
+/// The server has started the workflow, or hasn't.
+pub fn temporal.internal.NexusStart.started(s: internal.NexusStart, move went: Result<temporal.api.workflowservice.v1.StartWorkflowExecutionResponse, Error>) -> internal.NexusReply {
+    s.to.reply(match went {
+        .Ok(resp) => {
+            let token = operation_token(s.to.temporal_namespace, s.request.workflow_id)
+            .Ok(.StartOperation(temporal.api.nexus.v1.StartOperationResponse { variant: .Some(.AsyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Async {
+                operation_id: token.clone(), operation_token: token, links: if resp.link is .Some(l) && internal.nexus_link(l) is .Some(x) { [x] } else { [] },
+            })) }))
+        },
+        .Err(e) => .Err(HandlerError.from_error(e)),
+    })
+}
+
+/// The server has taken the request, or hasn't.
+pub fn temporal.internal.NexusCancel.canceled(c: internal.NexusCancel, move went: Result<(), Error>) -> internal.NexusReply {
+    c.to.reply(match went { .Ok(_) => .Ok(.CancelOperation(temporal.api.nexus.v1.CancelOperationResponse {})), .Err(e) => .Err(HandlerError.from_error(e)) })
+}
+
 /// Does `task`, which came from `queue` at `now`, and gives the answer to send.
 pub fn temporal.internal.handle_nexus_task(services: [RegisteredNexusService], task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse, queue: str, identity: str, now: std.time.Timestamp) -> internal.NexusReply needs { Activities, Frontend } {
-    let request = task.request ?? temporal.api.nexus.v1.Request {}
-    let went: Result<temporal.api.nexus.v1.Response_Variant, HandlerError> = match request.variant {
-        .Some(.StartOperation(start)) => match try path_of(services, start.r#service, start.operation) {
-            .Ok(path) => start_operation(path, internal.NexusCall { info: info_of_call(request, start, queue, now), start: start.clone() }),
-            .Err(e) => .Err(e),
-        },
-        .Some(.CancelOperation(cancel)) => try cancel_operation(services, cancel, identity),
-        .None => .Err(HandlerError { error_type: .BadRequest, message: "Missing request variant", is_retryable: .Some(false) }),
+    match internal.begin_nexus_task(services, task, Frontend.temporal_namespace(), queue, identity, now) {
+        .Answer(reply) => reply.clone(),
+        .Start(s) => s.started(try Frontend.start_workflow_execution(s.request)),
+        .Cancel(c) => c.canceled(try Frontend.request_cancel_workflow_execution(c.request)),
     }
-    match went {
-        .Ok(variant) => .Completed(temporal.api.workflowservice.v1.RespondNexusTaskCompletedRequest { task_token: task.task_token.clone(), identity: identity.clone(), response: .Some(temporal.api.nexus.v1.Response { variant: .Some(variant.clone()) }) }),
-        .Err(e) => .Failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest { task_token: task.task_token.clone(), identity: identity.clone(), failure: .Some(e.to_wire()) }),
+}
+
+/// The handler's part of `task`, which came to a worker in `temporal_namespace`.
+pub fn temporal.internal.begin_nexus_task(services: [RegisteredNexusService], task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse, temporal_namespace: str, queue: str, identity: str, now: std.time.Timestamp) -> internal.NexusStep needs { Activities } {
+    let request = task.request ?? temporal.api.nexus.v1.Request {}
+    let to = internal.NexusSender { task_token: task.task_token.clone(), identity: identity.clone(), temporal_namespace: temporal_namespace.clone() }
+    match request.variant {
+        .Some(.StartOperation(start)) => match try path_of(services, start.r#service, start.operation) {
+            .Ok(path) => match start_operation(path, internal.NexusCall { info: info_of_call(request, start, temporal_namespace, queue, now), start: start.clone() }) {
+                .Ok(.Ends(variant)) => .Answer(to.reply(.Ok(.StartOperation(temporal.api.nexus.v1.StartOperationResponse { variant: .Some(variant) })))),
+                .Ok(.Starts(req)) => .Start(internal.NexusStart { request: req, to }),
+                .Err(e) => .Answer(to.reply(.Err(e))),
+            },
+            .Err(e) => .Answer(to.reply(.Err(e))),
+        },
+        .Some(.CancelOperation(cancel)) => match try cancel_operation(services, cancel, temporal_namespace, identity) {
+            .Ok(req) => .Cancel(internal.NexusCancel { request: req, to }),
+            .Err(e) => .Answer(to.reply(.Err(e))),
+        },
+        .None => .Answer(to.reply(.Err(HandlerError { error_type: .BadRequest, message: "Missing request variant", is_retryable: .Some(false) }))),
     }
 }
 
@@ -232,17 +279,17 @@ priv fn path_of(services: [RegisteredNexusService], service_name: str, operation
     fail HandlerError { error_type: .NotFound, message: "Unknown Nexus operation ${std.json.encode(operation)}" }
 }
 
-priv fn info_of_call(request: temporal.api.nexus.v1.Request, start: temporal.api.nexus.v1.StartOperationRequest, queue: str, now: std.time.Timestamp) -> NexusInfo needs { Frontend } {
+priv fn info_of_call(request: temporal.api.nexus.v1.Request, start: temporal.api.nexus.v1.StartOperationRequest, temporal_namespace: str, queue: str, now: std.time.Timestamp) -> NexusInfo {
     let info = NexusInfo {
-        headers: [(h.key.clone(), h.value.clone()) for h in request.header], endpoint: request.endpoint.clone(), temporal_namespace: Frontend.temporal_namespace(), task_queue: queue.clone(),
+        headers: [(h.key.clone(), h.value.clone()) for h in request.header], endpoint: request.endpoint.clone(), temporal_namespace: temporal_namespace.clone(), task_queue: queue.clone(),
         service_name: start.r#service.clone(), operation: start.operation.clone(), request_id: start.request_id.clone(),
     }
-    if info.header("request-timeout") is .Some(text) && go_duration_in(text) is .Some(d) { info.deadline = .Some(internal.later(now, d)) }
+    if info.header("request-timeout") is .Some(text) && internal.go_duration_in(text) is .Some(d) { info.deadline = .Some(internal.later(now, d)) }
     info
 }
 
 /// How long `text` is, as Go writes a duration: `9.5s`, `1m30s` or `500ms`.
-priv fn go_duration_in(text: str) -> Option<std.time.Duration> {
+fn temporal.internal.go_duration_in(text: str) -> Option<std.time.Duration> {
     let all = std.bytes.of_str(text)
     let (whole, part, scale) = (0i64, 0i64, 1i64)
     let total: i64 = 0
@@ -268,15 +315,27 @@ priv fn go_duration_in(text: str) -> Option<std.time.Duration> {
     .Some(std.time.Duration { ns: total })
 }
 
+/// Has the handler do its part of a call. `.None` if it then asks for a workflow,
+/// which isn't started.
+pub fn temporal.internal.operate_to_the_end(path: str, call: internal.NexusCall) -> Option<Payload> needs { Activities } fails { Failure, Canceled, HandlerError, internal.OperationFailed } {
+    try { .Some(Activities.operate(path, call)?) } catch { WorkflowOperation { .. } => .None, _ => ? }
+}
+
+/// How a handler has left an operation.
+priv enum HandlerOutcome {
+    Ends(temporal.api.nexus.v1.StartOperationResponse_Variant)
+    Starts(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest)
+}
+
 /// Has the handler do a call. A failure of its own means that the call failed, and
 /// one that the operation declares that the operation did.
-priv fn start_operation(path: str, call: internal.NexusCall) -> Result<temporal.api.nexus.v1.Response_Variant, HandlerError> needs { Activities, Frontend } {
+priv fn start_operation(path: str, call: internal.NexusCall) -> Result<HandlerOutcome, HandlerError> needs { Activities } {
     let variant: temporal.api.nexus.v1.StartOperationResponse_Variant = try {
         let result = Activities.operate(path, call)?
         if result.conversion_error is .Some(why) { return .Err(HandlerError { error_type: .Internal, message: "Internal handler error", cause: .Some(Box.new(conversion_failure(why))) }) }
         .SyncSuccess(temporal.api.nexus.v1.StartOperationResponse_Sync { payload: .Some(result.to_wire()) })
     } catch {
-        WorkflowOperation { start: .Ok(req) } => match try start_backing(req) { .Ok(a) => .AsyncSuccess(a), .Err(e) => return .Err(e) },
+        WorkflowOperation { start: .Ok(req) } => return .Ok(.Starts(req.clone())),
         WorkflowOperation { start: .Err(e) } => return .Err(e.clone()),
         internal.OperationFailed { failure } => .Failure(sendable_failure(failure).to_wire()),
         Canceled { reason, details } => .Failure(temporal.api.failure.v1.Failure {
@@ -285,14 +344,13 @@ priv fn start_operation(path: str, call: internal.NexusCall) -> Result<temporal.
         HandlerError { error_type, message, is_retryable, cause } => return .Err(HandlerError { error_type, message: message.clone(), is_retryable, cause: cause.clone() }),
         f => return .Err(if f.non_retryable { HandlerError { error_type: .Internal, message: "Handler failed with non-retryable application error", is_retryable: .Some(false), cause: .Some(Box.new(sendable_failure(f))) } } else { HandlerError { error_type: .Internal, message: "Internal handler error", cause: .Some(Box.new(sendable_failure(f))) } }),
     }
-    .Ok(.StartOperation(temporal.api.nexus.v1.StartOperationResponse { variant: .Some(variant) }))
+    .Ok(.Ends(variant))
 }
 
-/// Cancels the workflow that does an operation.
-priv fn cancel_operation(services: [RegisteredNexusService], cancel: temporal.api.nexus.v1.CancelOperationRequest, identity: str) -> temporal.api.nexus.v1.Response_Variant needs { Frontend } fails { HandlerError } {
+/// Asks to cancel the workflow that does an operation.
+priv fn cancel_operation(services: [RegisteredNexusService], cancel: temporal.api.nexus.v1.CancelOperationRequest, temporal_namespace: str, identity: str) -> temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest fails { HandlerError } {
     let _ = path_of(services, cancel.r#service, cancel.operation)?
     let token = internal.OperationToken.decode(cancel.operation_token)?
-    if token.temporal_namespace != Frontend.temporal_namespace() { fail HandlerError { error_type: .BadRequest, message: "Operation token targets a different namespace", is_retryable: .Some(false) } }
-    Frontend.request_cancel_workflow_execution(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: token.workflow_id.clone() }), identity: identity.clone() }) catch { e => fail HandlerError.from_error(e) }
-    .CancelOperation(temporal.api.nexus.v1.CancelOperationResponse {})
+    if token.temporal_namespace != temporal_namespace { fail HandlerError { error_type: .BadRequest, message: "Operation token targets a different namespace", is_retryable: .Some(false) } }
+    temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest { workflow_execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: token.workflow_id.clone() }), identity: identity.clone() }
 }

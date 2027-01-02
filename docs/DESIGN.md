@@ -324,6 +324,7 @@ An activity without heartbeats hears of a cancellation by a [worker command](DEF
 
 - A call takes one thread. Nobody oversees it: the server gives up after ten seconds at most, and an answer that comes later is refused, which the worker only logs at debug level.
 - The worker's tuner leaves their number alone.
+- A handler that wants a workflow only says so. `begin_nexus_task` gives the request to start it, and the worker sends that. So a handler needs no server, and `simulate` can lose the start alone.
 - An operation that a workflow does has a token with the namespace and the workflow's ID, as the other SDKs write it. A call to cancel has only that token, so any worker of the queue can cancel the workflow.
 - The workflow is started with the call's request ID, so that a second call finds it, and with the callback that the call has. The server uses that to report the end to the caller.
 

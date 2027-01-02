@@ -44,8 +44,8 @@ The model is ahead of the code.
 | Signal-with-start and update-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
-| Nexus operations, in workflows and on a worker | built |
-| Nexus operations in tests without a server, and from a client | not built yet |
+| Nexus operations, in workflows, on a worker and [in tests](TESTING.md#with-nexus-operations) | built |
+| Nexus operations that a client starts | not built yet |
 | Signals and cancels from one workflow to another | built |
 | Dynamic workflows | built |
 | Dynamic handlers | not part of the model yet |
@@ -1533,6 +1533,9 @@ fn hold(order: str) fails { temporal.HandlerError } {
   a worker with a tuner. A worker with no Nexus service makes no such polls.
 - A worker that stops finishes the calls it has.
 - It logs each call that failed, and each operation that did.
+
+[Tests](TESTING.md#with-nexus-operations) run a workflow with its handlers, find a
+handler that does its work twice, and need no endpoint.
 
 ## Other workflows
 
