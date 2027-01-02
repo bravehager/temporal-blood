@@ -1,0 +1,147 @@
+/// Each namespace of a group has its turn.
+///
+/// One task serves a group, so what one namespace asks for delays all others. Here the calls
+/// of each wait in a line of their own, and a pass takes the same number from each line that has
+/// any. A namespace that asks for more than its share waits for itself. Once its line is long, it
+/// is refused, and the others notice nothing but that there is less to go round.
+///
+/// Temporal gives each namespace a number of requests a second at each frontend
+/// (common/rpc/interceptor/namespace_rate_limit.go), and its history service
+/// has no lines. The same limits are here, with the same numbers and errors (`Limits`). As in
+/// admission.blood, what workers answer counts and is never refused.
+namespace temporal.server
+
+/// How much a namespace may ask for. The numbers are Temporal's: `frontend.namespaceRPS`,
+/// `frontend.namespaceBurstRatio` and `frontend.namespaceRPS.visibility`.
+@derive(Copy, Eq, Show) pub struct Limits {
+    pub requests_per_second: u64 = 2_400
+    pub burst_ratio: u64 = 2
+    pub searches_per_second: u64 = 10
+}
+
+/// How many calls a pass takes together. More would make the pass long, and then those that
+/// come meanwhile wait for it.
+priv const CALLS_A_PASS: u64 = 64
+/// How many of a namespace wait, and for how long the first of them, before more are refused.
+priv const MOST_WAITING: u64 = 1_000
+priv const LONGEST_WAIT_NS: u64 = 1_000_000_000
+
+/// Requests for which there is room, in thousandths.
+priv struct Bucket { room: u64, at: u64 }
+
+priv fn Bucket.takes(mut b: Bucket, now: u64, per_second: u64, burst: u64) -> bool {
+    b.room = std.num.min(b.room + per_second * (std.num.min(now - b.at, 10_000_000_000) / 1_000) / 1_000, per_second * burst * 1_000)
+    b.at = now
+    if b.room < 1_000 { return false }
+    b.room -= 1_000
+    true
+}
+
+/// The calls of one namespace.
+priv struct Line {
+    name: str
+    /// What workers answer goes first: it ends work.
+    answers: Vec<DoorCall> = []
+    others: Vec<(u64, DoorCall)> = []
+    requests: Bucket
+    searches: Bucket
+    used_at: u64
+}
+
+struct Lines {
+    lines: Vec<Line> = []
+    /// Whose turn is next.
+    turn: u64 = 0
+    bytes: u64 = 0
+}
+
+/// Takes in a call, or says why not.
+fn Lines.arrives(mut l: Lines, call: DoorCall, limits: Limits, now: u64) -> Result<(), grpc.Status> {
+    let name = call.namespace_name()
+    let class = class_of(call.method())
+    let i = l.lines.find_index({ x => x.name == name }) ?? l.lines.len()
+    if i == l.lines.len() { l.lines.push(Line { name, used_at: now, requests: Bucket { room: limits.requests_per_second * limits.burst_ratio * 1_000, at: now }, searches: Bucket { room: limits.searches_per_second * limits.burst_ratio * 1_000, at: now } }) }
+    l.lines[i].used_at = now
+    let has_room = if class is .Search { l.lines[i].searches.takes(now, limits.searches_per_second, limits.burst_ratio) } else { l.lines[i].requests.takes(now, limits.requests_per_second, limits.burst_ratio) }
+    if !has_room && !(class is .Answer | .Always) { return .Err(exhausted_in_namespace(.RpsLimit, "namespace rate limit exceeded")) }
+    if class is .Answer { l.lines[i].answers.push(call.clone()) } else {
+        let count = l.lines[i].others.len()
+        let is_late = count >= MOST_WAITING || (count > 0 && l.lines[i].others[0].0 + LONGEST_WAIT_NS < now)
+        if is_late && !(class is .Always) { return .Err(exhausted_in_namespace(.SystemOverloaded, "the namespace has more to do than its share of the server, please back off and retry")) }
+        l.lines[i].others.push((now, call.clone()))
+    }
+    l.bytes += call.body.len()
+    .Ok(())
+}
+
+/// The next calls, one of each namespace after the other.
+fn Lines.next(mut l: Lines, now: u64) -> Vec<DoorCall> {
+    let out: Vec<DoorCall> = []
+    while out.len() < CALLS_A_PASS {
+        let before = out.len()
+        for _ in 0..l.lines.len() {
+            if out.len() == CALLS_A_PASS { break }
+            l.turn = (l.turn + 1) % l.lines.len()
+            let i = l.turn
+            let next: Option<DoorCall> = if (try l.lines[i].answers.remove(0)) is .Ok(c) { Option.Some(c) } else if (try l.lines[i].others.remove(0)) is .Ok(x) { Option.Some(x.1) } else { Option.None }
+            if next is .Some(c) { l.bytes -= c.body.len(); out.push(c) }
+        }
+        if out.len() == before { break }
+    }
+    // A name that nobody uses any more may never have been one.
+    l.lines.retain { x => !x.answers.is_empty() || !x.others.is_empty() || now < x.used_at + 60_000_000_000 }
+    out
+}
+
+fn Lines.is_empty(l: Lines) -> bool { l.lines.all { x => x.answers.is_empty() && x.others.is_empty() } }
+
+/// The client has given up on a call, or on all. Those that didn't have their turn yet are gone.
+fn Lines.forget(mut l: Lines, from: u64, stream: u32) {
+    for i in 0..l.lines.len() {
+        l.lines[i].answers.retain { c => c.from != from || (stream != 0 && c.stream != stream) }
+        l.lines[i].others.retain { x => x.1.from != from || (stream != 0 && x.1.stream != stream) }
+    }
+    l.bytes = l.lines.fold(0u64, { n, x => n + x.answers.fold(0u64, { m, c => m + c.body.len() }) + x.others.fold(0u64, { m, y => m + y.1.body.len() }) })
+}
+
+/// All that wait, as they have to go elsewhere.
+fn Lines.take_all(mut l: Lines) -> Vec<DoorCall> {
+    let out: Vec<DoorCall> = []
+    for i in 0..l.lines.len() {
+        for c in std.mem.replace(mut l.lines[i].answers, []) { out.push(c.clone()) }
+        for (_, c) in std.mem.replace(mut l.lines[i].others, []) { out.push(c.clone()) }
+    }
+    l.bytes = 0
+    out
+}
+
+priv fn call_of(name: str, method: str, stream: u32) -> DoorCall { DoorCall.on_the_wire(1, stream, method, name, []) }
+
+test "a namespace that asks for much waits for itself" {
+    let (l, limits) = (Lines {}, Limits {})
+    for i in 0..500u32 { assert l.arrives(call_of("busy", "SignalWorkflowExecution", i), limits, 0).is_ok() }
+    assert l.arrives(call_of("quiet", "StartWorkflowExecution", 1_000), limits, 0).is_ok()
+    assert l.arrives(call_of("busy", "RespondWorkflowTaskCompleted", 2_000), limits, 0).is_ok()
+    let first = l.next(0)
+    assert first.len() == CALLS_A_PASS && first[0..3].any({ c => c.stream == 1_000 }) && first[0..3].any({ c => c.stream == 2_000 })
+    // Its line is too long by now.
+    assert l.arrives(call_of("busy", "SignalWorkflowExecution", 3_000), limits, 2_000_000_000).is_err()
+    assert l.arrives(call_of("busy", "RespondWorkflowTaskCompleted", 3_001), limits, 2_000_000_000).is_ok()
+    assert l.arrives(call_of("quiet", "SignalWorkflowExecution", 3_002), limits, 2_000_000_000).is_ok()
+    l.forget(1, 3_002)
+    assert !l.next(0).any({ c => c.stream == 3_002 })
+    let rest: u64 = 0
+    while !l.is_empty() { rest += l.next(0).len() }
+    assert rest == 502 - 2 * CALLS_A_PASS + 1 && l.bytes == 0
+}
+
+test "a namespace has so many requests a second, and twice as many at once" {
+    let (l, limits) = (Lines {}, Limits { requests_per_second: 10, searches_per_second: 1 })
+    let went = [l.arrives(call_of("a", "SignalWorkflowExecution", i), limits, 0).is_ok() for i in 0..30u32]
+    assert went.count({ w => w }) == 20
+    let went = [l.arrives(call_of("a", "SignalWorkflowExecution", i), limits, 500_000_000).is_ok() for i in 0..30u32]
+    assert went.count({ w => w }) == 5
+    assert l.arrives(call_of("a", "RespondWorkflowTaskCompleted", 1), limits, 500_000_000).is_ok()
+    assert l.arrives(call_of("b", "SignalWorkflowExecution", 1), limits, 500_000_000).is_ok()
+    assert [l.arrives(call_of("a", "ListWorkflowExecutions", i), limits, 0).is_ok() for i in 0..5u32] == [true, true, false, false, false]
+}

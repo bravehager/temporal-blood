@@ -165,6 +165,11 @@ pub struct Gate {
     most_wait_ns: u64 = 1_000_000_000
     most_call_bytes: u64 = 67_108_864
     priv call_bytes: u64 = 0
+    /// The namespace that fills the stores more than all others together.
+    heaviest: str = ""
+    /// How long the calls of each took lately, and all together.
+    priv spent: Map<str, u64> = Map.new()
+    priv spent_by_all: u64 = 0
     /// How long passes took lately, and when this one began.
     priv late_ns: u64 = 0
     priv began: u64 = 0
@@ -263,10 +268,30 @@ pub fn Gate.end(mut g: Gate, now: u64) {
     g.starts.look(short, now - g.counted)
     g.idle_ns = 0
     g.counted = now
+    g.forgets()
 }
 
 /// Over how long the share of the time is taken that the server works.
 priv const CPU_WINDOW_NS: u64 = 250_000_000
+
+/// A call of namespace `of` took so long.
+fn Gate.spends(mut g: Gate, of: str, ns: u64) {
+    g.spent.insert(of.clone(), (g.spent.get_cloned(of) ?? 0) + ns)
+    g.spent_by_all += ns
+}
+
+/// Whether others take more of the server's time than namespace `of`, which takes no more than its
+/// part. If there is too much to do, that isn't because of it.
+priv fn Gate.is_modest(g: Gate, of: str) -> bool { g.spent.len() > 1 && (g.spent.get_cloned(of) ?? 0) * g.spent.len() < g.spent_by_all }
+
+/// What was earlier counts less and less.
+priv fn Gate.forgets(mut g: Gate) {
+    g.spent_by_all = 0
+    for k in g.spent.keys() {
+        let left = (g.spent.get_cloned(k) ?? 0) * 3 / 4
+        if left < 10_000 { let _ = g.spent.remove(k) } else { g.spent.insert(k.clone(), left); g.spent_by_all += left }
+    }
+}
 
 /// So many more bytes are in hand.
 fn Gate.takes(mut g: Gate, bytes: u64) {
@@ -284,14 +309,20 @@ fn Gate.reads(mut g: Gate, percent: u64) { g.load.reads = percent }
 
 /// Lets in a request of class `c`, or says what is short. A pass that has taken too
 /// long already counts at once.
-pub fn Gate.lets_in(mut g: Gate, c: Class, now: u64) -> Result<(), Resource> {
+pub fn Gate.lets_in(mut g: Gate, c: Class, now: u64, of: str = "") -> Result<(), Resource> {
     g.load.time = std.num.max(g.load.time, (now - g.began) * 100 / g.most_late_ns)
     for r in RESOURCES {
         // For those that pass by themselves the rate falls instead, unless it is too late.
         if c is .Start && (r is .Cpu || (r is .Reads | .Time && g.load.of(r) < 100)) { continue }
-        if share(c, r) is .Some(most) && g.load.of(r) >= most { return g.refuses(c, r) }
+        // Its calls don't wait for those of the others (fairness.blood).
+        if r is .Time && g.is_modest(of) { continue }
+        let .Some(most) = share(c, r) else { continue }
+        // Who fills the stores gives way before they are too full for the others. What is on its
+        // way to the bucket goes in order, so the others wait for all of it.
+        let is_heavy = r is .Unsaved | .Runs | .Reads && !(c is .Answer) && !of.is_empty() && of == g.heaviest
+        if g.load.of(r) >= (if !is_heavy { most } else if r is .Unsaved { most / 6 } else { most / 2 }) { return g.refuses(c, r) }
     }
-    if c is .Start && !g.starts.lets_in() { return g.refuses(c, g.starts.short ?? g.last_short) }
+    if c is .Start && !g.is_modest(of) && !g.starts.lets_in() { return g.refuses(c, g.starts.short ?? g.last_short) }
     g.let_in += 1
     .Ok(())
 }
@@ -326,9 +357,12 @@ fn refusal(r: Resource) -> grpc.Status {
     exhausted(.SystemOverloaded, why)
 }
 
-fn exhausted(cause: temporal.api.enums.v1.ResourceExhaustedCause, why: str) -> grpc.Status {
-    let message = "$why, please back off and retry"
-    let detail = temporal.api.errordetails.v1.ResourceExhaustedFailure { cause, r#scope: .System }
+fn exhausted(cause: temporal.api.enums.v1.ResourceExhaustedCause, why: str) -> grpc.Status { exhausted_as(temporal.api.errordetails.v1.ResourceExhaustedFailure { cause, r#scope: .System }, "$why, please back off and retry") }
+
+/// One namespace has asked for too much, and others haven't.
+fn exhausted_in_namespace(cause: temporal.api.enums.v1.ResourceExhaustedCause, why: str) -> grpc.Status { exhausted_as(temporal.api.errordetails.v1.ResourceExhaustedFailure { cause, r#scope: .Namespace }, why) }
+
+priv fn exhausted_as(detail: temporal.api.errordetails.v1.ResourceExhaustedFailure, message: str) -> grpc.Status {
     grpc.Status { details_bin: .Some(grpc.Status.Details { code: grpc.Code.ResourceExhausted.to_u8().to_i32(), message: message.clone(), details: [grpc.Status.Detail { type_url: RESOURCE_EXHAUSTED, value: detail.encode() }] }.encode()), ..grpc.Status.new(.ResourceExhausted, message) }
 }
 
@@ -350,6 +384,23 @@ test "the classes give way one after the other" {
     g.begin(Load { memory: 200, reads: 200 }, 0, 0)
     for m in ["RespondWorkflowTaskCompleted", "RespondActivityTaskFailedById", "RecordActivityTaskHeartbeat", "PollActivityTaskQueue"] { assert g.lets_in(class_of(m), 1_000_000_000) == .Ok(()) }
     assert g.report().refusals() == 1
+}
+
+test "the namespace that fills the stores gives way first" {
+    let g = Gate { heaviest: "busy" }
+    g.begin(Load { unsaved: 50 }, 0, 0)
+    assert g.lets_in(.Change, 0, "busy") == .Err(.Unsaved) && g.lets_in(.Answer, 0, "busy").is_ok()
+    assert g.lets_in(.Change, 0, "quiet").is_ok() && g.lets_in(.Start, 0, "quiet").is_ok()
+}
+
+test "who takes little of the server's time may start workflows while others have too many" {
+    let g = Gate {}
+    g.starts.most = .Some(LEAST_STARTS)
+    for _ in 0..9 { g.spends("busy", 1_000_000) }
+    g.spends("quiet", 1_000_000)
+    assert g.lets_in(.Start, 0, "busy").is_err() && g.lets_in(.Start, 0, "quiet").is_ok()
+    g.spends("quiet", 20_000_000)
+    assert g.lets_in(.Start, 0, "quiet").is_err()
 }
 
 test "a request takes its room at once" {
