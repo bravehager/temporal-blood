@@ -1,0 +1,118 @@
+/// How a worker polls for Nexus tasks, and answers them. nexus_handlers.blood says
+/// what becomes of each.
+namespace temporal
+
+/// What lets this many calls go on at once: whoever does one puts something in.
+priv fn nexus_slots(n: u64) -> std.sync.Channel<bool> { std.sync.Channel.new(n) }
+
+/// Polls `queue` for Nexus tasks and does them, up to
+/// `options.max_outstanding_nexus_tasks` at once, as `scaled_activity_polls` does
+/// activities. Once `stop` is canceled, it waits for those that are still going on,
+/// and sends their answers.
+priv fn nexus_pollers(services: [RegisteredNexusService], queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions) -> PollerReport needs { internal.ActivityWork, Frontend, Activities, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    let unsent = no_errors()
+    let slots = nexus_slots(options.max_outstanding_nexus_tasks)
+    let report = provide { internal.PollDesk.Of(options.nexus_task_poller_behavior, options.max_outstanding_nexus_tasks, false) } {
+        scope {
+            let quit = std.tasks.scope_token()
+            scope {
+                let polls: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+                while wait_for_room(stop, quit) is .Some(at) {
+                    // The slot comes before the poll: a call has only seconds.
+                    let _ = slots.send(true)
+                    if !may_start(at, stop, quit) { let _ = slots.try_recv(); continue }
+                    polls = without_ended(move polls)
+                    polls.push(fork {
+                        let on = internal.PollDesk.take_turn()
+                        let got = poll_for_nexus(on, queue, identity, stop, quit)
+                        let came = std.sys.Clock.wall()
+                        let _ = internal.PollDesk.end(on)
+                        if got is .Some(task) { finish_nexus_task(services, task, came, queue, identity, unsent) }
+                        let _ = slots.try_recv()
+                    })
+                }
+                for t in move polls { t.join_ok() }
+            }
+        }
+        internal.PollDesk.report()
+    }
+    std.sync.Channel.release(move slots)
+    with_unsent(move report, move unsent)
+}
+
+/// Polls `queue` once. A poll that fails is sent again.
+priv fn poll_for_nexus(on: internal.PollQueue, queue: str, identity: str, stop: std.tasks.CancelToken, quit: std.tasks.CancelToken) -> Option<temporal.api.workflowservice.v1.PollNexusTaskQueueResponse> needs { internal.PollDesk, internal.ActivityWork, Frontend, std.tasks.Tasks, std.Log, Metrics } {
+    note_poll("nexus_task", 1)
+    defer note_poll("nexus_task", -1)
+    let req = temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: internal.task_queue(queue), identity: identity.clone(), poller_pool_info: pool_of(on) }
+    let b = Backoff {}
+    loop {
+        if stop.is_cancelled() || quit.is_cancelled() { break .None }
+        match try Frontend.poll_nexus_task_queue(req) {
+            .Ok(found) => {
+                if found.is_some() { internal.PollDesk.count_task() } else { count_one("temporal_nexus_poll_no_task") }
+                poll_came(.Nexus, on, found.is_some(), if found is .Some(task) { task.poller_scaling_decision.clone() } else { .None })
+                break found
+            },
+            .Err(e) => if !scaled_poll_failed(.Nexus, on, mut b, move e, queue, stop, quit) { break .None },
+        }
+    }
+}
+
+/// Does the call in `task`, which came at `came`, and sends the answer, also while
+/// the worker is being canceled (see `fetch_workflow_task`).
+priv fn finish_nexus_task(services: [RegisteredNexusService], task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse, came: std.time.Timestamp, queue: str, identity: str, unsent: std.sync.Mutex<Vec<Error>>) needs { internal.ActivityWork, Frontend, Activities, std.tasks.Tasks, std.Log, Metrics } {
+    note_slot(NEXUS_WORKER, true)
+    defer note_slot(NEXUS_WORKER, false)
+    defer {
+        scope {
+            let started = Metrics.clock()
+            let reply = internal.handle_nexus_task(services, task, queue, identity, came)
+            measure_nexus(reply, started)
+            log_failed_call(task, reply, queue)
+            let sent = try send_nexus_reply(reply)
+            if sent is .Err(e) && e.kind == .PayloadConversion {
+                sent = try send_nexus_reply(.Failed(temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest {
+                    task_token: task.task_token.clone(), identity: identity.clone(), failure: .Some(HandlerError { error_type: .Internal, message: "Failed encoding Nexus task result: ${e.message}" }.to_wire()),
+                }))
+            }
+            // The server has given up on the call and makes another.
+            if sent is .Err(e) { if e.kind == .NotFound { std.Log.log(.Debug, WORKER_LOG_TARGET, "The answer to a Nexus task came too late", [.Str("error", e.message)]) } else { send_failed(unsent, e) } }
+        }
+    }
+}
+
+priv fn send_nexus_reply(reply: internal.NexusReply) needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let b = Backoff {}
+    loop (tries: u64 = 1) {
+        let sent: Option<Error> = match reply {
+            .Completed(r) => (try Frontend.respond_nexus_task_completed(r)).err(),
+            .Failed(r) => (try Frontend.respond_nexus_task_failed(r)).err(),
+        }
+        let .Some(e) = sent else { break }
+        if !waits_again(mut b, e, tries) { fail e }
+        continue(tries + 1)
+    }
+}
+
+/// Whether the call failed, or the operation did.
+priv fn temporal.internal.NexusReply.failure(r: internal.NexusReply) -> Option<temporal.api.failure.v1.Failure> {
+    match r {
+        .Failed(f) => f.failure.clone(),
+        .Completed(c) => if c.response is .Some(x) && x.variant is .Some(.StartOperation(s)) && s.variant is .Some(.Failure(f)) { .Some(f.clone()) } else { .None },
+    }
+}
+
+priv fn measure_nexus(reply: internal.NexusReply, started: Option<u64>) needs { internal.ActivityWork, Frontend, Metrics } {
+    let failed = reply.failure().is_some()
+    note_done(.Nexus, failed)
+    if started is .Some(from) && Metrics.clock() is .Some(now) { Metrics.record("temporal_nexus_task_execution_latency", [], std.time.nanos(now - std.num.min(from, now))) }
+    if failed { count_one("temporal_nexus_task_execution_failed") }
+}
+
+priv fn log_failed_call(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse, reply: internal.NexusReply, queue: str) needs { std.Log } {
+    let .Some(f) = reply.failure() else { return }
+    let (service_name, operation) = if task.request is .Some(r) { match r.variant { .Some(.StartOperation(s)) => (s.r#service.clone(), s.operation.clone()), .Some(.CancelOperation(c)) => (c.r#service.clone(), c.operation.clone()), .None => ("", "") } } else { ("", "") }
+    let why = if f.cause is .Some(c) { "${f.message}: ${c.get().message}" } else { f.message.clone() }
+    std.Log.log(.Warn, WORKER_LOG_TARGET, if reply is .Failed(_) { "Nexus task failed" } else { "Nexus operation failed" }, [.Str("nexus_service", service_name), .Str("nexus_operation", operation), .Str("task_queue", queue), .Str("error", why)])
+}

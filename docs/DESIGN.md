@@ -318,6 +318,15 @@ An activity without heartbeats hears of a cancellation by a [worker command](DEF
 - A command names an attempt by its task token. If that runs here, it is told to stop with the reason `Requested`, just as a heartbeat's reply would. The Rust SDK does the same. Any other token is ignored.
 - The Rust SDK only polls for commands if the namespace also has `worker_heartbeats` and the program hasn't turned off its own. The server doesn't need them for this, so ours polls without them too.
 
+### Nexus tasks
+
+[`nexus_worker.blood`](../pkg/temporal/nexus_worker.blood) polls for them, with the same desk as [polls that come and go](#polls-that-come-and-go), and [`nexus_handlers.blood`](../pkg/temporal/nexus_handlers.blood) does one without waiting or polling. The handlers are behind `temporal.Activities`, which has an operation for them with a default. So programs and tests without Nexus provide nothing new.
+
+- A call takes one thread. Nobody oversees it: the server gives up after ten seconds at most, and an answer that comes later is refused, which the worker only logs at debug level.
+- The worker's tuner leaves their number alone.
+- An operation that a workflow does has a token with the namespace and the workflow's ID, as the other SDKs write it. A call to cancel has only that token, so any worker of the queue can cancel the workflow.
+- The workflow is started with the call's request ID, so that a second call finds it, and with the callback that the call has. The server uses that to report the end to the caller.
+
 ### Worker heartbeats
 
 A worker [tells the server about itself](DEFINITIONS.md#seeing-the-workers) ([`worker_heartbeats.blood`](../pkg/temporal/worker_heartbeats.blood)), as the Rust SDK does.

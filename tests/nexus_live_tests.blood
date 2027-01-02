@@ -1,0 +1,105 @@
+/// Our workers on both sides of Nexus operations, over gRPC, on a real server and
+/// on ours: the scenarios that the Rust SDK's histories have, and the same results.
+namespace temporal.tests.rust_nexus_histories_tests
+
+/// What a Rust worker does in harness/rust/src/nexus.rs.
+pub layer Payments.Live: Payments needs { temporal.Nexus, temporal.Frontend, std.sys.Random, std.tasks.Tasks } {
+    fn quote(charge: Charge) -> u64 fails { PaymentError, temporal.HandlerError } {
+        if charge.end == "fails" { fail PaymentError.Declined }
+        if charge.end == "refused" { fail temporal.HandlerError { error_type: .BadRequest, message: "no order given" } }
+        500
+    }
+    fn charge(charge: Charge) -> str fails { temporal.WorkflowOperation } {
+        if charge.end == "late" { let _ = (try std.tasks.sleep(std.time.seconds(3))).is_ok() }
+        temporal.Nexus.start_workflow(charge_workflow, charge, id: "charge-${charge.order}", task_queue: temporal.Nexus.info().task_queue)?
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn charge(charge: Charge) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Canceled } {
+    match charge.end {
+        "fails" => fail PaymentError.Declined,
+        "waits" | "late" => { temporal.Workflow.sleep(std.time.seconds(3600))?; "waited" },
+        _ => "charged ${charge.order}",
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn checkout(kind: str) -> str needs { temporal.Workflow } fails { temporal.Suspend } { end(kind, temporal.Workflow.info().workflow_id)? }
+
+/// What the Rust SDK's workflow said in `kind`, without its own ID.
+priv fn recorded_end(kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, proto.Error, temporal.Failure } {
+    let events = temporal.api.history.v1.History.decode(std.sys.Fs.read("$DIR/$kind.pb")?.view_of(), proto.Options {})?.events
+    let .Some(.WorkflowExecutionCompletedEventAttributes(a)) = events[events.len() - 1].attributes else { return "it didn't complete" }
+    bare(kind, temporal.internal.Payload.from_wire_result(a.result).text()?)
+}
+/// `said` with the order's name cut short.
+priv fn bare(kind: str, said: str) -> str { let parts = said.split("$kind-"); if parts.len() < 2 { said.clone() } else { "${parts[0]}$kind${if parts[1].contains(",") { ", ${parts[1].split(", ")[1]}" } else { "" }}" } }
+
+/// Runs every scenario with one worker for all. Gives what each came to.
+priv fn ends(at: temporal.ClientOptions, suffix: str) -> Vec<(str, str)> needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, temporal.Nexus, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { temporal.Error } {
+    let queue = "harness-nexus"
+    let port = (std.text.parse_u64(at.target.split(":")[1]) ?? 0).to_u16()
+    provide { tls.Disabled, temporal.tests.NexusCalls.Over(port) } { temporal.tests.NexusCalls.create_endpoint("harness-payments", queue) catch { e => if e.kind != .AlreadyExists { fail e } } }
+    provide { temporal.Client.Live(at), Payments.Live, Payments.Worker } { scope {
+        let stop = std.tasks.scope_token()
+        let w = temporal.Worker.new(queue).register_workflow(checkout_workflow).register_workflow(charge_workflow).register_nexus_service(Payments.nexus_service())
+        let worker = fork { w.run_until(stop)? }
+        let got = try {
+            let handles = [(kind.clone(), temporal.Client.start_workflow(checkout_workflow, kind, id: "$kind-$suffix", task_queue: queue.clone())?) for kind in KINDS]
+            let _ = (try std.tasks.sleep(std.time.seconds(1))).is_ok()
+            for (kind, h) in handles { if kind == "client_cancels" { h.cancel("enough")? } }
+            let out: Vec<(str, str)> = []
+            for (kind, h) in handles {
+                let said = h.result() catch { temporal.Failure { message, .. } => "failed as a whole: $message", temporal.Canceled { .. } => "canceled as a whole", _ => ? }
+                let differs = if temporal.replay(checkout_workflow, temporal.tests.final_history("$kind-$suffix")?) is .Some(why) { " BUT $why" } else { "" }
+                out.push((kind.clone(), "${bare(kind, said)}$differs"))
+            }
+            out
+        }
+        stop.cancel()
+        let report = worker.join()
+        let out = got?
+        if report is .Ok(r) { for e in r.nexus.errors { out.push(("the worker", e.message.clone())) } }
+        out
+    } }
+}
+
+/// What of `got` isn't as the Rust SDK's workflow had it.
+priv fn wrong(got: Vec<(str, str)>) -> str needs { std.sys.Fs } fails { std.sys.IoError, proto.Error, temporal.Failure } {
+    let out: Vec<str> = []
+    for (kind, said) in got {
+        let wanted = if KINDS.any({ k => k == kind }) { recorded_end(kind)? } else { "nothing" }
+        if said != wanted { out.push("$kind: $said, and not $wanted") }
+    }
+    std.text.join(out, "\n")
+}
+
+@tag("live")
+test "our workers do and call Nexus operations on a real server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let at = temporal.ClientOptions {}
+        if !temporal.tests.reachable(at) { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let said = wrong(ends(at, "r${std.sys.Clock.wall().ns / 1_000_000}")?)?
+        if !said.is_empty() { std.test.fail_msg(said) }
+    }
+}
+
+/// They wait on the real clock: for timeouts and the handler that takes long.
+@tag("slow")
+test "our workers do and call Nexus operations on our server" {
+    provide { std.Log.Null, temporal.Worker.Live, http.LiteralLookup, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let at = temporal.ClientOptions { target: "127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        scope {
+            let stop = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, stop)? }
+            let got = try ends(at, "ours")
+            stop.cancel()
+            server.join()?
+            let said = wrong(got?)?
+            if !said.is_empty() { std.test.fail_msg(said) }
+        }
+    }
+}

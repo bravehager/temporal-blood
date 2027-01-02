@@ -34,6 +34,11 @@ namespace temporal
     /// rather than from a poll. That is faster. Each needs a free slot first.
     /// 0 turns it off.
     pub max_eager_activity_reservations_per_workflow_task: u64 = 3
+    /// How many calls of Nexus operations the worker does at once, at least 1. Each
+    /// takes one of the process's threads.
+    pub max_outstanding_nexus_tasks: u64 = 100
+    /// As for activities, for Nexus tasks.
+    pub nexus_task_poller_behavior: PollerBehavior = .SimpleMaximum(5)
     /// How long activities may go on once the worker is told to stop, local
     /// ones too. Then those that still run are told to stop: see
     /// `Activity.cancel_reason`. `.None` never tells them, so the worker waits
@@ -279,19 +284,7 @@ priv fn next_activity_task(mut r: PollerReport, queue: str, identity: str, stop:
 /// activities still running, however long they take, and sends their answers.
 pub fn temporal.internal.poll_activity_tasks(queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> PollerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
     requires options.max_concurrent_activities > 0 && mistake_in_polls(options.activity_task_poller_behavior).is_none() {
-    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key, shape_of(options, Polls { workflows: false, activities: true }, false)) } {
-        internal.ActivityWork.shut()
-        introduce_worker(queue, identity, tally_of(options, .None, [.Activity]), options)
-        let can = first_ask(true, options)
-        scope {
-            let pollers = fork {
-                defer internal.ActivityWork.tell(.Over)
-                polled_activities(queue, identity, stop, options)
-            }
-            oversee(key, queue, .None, [.Activity], identity, can, stop, options)
-            pollers.join_ok()
-        }
-    }
+    poll_all(NoWorkflows {}, queue, identity, stop, options, key, Polls { activities: true }, []).activity
 }
 
 /// Runs the activities that it polls for, or with `eager` those that come
@@ -350,14 +343,24 @@ priv fn activity_pollers(queue: str, identity: str, stop: std.tasks.CancelToken,
 
 /// What a worker's pollers saw, for each kind of task.
 pub struct WorkerReport {
-    pub workflow: PollerReport
-    pub activity: PollerReport
+    pub workflow: PollerReport = PollerReport {}
+    pub activity: PollerReport = PollerReport {}
+    pub nexus: PollerReport = PollerReport {}
 }
 
 /// Which tasks a worker polls for.
 @derive(Copy) priv struct Polls {
-    workflows: bool
-    activities: bool
+    workflows: bool = false
+    activities: bool = false
+    nexus: bool = false
+}
+
+priv fn Polls.types(p: Polls) -> Vec<temporal.api.enums.v1.TaskQueueType> {
+    let all: Vec<temporal.api.enums.v1.TaskQueueType> = []
+    if p.workflows { all.push(.Workflow) }
+    if p.activities { all.push(.Activity) }
+    if p.nexus { all.push(.Nexus) }
+    all
 }
 
 /// Runs the worker, for the server that the client provided is connected to,
@@ -383,13 +386,14 @@ priv fn run_checked<W: WorkflowSet + Registrable>(w: Worker<W>, stop: std.tasks.
     if options.max_concurrent_activities == 0 { fail error(.InvalidArgument, "max_concurrent_activities must be at least 1") }
     if options.max_outstanding_workflow_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_workflow_tasks must be at least 1") }
     if options.max_outstanding_local_activities == 0 { fail error(.InvalidArgument, "max_outstanding_local_activities must be at least 1") }
-    let polls = Polls { workflows: has_workflows(w.workflows), activities: !w.activities.is_empty() }
+    if options.max_outstanding_nexus_tasks == 0 { fail error(.InvalidArgument, "max_outstanding_nexus_tasks must be at least 1") }
+    let polls = Polls { workflows: has_workflows(w.workflows), activities: !w.activities.is_empty(), nexus: !w.nexus_services.is_empty() }
     if options.tuner is .Some(t) {
         if mistake_in_tuner(t, options) is .Some(why) { fail error(.InvalidArgument, why) }
         if lack_of_threads(options, polls) is .Some(why) { fail error(.InvalidArgument, why) }
         if reads_machine(t) && machine_reading().is_none() { fail error(.FailedPrecondition, "the tuner needs to know how busy the machine is, and nothing here can read that: provide temporal.Host, on Linux, or give the tuner .FixedSize for each kind of task") }
     }
-    for b in [options.workflow_task_poller_behavior, options.activity_task_poller_behavior] { if mistake_in_polls(b) is .Some(why) { fail error(.InvalidArgument, why) } }
+    for b in [options.workflow_task_poller_behavior, options.activity_task_poller_behavior, options.nexus_task_poller_behavior] { if mistake_in_polls(b) is .Some(why) { fail error(.InvalidArgument, why) } }
     if options.deployment_options is .Some(d) && mistake_in(d, w.workflows.names(), w.workflows.dynamic_count() > 0) is .Some(why) { fail error(.InvalidArgument, why) }
     for (name, _) in options.workflow_types_to_failure_errors { if w.workflows.dynamic_count() == 0 && !w.workflows.names().any({ n => n == name }) { fail error(.InvalidArgument, "workflow_types_to_failure_errors has $name, and this worker has no such workflow") } }
     let at = Connection.options()
@@ -399,9 +403,10 @@ priv fn run_checked<W: WorkflowSet + Registrable>(w: Worker<W>, stop: std.tasks.
     defer std.Log.log(.Info, WORKER_LOG_TARGET, "Worker stopped", where)
     let labels: Vec<(str, str)> = [("namespace", at.temporal_namespace.clone()), ("task_queue", w.task_queue.clone())]
     let registered = w.activities.clone()
+    let services = w.nexus_services.view_of()
     let key = new_worker_key()?
     provide { internal.Metrics.Labeled(labels), internal.Activities.Registered(registered) } {
-        if Activity.runner_count().is_none() { run_both(w.workflows, w.task_queue, identity, key, stop, options, polls)? } else { run_with_runners(w.workflows, w.task_queue, identity, key, stop, options, polls)? }
+        if Activity.runner_count().is_none() { run_both(w.workflows, w.task_queue, identity, key, stop, options, polls, services)? } else { run_with_runners(w.workflows, w.task_queue, identity, key, stop, options, polls, services)? }
     }
 }
 
@@ -413,14 +418,14 @@ priv fn new_worker_key() -> str needs { std.sys.Random } fails { Error } {
 
 /// `run_both`, which also stops once there are no runners left. Running the code
 /// in the worker after all isn't what the program asked for: a trap would end it.
-priv fn run_with_runners<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
+priv fn run_with_runners<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls, services: [RegisteredNexusService]) -> WorkerReport
     needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } fails { Error } {
     let pause = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move pause)
     scope {
         let own = std.tasks.scope_token()
         let count = Activity.runner_count()
-        let job = fork { run_both(w, queue, identity, key, own, options, polls)? }
+        let job = fork { run_both(w, queue, identity, key, own, options, polls, services)? }
         while !job.is_finished() {
             let left = Activity.runner_count()
             if left != count { std.Log.log(.Error, WORKER_LOG_TARGET, "A process that starts runners for workflow code is gone", [.Uint("left", left ?? 0)]) }
@@ -451,11 +456,14 @@ priv fn tally_of(options: WorkerOptions, own: Option<temporal.api.taskqueue.v1.T
         }
     }
     if has_activities(types) { t.activities = first_slots(options, .Activity); t.activity_polls = first_polls(options.activity_task_poller_behavior) }
+    if types.any({ x => x is .Nexus }) { t.nexus_tasks = first_slots(options, .Nexus); t.nexus_polls = first_polls(options.nexus_task_poller_behavior) }
     t
 }
 
 /// The slots of one kind that a worker begins with.
 priv fn first_slots(options: WorkerOptions, kind: internal.SlotKind) -> internal.SlotTally { let limit = limit_of(options, kind); internal.SlotTally { limit: limit ?? 0, is_tuned: limit.is_none() } }
+
+priv fn last_error(r: PollerReport) -> Error { r.errors[r.errors.len() - 1].clone() }
 
 /// The polls that a worker begins with at one queue.
 priv fn first_polls(b: PollerBehavior) -> internal.PollTally { internal.PollTally { most: match b { .SimpleMaximum(n) => n, .Autoscaling { initial, .. } => initial }, is_autoscaling: is_autoscaling(b) } }
@@ -468,21 +476,20 @@ priv fn note_all_slots(options: WorkerOptions, polls: Polls, up: bool) needs { M
         if limit_of(options, .LocalActivity) is .Some(n) { note_slots(LOCAL_ACTIVITY_WORKER, n, up) }
     }
     if polls.activities && limit_of(options, .Activity) is .Some(n) { note_slots(ACTIVITY_WORKER, n, up) }
+    if polls.nexus { note_slots(NEXUS_WORKER, options.max_outstanding_nexus_tasks, up) }
 }
 
 /// `Worker.run_until`, once what it was given is checked.
-priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls) -> WorkerReport
+priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop: std.tasks.CancelToken, options: WorkerOptions, polls: Polls, services: [RegisteredNexusService]) -> WorkerReport
     needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } fails { Error } {
     count_one("temporal_worker_start")
     note_all_slots(options, polls, true)
     defer note_all_slots(options, polls, false)
-    let WorkerReport { workflow, activity } = if polls.workflows && polls.activities { internal.poll_tasks(w, queue, identity, stop, options, key) }
-        else if polls.workflows { WorkerReport { workflow: internal.poll_workflow_tasks(w, queue, identity, stop, options, key), activity: PollerReport {} } }
-        else if polls.activities { WorkerReport { workflow: PollerReport {}, activity: internal.poll_activity_tasks(queue, identity, stop, options, key) } }
-        else { WorkerReport { workflow: PollerReport {}, activity: PollerReport {} } }
-    if workflow.stopped { fail workflow.errors[workflow.errors.len() - 1].clone() }
-    if activity.stopped { fail activity.errors[activity.errors.len() - 1].clone() }
-    WorkerReport { workflow, activity }
+    let report = poll_all(w, queue, identity, stop, options, key, polls, services)
+    if report.workflow.stopped { fail last_error(report.workflow) }
+    if report.activity.stopped { fail last_error(report.activity) }
+    if report.nexus.stopped { fail last_error(report.nexus) }
+    report
 }
 
 /// `poll_workflow_tasks` and `poll_activity_tasks` at once. The workflow tasks
@@ -492,24 +499,50 @@ priv fn run_both<W: WorkflowSet>(w: W, queue: str, identity: str, key: str, stop
 pub fn temporal.internal.poll_tasks<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions = WorkerOptions {}, key: str = "") -> WorkerReport
     needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics }
     requires options.max_concurrent_activities > 0 && options.max_outstanding_workflow_tasks > 0 && options.max_outstanding_local_activities > 0 && mistake_in_polls(options.workflow_task_poller_behavior).is_none() && mistake_in_polls(options.activity_task_poller_behavior).is_none() {
-    let own = queue_of_its_own(queue, identity, options)
+    poll_all(w, queue, identity, stop, options, key, Polls { workflows: true, activities: true }, [])
+}
+
+/// The pollers for what `polls` says, and all that goes around them. `services`
+/// are those for Nexus tasks.
+priv fn poll_all<W: WorkflowSet>(w: W, queue: str, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, key: str, polls: Polls, services: [RegisteredNexusService]) -> WorkerReport needs { Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    let own: Option<temporal.api.taskqueue.v1.TaskQueue> = if polls.workflows { queue_of_its_own(queue, identity, options) } else { .None }
+    let types = polls.types()
     let activities_done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move activities_done)
-    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key, shape_of(options, Polls { workflows: true, activities: true }, own.is_some())) } {
-        introduce_worker(queue, identity, tally_of(options, own, [.Workflow, .Activity]), options)
-        let can = first_ask(true, options)
+    provide { internal.Frontend.OfVersion(options.deployment_options), internal.Frontend.OfWorker(key), internal.ActivityWork.Of(queue, options, key, shape_of(options, polls, own.is_some())) } {
+        if !polls.activities || !polls.workflows { internal.ActivityWork.shut() }
+        introduce_worker(queue, identity, tally_of(options, own, types), options)
+        let can = first_ask(polls.activities, options)
         scope {
             let pollers = fork {
                 defer internal.ActivityWork.tell(.Over)
-                poll_both_kinds(w, queue, own, identity, stop, options, activities_done)
+                if polls.nexus { poll_beside_nexus(w, queue, own, identity, stop, options, activities_done, polls, services) } else { poll_kinds(w, queue, own, identity, stop, options, activities_done, polls) }
             }
-            oversee(key, queue, own, [.Workflow, .Activity], identity, can, stop, options)
+            oversee(key, queue, own, types, identity, can, stop, options)
             pollers.join_ok()
         }
     }
 }
 
-/// `poll_tasks`, without what goes around it.
+/// `poll_kinds`, and the pollers for Nexus tasks.
+priv fn poll_beside_nexus<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, activities_done: std.sync.WaitFlag, polls: Polls, services: [RegisteredNexusService]) -> WorkerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    scope {
+        let nexus = fork { nexus_pollers(services, queue, identity, stop, options) }
+        let rest = poll_kinds(w, queue, own, identity, stop, options, activities_done, polls)
+        WorkerReport { nexus: nexus.join_ok(), ..rest }
+    }
+}
+
+/// The pollers for workflow tasks and activities, as far as there are any.
+priv fn poll_kinds<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, activities_done: std.sync.WaitFlag, polls: Polls) -> WorkerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
+    if polls.workflows && polls.activities { return poll_both_kinds(w, queue, own, identity, stop, options, activities_done) }
+    activities_done.notify_all()
+    if polls.workflows { return WorkerReport { workflow: workflow_pollers(w, queue, own, identity, stop, options, activities_done) } }
+    if polls.activities { return WorkerReport { activity: polled_activities(queue, identity, stop, options) } }
+    WorkerReport {}
+}
+
+/// The pollers for both at once.
 priv fn poll_both_kinds<W: WorkflowSet>(w: W, queue: str, own: Option<temporal.api.taskqueue.v1.TaskQueue>, identity: str, stop: std.tasks.CancelToken, options: WorkerOptions, activities_done: std.sync.WaitFlag) -> WorkerReport needs { internal.ActivityWork, Frontend, Activities, Activity, std.tasks.Tasks, std.sys.Clock, std.Log, Metrics } {
     scope {
         let wf = fork { workflow_pollers(w, queue, own, identity, stop, options, activities_done) }
