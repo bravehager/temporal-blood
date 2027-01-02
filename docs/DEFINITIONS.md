@@ -44,8 +44,7 @@ The model is ahead of the code.
 | Signal-with-start and update-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
-| Nexus operations, as a workflow calls them | built |
-| Nexus operations, as a worker does them, and in tests | not built yet |
+| Nexus operations, in workflows, from a client, on a worker and [in tests](TESTING.md#with-nexus-operations) | built |
 | Signals and cancels from one workflow to another | built |
 | Dynamic workflows | built |
 | Dynamic handlers | not part of the model yet |
@@ -1427,6 +1426,8 @@ let receipt = Payments.wait_charge(charge)?
 `start_charge` returns once the handler has started the operation, or has done it.
 An operation that goes on has an `operation_token` then, which is what the handler
 calls it. If the operation fails before that, `start_charge` raises the failure.
+`charge.result()` waits as well, like a child's handle. A declared failure then arrives as
+a `temporal.Failure`.
 
 An operation takes one argument or none, as Nexus carries one value. On the wire,
 the service and its operations have the names that they have in the code.
@@ -1443,7 +1444,7 @@ The options are the Rust SDK's:
   it or done it.
 - `start_to_close_timeout`: how long it may go on after that.
 - `cancellation`: see [Cancellation](#cancellation).
-- `nexus_header`: names and values for the handler to read. No
+- `headers`: names and values for the handler to read. No
   [payload codec](#payload-codecs) encodes them, and they stay in the workflow's
   history, so they are no place for secrets.
 
@@ -1451,10 +1452,157 @@ A failure that the operation declares arrives as itself. Any other bad end is a
 `temporal.Failure`, whose `nexus_operation` says which operation it was. That goes
 for one that somebody else canceled, too. If the handler couldn't do the call,
 `nexus_operation.handler_error` is the kind of error that it gave, such as
-`NOT_FOUND`. `temporal.Canceled` means that this workflow canceled it.
+`.NotFound`, or `.Other(word)` for a word that Nexus doesn't have. `temporal.Canceled` means that this workflow canceled it.
 
 A call is compared with history by its service and operation. The endpoint can
 change while workflows are open, as in the Rust SDK.
+
+### Doing them
+
+The handlers of a service are a layer, as activities are. An operation that is done
+in a few seconds returns its result. One that takes longer is done by a workflow, and
+returns a `temporal.NexusResult`:
+
+```blood
+@derive(temporal.NexusService)
+pub service Payments {
+    fn quote(order: str) -> u64 fails { PaymentError };
+    fn charge(order: str) -> temporal.NexusResult<str> fails { PaymentError, temporal.Error };
+}
+
+pub layer Payments.Live: Payments needs { temporal.Nexus } {
+    fn quote(order: str) -> u64 { 500 }
+    fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
+        temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order")?
+    }
+}
+```
+
+The worker polls the task queue that the endpoint leads to. `Payments.Worker`, which
+the derive writes, is provided beside the handlers:
+
+```blood
+provide { temporal.Host, temporal.Client.Live(options), Payments.Live, Payments.Worker } {
+    temporal.Worker.new("payments")
+        .register_nexus_service(Payments.nexus_service())
+        .register_workflow(charge_workflow)
+        .run()?
+}
+```
+
+`temporal.Nexus.start_workflow` starts the workflow, through the worker's own client,
+and returns `.Started`. However the workflow ends, the operation ends the same way, and
+canceling the operation cancels the workflow. Choose the ID by what the operation is for,
+and never the same for two operations, unless one workflow is to do both: then pass
+`id_conflict_policy: .UseExisting`. The other options are those of a
+client's start, in `temporal.NexusWorkflowOptions`. Without a `task_queue`, the workflow runs on the handler's own.
+
+A handler that has the result already returns `.Done("receipt-7")`, and so can one in a
+test. Callers see no difference: `Payments.execute_charge` gives them a `str` either way.
+If the workflow returns nothing, write `temporal.NexusResult<temporal.NoValue>`. Callers
+then get nothing.
+
+If the server doesn't start the workflow, `start_workflow` fails with a
+`temporal.Error`. Without a `catch`, the caller's server makes the call again or not, by
+what went wrong. A handler can also answer something else:
+
+```blood
+fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
+    temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order") catch {
+        temporal.Error { already_started: .Some(_), .. } => .Done("$order is being charged"),
+        _ => ?,
+    }
+}
+```
+
+Call it in the handler itself, not in a task that the handler forks: the worker knows a
+call by the task that does it. That goes for `temporal.Nexus.info()` too.
+
+What a handler raises says what becomes of the operation:
+
+| The handler raises | The operation |
+|---|---|
+| a failure that it declares | **fails at once**, and the caller gets that failure |
+| `temporal.Canceled` | ends as canceled |
+| `temporal.Failure` | goes on: the server calls the handler again, unless the failure is `non_retryable` |
+| `temporal.HandlerError` | goes on or fails, by its kind |
+| `temporal.Error` | goes on or fails, by its kind |
+
+**The first row differs from activities**, where a declared failure is tried again
+like any other. Nexus separates an operation that failed from a call that did, and a
+declared failure means the first. To have the server try again, raise a
+`temporal.Failure` or a `temporal.HandlerError` instead.
+
+A `temporal.HandlerError` says why the call couldn't be done, in Nexus's words, such
+as `.BadRequest` or `.Unavailable`. Its `is_retryable` overrides what the kind says.
+
+A handler that calls Temporal itself can let a `temporal.Error` pass. It then counts as
+`temporal.HandlerError.from_error(e)`:
+
+```blood
+fn hold(order: str) fails { temporal.Error } { stock.signal(hold, order)? }
+```
+
+Callers see neither of the two. They get a `temporal.Failure` whose
+`nexus_operation.handler_error` says which kind it was.
+
+- A handler has ten seconds at most, and less if a timeout of the operation is
+  sooner. `temporal.Nexus.info().deadline` says when the server gives up. It then
+  makes the call again, and the late answer is dropped.
+- So each call can come twice. `temporal.Nexus.info().request_id` is the same each
+  time. A workflow is started only once for it.
+- `temporal.Nexus.info()` also has the caller's `headers`, the endpoint, and the
+  names of the service and the operation. `info.header("trace")` finds a header
+  however it is capitalized.
+- Five polls for Nexus tasks wait at the server, and up to 100 calls are done at once.
+  `nexus_task_poller_behavior` and `max_outstanding_nexus_tasks` change that, also for
+  a worker with a tuner. A worker with no Nexus service makes no such polls.
+- A worker that stops finishes the calls it has.
+- It logs each call that failed, and each operation that did.
+
+[Tests](TESTING.md#with-nexus-operations) run a workflow with its handlers, find a
+handler that does its work twice, and need no endpoint.
+
+### Operations that a client starts
+
+A client can start an operation too, without a workflow that waits for it. The handlers
+are the same:
+
+```blood
+let h = temporal.Client.start_nexus_operation(Payments.operation_charge(), "order-1", id: "charge-order-1", endpoint: "payments")?
+let receipt = h.result()?
+```
+
+`@derive(temporal.NexusService)` writes `Payments.operation_charge()`. For a service of
+another program, write `temporal.NexusOperationDef<str, str> { service_name: "Payments",
+operation: "charge" }`.
+
+The server keeps the operation by its ID until the namespace's retention is over. It
+calls the handler again as it does for a workflow, so a program that stops loses
+nothing: `temporal.Client.get_nexus_operation_handle(Payments.operation_charge(),
+"charge-order-1")` finds the operation again.
+
+| Call | What it does |
+|---|---|
+| `h.result()` | waits until it is over. Fails with `Canceled`, or with the `Failure` that ended it |
+| `h.operation_token()` | waits until its handler has started it |
+| `h.cancel(reason)` | asks its handler to cancel it, once that has started it |
+| `h.terminate(reason)` | ends it at once. The handler isn't told |
+| `h.describe()` | its status, calls, last failure and links, and on request its input and outcome |
+| `temporal.Client.list_nexus_operations(query)`, `scan_nexus_operations`, `count_nexus_operations` | find operations, such as by `Endpoint = 'payments' AND ExecutionStatus = 'Running'`. They also know `Service`, `Operation`, `OperationId` and search attributes |
+
+- The ID works as for [activities](#without-a-workflow): only one open
+  operation has it, and `id_conflict_policy` and `id_reuse_policy` say what a second
+  start does.
+- The three timeouts are those of a workflow's operation, and none is set by default. An
+  operation whose handler never answers is then tried until somebody ends it.
+- A failure arrives as the handler raised it: `PaymentError.from_failure(f)` tells
+  which. One of kind `NexusHandlerFailure` says that the handler couldn't be called.
+- Terminating an operation leaves the workflow that does it running. To stop both,
+  `cancel` it.
+
+Temporal's command line, which has the same calls in `temporal nexus operation`, names
+them experimental.
 
 ## Other workflows
 
@@ -1773,8 +1921,8 @@ choices.
 
 ## Workers
 
-A worker has a task queue and the workflows and activities registered on it,
-as in every SDK:
+A worker has a task queue and the workflows, activities and [Nexus
+services](#doing-them) registered on it, as in every SDK:
 
 ```blood
 temporal.Worker.new("approvals")
@@ -2264,6 +2412,8 @@ that the worker measures:
 | `local_activity_execution_failed` | counter | `activity_type`, `workflow_type`, `failure_reason` |
 | `activity_task_received` | counter | `activity_type`, `workflow_type`, `eager` |
 | `activity_poll_no_task` | counter | |
+| `nexus_poll_no_task`, `nexus_task_execution_failed` | counter | |
+| `nexus_task_execution_latency` | histogram | |
 | `worker_start` | counter | |
 | `worker_task_slots_available`, `worker_task_slots_used` | gauge | `worker_type` |
 | `num_pollers` | gauge | `poller_type` |
@@ -3079,7 +3229,7 @@ and a workflow replays even if it gives other bytes each time.
 
 | | |
 |---|---|
-| Encoded | arguments, results, signals, queries, updates, memos, summaries, heartbeats, the details of failures, cancellations and terminations, and what a [local activity](#local-activities) gave |
+| Encoded | arguments, results, those of Nexus operations too, signals, queries, updates, memos, summaries, heartbeats, the details of failures, cancellations and terminations, and what a [local activity](#local-activities) gave |
 | Headers | encoded too, as in Rust. Python and TypeScript leave them as they are unless told otherwise, so a worker of theirs needs that option to read ours |
 | A failure's message and stack trace | only if `encode_common_attributes` says so. Those who can't decode them read "Encoded failure", also as the reason why a query failed |
 | Never encoded | names and types, a failure's type, IDs, task queues, search attributes, a schedule's note, the reason of a termination or a cancellation, and what the SDK itself notes about a local activity: its name, its ID and when it ended |
@@ -3092,6 +3242,10 @@ and a workflow replays even if it gives other bytes each time.
   tie a value to its workflow. A child's input and result have the child's ID,
   and a signal to another workflow has that one's. The ID is empty for a
   schedule.
+- For a [Nexus operation](#nexus-operations), the context has neither, as the caller
+  and the handler don't know each other's. But what a workflow gives that does the
+  operation was encoded for that workflow. A codec that ties values to their workflow
+  can't decode it for the caller.
 - `context.activity` has the ID, type and task queue of an activity, for its
   input, headers and summary, its heartbeats and how it ended, and whether it
   is a local one. As in Go, Java and Python, it is the same for the workflow and
@@ -3114,6 +3268,7 @@ When a codec fails, nothing is lost, and what failed is tried again:
 |---|---|
 | Decoding a workflow task, or encoding its answer | the task fails, and the workflow waits until a worker can do it |
 | Decoding an activity task, or encoding its result | the attempt fails, and the retry policy decides |
+| Decoding a Nexus task, or encoding its answer | the call fails, and the server makes it again |
 | Encoding a heartbeat | it isn't sent, and the worker logs a warning, once for each attempt. With a `heartbeat_timeout` the attempt then times out |
 | A client's call | it fails with `PayloadConversion` |
 

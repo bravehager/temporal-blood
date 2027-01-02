@@ -1,0 +1,377 @@
+/// Nexus operations that a client starts without a workflow, as in Temporal's
+/// chasm/lib/nexusoperation.
+///
+/// Such an operation is a run that has a `StandaloneOperation` in place of workflow
+/// tasks and history. The operation itself is the only one of the run's `operations`, so
+/// its calls, retries and timeouts are those of any operation (operations.blood), and
+/// what its handler starts reports to it as to a workflow (callbacks.blood). What
+/// differs is here: how it starts, that a client can cancel and terminate it, and that
+/// its end closes the run, with an outcome that stays.
+namespace temporal.server
+
+/// The longest reason of a request (`nexusoperation.limit.reasonLength`).
+priv const MAX_REASON: u64 = 1_000
+
+/// The part of `state` that only an operation without a workflow has.
+fn standalone_operation(state: temporal.server.persistence.executions.MutableState) -> Option<temporal.server.persistence.executions.StandaloneOperation> { if state.standalone_operation is .Some(o) { .Some(o.get()) } else { .None } }
+
+fn Transaction.change_standalone_operation(mut t: Transaction, change: |mut temporal.server.persistence.executions.StandaloneOperation| -> ()) {
+    let .Some(o) = standalone_operation(t.state) else { return }
+    change(mut o)
+    t.state.standalone_operation = .Some(std.Box.new(o))
+}
+
+priv fn no_such_operation(operation_id: str) -> temporal.Error { error(.NotFound, "operation not found for ID: $operation_id") }
+
+// ---------------------------------------------------------------------------
+// Starting
+
+priv fn check_field_length(what: str, s: str, most: u64 = MAX_ID_LENGTH) fails { temporal.Error } {
+    if s.len() > most { fail error(.InvalidArgument, "$what exceeds length limit. Length=${s.len()} Limit=$most") }
+}
+
+/// The start with everything filled in, or what Temporal's frontend refuses, in its
+/// order.
+priv fn checked_operation(namespace_id: str, req: temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest) -> temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest needs { temporal.server.persistence.executions.Executions, std.sys.Random } fails { temporal.Error } {
+    let start = req.clone()
+    if req.request_id.is_empty() { start.request_id = new_id()? }
+    check_field_length("request_id", req.request_id)?
+    check_operation_id(req.operation_id)?
+    check_field_length("identity", req.identity)?
+    for (what, name) in [("endpoint", req.endpoint.clone()), ("service", req.r#service.clone()), ("operation", req.operation.clone())] {
+        if name.is_empty() { fail error(.InvalidArgument, "$what is required") }
+        if what != "endpoint" { check_field_length(what, name, MAX_OPERATION_NAME)? }
+    }
+    for (what, d) in [("schedule_to_close_timeout", req.schedule_to_close_timeout.clone()), ("schedule_to_start_timeout", req.schedule_to_start_timeout.clone()), ("start_to_close_timeout", req.start_to_close_timeout.clone())] {
+        if bad_duration(d) is .Some(why) { fail error(.InvalidArgument, "$what is invalid: $why") }
+    }
+    start.schedule_to_start_timeout = no_longer(req.schedule_to_start_timeout, req.schedule_to_close_timeout)
+    start.start_to_close_timeout = no_longer(req.start_to_close_timeout, req.schedule_to_close_timeout)
+    if req.input is .Some(x) && x.encoded_len() > MAX_BLOB { fail error(.InvalidArgument, "input exceeds size limit. Length=${x.encoded_len()} Limit=$MAX_BLOB") }
+    check_user_metadata(req.user_metadata)?
+    start.nexus_header = []
+    let header_size: u64 = 0
+    for h in req.nexus_header {
+        let key = h.key.lower()
+        if SERVER_HEADERS.any({ x => x == key }) { fail error(.InvalidArgument, "nexus_header contains a disallowed key: ${std.json.encode(h.key)}") }
+        header_size += key.len() + h.value.len()
+        start.nexus_header.push(temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest_NexusHeaderEntry { key, value: h.value.clone() })
+    }
+    if header_size > MAX_OPERATION_HEADER { fail error(.InvalidArgument, "nexus_header exceeds size limit") }
+    start.search_attributes = checked_search_attributes(namespace_id, req.search_attributes)?
+    for c in req.completion_callbacks {
+        fail match c.variant {
+            .Some(.Nexus(_)) => error(.InvalidArgument, "nexus callbacks are not enabled for this execution type"),
+            .Some(.NexusHandler(_)) => error(.InvalidArgument, "nexus-handler callbacks are not enabled for this execution type"),
+            _ => error(.InvalidArgument, "unknown callback variant"),
+        }
+    }
+    if req.on_conflict_options is .Some(o) {
+        if o.attach_completion_callbacks && !o.attach_request_id { fail error(.InvalidArgument, "on_conflict_options: attach_completion_callbacks requires attach_request_id to be set") }
+        if o.attach_request_id && req.links.is_empty() { fail error(.InvalidArgument, "on_conflict_options: attach_request_id requires at least one completion callback or link") }
+    }
+    start
+}
+
+priv fn check_operation_id(id: str) fails { temporal.Error } {
+    if id.is_empty() { fail error(.InvalidArgument, "operation_id is required") }
+    check_field_length("operation_id", id)?
+}
+
+/// What `start` does about the last run with its ID: `true` starts another, and `false`
+/// uses that one.
+priv fn starts_another_operation(start: temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest, current: temporal.server.persistence.executions.MutableState) -> bool needs { Bugs } fails { temporal.Error } {
+    if (current.start_request_id == start.request_id || current.attached(start.request_id)) && !Bugs.planted(.NoStartDedupe) { return false }
+    let refused = temporal.Error {
+        kind: .AlreadyExists, message: "nexus operation execution already started: request_id=${current.start_request_id}, run_id=${current.run_id}",
+        operation_already_started: .Some(temporal.api.errordetails.v1.NexusOperationExecutionAlreadyStartedFailure { start_request_id: current.start_request_id.clone(), run_id: current.run_id.clone() }),
+    }
+    if current.status == .Running { return if start.id_conflict_policy is .UseExisting { false } else { fail refused } }
+    if Bugs.planted(.ReusePolicyIgnored) { return true }
+    match start.id_reuse_policy {
+        .RejectDuplicate => fail refused,
+        .AllowDuplicateFailedOnly => if current.status == .Completed { fail refused } else { true },
+        _ => true,
+    }
+}
+
+/// The run of a new operation. Its first call goes out with the write.
+priv fn new_standalone_operation(space: Namespace, run_id: str, start: temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest, endpoint_id: str, now: std.time.Timestamp) -> Transaction needs { std.sys.Random } fails { temporal.Error } {
+    let o = pending_operation(ALONE, ALONE, temporal.api.history.v1.NexusOperationScheduledEventAttributes {
+        endpoint: start.endpoint.clone(), endpoint_id: endpoint_id.clone(), r#service: start.r#service.clone(), operation: start.operation.clone(), request_id: new_id()?,
+        schedule_to_close_timeout: start.schedule_to_close_timeout.clone(), schedule_to_start_timeout: start.schedule_to_start_timeout.clone(), start_to_close_timeout: start.start_to_close_timeout.clone(),
+    }, now, now)
+    let state = temporal.server.persistence.executions.MutableState {
+        workflow_id: start.operation_id.clone(), run_id: run_id.clone(), workflow_type: start.operation.clone(), task_queue: "", start_request_id: start.request_id.clone(),
+        start_time: now, execution_time: now, first_execution_run_id: run_id.clone(), search_attributes: merge_search_attributes([], start.search_attributes ?? temporal.api.common.v1.SearchAttributes {}),
+        operations: [o], standalone_operation: .Some(std.Box.new(temporal.server.persistence.executions.StandaloneOperation { start: start.clone() })),
+    }
+    let t = Transaction { space: space.clone(), state, events: [], now, record: .Some(.Start) }
+    t.transfer(.StartOperation, "", ALONE, 0)
+    t
+}
+
+/// `Queries.start_nexus_operation`, for which the endpoint is looked up first.
+pub fn Server.start_nexus_operation_execution(mut s: Server, name: str, req: temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse
+    needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, Bugs, std.sys.Random } fails { temporal.Error } {
+    let i = s.named(name)?
+    let start = checked_operation(s.spaces[i].space.id, req)?
+    let known = s.endpoint_table()?.endpoints
+    let .Some(e) = known.find_index({ e => e.name == start.endpoint }) else { fail error(.NotFound, "could not find Nexus endpoint by name: ${start.endpoint}") }
+    let endpoint_id = known[e].id.clone()
+    s.spaces[i].at_history({ mut q => try q.start_nexus_operation(start, endpoint_id, now) })?
+}
+
+/// Starts an operation, or finds the one that is there, as its ID policies say. A start
+/// sent again finds the one it started, also once that is over.
+priv fn Queries.start_nexus_operation(mut qs: Queries, start: temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest, endpoint_id: str, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+    let current = temporal.server.persistence.executions.Executions.current_standalone(qs.space.id, .NexusOperation, start.operation_id) catch { e => fail error_from_executions(e) }
+    if current is .Some(there) {
+        let t = qs.load(there, now)?
+        if !starts_another_operation(start, t.state)? {
+            let attaches = start.on_conflict_options is .Some(o) && o.attach_links && !start.links.is_empty() && t.state.status == .Running
+            if attaches && t.state.start_request_id != start.request_id && !t.state.attached(start.request_id) {
+                t.state.attach(start.request_id, 0)
+                t.change_standalone_operation { mut o => for l in start.links { o.start.links.push(l.clone()) } }
+                qs.commit(move t)?
+            } else { qs.keep(move t) }
+            return temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse { run_id: there }
+        }
+        qs.keep(move t)
+    }
+    // A start that finds the operation there isn't refused for them.
+    if start.search_attributes is .Some(sent) {
+        for f in sent.indexed_fields { if is_reserved(f.key) { fail error(.InvalidArgument, "search attribute ${f.key} is reserved by system") } }
+    }
+    let run_id = new_id()?
+    let (write, _) = new_standalone_operation(qs.space, run_id, start, endpoint_id, now)?.finished()
+    let s = qs.shard_with(start.operation_id)?
+    qs.prepare(s, mut write, now)?
+    let at = qs.to_write(s)?
+    qs.wrote(s, try temporal.server.persistence.executions.Executions.create(qs.space.id, at, move write))?
+    temporal.api.workflowservice.v1.StartNexusOperationExecutionResponse { run_id, started: true }
+}
+
+// ---------------------------------------------------------------------------
+// Its end
+
+/// The operation is over, and so is its run. `by_call` as for
+/// `Transaction.end_operation`.
+fn Transaction.end_standalone_operation(mut t: Transaction, end: OperationEnd, links: Vec<temporal.api.common.v1.Link>, by_call: bool) needs { Bugs } {
+    let (status, outcome, failure): (temporal.server.persistence.executions.RunStatus, temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse_Outcome, Option<temporal.api.failure.v1.Failure>) = match end {
+        .Completed(result) => (.Completed, .Result(result.clone()), .None),
+        .Failed(f) => (.Failed, .Failure(f.clone()), .Some(f.clone())),
+        .Canceled(f) => (.Canceled, .Failure(f.clone()), .Some(f.clone())),
+        .TimedOut(f) => (.TimedOut, .Failure(f.clone()), .Some(f.clone())),
+    }
+    if failure is .Some(f) && by_call && t.state.operations[0].phase is .Scheduled { .. } {
+        t.state.operations[0].last_failure = temporal.server.persistence.executions.encode_failure(f)
+        t.state.operations[0].last_attempt_complete_time = .Some(t.now)
+    }
+    t.change_standalone_operation { mut o => for l in links { o.links.push(l.clone()) } }
+    t.close_standalone_operation(status, outcome)
+}
+
+priv fn Transaction.close_standalone_operation(mut t: Transaction, status: temporal.server.persistence.executions.RunStatus, outcome: temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse_Outcome) needs { Bugs } {
+    t.state.status = status
+    t.state.close_time = .Some(t.now)
+    t.record = .Some(.Close)
+    t.change_standalone_operation { mut o => o.outcome = temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse { outcome: .Some(outcome.clone()) }.encode() }
+}
+
+fn Transaction.terminate_standalone_operation(mut t: Transaction, reason: str, identity: str) needs { Bugs } {
+    t.close_standalone_operation(.Terminated, .Failure(temporal.api.failure.v1.Failure { message: reason.clone(), failure_info: .Some(.TerminatedFailureInfo(temporal.api.failure.v1.TerminatedFailureInfo { identity: identity.clone() })) }))
+}
+
+// ---------------------------------------------------------------------------
+// Clients
+
+priv fn check_operation_run(operation_id: str, run_id: str) fails { temporal.Error } {
+    check_operation_id(operation_id)?
+    if !run_id.is_empty() { let _ = std.Uuid.parse(run_id) catch { _ => fail error(.InvalidArgument, "run_id is not a valid UUID") } }
+}
+
+/// The run that a client names, or the operation's last one.
+priv fn named_operation(namespace_id: str, operation_id: str, run_id: str) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    check_operation_run(operation_id, run_id)?
+    let id = run_id.clone()
+    if id.is_empty() {
+        let current = temporal.server.persistence.executions.Executions.current_standalone(namespace_id, .NexusOperation, operation_id) catch { e => fail error_from_executions(e) }
+        id = current ?? fail no_such_operation(operation_id)
+    }
+    let state = temporal.server.persistence.executions.Executions.load(namespace_id, id) catch { temporal.server.persistence.executions.Executions.Error.NotFound { .. } => fail no_such_operation(operation_id), e => fail error_from_executions(e) }
+    if state.standalone_operation.is_none() || state.workflow_id != operation_id { fail no_such_operation(operation_id) }
+    state
+}
+
+priv fn check_operation_request(operation_id: str, run_id: str, request_id: str, identity: str, reason: str) fails { temporal.Error } {
+    check_field_length("request_id", request_id)?
+    check_operation_run(operation_id, run_id)?
+    check_field_length("identity", identity)?
+    check_field_length("reason", reason, MAX_REASON)?
+}
+
+/// Asks the operation's handler to cancel it, once it has started.
+pub fn Queries.request_cancel_nexus_operation_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+    check_operation_request(req.operation_id, req.run_id, req.request_id, req.identity, req.reason)?
+    let t = qs.take(named_operation(qs.space.id, req.operation_id, req.run_id)?, now)?
+    let before: Option<str> = if standalone_operation(t.state) is .Some(o) && o.cancel is .Some(c) { .Some(c.request_id.clone()) } else { .None }
+    // Temporal counts this as a change too.
+    if before is .Some(id) && id == req.request_id && !id.is_empty() { qs.commit(move t)?; return }
+    if t.state.status != .Running { qs.keep(move t); fail error(.FailedPrecondition, "operation already completed") }
+    if before is .Some(id) { qs.keep(move t); fail error(.FailedPrecondition, "cancellation already requested with request ID $id") }
+    let kept = temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest { request_id: if req.request_id.is_empty() { new_id()? } else { req.request_id.clone() }, ..req.clone() }
+    t.change_standalone_operation { mut o => o.cancel = .Some(kept.clone()); o.cancel_requested_at = .Some(now) }
+    t.state.operations[0].cancel = .Some(temporal.server.persistence.executions.OperationCancel { requested_id: ALONE })
+    t.release_cancel(0)
+    qs.commit(move t)?
+}
+
+/// Ends the operation. As on Temporal's server, its handler doesn't hear of it.
+pub fn Queries.terminate_nexus_operation_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs, std.sys.Random } fails { temporal.Error } {
+    check_operation_request(req.operation_id, req.run_id, req.request_id, req.identity, req.reason)?
+    let t = qs.take(named_operation(qs.space.id, req.operation_id, req.run_id)?, now)?
+    let before = if standalone_operation(t.state) is .Some(o) { o.terminate_request_id.clone() } else { "" }
+    if !before.is_empty() {
+        if before == req.request_id { qs.commit(move t)?; return }
+        qs.keep(move t)
+        fail error(.FailedPrecondition, "already terminated with request ID $before")
+    }
+    if t.state.status != .Running { qs.keep(move t); fail error(.FailedPrecondition, "operation already completed") }
+    let request_id = if req.request_id.is_empty() { new_id()? } else { req.request_id.clone() }
+    t.change_standalone_operation { mut o => o.terminate_request_id = request_id.clone() }
+    t.terminate_standalone_operation(req.reason, req.identity)
+    qs.commit(move t)?
+}
+
+/// Deletes the operation, or that run of it, a little later (deletion.blood).
+pub fn Queries.delete_nexus_operation_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest, now: std.time.Timestamp) needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let t = qs.take(named_operation(qs.space.id, req.operation_id, req.run_id)?, now)?
+    qs.delete_soon(move t)?
+}
+
+/// The operation that a client waits for. With `again` the client has asked before, and
+/// then one that was deleted meanwhile is as it was last.
+priv fn Queries.awaited_operation(qs: Queries, operation_id: str, run_id: str, again: bool) -> temporal.server.persistence.executions.MutableState needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    match try named_operation(qs.space.id, operation_id, run_id) {
+        .Ok(state) => state,
+        .Err(e) => if again && e.kind is .NotFound && qs.last_standalone(.NexusOperation, operation_id, run_id) is .Some(state) { state } else { fail e },
+    }
+}
+
+/// What a client gets that waits for the operation to get to a stage. `.None`: it
+/// hasn't.
+pub fn Queries.poll_nexus_operation_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest, again: bool, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    match req.wait_stage { .Unspecified | .Started | .Closed => {}, s => fail error(.InvalidArgument, "unsupported wait_stage: ${s.to_i32()}") }
+    let state = qs.awaited_operation(req.operation_id, req.run_id, again)?
+    let .Some(o) = standalone_operation(state) else { return .None }
+    let outcome = o.how_it_ended()
+    let has_started = state.operations[0].phase is .Started { .. } && req.wait_stage is .Started
+    if outcome.is_none() && !has_started { qs.wait_for_close(state.run_id, now); return .None }
+    .Some(temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse {
+        run_id: state.run_id.clone(), wait_stage: if outcome.is_some() { .Closed } else { .Started }, operation_token: state.operations[0].token.clone(), outcome,
+        propagated_nexus_serialization_context: .Some(temporal.api.nexus.v1.PropagatedSerializationContext { endpoint: o.start.endpoint.clone(), r#service: o.start.r#service.clone(), operation: o.start.operation.clone() }),
+    })
+}
+
+/// What is known of the operation. With a token from an earlier answer, `.None` if
+/// nothing has changed since.
+pub fn Queries.describe_nexus_operation_execution(mut qs: Queries, req: temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest, again: bool, now: std.time.Timestamp) -> Option<temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse> needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let waits = !req.long_poll_token.is_empty()
+    check_operation_id(req.operation_id)?
+    if waits && req.run_id.is_empty() { fail error(.InvalidArgument, "run_id is required when long_poll_token is provided") }
+    let state = qs.awaited_operation(req.operation_id, req.run_id, again && waits)?
+    if waits {
+        let seen = std.json.decode<SeenRun>(std.text.from_utf8_slice(req.long_poll_token.view_of()) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "invalid long poll token") }
+        if seen.run_id != state.run_id { fail error(.InvalidArgument, "long poll token does not match execution") }
+        if seen.version >= state.db_version { qs.wait_for_close(state.run_id, now); return .None }
+    }
+    let .Some(o) = standalone_operation(state) else { return .None }
+    .Some(temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse {
+        run_id: state.run_id.clone(), info: .Some(qs.described_operation(state, o, now)?), long_poll_token: std.bytes.of_str(std.json.encode(SeenRun { run_id: state.run_id.clone(), version: state.db_version })),
+        input: if req.include_input { o.start.input.clone() } else { .None },
+        outcome: match o.how_it_ended() { _ if !req.include_outcome => .None, .Some(.Result(p)) => .Some(.Result(p.clone())), .Some(.Failure(f)) => .Some(.Failure(f.clone())), .None => .None },
+    })
+}
+
+priv fn operation_status(s: temporal.server.persistence.executions.RunStatus) -> temporal.api.enums.v1.NexusOperationExecutionStatus {
+    match s { .Running => .Running, .Completed => .Completed, .Failed => .Failed, .Canceled => .Canceled, .Terminated => .Terminated, .TimedOut => .TimedOut, .ContinuedAsNew => .Unspecified }
+}
+
+/// Its calls are described as those of a workflow's operation.
+priv fn Queries.described_operation(qs: Queries, state: temporal.server.persistence.executions.MutableState, o: temporal.server.persistence.executions.StandaloneOperation, now: std.time.Timestamp) -> temporal.api.nexus.v1.NexusOperationExecutionInfo needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let calls = state.operations[0].clone()
+    let p = qs.pending_operation_info(calls)
+    let open = state.status == .Running
+    let info = temporal.api.nexus.v1.NexusOperationExecutionInfo {
+        operation_id: state.workflow_id.clone(), run_id: state.run_id.clone(), endpoint: o.start.endpoint.clone(), r#service: o.start.r#service.clone(), operation: o.start.operation.clone(),
+        status: operation_status(state.status), state: if open { p.state } else { .Unspecified }, blocked_reason: if open { p.blocked_reason.clone() } else { "" },
+        schedule_to_close_timeout: o.start.schedule_to_close_timeout.clone(), schedule_to_start_timeout: o.start.schedule_to_start_timeout.clone(), start_to_close_timeout: o.start.start_to_close_timeout.clone(),
+        // The call that is under way counts.
+        attempt: calls.attempt.to_i32() + (if calls.phase is .Scheduled { .. } { 1 } else { 0 }),
+        schedule_time: .Some(temporal.internal.to_wire_timestamp(state.start_time)), expiration_time: if calls.close_due() is .Some(at) { .Some(temporal.internal.to_wire_timestamp(at)) } else { .None },
+        last_attempt_complete_time: p.last_attempt_complete_time.clone(), last_attempt_failure: p.last_attempt_failure.clone(), next_attempt_schedule_time: if open { p.next_attempt_schedule_time.clone() } else { .None },
+        execution_duration: .Some(temporal.internal.to_wire_duration(std.time.between(state.start_time, state.close_time ?? now))), close_time: if state.close_time is .Some(at) { .Some(temporal.internal.to_wire_timestamp(at)) } else { .None },
+        request_id: calls.request_id.clone(), operation_token: calls.token.clone(), state_transition_count: state.db_version.to_i64(), state_size_bytes: state.encode(qs.space.id).len().to_i64(),
+        search_attributes: .Some(shown_search_attributes(qs.space.id, to_wire_search_attributes(state.search_attributes.view_of()))?), user_metadata: o.start.user_metadata.clone(), identity: o.start.identity.clone(),
+        nexus_header: [temporal.api.nexus.v1.NexusOperationExecutionInfo_NexusHeaderEntry { key: h.key.clone(), value: h.value.clone() } for h in o.start.nexus_header], links: o.start.links.clone(),
+    }
+    for l in o.links { info.links.push(l.clone()) }
+    if o.cancel is .Some(req) {
+        let x = temporal.api.nexus.v1.NexusOperationExecutionCancellationInfo { requested_time: if o.cancel_requested_at is .Some(at) { .Some(temporal.internal.to_wire_timestamp(at)) } else { .None }, reason: req.reason.clone() }
+        if calls.cancel is .Some(c) && !(c.phase is .Waiting) && p.cancellation_info is .Some(i) {
+            x.state = i.state
+            x.blocked_reason = i.blocked_reason.clone()
+            x.attempt = c.attempt.to_i32() + (if c.phase is .Scheduled { .. } { 1 } else { 0 })
+            x.last_attempt_complete_time = i.last_attempt_complete_time.clone()
+            x.last_attempt_failure = i.last_attempt_failure.clone()
+            x.next_attempt_schedule_time = i.next_attempt_schedule_time.clone()
+        }
+        info.cancellation_info = .Some(x)
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// Lists
+
+/// The columns that Temporal keeps the parts of an operation in.
+const OPERATION_ENDPOINT: str = "TemporalKeyword01"
+const OPERATION_SERVICE: str = "TemporalKeyword02"
+const OPERATION_NAME: str = "TemporalKeyword03"
+const OPERATION_REQUEST_ID: str = "TemporalKeyword04"
+const OPERATION_STATUS: str = "TemporalLowCardinalityKeyword01"
+
+/// `record` as visibility keeps an operation's, in a division of its own, like an
+/// activity's.
+fn operation_record(state: temporal.server.persistence.executions.MutableState, move record: temporal.server.persistence.visibility.Record) -> temporal.server.persistence.visibility.Record {
+    record.workflow_type = ""
+    record.root = temporal.server.persistence.visibility.RunRef { workflow_id: "", run_id: "" }
+    if !(state.status is .Running | .Completed) { record.status = .Failed }
+    let o = state.operations[0].clone()
+    for (name, value) in [(DIVISION, "${temporal.server.persistence.executions.OPERATION_ARCHETYPE}"), (OPERATION_ENDPOINT, o.endpoint), (OPERATION_SERVICE, o.service_name), (OPERATION_NAME, o.operation), (OPERATION_REQUEST_ID, o.request_id), (OPERATION_STATUS, run_status_name(state.status))] {
+        record.search_attributes.push(temporal.server.persistence.visibility.Attribute { name: name.clone(), value: std.json.encode(value) })
+    }
+    record
+}
+
+/// `info` is what a list of workflows would have for the same record.
+priv fn listed_operation(r: temporal.server.persistence.visibility.Record, info: temporal.api.workflow.v1.WorkflowExecutionInfo) -> temporal.api.nexus.v1.NexusOperationExecutionListInfo {
+    let out = temporal.api.nexus.v1.NexusOperationExecutionListInfo {
+        operation_id: r.workflow_id.clone(), run_id: r.run_id.clone(), endpoint: attribute_text(r, OPERATION_ENDPOINT), r#service: attribute_text(r, OPERATION_SERVICE), operation: attribute_text(r, OPERATION_NAME),
+        schedule_time: info.start_time.clone(), close_time: info.close_time.clone(), search_attributes: info.search_attributes.clone(), state_transition_count: info.state_transition_count,
+        status: match attribute_text(r, OPERATION_STATUS) { "Running" => .Running, "Completed" => .Completed, "Failed" => .Failed, "Canceled" => .Canceled, "Terminated" => .Terminated, "TimedOut" => .TimedOut, _ => .Unspecified },
+    }
+    if r.closed is .Some(c) { out.execution_duration = .Some(temporal.internal.to_wire_duration(std.time.between(r.start_time, c.time))) }
+    out
+}
+
+pub fn Queries.list_nexus_operation_executions(mut qs: Queries, req: temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let (found, next_page_token) = qs.list_records(.Operations, req.query, req.page_size, req.next_page_token, now)?
+    temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse { operations: [listed_operation(r, info) for (r, info) in found], next_page_token }
+}
+
+pub fn Queries.count_nexus_operation_executions(mut qs: Queries, req: temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.visibility.Visibility, Bugs, Dispatch } fails { temporal.Error } {
+    let (count, groups) = qs.count_runs(.Operations, req.query, now)?
+    temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse { count, groups: [temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse_AggregationGroup { group_values: [g.0.payload()], count: g.1 } for g in groups] }
+}

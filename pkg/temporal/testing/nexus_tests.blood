@@ -1,0 +1,257 @@
+/// Workflows that call Nexus operations in `simulate` and its like, with handlers that
+/// keep their promises and handlers that don't. Each function has to find what is wrong
+/// with the latter.
+namespace temporal.testing.nexus_tests
+
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum BankError { NoMoney }
+
+@derive(temporal.NexusService)
+pub service Bank {
+    /// Takes money aside, at once.
+    fn reserve(order: str) -> u64 fails { BankError, temporal.Failure };
+    fn release(order: str);
+    /// Takes an hour.
+    fn deliver(order: str) -> temporal.NexusResult<str> fails { temporal.Error };
+}
+
+/// What the bank did, for which order.
+pub service Book {
+    fn add(what: str);
+    fn count(what: str) -> u64;
+}
+priv fn nothing_yet() -> std.sync.Mutex<Vec<str>> { std.sync.Mutex.new([]) }
+pub layer Book.Memory: Book {
+    let all: std.sync.Mutex<Vec<str>> = nothing_yet()
+    fn add(what: str) { all.with { mut a => a.push(what.clone()) } }
+    fn count(what: str) -> u64 { all.with { a => a.count { x => x == what } } }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn delivery(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    temporal.Workflow.sleep(std.time.seconds(3_600))?
+    "delivered $order"
+}
+
+/// Does everything once for each order.
+pub layer Bank.Careful: Bank needs { temporal.Nexus, Book } {
+    fn reserve(order: str) -> u64 fails { BankError } {
+        if order == "expensive" { fail BankError.NoMoney }
+        if Book.count("reserve $order") == 0 { Book.add("reserve $order") }
+        500
+    }
+    fn release(order: str) { if Book.count("release $order") == 0 { Book.add("release $order") } }
+    fn deliver(order: str) -> temporal.NexusResult<str> fails { temporal.Error } { temporal.Nexus.start_workflow(delivery_workflow, order, id: "deliver-$order")? }
+}
+
+/// Reserves each time it is asked.
+pub layer Bank.Careless: Bank needs { temporal.Nexus, Book } {
+    fn reserve(order: str) -> u64 fails { BankError } { Book.add("reserve $order"); 500 }
+    fn release(order: str) { Book.add("release $order") }
+    fn deliver(order: str) -> temporal.NexusResult<str> fails { temporal.Error } { temporal.Nexus.start_workflow(delivery_workflow, order, id: "deliver-$order")? }
+}
+
+/// Without a workflow.
+pub layer Bank.Fake: Bank {
+    fn reserve(order: str) -> u64 fails { BankError } { 7 }
+    fn release(order: str) {}
+    fn deliver(order: str) -> temporal.NexusResult<str> fails { temporal.Error } { .Done("faked $order") }
+}
+
+layer CarefulBank = { temporal.testing.Simulated, Book.Memory, Bank.Careful, Bank.Worker }
+layer CarelessBank = { temporal.testing.Simulated, Book.Memory, Bank.Careless, Bank.Worker }
+
+@derive(temporal.WorkflowFunction)
+pub fn purchase(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    try {
+        let price = Bank.execute_reserve(order, endpoint: "bank")?
+        "${Bank.execute_deliver(order, endpoint: "bank")?} for $price"
+    } catch {
+        BankError.NoMoney => "no money",
+        temporal.Canceled { .. } => {
+            provide { temporal.Workflow.Detached } { Bank.execute_release(order, endpoint: "other-bank")? }
+            "released"
+        },
+        _ => ?,
+    }
+}
+
+/// Takes money aside and never gives it back.
+@derive(temporal.WorkflowFunction)
+pub fn forgetful_purchase(order: str) -> str needs { temporal.Workflow } fails { BankError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    let price = Bank.execute_reserve(order, endpoint: "bank")?
+    "${Bank.execute_deliver(order, endpoint: "bank")?} for $price"
+}
+
+test "a workflow calls operations locally" {
+    provide { temporal.Worker.Live, std.tasks.PoolTasks, Book.Memory, Bank.Careful, Bank.Worker } {
+        assert temporal.testing.execute_locally(purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+        assert temporal.testing.execute_locally(purchase_workflow, "expensive")? == "no money"
+    }
+    provide { temporal.Worker.Live, std.tasks.PoolTasks, Bank.Fake, Bank.Worker } { assert temporal.testing.execute_locally(purchase_workflow, "tea")? == "faked tea for 7" }
+}
+
+test "a test that provides no layer for an operation, or no code for its workflow, fails at once" {
+    provide { temporal.Worker.Live } {
+        let why = temporal.testing.execute_locally(purchase_workflow, "tea") catch { temporal.Failure { message, .. } => message.clone(), temporal.Error { message, .. } => "error: $message" }
+        assert why == "nothing does operation reserve of Nexus service Bank: provide the service's Worker layer"
+    }
+    provide { CarefulBank } {
+        let tape = std.tape.fresh(1)
+        let why = temporal.testing.simulate(mut tape, purchase_workflow, "tea") catch { temporal.Failure { message, .. } => message.clone() }
+        assert why.starts_with("workflow deliver-tea is a delivery, which this test has no code for: add .with_child(delivery_workflow)")
+    }
+}
+
+test "money is reserved once, whatever goes wrong" (seed: u64, mut tape: std.Tape) {
+    provide { CarefulBank } {
+        assert temporal.testing.simulate(mut tape, purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+        assert Book.count("reserve tea") == 1
+    }
+}
+
+test "simulation finds the double reservation" {
+    let twice: u64 = 0
+    for seed in 0..60 {
+        provide { CarelessBank } {
+            let tape = std.tape.fresh(seed)
+            assert temporal.testing.simulate(mut tape, purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+            if Book.count("reserve tea") > 1 { twice += 1 }
+        }
+    }
+    assert twice > 0
+}
+
+test "money is reserved once, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { CarefulBank } {
+            assert faults.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+            assert Book.count("reserve tea") == 1
+        }
+    }
+    assert faults.report().repeated("Bank.reserve") > 3
+    assert faults.report().repeated("Bank.deliver") > 3
+    assert faults.report().repeated("Bank.release") == 0
+}
+
+test "each_fault finds the double reservation" {
+    let faults = temporal.testing.each_fault(workers_down: std.time.seconds(600))
+    let twice: u64 = 0
+    while faults.next()? {
+        provide { CarelessBank } {
+            assert faults.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+            if Book.count("reserve tea") > 1 { twice += 1 }
+        }
+    }
+    // A handler can do its work, and then the worker crashes, goes down or is slow to
+    // answer, or the handler fails. Or it hangs, and does its work once it goes on.
+    assert twice == 5
+}
+
+test "money is given back, wherever the cancel comes" {
+    let cancellations = temporal.testing.each_cancellation()
+    while cancellations.next()? {
+        provide { CarefulBank } {
+            if cancellations.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? == "released" { assert Book.count("release tea") == 1 } else { assert Book.count("release tea") == 0 }
+        }
+    }
+    assert cancellations.count() > 12
+}
+
+test "each_cancellation finds money that nobody gives back" {
+    let cancellations = temporal.testing.each_cancellation()
+    let kept: u64 = 0
+    while cancellations.next()? {
+        provide { CarefulBank } {
+            let how = cancellations.simulate(forgetful_purchase_workflow.with_child(delivery_workflow), "tea") catch { temporal.Canceled { .. } => "canceled", _ => ? }
+            if how == "canceled" && Book.count("reserve tea") > Book.count("release tea") { kept += 1 }
+        }
+    }
+    assert kept > 4
+}
+
+test "a delivery goes on when its caller is terminated, and a reset calls no operation twice" {
+    let terminations = temporal.testing.each_termination()
+    while terminations.next()? {
+        provide { CarefulBank } {
+            terminations.simulate(purchase_workflow.with_child(delivery_workflow), "tea")?
+            assert Book.count("reserve tea") <= 1
+        }
+    }
+    assert terminations.count() > 12
+    let resets = temporal.testing.each_reset()
+    while resets.next()? {
+        provide { CarefulBank } {
+            assert resets.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered tea for 500"
+            assert Book.count("reserve tea") == 1
+        }
+    }
+    assert resets.count() > 2
+}
+
+/// Crashes its worker the first time.
+pub layer Bank.Crashing: Bank needs { temporal.Nexus, Book } {
+    fn reserve(order: str) -> u64 fails { BankError, temporal.Failure } { Book.add("reserve $order"); if Book.count("reserve $order") == 1 { fail temporal.testing.crash() }; 500 }
+    fn release(order: str) {}
+    fn deliver(order: str) -> temporal.NexusResult<str> fails { temporal.Error } { .Done("faked") }
+}
+
+test "a handler can crash its worker" {
+    provide { temporal.testing.Simulated, Book.Memory, Bank.Crashing, Bank.Worker } {
+        for seed in 0..10 {
+            let tape = std.tape.fresh(seed)
+            assert temporal.testing.simulate(mut tape, purchase_workflow, "tea-$seed")? == "faked for 500"
+            assert Book.count("reserve tea-$seed") >= 2
+        }
+    }
+}
+
+test "every order of a client's calls and a worker's operations" {
+    let orders = temporal.testing.each_order()
+    while orders.next() {
+        provide { temporal.testing.WorkflowEnvironment, Book.Memory, Bank.Careful, Bank.Worker } {
+            let w = temporal.Worker.new("q").register_workflow(purchase_workflow).register_workflow(delivery_workflow).register_nexus_service(Bank.nexus_service())
+            let h = temporal.Client.start_workflow(purchase_workflow, "tea", id: "p", task_queue: "q")?
+            orders.meanwhile(w)?
+            h.cancel("no tea")?
+            orders.finish(w, "p")?
+            assert h.result()? == "released"
+            assert Book.count("release tea") == 1
+        }
+    }
+    assert orders.count() > 3
+}
+
+test "the story of a run tells of its operations" {
+    provide { temporal.testing.simulate_tests.Printed.Memory } {
+        let faults = temporal.testing.each_fault()
+        while faults.next()? { provide { CarefulBank, temporal.testing.simulate_tests.Printed.Kept } { let _ = faults.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? } }
+        let told = temporal.testing.simulate_tests.Printed.text()
+        assert told.starts_with("without a fault:\n0.000s the worker did Bank.reserve\n0.000s the worker did Bank.deliver\n0.000s workflow deliver-tea (delivery) started\n3600.000s workflow deliver-tea completed\n3600.000s the workflow closed\n")
+        for line in [
+            "the worker crashed before doing Bank.reserve", "the worker did Bank.deliver, then crashed before reporting it",
+            "the worker did Bank.reserve, but is slow to report it", "Bank.reserve, did its work, then failed", "Bank.deliver, failed before it did anything",
+            "starting the workflow of Bank.deliver failed (injected: reply lost)", "polling for a Nexus task failed (injected: frontend unavailable)", "reporting a Nexus operation failed (injected: reply lost)",
+        ] { if !told.contains(line) { std.test.assert_eq("told", line, "") } }
+        assert told.contains("the worker began Bank.deliver, and hung\n    3610.000s Bank.deliver, went on and finished after the workflow closed")
+    }
+}
+
+/// Wrong, as the bank reserves each time it is asked.
+@derive(temporal.testing.Property)
+fn reserved_carelessly(mut tape: std.Tape) needs { temporal.testing.PropertyCase } fails { temporal.Failure } {
+    provide { CarelessBank } {
+        let _ = temporal.testing.simulate(mut tape, purchase_workflow.with_child(delivery_workflow), "tea")?
+        assert Book.count("reserve tea") == 1
+    }
+}
+
+test "check gives the smallest case that reserves twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let said = temporal.testing.internal.failing(reserved_carelessly_property) ?? ""
+        assert said.contains("\n2 != 1\n")
+        let faults = [l.clone() for l in std.text.lines(said) if l.contains("Bank.reserve")]
+        assert faults.len() == 2
+        assert faults[1].ends_with("s the worker did Bank.reserve")
+    }
+}

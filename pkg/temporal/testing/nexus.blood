@@ -1,0 +1,120 @@
+/// Nexus operations of the workflows that run in this process. Whatever endpoint a
+/// workflow names leads to the handlers that the test provides, on the task queue of
+/// the workflow under test.
+namespace temporal.testing
+
+/// The endpoints that `reply` calls.
+priv fn endpoints_in(reply: temporal.internal.WorkflowReply) -> Vec<str> {
+    let .Completed(r) = reply else { return [] }
+    let names: Vec<str> = []
+    for c in r.commands { if c.attributes is .Some(.ScheduleNexusOperationCommandAttributes(a)) && !names.contains(a.endpoint) { names.push(a.endpoint.clone()) } }
+    names
+}
+
+/// Makes the endpoints that `reply` calls, before the server sees it.
+fn temporal.testing.internal.make_endpoints_for(reply: temporal.internal.WorkflowReply, queue: str) needs { temporal.server.Memory, temporal.server.persistence.executions.Executions, temporal.server.persistence.endpoints.Endpoints, std.sys.Clock, std.sys.Random } fails { temporal.Error } {
+    let names = endpoints_in(reply)
+    if names.is_empty() { return }
+    // The store can be out of order, which isn't the workflow's concern here.
+    while (try temporal.server.make_endpoints(names, queue)) is .Err(e) { if e.kind != .Unavailable { fail e.clone() } }
+}
+
+/// What a Nexus task asks for.
+struct temporal.testing.internal.NexusCallAsked {
+    service_name: str
+    operation: str
+    /// To cancel the operation, and not to start it.
+    is_cancel: bool
+    /// The same each time the server makes the call again.
+    request_id: str
+    /// How long the server waits for an answer.
+    timeout: std.time.Duration
+}
+
+fn temporal.testing.internal.NexusCallAsked.of(task: temporal.api.workflowservice.v1.PollNexusTaskQueueResponse) -> internal.NexusCallAsked {
+    let request = task.request.clone() ?? temporal.api.nexus.v1.Request {}
+    let timeout = std.time.seconds(10)
+    for h in request.header { if h.key == "request-timeout" && temporal.internal.go_duration_in(h.value) is .Some(d) { timeout = d } }
+    match request.variant {
+        .Some(.StartOperation(s)) => internal.NexusCallAsked { service_name: s.r#service.clone(), operation: s.operation.clone(), is_cancel: false, request_id: s.request_id.clone(), timeout },
+        .Some(.CancelOperation(c)) => internal.NexusCallAsked { service_name: c.r#service.clone(), operation: c.operation.clone(), is_cancel: true, request_id: "", timeout },
+        .None => internal.NexusCallAsked { service_name: "", operation: "", is_cancel: false, request_id: "", timeout },
+    }
+}
+
+/// `Payments.charge`, for the story of a run and its report.
+fn temporal.testing.internal.NexusCallAsked.name(a: internal.NexusCallAsked) -> str { "${a.service_name}.${a.operation}" }
+
+/// What the worker of a test does a Nexus task with: the operation it asks for, which
+/// has to be provided. A real worker tells the caller that it has no such operation.
+fn temporal.testing.internal.NexusCallAsked.services(a: internal.NexusCallAsked) -> Vec<temporal.RegisteredNexusService> needs { temporal.Activities } fails { temporal.Failure } {
+    let path = "${a.service_name}/${a.operation}"
+    if !temporal.Activities.has_operation(path) { fail temporal.Failure.from_kind("UnknownNexusOperation", "nothing does operation ${a.operation} of Nexus service ${a.service_name}: provide the service's Worker layer") }
+    [temporal.RegisteredNexusService { name: a.service_name.clone(), operations: [(a.operation.clone(), path)] }]
+}
+
+priv fn handler_error_of(reply: temporal.internal.NexusReply) -> Option<temporal.Failure> {
+    if reply is .Failed(r) { .Some(temporal.Failure.from_wire(r.failure)) } else { .None }
+}
+
+/// The failure of the handler itself, if it had one.
+priv fn own_failure(e: temporal.Failure) -> temporal.Failure { if e.cause is .Some(c) { c.get().clone() } else { e.clone() } }
+
+/// A worker polls for a Nexus task and does it, unless a fault strikes. They are the
+/// faults of activities. False if there is no task.
+priv fn simulate_nexus_task(mut late: Vec<Late>, mut log: internal.Story) -> bool
+    needs { internal.Telling, temporal.Activities, temporal.Frontend, internal.Chaos, internal.Stops, std.sys.Clock } fails { temporal.Error, temporal.Failure } {
+    let queue = log.family.own_queue.clone()
+    let worker = internal.worker_name(if log.fleet.is_versioned() { log.next_version(.None) } else { 1 })
+    let polled = provide { temporal.internal.Frontend.OfVersion(log.fleet.options_of(worker)) } { try temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue(queue), identity: worker.clone() }) }
+    let task = match polled {
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return false,
+        .Err(e) => if e.kind == .Unavailable { log.unavailable("polling for a Nexus task", e); return false } else { fail e },
+    }
+    let asked = internal.NexusCallAsked.of(task)
+    let services = asked.services()?
+    let name = if asked.is_cancel { "the cancel of ${asked.name()}" } else { asked.name() }
+    let _ = may_stop("as the worker began $name", mut log)?
+    let crashes = internal.Chaos.strikes(.WorkerCrashActivity)
+    if crashes && internal.Chaos.detail(2) == 1 { log.fault("the worker crashed before doing $name"); return true }
+    // No code of the test's does a cancel.
+    let fails = if crashes || asked.is_cancel { internal.FailsWhen.Never } else { fails_when() }
+    let slow = !crashes && fails == .Never && internal.Chaos.strikes(.WorkerSlowActivity)
+    if slow && internal.Chaos.detail(2) == 0 { log.hang_nexus(move task, asked, name, worker); return true }
+    if fails != .Before && !asked.is_cancel { log.ran.push((asked.name(), asked.request_id.clone())) }
+    log.tell_news()
+    let reply = provide { temporal.testing.internal.Activities.MadeToFail(fails) } {
+        temporal.internal.handle_nexus_task(services, task, temporal.Frontend.temporal_namespace(), queue, worker, std.sys.Clock.wall(), { r =>
+            let went = r.send()
+            if went is .Err(e) && e.kind == .Unavailable { log.unavailable(if r is .Start(_) { "starting the workflow of $name" } else { "canceling the workflow of $name" }, e) }
+            went
+        })
+    }
+    let failed = handler_error_of(reply)
+    let traps = failed is .Some(e) && own_failure(e).kind == CRASH
+    if crashes || traps { log.fault(if traps { "$name, crashed the worker" } else { "the worker did $name, then crashed before reporting it" }); return true }
+    let did = fails.nexus_story(name, failed)
+    if workers_go_down_with(did, mut late, mut log) { return true }
+    let _ = internal.Chaos.down_before(.Server, std.sys.Clock.wall())
+    if slow {
+        log.fault("the worker did $name, but is slow to report it")
+        // As likely as not, when the server no longer waits for it.
+        let late_by = std.num.max(asked.timeout.ns.to_u64() / 500_000, 1)
+        late.push(Late { due: temporal.internal.later(std.sys.Clock.wall(), std.time.millis(internal.Chaos.detail(late_by).to_i64())), reply: .Nexus(move reply) })
+        return true
+    }
+    if fails != .Never { log.fault(did) } else { log.say(did) }
+    send(.Nexus(move reply), mut late, mut log)?
+    true
+}
+
+/// What to say of a handler that did `name`, and raised `failed`.
+priv fn temporal.testing.internal.FailsWhen.nexus_story(at: internal.FailsWhen, name: str, failed: Option<temporal.Failure>) -> str {
+    match at {
+        .Before => "$name, failed before it did anything",
+        .After if failed is .Some(e) && own_failure(e).kind == SIMULATED_FAILURE => "$name, did its work, then failed",
+        .After => "$name, was to fail after its work, but didn't complete it",
+        .Never => if failed is .Some(e) { "the worker did $name, which failed: ${own_failure(e).message}" } else { "the worker did $name" },
+    }
+}

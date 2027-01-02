@@ -1,0 +1,396 @@
+/// Workers that do Nexus operations, called by workflows of the same SDK, on our
+/// own server.
+namespace temporal.tests.nexus_worker_tests
+
+@derive(Eq, Show, std.Json) pub struct Order { pub id: str, pub how: str = "" }
+@derive(Copy, Eq, Show, temporal.FailureType) pub enum PaymentError { Declined { code: u64 }, Closed }
+
+@derive(temporal.NexusService)
+pub service Payments {
+    fn quote(order: Order) -> u64 fails { PaymentError, temporal.HandlerError, temporal.Failure, temporal.Canceled };
+    fn charge(order: Order) -> temporal.NexusResult<str> fails { PaymentError, temporal.Error };
+    @temporal.NexusService(name: "close-books") fn close_books();
+    fn who() -> str;
+    fn settle(order: Order) -> temporal.NexusResult<temporal.NoValue> fails { temporal.Error };
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn settles(order: Order) needs { temporal.Workflow } fails { temporal.Suspend } {}
+
+@derive(temporal.WorkflowFunction)
+pub fn take_money(order: Order) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    if order.how == "declined" { fail PaymentError.Declined { code: 51 } }
+    if order.how == "slow" { temporal.Workflow.sleep(std.time.seconds(3600)) catch { temporal.Canceled { reason, .. } => fail temporal.Canceled { reason: reason.clone(), details: [temporal.text("stopped")] }, _ => ? } }
+    "charged ${order.id}"
+}
+
+pub layer Payments.Live: Payments needs { temporal.Nexus } {
+    fn quote(order: Order) -> u64 fails { PaymentError, temporal.HandlerError, temporal.Failure, temporal.Canceled } {
+        match order.how {
+            "declined" => fail PaymentError.Declined { code: 51 },
+            "canceled" => fail temporal.Canceled { reason: "the shop is closed" },
+            "broken" => fail temporal.Failure { non_retryable: true, ..temporal.Failure.from_kind("Fire", "the shop burns") },
+            "refused" => fail temporal.HandlerError { kind: .BadRequest, message: "no such order" },
+            _ => 500,
+        }
+    }
+    fn charge(order: Order) -> temporal.NexusResult<str> fails { PaymentError, temporal.Error } {
+        if order.how == "closed" { fail PaymentError.Closed }
+        // The shop's own workflow has the ID.
+        let options = temporal.NexusWorkflowOptions { id: order.id.clone() }
+        if order.how == "taken" { return temporal.Nexus.start_workflow(take_money_workflow, order, options) catch { temporal.Error { already_started: .Some(_), .. } => .Done("${order.id} has it"), _ => ? } }
+        if order.how == "collides" { temporal.Nexus.start_workflow(take_money_workflow, order, options)? }
+        temporal.Nexus.start_workflow(take_money_workflow, order, id: if order.how == "twice" { "same" } else { "charge-${order.id}" })?
+    }
+    fn close_books() {}
+    fn settle(order: Order) -> temporal.NexusResult<temporal.NoValue> fails { temporal.Error } {
+        if order.id == "settled already" { return .Done(temporal.NoValue {}) }
+        temporal.Nexus.start_workflow(settles_workflow, order, id: "settle-${order.id}")?
+    }
+    fn who() -> str {
+        let i = temporal.Nexus.info()
+        "${i.service_name}.${i.operation} of ${i.endpoint} in ${i.temporal_namespace} on ${i.task_queue}, trace ${i.header("Trace") ?? "none"}, ID ${!i.request_id.is_empty()}, until ${if i.deadline is .Some(d) { "${d.ns / 1_000_000_000}" } else { "no time" }}"
+    }
+}
+
+priv fn why(message: str, kind: str, o: Option<temporal.NexusOperationFailure>) -> str { "$kind: ${message.split(". WorkflowId")[0]}, handler error ${if o is .Some(x) { if x.handler_error is .Some(k) { "$k" } else { "none" } } else { "-" }}" }
+
+@derive(temporal.WorkflowFunction)
+pub fn shop(how: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
+    let order = Order { id: temporal.Workflow.info().workflow_id, how: how.clone() }
+    try {
+        match how {
+            "quote" | "declined" | "canceled" | "broken" | "refused" => "${Payments.execute_quote(order, endpoint: "pay")?}",
+            "nothing" => { Payments.execute_close_books(endpoint: "pay")?; Payments.execute_who(endpoint: "pay", headers: [("trace", "t-1")])? },
+            "charge declined" => Payments.execute_charge(Order { how: "declined", ..order }, endpoint: "pay")?,
+            "result" => Payments.start_charge(order, endpoint: "pay")?.result()?,
+            "result declined" => Payments.start_charge(Order { how: "declined", ..order }, endpoint: "pay")?.result()?,
+            "charge slow" => {
+                let charge = Payments.start_charge(Order { how: "slow", ..order }, endpoint: "pay")?
+                charge.cancel()
+                Payments.wait_charge(charge)?
+            },
+            "settle" | "settled already" => { let _: () = Payments.execute_settle(order, endpoint: "pay")?; "settled" },
+            _ => Payments.execute_charge(order, endpoint: "pay")?,
+        }
+    } catch {
+        PaymentError.Declined { code } => "declined: $code",
+        PaymentError.Closed => "closed",
+        temporal.Canceled { details, .. } => "canceled, ${std.text.join([d.json.clone() for d in details], " ")}",
+        temporal.Failure { message, kind, nexus_operation, .. } => why(message, kind, nexus_operation),
+        _ => ?,
+    }
+}
+
+layer Rig = { std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess, Payments.Live, Payments.Worker }
+
+test "operations come out as their handlers say" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "q")?
+        let w = temporal.Worker.new("q").register_workflow(shop_workflow).register_workflow(take_money_workflow).register_workflow(settles_workflow).register_nexus_service(Payments.nexus_service())
+        for (how, said) in [
+            ("quote", "500"),
+            ("declined", "declined: 51"),
+            ("canceled", "CanceledFailure: the shop is closed, handler error none"),
+            ("broken", "NexusHandlerFailure: Handler failed with non-retryable application error, handler error Kind.Internal"),
+            ("refused", "NexusHandlerFailure: no such order, handler error Kind.BadRequest"),
+            ("nothing", "Payments.who of pay in default on q, trace t-1, ID true, until 9"),
+            ("charge", "charged charge"),
+            ("charge declined", "declined: 51"),
+            ("closed", "closed"),
+            ("result", "charged result"),
+            ("result declined", "Declined: Declined, handler error none"),
+            ("settle", "settled"),
+            ("settled already", "settled"),
+            ("taken", "taken has it"),
+            ("collides", "NexusHandlerFailure: Workflow execution is already running, handler error Kind.Internal"),
+            ("charge slow", "canceled, \"stopped\""),
+        ] {
+            let h = temporal.Client.start_workflow(shop_workflow, how, id: how.clone(), task_queue: "q")?
+            for _ in 0..8u64 { temporal.tests.registry_tests.work(w)?; temporal.server.tick(std.sys.Clock.wall())? }
+            let all = temporal.server.whole_history(how)?
+            if !(all[all.len() - 1].attributes is .Some(.WorkflowExecutionCompletedEventAttributes(_))) { std.test.fail_msg("$how: ${std.text.join(["${e.event_type}" for e in all], " ")}") }
+            std.test.assert_eq(how, h.result()?, said)
+            assert temporal.replay(shop_workflow, temporal.server.whole_history(how)?) == .None
+        }
+    }
+}
+
+test "many handlers at once hear each of their own workflow" {
+    provide { temporal.Worker.Live, std.tasks.PoolTasks, Payments.Live, Payments.Worker } {
+        let heard = scope {
+            let calls: Vec<std.tasks.Task<str, std.tasks.NoError>> = [fork {
+                let order = temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("json/plain") }], data: std.bytes.of_str("{\"id\":\"$i\",\"how\":\"\"}") }
+                let call = temporal.internal.NexusCall { start: temporal.api.nexus.v1.StartOperationRequest { payload: .Some(order) } }
+                let outcome = temporal.Activities.operate("Payments/charge", call, { r => .Err(temporal.Error { kind: .Internal, message: r.workflow_id.clone() }) })
+                if outcome is .Err(e) { e.message.clone() } else { "it was started" }
+            } for i in 0..100u64]
+            [t.join_ok() for t in move calls]
+        }
+        std.test.assert_eq("heard", heard, ["charge-$i" for i in 0..100u64])
+    }
+}
+
+test "a handler that no worker calls starts nothing" {
+    provide { temporal.Worker.Live, Payments.Live } {
+        let why = try { let _ = Payments.charge(Order { id: "a" })?; "started" } catch { temporal.Error { message, .. } => message.clone(), PaymentError.Declined { .. } => "declined", PaymentError.Closed => "closed" }
+        std.test.assert_eq("why", why, "Nexus.start_workflow only works in a handler that a worker has called")
+        assert temporal.Nexus.info() == temporal.NexusInfo {}
+    }
+}
+
+test "a worker says what is wrong with its Nexus services" {
+    provide { std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live } {
+        let w = temporal.Worker.new("q").register_nexus_service(Payments.nexus_service())
+        let said = if (try temporal.internal.Worker.check(w)) is .Err(e) { e.message } else { "nothing" }
+        std.test.assert_eq("no layer", said, "Nexus service Payments is registered, but nothing provided does its operation quote: provide the service's Worker layer")
+        provide { Payments.Live, Payments.Worker } {
+            temporal.internal.Worker.check(w)?
+            let twice = if (try temporal.internal.Worker.check(w.register_nexus_service(Payments.nexus_service()))) is .Err(e) { e.message } else { "nothing" }
+            std.test.assert_eq("twice", twice, "Nexus service Payments is registered twice")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload codecs
+
+/// Hides payloads, and wants them back as they were: for the same workflow, or for
+/// none in the case of an operation. The result `once` is refused the first time.
+priv struct Secrets { refused: bool = false, contexts: Vec<str> = [] }
+priv fn no_secrets() -> std.sync.Mutex<Secrets> { std.sync.Mutex.new(Secrets {}) }
+priv layer temporal.PayloadCodec.Secret: temporal.PayloadCodec {
+    let kept: std.sync.Mutex<Secrets> = no_secrets()
+    fn encode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        for p in payloads { if p.data.view_of() == b"\"once\"" && context.workflow_id.is_empty() && kept.with({ mut k => !std.mem.replace(mut k.refused, true) }) { fail temporal.PayloadConversionError { message: "not now" } } }
+        [temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("secret") }, temporal.api.common.v1.Payload_MetadataEntry { key: "for", value: std.bytes.of_str("${context.temporal_namespace}/${context.workflow_id}") }], data: [b ^ 0x5a for b in p.encode()] } for p in payloads]
+    }
+    fn decode(payloads: Vec<temporal.api.common.v1.Payload>, context: temporal.SerializationContext) -> Vec<temporal.api.common.v1.Payload> fails { temporal.PayloadConversionError } {
+        let out: Vec<temporal.api.common.v1.Payload> = []
+        for p in payloads {
+            if !p.metadata.any({ m => m.key == "encoding" && m.value == std.bytes.of_str("secret") }) { out.push(p.clone()); continue }
+            let mine = "${context.temporal_namespace}/${context.workflow_id}"
+            if !p.metadata.any({ m => m.key == "for" && m.value == std.bytes.of_str(mine) }) { fail temporal.PayloadConversionError { message: "not for $mine" } }
+            out.push(temporal.api.common.v1.Payload.decode([b ^ 0x5a for b in p.data].view_of(), proto.Options {}) catch { _ => fail temporal.PayloadConversionError { message: "broken" } })
+        }
+        out
+    }
+    fn encode_common_attributes() -> bool { true }
+}
+
+@derive(temporal.NexusService)
+pub service Echo { fn echo(text: str) -> str fails { PaymentError, temporal.Failure }; }
+/// Counts its calls.
+pub layer Echo.Live: Echo {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn echo(text: str) -> str fails { PaymentError, temporal.Failure } {
+        let n = calls.with { mut c => c += 1; c }
+        if text == "declined" { fail PaymentError.Declined { code: 51 } }
+        if text == "trips" && n == 1 { fail temporal.Failure.application("unexpected") }
+        if text == "trips" { "recovered after $n" } else { text.clone() }
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn echoes(text: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } {
+    Echo.execute_echo(text, endpoint: "echo") catch { PaymentError.Declined { code } => "declined: $code", PaymentError.Closed => "closed", _ => ? }
+}
+
+// nexus/sync_success_codec, nexus/sync_operation_error_codec, nexus/sync_success_codec_retry, nexus/sync_unexpected_handler_error
+test "what an operation takes and gives is encoded, and a call that fails is made again" {
+    for (text, said) in [("hello", "hello"), ("declined", "declined: 51"), ("once", "once"), ("trips", "recovered after 2")] {
+        provide { std.Log.Null, std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess, Echo.Live, Echo.Worker } {
+            temporal.tests.NexusCalls.create_endpoint("echo", "q")?
+            let history = provide { temporal.PayloadCodec.Secret, temporal.Frontend.Encoded } {
+                let w = temporal.Worker.new("q").register_workflow(echoes_workflow).register_nexus_service(Echo.nexus_service())
+                let h = temporal.Client.start_workflow(echoes_workflow, text, id: "e", task_queue: "q")?
+                for _ in 0..4u64 {
+                    let worked = try temporal.tests.registry_tests.work(w)
+                    // What the real worker does when the codec fails.
+                    if worked is .Err(e) { assert e.kind == .PayloadConversion; std.sys.Clock.TestControl.advance(std.time.seconds(10)) }
+                    temporal.server.tick(std.sys.Clock.wall())?
+                    std.sys.Clock.TestControl.advance(std.time.seconds(2))
+                    temporal.server.tick(std.sys.Clock.wall())?
+                }
+                std.test.assert_eq(text, h.result()?, said)
+                temporal.server.whole_history("e")?
+            }
+            std.test.assert_eq("events of the operation", history.filter({ e => e.event_type is .NexusOperationScheduled | .NexusOperationStarted | .NexusOperationCompleted | .NexusOperationFailed }).len(), 2)
+            for e in history { let sent = std.text.from_utf8_lossy(e.encode().view_of()); assert !sent.contains(text) && !sent.contains(said) && !sent.contains("unexpected") }
+        }
+    }
+}
+
+test "what a client gives an operation and gets from it is encoded" {
+    provide { std.Log.Null, std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess, Echo.Live, Echo.Worker } {
+        temporal.tests.NexusCalls.create_endpoint("echo", "q")?
+        for (text, said) in [("hello", "hello"), ("declined", "Declined")] {
+            provide { temporal.PayloadCodec.Secret, temporal.Frontend.Encoded } {
+                let w = temporal.Worker.new("q").register_nexus_service(Echo.nexus_service())
+                let h = temporal.Client.start_nexus_operation(Echo.operation_echo(), text, id: text.clone(), endpoint: "echo", summary: .Some("a secret summary"))?
+                temporal.tests.registry_tests.work(w)?
+                let heard = try { h.result()? } catch { temporal.Failure { kind, .. } => kind.clone(), temporal.Canceled { .. } => "canceled", _ => ? }
+                std.test.assert_eq(text, heard, said)
+                let d = h.describe(include_input: true, include_outcome: true)?
+                assert d.static_summary()? == .Some("a secret summary") && (d.input() ?? temporal.Payload.empty()).decode<str>()? == text
+                assert (d.outcome()? is .Some(.Ok(_))) == (text == "hello")
+            }
+            let raw = temporal.Frontend.describe_nexus_operation_execution(temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest { operation_id: text.clone(), include_input: true, include_outcome: true })?
+            raw.info = .Some(temporal.api.nexus.v1.NexusOperationExecutionInfo { operation_id: "", ..raw.info ?? temporal.api.nexus.v1.NexusOperationExecutionInfo {} })
+            let sent = std.text.from_utf8_lossy(raw.encode().view_of())
+            assert !sent.contains("secret summary") && !sent.contains("hello") && !sent.contains("\"code\":51")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workflows that do operations
+
+@derive(temporal.NexusService)
+pub service Shared { fn join(order: str) -> temporal.NexusResult<str> fails { temporal.Error }; }
+pub layer Shared.Live: Shared needs { temporal.Nexus } {
+    fn join(order: str) -> temporal.NexusResult<str> fails { temporal.Error } { temporal.Nexus.start_workflow(opens_workflow, order, id: "shared", task_queue: .Some("q"), id_conflict_policy: .UseExisting)? }
+}
+@derive(temporal.WorkflowFunction)
+pub fn opens(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } { temporal.Workflow.sleep(std.time.seconds(60))?; "opened by $order" }
+@derive(temporal.WorkflowFunction)
+pub fn joins(order: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Failure, temporal.Canceled } { Shared.execute_join(order, endpoint: "shared")? }
+
+test "one workflow can do several operations, and a call that is made twice starts it once" {
+    provide { std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess, Shared.Live, Shared.Worker } {
+        temporal.tests.NexusCalls.create_endpoint("shared", "q")?
+        let w = temporal.Worker.new("q").register_workflow(joins_workflow).register_workflow(opens_workflow).register_nexus_service(Shared.nexus_service())
+        let a = temporal.Client.start_workflow(joins_workflow, "Ann", id: "a", task_queue: "q")?
+        temporal.server.tick(std.sys.Clock.wall())?
+        // The answer to the first call gets lost.
+        let first = temporal.Frontend.poll_workflow_task_queue(temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest { task_queue: temporal.internal.task_queue("q") })? ?? temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {}
+        if temporal.internal.handle_workflow_task(w.workflows, first, "w") is .Completed(r) { let _ = temporal.Frontend.respond_workflow_task_completed(r)? }
+        temporal.server.tick(std.sys.Clock.wall())?
+        let call = temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("q") })? ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}
+        let _ = temporal.internal.handle_nexus_task(w.nexus_services, call, temporal.Frontend.temporal_namespace(), "q", "w", std.sys.Clock.wall(), { r => r.send() })
+        let b = temporal.Client.start_workflow(joins_workflow, "Bob", id: "b", task_queue: "q")?
+        temporal.tests.handlers_tests.work_through_time(w)?
+        std.test.assert_eq("Ann", a.result()?, "opened by Ann")
+        std.test.assert_eq("Bob", b.result()?, "opened by Ann")
+        let history = temporal.server.whole_history("shared")?
+        std.test.assert_eq("runs", history.filter({ e => e.event_type is .WorkflowExecutionStarted }).len(), 1)
+        // The caller's history leads to the workflow.
+        let links = [e.links.clone() for e in temporal.server.whole_history("b")? if e.event_type is .NexusOperationStarted]
+        assert links[0][0].variant is .Some(.WorkflowEvent(l)) && l.workflow_id == "shared"
+    }
+}
+
+// nexus/service_not_found, nexus/operation_not_found
+test "a service or an operation that the worker doesn't have isn't found" {
+    provide { std.sys.SystemFs, temporal.tests.registry_tests.OwnServer, temporal.Worker.Live, temporal.tests.NexusCalls.InProcess, Echo.Live, Echo.Worker } {
+        temporal.tests.NexusCalls.create_endpoint("shared", "q")?
+        for (service_name, operation, said) in [("Shared", "join", "Unknown Nexus service \"Shared\""), ("Echo", "join", "Unknown Nexus operation \"join\"")] {
+            let request = temporal.api.nexus.v1.Request { variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationRequest { r#service: service_name.clone(), operation: operation.clone() })) }
+            let .Failed(r) = temporal.internal.handle_nexus_task([Echo.nexus_service()], temporal.api.workflowservice.v1.PollNexusTaskQueueResponse { request: .Some(request) }, "default", "q", "w", temporal.internal.epoch(), { r => r.send() }) else { std.test.fail_msg("it was done"); return }
+            let f = temporal.Failure.from_wire(r.failure)
+            std.test.assert_eq("message", f.message, said)
+            assert r.failure is .Some(x) && x.failure_info is .Some(.NexusHandlerFailureInfo(i)) && i.r#type == "NOT_FOUND"
+        }
+    }
+}
+
+@derive(temporal.WorkflowFunction)
+pub fn limited(what: str) -> str needs { temporal.Workflow } fails { PaymentError, temporal.Suspend, temporal.Canceled } {
+    let order = Order { id: what.clone(), how: "slow" }
+    try {
+        if what == "start" { Payments.execute_charge(order, endpoint: "nobody", schedule_to_start_timeout: .Some(std.time.seconds(5)))? }
+        else { Payments.execute_charge(order, endpoint: "pay", start_to_close_timeout: .Some(std.time.seconds(5)))? }
+    } catch { temporal.Failure { message, kind, nexus_operation, .. } => "${why(message, kind, nexus_operation)}, token ${if nexus_operation is .Some(o) { !o.operation_token.is_empty() } else { false }}", _ => ? }
+}
+
+// nexus/schedule_to_start_timeout, nexus/async_start_to_close_timeout
+test "an operation that isn't started or done in time fails" {
+    provide { Rig } {
+        temporal.tests.NexusCalls.create_endpoint("pay", "q")?
+        temporal.tests.NexusCalls.create_endpoint("nobody", "elsewhere")?
+        let w = temporal.Worker.new("q").register_workflow(limited_workflow).register_workflow(take_money_workflow).register_workflow(settles_workflow).register_nexus_service(Payments.nexus_service())
+        let start = temporal.Client.start_workflow(limited_workflow, "start", id: "s", task_queue: "q")?
+        let close = temporal.Client.start_workflow(limited_workflow, "close", id: "c", task_queue: "q")?
+        temporal.tests.handlers_tests.work_through_time(w)?
+        std.test.assert_eq("start", start.result()?, "TimeoutFailure: operation timed out, handler error none, token false")
+        std.test.assert_eq("close", close.result()?, "TimeoutFailure: operation timed out, handler error none, token true")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The worker that polls
+
+/// Says when it is called, and waits until it may go on. Also says when the
+/// handlers' worker is to stop.
+priv service Gate { fn arrive(); fn wait_for_call(); fn open(); fn stop(); fn wait_for_stop(); }
+priv fn closed_gate() -> std.sync.Channel<bool> { std.sync.Channel.new(1) }
+priv fn release(move ch: std.sync.Channel<bool>) { std.sync.Channel.release(move ch) }
+priv layer Gate.Live: Gate {
+    let called: std.sync.Channel<bool> = closed_gate()
+    let may_go: std.sync.Channel<bool> = closed_gate()
+    let stops: std.sync.Channel<bool> = closed_gate()
+    defer release(move stops)
+    defer release(move called)
+    defer release(move may_go)
+    fn arrive() { let _ = called.send(true); defer { let _ = (try may_go.recv()).is_ok() } }
+    fn wait_for_call() { let _ = (try called.recv()).is_ok() }
+    fn open() { let _ = may_go.send(true) }
+    fn stop() { let _ = stops.send(true) }
+    fn wait_for_stop() { let _ = (try stops.recv()).is_ok() }
+}
+priv layer Echo.Slow: Echo needs { Gate } { fn echo(text: str) -> str { Gate.arrive(); text.clone() } }
+
+/// A worker in one namespace calls an operation that one in another does, and that
+/// one is told to stop in the middle of it.
+// nexus_must_complete_task_to_shutdown, with a worker that waits
+test "a worker that stops finishes the operations it has, also for another namespace" {
+    provide { std.Log.Null, std.sys.SystemFs, temporal.Worker.Live, http.LiteralLookup, tls.Disabled, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let end = std.tasks.scope_token()
+            let server = fork { temporal.tests.serve_on(listener, end, temporal.server.ServeOptions { namespaces: ["shop"] })? }
+            let got = try across(port)
+            end.cancel()
+            server.join()?
+            let (said, done) = match got { .Ok(x) => x, .Err(e) => { std.test.fail_msg(e.message); return } }
+            std.test.assert_eq("result", said, "hello")
+            std.test.assert_eq("tasks", done, 1)
+        }
+    }
+}
+
+priv fn across(port: u16) -> (str, u64) needs { std.Log, temporal.Metrics, temporal.Activities, temporal.Activity, temporal.Nexus, std.tasks.Tasks, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { temporal.Error } {
+    let client = temporal.api.operatorservice.v1.OperatorServiceClient.new(temporal.tests.namespace_scenarios.channel(port) catch { e => fail temporal.Error { kind: .Unavailable, message: e.message.clone() } })
+    let made = try client.create_nexus_endpoint(temporal.tests.endpoint_request("echo", "shop", "handlers"))
+    temporal.api.operatorservice.v1.OperatorServiceClient.close(move client)
+    if made is .Err(e) { fail temporal.Error { kind: .Internal, message: e.message.clone() } }
+    provide { Gate.Live } { scope {
+        let handlers = fork { provide { temporal.Client.Live(temporal.ClientOptions { target: "127.0.0.1:$port", temporal_namespace: "shop" }), Echo.Slow, Echo.Worker } { scope {
+            let stop = std.tasks.scope_token()
+            let worker = fork { temporal.Worker.new("handlers").register_nexus_service(Echo.nexus_service()).run_until(stop)? }
+            Gate.wait_for_stop()
+            stop.cancel()
+            if worker.join() is .Ok(r) { r.nexus.tasks } else { 0u64 }
+        } } }
+        let said = try { provide { temporal.Client.Live(temporal.ClientOptions { target: "127.0.0.1:$port" }) } { scope {
+            let stop = std.tasks.scope_token()
+            let callers = fork { temporal.Worker.new("callers").register_workflow(echoes_workflow).run_until(stop)? }
+            let said = try {
+                let h = temporal.Client.start_workflow(echoes_workflow, "hello", id: "e", task_queue: "callers")?
+                Gate.wait_for_call()
+                Gate.stop()
+                let _ = (try std.tasks.sleep(std.time.millis(100))).is_ok()
+                Gate.open()
+                h.result() catch { temporal.Failure { message, .. } => message.clone(), temporal.Canceled { .. } => "canceled", _ => ? }
+            }
+            if said.is_err() { Gate.stop() }
+            stop.cancel()
+            let _ = callers.join().is_ok()
+            said?
+        } } }
+        let done = if handlers.join() is .Ok(n) { n } else { 0 }
+        (said?, done)
+    } }
+}

@@ -1,0 +1,310 @@
+/// Nexus operations that a client starts without a workflow. The names follow those for
+/// activities (standalone_activities.blood). docs/DEFINITIONS.md shows how to use them.
+namespace temporal
+
+/// An operation that takes an `I` and gives an `O`, by its names on the wire. For one
+/// without an argument or a result, that is `NoValue`. `@derive(temporal.NexusService)`
+/// writes one for each operation, such as `Payments.operation_charge()`. One by hand is
+/// for a service of another program.
+@derive(Eq, Show) pub struct NexusOperationDef<I, O> {
+    pub service_name: str
+    pub operation: str
+}
+
+/// What a client says about an operation that it starts, besides its input.
+@derive(Eq, Show) pub struct NexusOperationStartOptions<A: SearchAttributes + Discard = EncodedSearchAttributes> {
+    /// What the operation is called from here on. Only one that is open at a time has
+    /// this ID. A workflow or an activity may have the same.
+    pub id: str
+    /// Where its handlers are.
+    pub endpoint: str
+    /// The longest it may take altogether, with all calls to its handler. `.None`: as
+    /// long as it takes.
+    pub schedule_to_close_timeout: Option<std.time.Duration> = .None
+    /// The longest until its handler has started it, or done it at once.
+    pub schedule_to_start_timeout: Option<std.time.Duration> = .None
+    /// The longest from then until it is done.
+    pub start_to_close_timeout: Option<std.time.Duration> = .None
+    /// Names and values for its handler to read.
+    pub headers: Vec<(str, str)> = []
+    /// Whether to start it if the last operation with this ID is over.
+    pub id_reuse_policy: NexusOperationIdReusePolicy = .AllowDuplicate
+    /// What to do if one with this ID is open.
+    pub id_conflict_policy: NexusOperationIdConflictPolicy = .Fail
+    /// Values to find the operation by: a struct with
+    /// `@derive(temporal.SearchAttributes)`.
+    pub search_attributes: A = internal.default_attributes<A>()
+    /// What the operation is for, in one line, for people to read.
+    pub summary: Option<str> = .None
+    /// The same in as many lines as it takes.
+    pub static_details: Option<str> = .None
+}
+
+/// Whether an operation's ID may be used again once it is over.
+@derive(Copy, Eq, Show) pub enum NexusOperationIdReusePolicy {
+    AllowDuplicate
+    /// Unless the last one completed.
+    AllowDuplicateFailedOnly
+    RejectDuplicate
+}
+
+/// What starting an operation does while one with its ID is open.
+@derive(Copy, Eq, Show) pub enum NexusOperationIdConflictPolicy {
+    /// Fail with `AlreadyExists`.
+    Fail
+    /// Start nothing, and return a handle for the open one.
+    UseExisting
+}
+
+/// An operation without a workflow, whose result is an `O`. With a `run_id`, it is for
+/// that run. Without one, each call is about the last run with this ID at that time.
+@derive(Eq, Show) pub struct NexusOperationExecutionHandle<O> {
+    pub operation_id: str
+    pub run_id: Option<str> = .None
+}
+
+/// Starts operation `o` with `input`, without a workflow:
+///
+/// ```blood
+/// let h = temporal.Client.start_nexus_operation(Payments.operation_charge(), "order-1", id: "charge-order-1", endpoint: "payments")?
+/// let receipt = h.result()?
+/// ```
+///
+/// One without an argument takes `temporal.NoValue {}`. Its handlers are the same as for
+/// operations that workflows call.
+///
+/// By default this fails with `AlreadyExists` while an operation with this ID is open,
+/// and starts another once that is over: `id_conflict_policy` and `id_reuse_policy`
+/// change that. The error's `operation_already_started` names the run that is in the way.
+/// Fails with `NotFound` if there is no such endpoint.
+pub fn Client.start_nexus_operation<I: std.Json, O, A: SearchAttributes>(o: NexusOperationDef<I, O>, input: I, options: NexusOperationStartOptions<A>) -> NexusOperationExecutionHandle<O> needs { Frontend, std.sys.Random } fails { Error } {
+    let value = Payload.encode(input)
+    check_sendable([value.clone()], Headers {})?
+    let started = Frontend.start_nexus_operation_execution(temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest {
+        request_id: new_request_id()?, operation_id: options.id.clone(), endpoint: options.endpoint.clone(), r#service: o.service_name.clone(), operation: o.operation.clone(), input: .Some(value.to_wire()),
+        schedule_to_close_timeout: wire_timeout(options.schedule_to_close_timeout), schedule_to_start_timeout: wire_timeout(options.schedule_to_start_timeout), start_to_close_timeout: wire_timeout(options.start_to_close_timeout),
+        nexus_header: [temporal.api.workflowservice.v1.StartNexusOperationExecutionRequest_NexusHeaderEntry { key: key.clone(), value: text.clone() } for (key, text) in options.headers],
+        id_reuse_policy: match options.id_reuse_policy { .AllowDuplicate => .AllowDuplicate, .AllowDuplicateFailedOnly => .AllowDuplicateFailedOnly, .RejectDuplicate => .RejectDuplicate },
+        id_conflict_policy: match options.id_conflict_policy { .Fail => .Fail, .UseExisting => .UseExisting },
+        search_attributes: starting_attributes(options.search_attributes)?, user_metadata: internal.user_metadata(options.summary, options.static_details),
+    }) catch { e => fail hinted(e) }
+    NexusOperationExecutionHandle { operation_id: options.id.clone(), run_id: set_text(started.run_id) }
+}
+
+/// A handle for the operation that has this ID. This asks nothing of the server.
+pub fn Client.get_nexus_operation_handle<I, O>(o: NexusOperationDef<I, O>, id: str, run_id: Option<str> = .None) -> NexusOperationExecutionHandle<O> { NexusOperationExecutionHandle { operation_id: id.clone(), run_id: run_id.clone() } }
+
+priv fn NexusOperationExecutionHandle.run<O>(h: NexusOperationExecutionHandle<O>) -> str { h.run_id.clone() ?? "" }
+
+/// Waits until the operation has got to `stage`, or is over. A call that fails with a
+/// transient error is made again, as `WorkflowHandle.result` does it.
+priv fn NexusOperationExecutionHandle.wait_for<O>(h: NexusOperationExecutionHandle<O>, stage: temporal.api.enums.v1.NexusOperationWaitStage) -> temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse needs { Frontend, std.tasks.Tasks } fails { Error } {
+    let b = Backoff {}
+    loop (tries: u64 = 1) {
+        match try Frontend.poll_nexus_operation_execution(temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest { operation_id: h.operation_id.clone(), run_id: h.run(), wait_stage: stage }) {
+            .Ok(r) => {
+                if !(r.wait_stage is .Unspecified) { break r }
+                b = Backoff {}
+            },
+            .Err(e) => {
+                if !waits_again(mut b, e, tries) { fail e }
+                continue(tries + 1)
+            },
+        }
+        continue(1)
+    }
+}
+
+/// Waits until the operation is over and returns its result. One that was canceled fails
+/// with `Canceled`, and one that failed, ran out of time or was terminated with
+/// `Failure`, of kind `TimeoutFailure` or `TerminatedFailure` for the last two. For a
+/// failure that the operation declares, `from_failure` of its type tells which it is. A
+/// failure of kind `NexusHandlerFailure` says that the handler couldn't be called.
+pub fn NexusOperationExecutionHandle.result<O: std.Json>(h: NexusOperationExecutionHandle<O>) -> O needs { Frontend, std.tasks.Tasks } fails { Error, Failure, Canceled } {
+    match h.wait_for(.Closed)?.outcome {
+        .Some(.Result(p)) => Payload.from_wire(p).decode<O>()?,
+        .Some(.Failure(f)) => {
+            if f.failure_info is .Some(.CanceledFailureInfo(c)) { fail Canceled { reason: f.message.clone(), details: internal.from_wire_args(c.details) } }
+            fail Failure.from_wire(.Some(f.clone()))
+        },
+        .None => fail error(.Internal, "the server gave no outcome of ${h.operation_id}"),
+    }
+}
+
+/// Waits until the operation's handler has started it, or it is over. Gives the token by
+/// which the handler knows it. `.None` for one that was done at once, or never started.
+pub fn NexusOperationExecutionHandle.operation_token<O>(h: NexusOperationExecutionHandle<O>) -> Option<str> needs { Frontend, std.tasks.Tasks } fails { Error } { set_text(h.wait_for(.Started)?.operation_token) }
+
+/// Asks the operation's handler to cancel it, and says why. The handler hears of it once
+/// it has started the operation, and decides what to do. This doesn't wait for it:
+/// `result` does, and fails with `Canceled` if the operation then ends so. Asking once
+/// more, or when the operation is over, fails with `FailedPrecondition`.
+pub fn NexusOperationExecutionHandle.cancel<O>(h: NexusOperationExecutionHandle<O>, reason: str) needs { Frontend, std.sys.Random } fails { Error } {
+    Frontend.request_cancel_nexus_operation_execution(temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest { operation_id: h.operation_id.clone(), run_id: h.run(), request_id: new_request_id()?, reason: reason.clone() })?
+}
+
+/// Ends the operation at once, and says why. Its handler isn't told, so a workflow that
+/// does it goes on. `result` then fails with a `Failure` of kind `TerminatedFailure` whose
+/// message is `reason`. Fails with `FailedPrecondition` if the operation is over.
+pub fn NexusOperationExecutionHandle.terminate<O>(h: NexusOperationExecutionHandle<O>, reason: str) needs { Frontend, std.sys.Random } fails { Error } {
+    Frontend.terminate_nexus_operation_execution(temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest { operation_id: h.operation_id.clone(), run_id: h.run(), request_id: new_request_id()?, reason: reason.clone() })?
+}
+
+// ---------------------------------------------------------------------------
+// What the server knows of one
+
+/// What to ask for besides the rest. Each of these can be large.
+@derive(Copy, Eq, Show) pub struct NexusOperationDescribeOptions {
+    pub include_input: bool = false
+    pub include_outcome: bool = false
+}
+
+/// A run of an operation, as the server describes it. `raw` has what no function here
+/// gives.
+pub struct NexusOperationExecutionDescription<O> { pub raw: temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse }
+
+/// Asks the server about the operation. Unlike in a list, nothing in the answer is out of
+/// date. Fails with `NotFound` if there is no such operation.
+pub fn NexusOperationExecutionHandle.describe<O>(h: NexusOperationExecutionHandle<O>, options: NexusOperationDescribeOptions = NexusOperationDescribeOptions {}) -> NexusOperationExecutionDescription<O> needs { Frontend } fails { Error } {
+    let raw = Frontend.describe_nexus_operation_execution(temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest { operation_id: h.operation_id.clone(), run_id: h.run(), include_input: options.include_input, include_outcome: options.include_outcome })?
+    if raw.info.is_none() { fail error(.Internal, "the server described ${h.operation_id} without saying anything about it") }
+    NexusOperationExecutionDescription { raw }
+}
+
+priv fn NexusOperationExecutionDescription.info<O>(d: NexusOperationExecutionDescription<O>) -> temporal.api.nexus.v1.NexusOperationExecutionInfo { d.raw.info.clone() ?? temporal.api.nexus.v1.NexusOperationExecutionInfo {} }
+
+pub fn NexusOperationExecutionDescription.operation_id<O>(d: NexusOperationExecutionDescription<O>) -> str { d.info().operation_id }
+pub fn NexusOperationExecutionDescription.operation_run_id<O>(d: NexusOperationExecutionDescription<O>) -> str { d.info().run_id }
+pub fn NexusOperationExecutionDescription.endpoint<O>(d: NexusOperationExecutionDescription<O>) -> str { d.info().endpoint }
+pub fn NexusOperationExecutionDescription.service_name<O>(d: NexusOperationExecutionDescription<O>) -> str { d.info().r#service }
+pub fn NexusOperationExecutionDescription.operation<O>(d: NexusOperationExecutionDescription<O>) -> str { d.info().operation }
+pub fn NexusOperationExecutionDescription.status<O>(d: NexusOperationExecutionDescription<O>) -> temporal.api.enums.v1.NexusOperationExecutionStatus { d.info().status }
+/// Whether its handler is being called, will be called again, or has started it.
+/// `Unspecified` once it is over.
+pub fn NexusOperationExecutionDescription.state<O>(d: NexusOperationExecutionDescription<O>) -> temporal.api.enums.v1.PendingNexusOperationState { d.info().state }
+/// Which call to its handler is under way or was the last. The first is 1.
+pub fn NexusOperationExecutionDescription.attempt<O>(d: NexusOperationExecutionDescription<O>) -> u64 { std.num.max(d.info().attempt, 1).to_u64() }
+/// When it was started.
+pub fn NexusOperationExecutionDescription.schedule_time<O>(d: NexusOperationExecutionDescription<O>) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(d.info().schedule_time) }
+/// `.None` while it is open.
+pub fn NexusOperationExecutionDescription.close_time<O>(d: NexusOperationExecutionDescription<O>) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(d.info().close_time) }
+/// When its schedule-to-close timeout is over, if it has one.
+pub fn NexusOperationExecutionDescription.expiration_time<O>(d: NexusOperationExecutionDescription<O>) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(d.info().expiration_time) }
+pub fn NexusOperationExecutionDescription.last_attempt_complete_time<O>(d: NexusOperationExecutionDescription<O>) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(d.info().last_attempt_complete_time) }
+/// Why the last call that failed did.
+pub fn NexusOperationExecutionDescription.last_attempt_failure<O>(d: NexusOperationExecutionDescription<O>) -> Option<Failure> { if d.info().last_attempt_failure is .Some(f) { .Some(Failure.from_wire(.Some(f.clone()))) } else { .None } }
+/// When its handler is called again, while it waits for that.
+pub fn NexusOperationExecutionDescription.next_attempt_schedule_time<O>(d: NexusOperationExecutionDescription<O>) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(d.info().next_attempt_schedule_time) }
+/// By what its handler knows it, once it has started.
+pub fn NexusOperationExecutionDescription.operation_token<O>(d: NexusOperationExecutionDescription<O>) -> Option<str> { set_text(d.info().operation_token) }
+/// What it leads to, such as the first event of the workflow that does it.
+pub fn NexusOperationExecutionDescription.links<O>(d: NexusOperationExecutionDescription<O>) -> Vec<temporal.api.common.v1.Link> { d.info().links }
+/// Fails if one is of another type than the field of `A`.
+pub fn NexusOperationExecutionDescription.search_attributes<O, A: SearchAttributes>(d: NexusOperationExecutionDescription<O>) -> A fails { Failure } { A.from_encoded(attributes_from_wire(d.info().search_attributes))? }
+/// The `summary` it was started with. Fails if it isn't a string, as another program may
+/// have set it.
+pub fn NexusOperationExecutionDescription.static_summary<O>(d: NexusOperationExecutionDescription<O>) -> Option<str> fails { Failure } { read_text(if d.info().user_metadata is .Some(m) { m.summary.clone() } else { .None })? }
+/// The `static_details` it was started with.
+pub fn NexusOperationExecutionDescription.static_details<O>(d: NexusOperationExecutionDescription<O>) -> Option<str> fails { Failure } { read_text(if d.info().user_metadata is .Some(m) { m.details.clone() } else { .None })? }
+/// Its argument, with `include_input`.
+pub fn NexusOperationExecutionDescription.input<O>(d: NexusOperationExecutionDescription<O>) -> Option<Payload> { if d.raw.input is .Some(p) { .Some(Payload.from_wire(p)) } else { .None } }
+/// How it ended, with `include_outcome`. `.None` while it is open. Fails if the result
+/// isn't an `O`.
+pub fn NexusOperationExecutionDescription.outcome<O: std.Json>(d: NexusOperationExecutionDescription<O>) -> Option<Result<O, Failure>> fails { Failure } {
+    match d.raw.outcome {
+        .Some(.Result(p)) => .Some(.Ok(Payload.from_wire(p).decode<O>()?)),
+        .Some(.Failure(f)) => .Some(.Err(Failure.from_wire(.Some(f.clone())))),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Finding them
+
+@derive(Eq, Show) pub struct NexusOperationListOptions {
+    /// How many operations to give at most. `.None` is all of them.
+    pub limit: Option<u64> = .None
+}
+
+/// The operations without a workflow that `query` finds, or all if it is empty, such as
+/// `Endpoint = 'payments' AND ExecutionStatus = 'Running'`. The open ones come first, and
+/// then the last to close. A new or changed one takes a moment to show. For more than fit
+/// in memory, use `Client.scan_nexus_operations`.
+pub fn Client.list_nexus_operations(query: str, options: NexusOperationListOptions = NexusOperationListOptions {}) -> Vec<NexusOperationExecutionInfo> needs { Frontend } fails { Error } {
+    let out: Vec<NexusOperationExecutionInfo> = []
+    if options.limit == .Some(0) { return out }
+    let token: Vec<u8> = []
+    loop {
+        let r = operation_page(query, token)?
+        for e in r.operations {
+            out.push(NexusOperationExecutionInfo { raw: e.clone() })
+            if options.limit == .Some(out.len()) { return out }
+        }
+        if r.next_page_token.is_empty() { return out }
+        token = r.next_page_token.clone()
+    }
+}
+
+/// Gives each operation that `query` finds to `visit`, in the order of
+/// `Client.list_nexus_operations`. It holds one page of them at a time. If `visit` fails,
+/// so does this, and it looks no further.
+pub fn Client.scan_nexus_operations(query: str, visit: NexusOperationExecutionInfo -> () fails E) needs { Frontend } fails { Error, E } {
+    let token: Vec<u8> = []
+    loop {
+        let r = operation_page(query, token)?
+        for e in r.operations { visit(NexusOperationExecutionInfo { raw: e.clone() })? }
+        if r.next_page_token.is_empty() { return }
+        token = r.next_page_token.clone()
+    }
+}
+
+priv fn operation_page(query: str, token: Vec<u8>) -> temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse needs { Frontend } fails { Error } {
+    Frontend.list_nexus_operation_executions(temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest { query: query.clone(), next_page_token: token.clone() })?
+}
+
+/// A run of an operation, as a list shows it. `raw` has what no function here gives.
+pub struct NexusOperationExecutionInfo { pub raw: temporal.api.nexus.v1.NexusOperationExecutionListInfo }
+
+pub fn NexusOperationExecutionInfo.operation_id(o: NexusOperationExecutionInfo) -> str { o.raw.operation_id.clone() }
+pub fn NexusOperationExecutionInfo.operation_run_id(o: NexusOperationExecutionInfo) -> str { o.raw.run_id.clone() }
+pub fn NexusOperationExecutionInfo.endpoint(o: NexusOperationExecutionInfo) -> str { o.raw.endpoint.clone() }
+pub fn NexusOperationExecutionInfo.service_name(o: NexusOperationExecutionInfo) -> str { o.raw.r#service.clone() }
+pub fn NexusOperationExecutionInfo.operation(o: NexusOperationExecutionInfo) -> str { o.raw.operation.clone() }
+pub fn NexusOperationExecutionInfo.status(o: NexusOperationExecutionInfo) -> temporal.api.enums.v1.NexusOperationExecutionStatus { o.raw.status }
+/// When it was started.
+pub fn NexusOperationExecutionInfo.schedule_time(o: NexusOperationExecutionInfo) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(o.raw.schedule_time) }
+/// `.None` while it is open.
+pub fn NexusOperationExecutionInfo.close_time(o: NexusOperationExecutionInfo) -> Option<std.time.Timestamp> { internal.from_wire_timestamp(o.raw.close_time) }
+/// From when it was started until it was over. `.None` while it is open.
+pub fn NexusOperationExecutionInfo.execution_duration(o: NexusOperationExecutionInfo) -> Option<std.time.Duration> { internal.from_wire_duration(o.raw.execution_duration) }
+/// Fails if one is of another type than the field of `A`.
+pub fn NexusOperationExecutionInfo.search_attributes<A: SearchAttributes>(o: NexusOperationExecutionInfo) -> A fails { Failure } { A.from_encoded(attributes_from_wire(o.raw.search_attributes))? }
+
+/// How many operations a query finds.
+@derive(Eq, Show) pub struct NexusOperationExecutionCount {
+    /// With groups, this is their sum.
+    pub count: u64
+    /// Empty unless the query has a `GROUP BY`.
+    pub groups: Vec<NexusOperationExecutionCountAggregationGroup>
+}
+
+@derive(Eq, Show) pub struct NexusOperationExecutionCountAggregationGroup {
+    pub count: u64
+    priv values: Vec<Payload>
+}
+
+/// The group's value for attribute `index` of the `GROUP BY`, or `.None` if it doesn't
+/// have as many. Fails if it isn't a `T`.
+pub fn NexusOperationExecutionCountAggregationGroup.get<T: SearchAttributeValue>(g: NexusOperationExecutionCountAggregationGroup, index: u64) -> Option<T> fails { Failure } {
+    let .Some(p) = g.values.get_view(index) else { return .None }
+    .Some(T.from_search_attribute_payload(p)?)
+}
+
+/// Counts the operations without a workflow that `query` finds, or all if it is empty.
+pub fn Client.count_nexus_operations(query: str) -> NexusOperationExecutionCount needs { Frontend } fails { Error } {
+    let r = Frontend.count_nexus_operation_executions(temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest { query: query.clone() })?
+    NexusOperationExecutionCount {
+        count: r.count.to_u64(),
+        groups: [NexusOperationExecutionCountAggregationGroup { count: g.count.to_u64(), values: [Payload.from_wire(v) for v in g.group_values] } for g in r.groups],
+    }
+}

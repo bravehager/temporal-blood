@@ -249,7 +249,7 @@ Two things aren't covered. Workers are all gone or all there, so you can't test 
 | Timers fire late | More time has passed than the workflow asked for |
 | Tasks wait in different partitions, or get there late | Work starts in any order |
 
-Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first five faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
+[Nexus operations](#with-nexus-operations) get the same as activities, except that a worker that shuts down tells them nothing. Local activities ([DEFINITIONS.md](DEFINITIONS.md#local-activities)) get the first five faults too. When a worker is lost, all that it did in the workflow task it held is done again, not only the attempt that ran. So a local activity that isn't idempotent fails more of these tests than an ordinary one.
 
 A run fails with `temporal.Failure` if the workflow fails, never finishes, or doesn't replay to the same history. Everything else is yours to assert.
 
@@ -658,10 +658,50 @@ The story of a failed run names the child in each line that is about one:
 ```
 0.000s child deliver-tea (deliver) started
 0.000s the workflow closed, and leaves deliver-tea (deliver)
-60.000s the worker crashed before running ship, attempt 1 of child deliver-tea
+60.000s the worker crashed before running ship, attempt 1 of workflow deliver-tea
 ```
 
 [children_tests.blood](../pkg/temporal/testing/children_tests.blood) catches three mistakes: a retried parent that finds its child's ID taken, a parent that closes too early and takes a child with it, and a child's failure that skips a refund.
+
+## With Nexus operations
+
+Provide the layers that do the operations, as for activities. Whatever endpoint the workflow names leads to them, so a test makes no endpoint and registers nothing:
+
+```blood
+test "money is reserved once, whichever fault strikes" {
+    let faults = temporal.testing.each_fault()
+    while faults.next()? {
+        provide { temporal.testing.Simulated, Book.Memory, Bank.Live, Bank.Worker } {
+            assert faults.simulate(purchase_workflow.with_child(delivery_workflow), "tea")? == "delivered"
+            assert Book.count("reserve tea") == 1
+        }
+    }
+}
+```
+
+`temporal.testing.execute_locally` runs them too. There, provide `std.tasks.PoolTasks` beside `temporal.Worker.Live`, as each call is a task of its own. `Simulated` has it already.
+
+A workflow that does an operation is added with `with_child`, like a child. To leave it out, write a second layer for the service whose operations just return something: `layer Bank.Fake: Bank { .. }`. An operation that fails raises its declared failure there, or `temporal.HandlerError`.
+
+Handlers get the faults that activities get. A worker crashes before or after the handler has done its work, hangs, or answers when the server no longer waits. The handler fails before or after its work, if the test asks for that with `activities_fail`. The call to start the workflow fails or loses its reply, which the handler sees as a `temporal.Error`. The answer gets lost too. The server then makes the call again, with the same `Nexus.info().request_id`. So a handler has to do its work once however often it is called, as an activity does. `faults.report().repeated("Bank.reserve")` says in how many runs it was called more than once.
+
+`each_termination`, `each_cancellation` and `each_reset` stop the workflow at each moment of its operations too. What becomes of an operation then is what Temporal does: see [DEFINITIONS.md](DEFINITIONS.md#nexus-operations). One that a workflow does goes on when its caller is terminated.
+
+The story names each operation by its service:
+
+```
+0.000s the worker did Bank.reserve
+0.000s the worker did Bank.deliver, then crashed before reporting it
+0.000s workflow deliver-tea (delivery) started
+10.000s the worker did Bank.deliver
+3600.000s workflow deliver-tea completed
+```
+
+For `each_order`, register the service on the worker: `.register_nexus_service(Bank.nexus_service())`. Its calls then fall in every order with the rest. A client that starts an operation itself in a `WorkflowEnvironment` needs an endpoint: `temporal.testing.make_endpoint("bank", "q")?`.
+
+The test's worker takes the calls of every endpoint, so an endpoint that leads nowhere isn't found. Make sure of that on a real server.
+
+[nexus_tests.blood](../pkg/temporal/testing/nexus_tests.blood) catches a handler that reserves twice, a cancel after which nobody gives the money back, and a handler or workflow that the test forgot.
 
 ## With search attributes
 
@@ -684,7 +724,7 @@ provide { temporal.testing.WorkflowEnvironment, Desk.Live, Desk.Worker } {
 
 ## Try every order of signals and updates
 
-A workflow with handlers can fail because of when a signal arrives. `each_order` runs a test once for every order in which the client's calls, workflow tasks and activities can fall:
+A workflow with handlers can fail because of when a signal arrives. `each_order` runs a test once for every order in which the client's calls, workflow tasks, activities and Nexus operations can fall:
 
 ```blood
 test "no guest is lost" {
@@ -886,6 +926,8 @@ It has the same two tests of the checks, with the planted bugs in `standalone_bu
 - What a handler says of a call that the server has given up no longer counts.
 - All calls for an operation have the same request ID, and after one that failed the next waits.
 
+Clients start operations of their own there too, wait for them, and cancel, terminate and delete them (`tests/nexus_sim_alone.blood`). Those are checked for the same, and for two things more: a start that is sent again finds the operation that it started, and how one ended never changes.
+
 ```sh
 blood test tests -k 'Nexus operations under faults' --seeds 0:250   # 2000 runs
 ```
@@ -966,7 +1008,7 @@ Another test plants twelve mistakes, each a namespace left out of one key: of th
 
 ### Operations
 
-`tests/nexus_scenarios.blood` plays both workers of Nexus operations by hand: the caller's answers workflow tasks, and the handler's answers Nexus tasks. What a real server sent and answered, and the histories, are in `tests/fixtures/nexus`. Our server has to do the same in memory, from a file and over gRPC. `tests/nexus_async_scenarios.blood` adds the handler's workflow as a third side, with its callbacks, cancellations and resets (`tests/fixtures/nexus_async`).
+`tests/nexus_scenarios.blood` plays both workers of Nexus operations by hand: the caller's answers workflow tasks, and the handler's answers Nexus tasks. What a real server sent and answered, and the histories, are in `tests/fixtures/nexus`. Our server has to do the same in memory, from a file and over gRPC. `tests/nexus_async_scenarios.blood` adds the handler's workflow as a third side, with its callbacks, cancellations and resets (`tests/fixtures/nexus_async`). In `tests/standalone_operation_scenarios.blood` a client starts the operations, and what is compared is every answer that it gets (`tests/fixtures/standalone_operations`).
 
 ### The worker's loops
 
