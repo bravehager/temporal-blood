@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change and the two about Nexus we looked on 2027-01-01, for the one about small pages on 2027-01-02, and for the last two in those of the Rust SDK.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change and the two about Nexus we looked on 2027-01-01, for the one about small pages and the two about task queues on 2027-01-02, and for the last two in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -23,6 +23,8 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A change to an endpoint loses what it should keep](#a-change-to-an-endpoint-loses-what-it-should-keep) | the first three in [#13584](https://github.com/temporalio/temporal/issues/13584), open; fix in [#13585](https://github.com/temporalio/temporal/pull/13585), open. The fourth: none found |
 | [A reset loses the links of a Nexus operation](#a-reset-loses-the-links-of-a-nexus-operation) | none found |
 | [A client that reads small pages may miss events](#a-client-that-reads-small-pages-may-miss-events) | none found |
+| [Asking for all active versions of a task queue gives none](#asking-for-all-active-versions-of-a-task-queue-gives-none) | none found |
+| [A task queue's numbers are sometimes doubled](#a-task-queues-numbers-are-sometimes-doubled) | fix in [#12621](https://github.com/temporalio/temporal/pull/12621), closed on 2026-10-19 without being merged |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
@@ -302,6 +304,47 @@ and then:        6 Signaled
 **Cause.** `fetchGapEvents` (`service/history/api/getworkflowexecutionhistory/api.go`) reads the events that came meanwhile with the client's page size, and drops the token for the rest. The caller then sets `NextEventId` to the end of the history. Reading on until there is no such token should fix it. We haven't tried that.
 
 **How we found it.** By reading the code to follow histories in the same way.
+
+## Asking for all active versions of a task queue gives none
+
+Seen on v1.33.0. On 2027-01-02, Temporal's main branch had the same code.
+
+`temporal task-queue describe --select-all-active` is meant to show each version that had tasks or polls lately. It shows two empty tables, for any queue. So does `DescribeTaskQueue` in its enhanced form with `versions.all_active`, unless a build ID is asked for too.
+
+To see it, run a worker on the queue `q`, then:
+
+```
+$ temporal task-queue describe -t q --select-all-active
+Task Queue Statistics:
+  BuildID  TaskQueueType  ApproximateBacklogCount  ApproximateBacklogAge  BacklogIncreaseRate  TasksAddRate  TasksDispatchRate
+Pollers:
+  BuildID  TaskQueueType  Identity  LastAccessTime  RatePerSecond
+```
+
+**Cause.** `DescribeTaskQueue` (`service/matching/matching_engine.go`) asks the partitions only if a build ID that was asked for isn't in its cache. `getBuildIds` makes that list from the named build IDs and `unversioned`, and leaves `all_active` out. With an empty list nothing is missing, so no partition is asked. The partitions themselves would know (`includeAllActive`). Asking them whenever `all_active` is set should fix it. We haven't tried that.
+
+**How we found it.** By recording the command's answers to build our own.
+
+## A task queue's numbers are sometimes doubled
+
+Seen on v1.33.0. On 2027-01-02, Temporal's main branch had the same code. Ours doesn't copy it.
+
+The enhanced form of `DescribeTaskQueue`, which `temporal task-queue describe` uses, can count every waiting task twice, and the rates too. That happens when somebody asks for several build IDs, and some of them have been asked for in the last five seconds and others haven't.
+
+To see it, start three workflows on the queue `q` without a worker, then:
+
+```
+$ temporal task-queue describe -t q --select-unversioned
+  UNVERSIONED  workflow  3 ...
+$ temporal task-queue describe -t q --select-unversioned --select-build-id other
+  UNVERSIONED  workflow  6 ...
+```
+
+The second command has to follow within five seconds. It was wrong in 2 of 9 tries, each with a new build ID.
+
+**Cause.** `DescribeTaskQueue` (`service/matching/matching_engine.go`) first takes what it has in its cache for each build ID. If one is missing it asks all partitions about all of them, and adds the answers to what the cache gave. Whether that had been taken yet depends on the order of a Go map. The doubled numbers then go into the cache. Forgetting what the cache gave before asking should fix it, which is part of what [#12621](https://github.com/temporalio/temporal/pull/12621) did.
+
+**How we found it.** A recorded answer said that two tasks wait, and the next time the server said four.
 
 ## The Rust SDK hides the last worker of an activity
 

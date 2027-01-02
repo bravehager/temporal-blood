@@ -1,0 +1,296 @@
+/// What clients are told of a task queue: who polls it, how much waits there, and which
+/// versions get its tasks. Temporal's `DescribeTaskQueue` has two forms. The web UI uses
+/// the plain one. `temporal task-queue describe` uses the one that is called enhanced,
+/// and deprecated, which answers for each build ID.
+///
+/// Two things are left out. Nothing here limits how fast tasks go to workers, so no limit is
+/// named. And a queue can't be configured, so there is never a configuration.
+namespace temporal.server
+
+/// `matching.PollerHistoryTTL`, as in matching.blood.
+priv const SEEN_FOR: std.time.Duration = std.time.Duration { ns: 300_000_000_000 }
+/// The rate of a worker that doesn't say one (`defaultTaskDispatchRPS`).
+priv const DEFAULT_RATE: f64 = 100_000.0
+/// `limit.reachabilityQueryBuildIds`.
+priv const MAX_REACHABILITY_BUILDS: u64 = 5
+
+/// The version of Temporal whose API we answer, and then our name. Clients compare the
+/// numbers: without any, Temporal's web UI hides what came with a later version. Goes up
+/// with the server that the fixtures are recorded from (`tools/dev-server.sh`), and a live
+/// test in `tests/queue_tests.blood` compares the two.
+const SERVER_VERSION: str = "1.33.0+temporal-blood"
+
+/// The workers that have polled lately, each with what its last poll said.
+@derive(Eq, Show) struct SeenWorkers {
+    priv all: Map<str, SeenWorker> = Map.new()
+    priv clean_at: Option<std.time.Timestamp> = .None
+}
+
+@derive(Eq, Show) priv struct SeenWorker {
+    queue: str
+    of: temporal.api.enums.v1.TaskQueueType
+    version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion>
+    identity: str
+    at: std.time.Timestamp
+    rate: f64
+    options: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>
+    capabilities: Option<temporal.api.common.v1.WorkerVersionCapabilities>
+}
+
+/// What a poll says of its worker.
+struct PollerSaid {
+    queue: Option<temporal.api.taskqueue.v1.TaskQueue>
+    of: temporal.api.enums.v1.TaskQueueType
+    identity: str
+    options: Option<temporal.api.deployment.v1.WorkerDeploymentOptions>
+    capabilities: Option<temporal.api.common.v1.WorkerVersionCapabilities>
+    metadata: Option<temporal.api.taskqueue.v1.TaskQueueMetadata> = .None
+}
+
+/// A poll has come. One without an identity is not remembered.
+fn SeenWorkers.polled(mut s: SeenWorkers, p: PollerSaid, now: std.time.Timestamp) {
+    let .Some(q) = p.queue else { return }
+    if p.identity.is_empty() || q.name.is_empty() { return }
+    if s.clean_at is .Some(at) && at > now {} else {
+        s.all.retain { _, w => now < temporal.internal.later(w.at, SEEN_FOR) }
+        s.clean_at = .Some(temporal.internal.later(now, SEEN_FOR))
+    }
+    let version: Option<temporal.api.deployment.v1.WorkerDeploymentVersion> = if p.options is .Some(o) && o.worker_versioning_mode is .Versioned && !(q.kind is .Sticky) { .Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: o.deployment_name.clone(), build_id: o.build_id.clone() }) } else { .None }
+    let rate = if p.metadata is .Some(m) && m.max_tasks_per_second is .Some(r) { r.value } else { DEFAULT_RATE }
+    s.all.insert("${p.of}/${q.name}/${version_text(version)}/${p.identity}", SeenWorker { queue: q.name.clone(), of: p.of, version, identity: p.identity.clone(), at: now, rate, options: p.options.clone(), capabilities: p.capabilities.clone() })
+}
+
+/// The worker has stopped.
+fn SeenWorkers.stopped(mut s: SeenWorkers, queue: str, identity: str) { s.all.retain { _, w => w.queue != queue || w.identity != identity } }
+
+/// Those of `version`, or of all if there is none to look for, the last one first.
+priv fn SeenWorkers.of_queue(s: SeenWorkers, queue: str, of: temporal.api.enums.v1.TaskQueueType, version: Option<Option<temporal.api.deployment.v1.WorkerDeploymentVersion>>, now: std.time.Timestamp) -> Vec<temporal.api.taskqueue.v1.PollerInfo> {
+    let found: Vec<(i64, temporal.api.taskqueue.v1.PollerInfo)> = []
+    s.all.for_each { _, w =>
+        if w.queue == queue && w.of == of && now < temporal.internal.later(w.at, SEEN_FOR) && (version.is_none() || version == .Some(w.version.clone())) {
+            found.push((-w.at.ns, temporal.api.taskqueue.v1.PollerInfo { last_access_time: .Some(temporal.internal.to_wire_timestamp(w.at)), identity: w.identity.clone(), rate_per_second: w.rate, worker_version_capabilities: w.capabilities.clone(), deployment_options: w.options.clone() }))
+        }
+    }
+    found.sort_by_key { f => (f.0, f.1.identity.clone()) }
+    [p.clone() for (_, p) in found]
+}
+
+/// Tasks of one priority: how many wait, since when the oldest does, and how many come
+/// and go in a second.
+@derive(Copy) struct Waiters { level: u64, count: i64 = 0, oldest: Option<std.time.Timestamp> = .None, added: f64 = 0.0, dispatched: f64 = 0.0 }
+
+priv fn level_in(mut all: Vec<Waiters>, level: u64) -> u64 {
+    if all.find_index({ w => w.level == level }) is .Some(i) { return i }
+    all.push(Waiters { level })
+    all.len() - 1
+}
+
+priv fn Waiters.stats(w: Waiters, now: std.time.Timestamp) -> temporal.api.taskqueue.v1.TaskQueueStats {
+    temporal.api.taskqueue.v1.TaskQueueStats {
+        approximate_backlog_count: w.count, approximate_backlog_age: .Some(temporal.internal.to_wire_duration(if w.oldest is .Some(at) { std.time.between(at, now) } else { std.time.seconds(0) })),
+        tasks_add_rate: w.added.to_f32(), tasks_dispatch_rate: w.dispatched.to_f32(),
+    }
+}
+
+/// All priorities together.
+priv fn total(all: [Waiters]) -> Waiters {
+    let out = Waiters { level: 0 }
+    for w in all {
+        out.count += w.count
+        out.added += w.added
+        out.dispatched += w.dispatched
+        if w.oldest is .Some(at) && (out.oldest is .None || out.oldest is .Some(o) && at < o) { out.oldest = .Some(at) }
+    }
+    out
+}
+
+/// The tasks that wait in lane `l`: for each priority how many, and when the first came.
+priv fn Partition.in_lane(p: Partition, l: u64) -> Vec<(u64, i64, Option<std.time.Timestamp>)> {
+    let out: Vec<(u64, i64, Option<std.time.Timestamp>)> = []
+    for x in p.lanes[l].pinned.levels { out.push((x.level, x.ids.len().to_i64(), p.came(x.ids))) }
+    for x in p.lanes[l].routed.levels { out.push((x.level, x.ids.len().to_i64(), p.came(x.ids))) }
+    out
+}
+
+/// When the first of `ids` came.
+priv fn Partition.came(p: Partition, ids: Vec<u64>) -> Option<std.time.Timestamp> {
+    if !ids.is_empty() && p.waiting.get_view(ids[0]) is .Some(t) { .Some(t.created_at) } else { .None }
+}
+
+/// What waits in the queue for the workers of `version`, or for all if there is none to
+/// look for. The usual priority is always there.
+priv fn Matching.waiting(mut m: Matching, kind: temporal.server.api.TaskKind, queue: str, version: Option<Option<temporal.api.deployment.v1.WorkerDeploymentVersion>>, now: std.time.Timestamp) -> Vec<Waiters> needs { temporal.server.persistence.tasks.Tasks, Bugs } fails { temporal.Error } {
+    let out: Vec<Waiters> = [Waiters { level: DEFAULT_LEVEL }]
+    let .Some(i) = m.queues.find_index { q => q.kind == kind && q.name == queue } else { return out }
+    m.queues[i].read_all()
+    let views = m.views(i) ?? fail error(.Unavailable, "matching can't read its tasks")
+    for p in 0..m.queues[i].partitions.len() {
+        m.queues[i].partitions[p].sort(views, p)
+        for l in 0..m.queues[i].partitions[p].lanes.len() {
+            if version is .Some(v) && m.queues[i].partitions[p].lanes[l].version != v { continue }
+            for (level, added, dispatched) in m.queues[i].partitions[p].lanes[l].advice.all_rates(now) {
+                let at = level_in(mut out, level)
+                out[at].added += added
+                out[at].dispatched += dispatched
+            }
+            for (level, count, oldest) in m.queues[i].partitions[p].in_lane(l) {
+                let at = level_in(mut out, level)
+                out[at].count += count
+                if oldest is .Some(t) && (out[at].oldest is .None || out[at].oldest is .Some(o) && t < o) { out[at].oldest = .Some(t) }
+            }
+        }
+    }
+    out
+}
+
+/// The same for tasks of any kind. Nexus tasks have no priority, and whoever makes the call
+/// waits for the answer, so none of them counts as a backlog.
+priv fn Matching.waiting_of(mut m: Matching, of: temporal.api.enums.v1.TaskQueueType, queue: str, version: Option<Option<temporal.api.deployment.v1.WorkerDeploymentVersion>>, now: std.time.Timestamp) -> Vec<Waiters> needs { temporal.server.persistence.tasks.Tasks, Bugs } fails { temporal.Error } {
+    match of {
+        .Activity => m.waiting(.Activity, queue, version, now)?,
+        .Nexus => {
+            let out = Waiters { level: DEFAULT_LEVEL }
+            let for_unversioned = version is .None || version is .Some(.None)
+            if for_unversioned && m.nexus_rates.find_index({ r => r.0 == queue }) is .Some(i) { for (_, added, dispatched) in m.nexus_rates[i].1.all_rates(now) { out.added += added; out.dispatched += dispatched } }
+            [out]
+        },
+        _ => m.waiting(.Workflow, queue, version, now)?,
+    }
+}
+
+/// What the queue knows of worker deployments, for tasks of this kind.
+priv fn Matching.known_deployments(mut m: Matching, of: temporal.api.enums.v1.TaskQueueType, queue: str) -> Vec<temporal.server.persistence.tasks.QueueDeployment> needs { temporal.server.persistence.tasks.Tasks } fails { temporal.Error } {
+    if of is .Nexus { return [] }
+    let d = m.data_index(queue)
+    let data = m.data[d].at(.Workflow, 0) catch { e => fail error_from_tasks(e) }
+    deployments_for(if of is .Activity { .Activity } else { .Workflow }, data).to_vec()
+}
+
+/// Where the queue sends tasks that aren't pinned.
+priv fn versioning_told(deployments: [temporal.server.persistence.tasks.QueueDeployment]) -> temporal.api.taskqueue.v1.TaskQueueVersioningInfo {
+    if deployments.is_empty() { return temporal.api.taskqueue.v1.TaskQueueVersioningInfo { current_version: UNVERSIONED, update_time: .Some(google.protobuf.Timestamp { seconds: NEVER }) } }
+    let routing = queue_routing(deployments)
+    let changed = temporal.internal.epoch()
+    for d in deployments { for at in [d.routing.current_version_changed_time.clone(), d.routing.ramping_version_percentage_changed_time.clone()] { if temporal.internal.from_wire_timestamp(at) is .Some(t) && t > changed { changed = t } } }
+    let ramps = routing.ramping.to.is_some() || routing.ramp > 0.0
+    temporal.api.taskqueue.v1.TaskQueueVersioningInfo {
+        current_version: version_text(routing.current.to), current_deployment_version: routing.current.to.clone(),
+        ramping_version: if ramps { version_text(routing.ramping.to) } else { "" }, ramping_deployment_version: if ramps { routing.ramping.to.clone() } else { .None }, ramping_version_percentage: if ramps { routing.ramp } else { 0.0 },
+        update_time: .Some(temporal.internal.to_wire_timestamp(changed)),
+    }
+}
+
+/// The queue that a client names, and its partition: `/_sys/orders/2` is a partition of
+/// `orders`.
+priv fn named_partition(name: str) -> (str, u64) fails { temporal.Error } {
+    let .Ok(rest) = try name.strip_prefix(RESERVED_QUEUE_PREFIX) else { return (name.clone(), 0) }
+    let parts = rest.split("/")
+    let number: Option<u64> = if parts.len() < 2 { .None } else { (try std.text.parse_u64(parts[parts.len() - 1])).ok() }
+    let .Some(n) = number else { fail error(.InvalidArgument, "invalid task queue partition name $name") }
+    let base = [p.clone() for p in parts]
+    base.truncate(parts.len() - 1)
+    (std.text.join(base, "/"), n)
+}
+
+pub fn Queries.describe_task_queue(mut qs: Queries, req: temporal.api.workflowservice.v1.DescribeTaskQueueRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.DescribeTaskQueueResponse needs { temporal.server.persistence.tasks.Tasks, Bugs } fails { temporal.Error } {
+    let queue = req.task_queue ?? fail error(.InvalidArgument, "taskQueue is not set")
+    if queue.name.is_empty() { fail error(.InvalidArgument, "missing task queue name") }
+    let is_enhanced = req.api_mode is .Enhanced
+    if is_enhanced && wrong_queue_name(queue.name) is .Some(why) { fail error(.InvalidArgument, why) }
+    if queue.name.len() > MAX_ID_LENGTH { fail error(.InvalidArgument, "taskQueue length exceeds limit") }
+    let (name, partition) = named_partition(queue.name)?
+    let asked_builds = (req.versions ?? temporal.api.taskqueue.v1.TaskQueueVersionSelection {}).build_ids.len()
+    if req.report_task_reachability && asked_builds > MAX_REACHABILITY_BUILDS { fail error(.InvalidArgument, "Too many build ids queried at once with ReportTaskReachability==true, limit: $MAX_REACHABILITY_BUILDS") }
+    if is_enhanced {
+        if queue.kind is .Sticky { fail error(.InvalidArgument, "Enhanced DescribeTaskQueue is not valid for a sticky queue, use api_mode=UNSPECIFIED or a normal queue.") }
+        return qs.matching.describe_builds(name, req, now)?
+    }
+    let of: temporal.api.enums.v1.TaskQueueType = if req.task_queue_type is .Unspecified { .Workflow } else { req.task_queue_type }
+    let is_sticky = queue.kind is .Sticky
+    if req.report_stats && (partition > 0 || is_sticky) { fail error(.InvalidArgument, "DescribeTaskQueue stats are only supported for the root partition") }
+    let out = temporal.api.workflowservice.v1.DescribeTaskQueueResponse {}
+    // Which partition a poll came to isn't kept. All count as the root's.
+    if partition == 0 { out.pollers = qs.matching.seen.of_queue(name, of, .None, now) }
+    if !is_sticky { out.versioning_info = .Some(versioning_told(qs.matching.known_deployments(of, name)?)) }
+    if !req.report_stats && !req.include_task_queue_status { return out }
+    let all = qs.matching.waiting_of(of, name, .None, now)?
+    if req.report_stats {
+        out.stats = .Some(total(all).stats(now))
+        out.stats_by_priority_key = [temporal.api.workflowservice.v1.DescribeTaskQueueResponse_StatsByPriorityKeyEntry { key: w.level.to_i32(), value: .Some(w.stats(now)) } for w in all]
+    }
+    if req.include_task_queue_status { out.task_queue_status = .Some(temporal.api.taskqueue.v1.TaskQueueStatus { backlog_count_hint: if partition == 0 { total(all).count } else { 0 } }) }
+    out
+}
+
+/// The version that `build` is, as `orders:42`, or as `orders.42` if the queue has had
+/// workers of that one.
+priv fn Matching.build_named(mut m: Matching, build: str, queue: str, types: [temporal.api.enums.v1.TaskQueueType]) -> Option<temporal.api.deployment.v1.WorkerDeploymentVersion> needs { temporal.server.persistence.tasks.Tasks } fails { temporal.Error } {
+    if (try build.find(":")).ok() is .Some(at) { return .Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: build[0..at].clone(), build_id: build[at + 1..build.len()].clone() }) }
+    for of in types { for d in m.known_deployments(of, queue)? { for v in d.versions {
+        if build == "${d.name}.${v.build_id}" { return .Some(temporal.api.deployment.v1.WorkerDeploymentVersion { deployment_name: d.name.clone(), build_id: v.build_id.clone() }) }
+    } } }
+    .None
+}
+
+/// The versions whose workers have polled the queue lately, or for which tasks wait there.
+priv fn Matching.active_versions(m: Matching, of: temporal.api.enums.v1.TaskQueueType, queue: str, now: std.time.Timestamp) -> Vec<temporal.api.deployment.v1.WorkerDeploymentVersion> {
+    let out: Vec<temporal.api.deployment.v1.WorkerDeploymentVersion> = []
+    m.seen.all.for_each { _, w =>
+        if w.queue == queue && w.of == of && now < temporal.internal.later(w.at, SEEN_FOR) && w.version is .Some(v) && !out.contains(v) { out.push(v.clone()) }
+    }
+    if of is .Nexus { return out }
+    let kind: temporal.server.api.TaskKind = if of is .Activity { .Activity } else { .Workflow }
+    for q in m.queues { if q.kind == kind && q.name == queue { for p in q.partitions { for l in p.lanes {
+        if l.version is .Some(v) && !out.contains(v) { out.push(v.clone()) }
+    } } } }
+    out
+}
+
+/// The enhanced form. A build ID alone is of the versioning by rules, which this server
+/// doesn't have, so such a build has nothing here.
+priv fn Matching.describe_builds(mut m: Matching, queue: str, req: temporal.api.workflowservice.v1.DescribeTaskQueueRequest, now: std.time.Timestamp) -> temporal.api.workflowservice.v1.DescribeTaskQueueResponse needs { temporal.server.persistence.tasks.Tasks, Bugs } fails { temporal.Error } {
+    let builds: Vec<str> = if req.versions is .Some(v) { [b.clone() for b in v.build_ids] } else { [""] }
+    if req.versions is .Some(v) && v.unversioned { builds.push("") }
+    let types: Vec<temporal.api.enums.v1.TaskQueueType> = if req.task_queue_types.is_empty() { [.Workflow, .Activity] } else { req.task_queue_types.clone() }
+    let out: Map<str, temporal.api.taskqueue.v1.TaskQueueVersionInfo> = Map.new()
+    for asked in builds {
+        let version = m.build_named(asked, queue, types)?
+        let build = if version is .Some(v) { "${v.deployment_name}:${v.build_id}" } else { asked.clone() }
+        // A version with a dot, as it was written before, is there under both names.
+        if build != asked { out.insert(asked.clone(), temporal.api.taskqueue.v1.TaskQueueVersionInfo {}) }
+        // Without versioning every task can come. A version's would show in the build IDs
+        // of its workflows, as the rules would have them written.
+        let task_reachability: temporal.api.enums.v1.BuildIdTaskReachability = if !req.report_task_reachability { .Unspecified } else if build.is_empty() { .Reachable } else { .Unreachable }
+        let is_known = build.is_empty() || version.is_some()
+        let types_info: Vec<temporal.api.taskqueue.v1.TaskQueueVersionInfo_TypesInfoEntry> = []
+        for of in types {
+            let stats: Option<temporal.api.taskqueue.v1.TaskQueueStats> = if !req.report_stats { .None } else { .Some((if is_known { total(m.waiting_of(of, queue, .Some(version.clone()), now)?) } else { Waiters { level: 0 } }).stats(now)) }
+            let pollers = if req.report_pollers && is_known { m.seen.of_queue(queue, of, .Some(version.clone()), now) } else { [] }
+            types_info.push(temporal.api.taskqueue.v1.TaskQueueVersionInfo_TypesInfoEntry { key: of.to_i32(), value: .Some(temporal.api.taskqueue.v1.TaskQueueTypeInfo { pollers, stats }) })
+        }
+        out.insert(build.clone(), temporal.api.taskqueue.v1.TaskQueueVersionInfo { types_info, task_reachability })
+    }
+    // As on Temporal's server, asking for the active ones alone gives nothing
+    // (docs/TEMPORAL_BUGS.md).
+    if req.versions is .Some(v) && v.all_active && !builds.is_empty() { for of in types { for version in m.active_versions(of, queue, now) {
+        let build = "${version.deployment_name}:${version.build_id}"
+        let info = out.get(build) ?? temporal.api.taskqueue.v1.TaskQueueVersionInfo { task_reachability: if req.report_task_reachability { .Unreachable } else { .Unspecified } }
+        if (info.types_info.any { t => t.key == of.to_i32() }) { continue }
+        let stats: Option<temporal.api.taskqueue.v1.TaskQueueStats> = if req.report_stats { .Some(total(m.waiting_of(of, queue, .Some(.Some(version.clone())), now)?).stats(now)) } else { .None }
+        let pollers = if req.report_pollers { m.seen.of_queue(queue, of, .Some(.Some(version.clone())), now) } else { [] }
+        info.types_info.push(temporal.api.taskqueue.v1.TaskQueueVersionInfo_TypesInfoEntry { key: of.to_i32(), value: .Some(temporal.api.taskqueue.v1.TaskQueueTypeInfo { pollers, stats }) })
+        out.insert(build, info)
+    } } }
+    temporal.api.workflowservice.v1.DescribeTaskQueueResponse { versions_info: [temporal.api.workflowservice.v1.DescribeTaskQueueResponse_VersionsInfoEntry { key: k.clone(), value: .Some(v.clone()) } for (k, v) in out.entries()] }
+}
+
+/// `GetClusterInfo`: what this server is, not what Temporal's would say. It has no ID, and
+/// turns no client away for its version, so neither is there. The web UI shows the version
+/// and the store.
+fn Server.cluster_info(s: Server) -> temporal.api.workflowservice.v1.GetClusterInfoResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+    let store = temporal.server.persistence.executions.Executions.store_name()
+    temporal.api.workflowservice.v1.GetClusterInfoResponse {
+        server_version: SERVER_VERSION, cluster_name: temporal.server.persistence.executions.CLUSTER, persistence_store: store.clone(), visibility_store: store,
+        history_shard_count: (temporal.server.persistence.executions.Executions.shard_count() catch { e => fail error_from_executions(e) }).to_i32(),
+    }
+}

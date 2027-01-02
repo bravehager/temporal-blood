@@ -996,6 +996,12 @@ It has the same two tests of the checks, with the planted bugs in `deployment_bu
 
 `tests/follow_scenarios.blood` has what such a client sees, call by call: with each token before and after something happens, in small pages, as the run ends in each way, and as an SDK and as Temporal's CLI, which isn't shown events that aren't in history yet. It also reads histories from their end. A real server's answers are in `tests/fixtures/follow`, and ours has to give the same in memory and from a file. To record only these again, run `blood test tests --tag record -k "clients that follow"`.
 
+### Task queues
+
+`tests/queue_scenarios.blood` asks about task queues while workers poll them, tasks wait, and versions take over from each other, and lists the deployments. A real server's answers are in `tests/fixtures/queues`, and ours has to give the same in memory, from a file and over gRPC. To record only these again, run `blood test tests --tag record -k "about task queues"`.
+
+`tests/queue_tests.blood` also compares what the two servers say that they can do. It fails when the real one is another version than ours claims to answer for.
+
 ### Namespaces
 
 `tests/namespaces_sim.blood` has clients and workers of three namespaces on one server. They use the same three workflow IDs, two task queues, schedule, deployment, batch jobs and search attribute on purpose. Each has to see what it would see alone: the run is played again for each of them, on a server where the other two do nothing, and every answer is compared, with the random IDs numbered as they come. One order is fixed: of workflows that started at the same time, a list goes by the workflow ID, where the store goes by the run ID, which is random. Batch jobs take their targets in that order, and Temporal promises none. In between time passes and the server restarts, and now and then somebody answers with a token from another namespace. It also runs in SQLite, over three servers that share a file.

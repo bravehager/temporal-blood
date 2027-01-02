@@ -108,6 +108,12 @@ It speaks Temporal's gRPC API, so the `temporal` CLI can use it:
 temporal workflow start --address 127.0.0.1:7243 --task-queue q --type hello -i '"x"'
 ```
 
+So can Temporal's web UI, which is then at http://127.0.0.1:8080:
+
+```sh
+docker run --rm --network host -e TEMPORAL_ADDRESS=127.0.0.1:7243 temporalio/ui:2.61.0
+```
+
 [`docs/SUPPORT.md`](docs/SUPPORT.md) lists what works, and [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) which of Temporal's own samples and tests can be written with it.
 
 ## Use the SDK

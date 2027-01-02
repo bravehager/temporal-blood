@@ -1,0 +1,152 @@
+/// Describing task queues and listing deployments, on our server and on a real one.
+namespace temporal.tests.queue_scenarios
+
+priv const REAL: u16 = 7_233
+
+/// Where the real server's answers are recorded.
+priv const ANSWERS: str = "tests/fixtures/queues/answers.txt"
+priv const DEPLOYMENTS: str = "tests/fixtures/queues/deployments.txt"
+
+layer Connected = { http.LiteralLookup, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, tls.Disabled, std.tasks.PoolTasks }
+
+priv fn is_there() -> bool needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } { temporal.tests.reachable(temporal.ClientOptions {}) }
+
+@tag("record")
+@tag("live")
+@timeout(ms: 120_000)
+test "record what the real server says about task queues" {
+    provide { Connected } {
+        if !is_there() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let got = queues_at(REAL, "q${std.sys.Clock.wall().ns}")?
+        std.sys.Fs.make_dir_all("tests/fixtures/queues")?
+        std.sys.Fs.write(ANSWERS, std.bytes.of_str("${std.text.join(got, "\n")}\n"))?
+        let listed = deployments_at(REAL, "d${std.sys.Clock.wall().ns}")?
+        std.sys.Fs.write(DEPLOYMENTS, std.bytes.of_str("${std.text.join(listed, "\n")}\n"))?
+    }
+}
+
+/// Nothing in our server limits how fast tasks go out, so it names no limit.
+priv fn without_limits(lines: [str]) -> Vec<str> { [l.clone() for l in lines if !l.trim().starts_with("limit ")] }
+
+priv fn compared(path: str, got: [str]) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let want = without_limits([l.clone() for l in std.text.from_utf8_lossy(std.sys.Fs.read(path)?.view_of()).lines()])
+    let differs = temporal.tests.line_diff(want, without_limits(got), 2)
+    if !differs.is_empty() { std.test.fail_msg("- real server, + this one\n${std.text.join(differs, "\n")}") }
+}
+
+@tag("live")
+@timeout(ms: 120_000)
+test "a real server says the same about task queues as it did" {
+    provide { Connected } {
+        if !is_there() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        compared(ANSWERS, queues_at(REAL, "q${std.sys.Clock.wall().ns}")?)?
+        compared(DEPLOYMENTS, deployments_at(REAL, "d${std.sys.Clock.wall().ns}")?)?
+    }
+}
+
+/// `f` of our server over gRPC, on the caller's stores.
+priv fn on_ours<T>(f: (u16) -> Result<T, grpc.Status>) -> T needs { temporal.server.persistence.endpoints.Endpoints, temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, temporal.server.persistence.visibility.Visibility, temporal.server.Commits, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { grpc.Status, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let stop = std.tasks.scope_token()
+        let server = fork { provide { temporal.server.Bugs.None, temporal.server.Dispatch.Fifo, temporal.server.scheduler.TimeZones.Utc } { temporal.server.serve_grpc(listener, stop) catch { temporal.server.Unsaved { message } => fail std.sys.io_of(std.os.EIO, message), _ => ? } } }
+        let went = f(port)
+        stop.cancel()
+        server.join()?
+        went?
+    }
+}
+
+@timeout(ms: 60_000)
+test "our server says about task queues what a real one does" {
+    provide { Connected } {
+        let got = provide { temporal.server.Persistence.Memory } { on_ours { port => try queues_at(port, "ours") }? }
+        compared(ANSWERS, got)?
+    }
+}
+
+@timeout(ms: 60_000)
+test "our server lists worker deployments as a real one does" {
+    provide { Connected } {
+        let got = provide { temporal.server.Persistence.Memory } { on_ours { port => try deployments_at(port, "ours") }? }
+        compared(DEPLOYMENTS, got)?
+    }
+}
+
+@timeout(ms: 60_000)
+test "task queues and deployments are described the same from sqlite" {
+    provide { Connected } {
+        let (queues, deployments) = provide { std.sys.MemFs, temporal.server.sqlite.Connection.File("/temporal.db"), temporal.server.sqlite.Persistence } { on_ours { port => try { (queues_at(port, "ours")?, deployments_at(port, "ours-d")?) } }? }
+        compared(ANSWERS, queues)?
+        compared(DEPLOYMENTS, deployments)?
+    }
+}
+
+/// What a server says that it is, and can do.
+priv struct About {
+    cluster: temporal.api.workflowservice.v1.GetClusterInfoResponse
+    system: temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities
+    space: temporal.api.namespace.v1.NamespaceInfo_Capabilities
+}
+
+priv fn about(port: u16) -> About needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    let c = temporal.api.workflowservice.v1.WorkflowServiceClient.new(temporal.tests.namespace_scenarios.channel(port)?)
+    defer { temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c) }
+    let info = c.describe_namespace(temporal.api.workflowservice.v1.DescribeNamespaceRequest { r#namespace: "default" })?.namespace_info ?? temporal.api.namespace.v1.NamespaceInfo {}
+    About {
+        cluster: c.get_cluster_info(temporal.api.workflowservice.v1.GetClusterInfoRequest {})?, system: c.get_system_info(temporal.api.workflowservice.v1.GetSystemInfoRequest {})?.capabilities ?? temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities {},
+        space: info.capabilities ?? temporal.api.namespace.v1.NamespaceInfo_Capabilities {},
+    }
+}
+
+/// The capabilities of a namespace that are set, by name.
+priv fn named(c: temporal.api.namespace.v1.NamespaceInfo_Capabilities) -> Vec<str> {
+    [name.clone() for (name, is_set) in [
+        ("eager workflow start", c.eager_workflow_start), ("sync update", c.sync_update), ("async update", c.async_update), ("worker heartbeats", c.worker_heartbeats), ("reported problems", c.reported_problems_search_attribute),
+        ("workflow pause", c.workflow_pause), ("standalone activities", c.standalone_activities), ("polls end at shutdown", c.worker_poll_complete_on_shutdown), ("poller autoscaling", c.poller_autoscaling), ("worker commands", c.worker_commands),
+        ("standalone Nexus operations", c.standalone_nexus_operation), ("update callbacks", c.workflow_update_callbacks), ("autoscaling by default", c.poller_autoscaling_auto_enroll), ("completions in pages", c.workflow_task_completion_pagination),
+        ("activity start delay", c.standalone_activity_start_delay), ("activity batches", c.standalone_activity_batch_operations), ("activity operator commands", c.standalone_activity_operator_commands),
+    ] if is_set]
+}
+
+@timeout(ms: 30_000)
+test "our server says truly what it is" {
+    provide { Connected } {
+        let memory = provide { temporal.server.Persistence.Memory } { on_ours { port => try about(port) }? }
+        std.test.assert_eq("in memory", "${memory.cluster.server_version} ${memory.cluster.persistence_store} ${memory.cluster.visibility_store} ${memory.cluster.cluster_name} ${memory.cluster.history_shard_count}", "1.33.0+temporal-blood memory memory active 1")
+        let file = provide { std.sys.MemFs, temporal.server.sqlite.Connection.File("/temporal.db"), temporal.server.sqlite.Persistence } { on_ours { port => try about(port) }? }
+        std.test.assert_eq("from a file", (file.cluster.persistence_store.clone(), file.cluster.visibility_store.clone()), ("sqlite", "sqlite"))
+        std.test.assert_eq("the server", named_of_server(memory.system), ["headers of signals and queries", "heartbeat in failures", "schedules", "encoded failures", "build IDs", "memo changes", "eager workflow start", "SDK metadata", "counts by status", "Nexus"])
+        std.test.assert_eq("a namespace", named(memory.space), ["eager workflow start", "sync update", "async update", "worker heartbeats", "standalone activities", "polls end at shutdown", "poller autoscaling", "standalone Nexus operations", "activity start delay"])
+    }
+}
+
+/// What the SDKs and the CLI look for, by name.
+priv fn named_of_server(c: temporal.api.workflowservice.v1.GetSystemInfoResponse_Capabilities) -> Vec<str> {
+    [name.clone() for (name, is_set) in [
+        ("headers of signals and queries", c.signal_and_query_header), ("internal errors apart", c.internal_error_differentiation), ("heartbeat in failures", c.activity_failure_include_heartbeat), ("schedules", c.supports_schedules),
+        ("encoded failures", c.encoded_failure_attributes), ("build IDs", c.build_id_based_versioning), ("memo changes", c.upsert_memo), ("eager workflow start", c.eager_workflow_start), ("SDK metadata", c.sdk_metadata),
+        ("counts by status", c.count_group_by_execution_status), ("Nexus", c.nexus), ("deployments scaled by the server", c.server_scaled_deployments),
+    ] if is_set]
+}
+
+/// What a real one names that ours doesn't is what ours can't do, and there is nothing that
+/// only ours names.
+@tag("live")
+@timeout(ms: 30_000)
+test "a real server names a few things that ours can't do, and ours nothing else" {
+    provide { Connected } {
+        if !is_there() { std.test.skip("no Temporal server at 127.0.0.1:7233; run tools/dev-server.sh"); return }
+        let there = about(REAL)?
+        let here = provide { temporal.server.Persistence.Memory } { on_ours { port => try about(port) }? }
+        std.test.assert_eq("the version", here.cluster.server_version, "${there.cluster.server_version}+temporal-blood")
+        let (real, ours) = (named(there.space), named(here.space))
+        std.test.assert_eq("only real", [n.clone() for n in real if !ours.contains(n)], ["reported problems", "activity batches", "activity operator commands"])
+        std.test.assert_eq("only ours", [n.clone() for n in ours if !real.contains(n)], [])
+        let (real, ours) = (named_of_server(there.system), named_of_server(here.system))
+        std.test.assert_eq("only the real server", [n.clone() for n in real if !ours.contains(n)], ["internal errors apart", "deployments scaled by the server"])
+        std.test.assert_eq("only our server", [n.clone() for n in ours if !real.contains(n)], [])
+    }
+}
