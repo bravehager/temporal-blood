@@ -123,12 +123,20 @@ In Temporal a task goes from history to matching, and into a second table if nob
 |---|---|---|
 | Priority, and age within one | The home sees the best of each shard, as fresh as the messages, some ms. Temporal promises no order between partitions | In each home, as in Temporal's partitions |
 | Rate limits | One counter. A new home begins with an empty bucket | The rate is divided |
-| Fairness | The home should pick the key. Then shards have to tell it numbers by key, and not all of them each time. *Not worked out* | In each home, as in Temporal |
+| Fairness | The home picks the key, [see below](#fairness) | In each home, as in Temporal |
 | Sticky | A worker's own queue has the same home. A task waits for that worker up to its timeout, 5 s by default, if it has polled within 10 s. Falling back moves no task | The same |
 | Versions | A shard tells how many tasks are pinned to a version. The others are routed when they go out | The same |
 | Speculative tasks, queries, Nexus tasks | Messages to the home, in memory, and lost with it. As today | The same |
 
-*Simulated* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. 24,000 worlds pass. It finds 13 planted mistakes, the rarest only after 3,000 worlds with four homes. It also found five in our own first versions of these rules. Fairness, rates, versions and sticky queues aren't in it.
+*Simulated* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. 24,000 worlds pass. It finds 13 planted mistakes, the rarest only after 3,000 worlds with four homes. It also found five in our own first versions of these rules. Rates, versions and sticky queues aren't in it.
+
+### Fairness
+
+Temporal gives each task a *pass* when it is stored, so each partition counts for itself. Here the home counts when a poll comes: of the keys that have tasks, the one goes next that has had the least for its weight. A key that comes back starts where the others are, and a new home starts all at the same. Nothing of it is stored, and a weight that is changed counts at once for tasks that already wait.
+
+For that a shard tells how many tasks it has *of each key*. To send all keys each time would be too much. So it sends those that have changed since what the home has confirmed, and for each the number that there is now, which may be 0, and not the difference. A lost or late message still does no harm. Above 1,000 keys those that no weight is set for share 4,096 places by their hash, as in Temporal keys can share a counter.
+
+*Simulated* in [fair_sim.py](../harness/bucket/fair_sim.py): one tenant has 10,000 tasks over 400 shards, then 100 tenants come with 5 each. All of theirs have gone out after 504 tasks. With 4 partitions as in Temporal it is 519, if each shard counted 1,299, and with the oldest first 10,499. Three planted mistakes in the messages are found.
 
 ## Search
 
@@ -142,7 +150,7 @@ Two kinds of runs, as they are two problems.
 
 A merge in a shard puts closed runs into files by day of closing. Then it passes the *names* of these files to the namespace's **archive**, a list that one of its shards keeps, which merges files of all shards into large ones. A search takes the union of both lists, so a file in both counts once.
 
-**Open runs, and those closed just now, are cut like the data.** They change 3 to 20 times. The newest version hides older ones, and that happens before conditions are combined: otherwise a run is found by the status that it used to have. A list asks each *server* that has a part of the namespace once, and merges. Every answer says which range it covers. A list waits some seconds for a range that is just moving, and then is an error and no number. So zero means none (23).
+**Open runs, and those closed just now, are cut like the data.** They change 3 to 20 times, and files don't. So **a new file says which rows of older files it hides**: those of the runs that it has anew, and of runs that have closed. They are taken out before conditions are combined, or a run would be found by the status that it used to have. What is in memory has both the new record and the one that files still have, so a count is that of the files, less what memory has changed, and reads no record. A merge leaves hidden rows out, and carries over what newer files hide. A list asks each *server* that has a part of the namespace once, and merges. Every answer says which range it covers. A list waits some seconds for a range that is just moving, and then is an error and no number. So zero means none (23).
 
 | A namespace with | 1 shard | 100 shards | 1,000 shards |
 |---|---|---|---|
@@ -153,7 +161,9 @@ A merge in a shard puts closed runs into files by day of closing. Then it passes
 | and of the archive | the newest files. For a count the footers of all, which are in memory | the same | the same |
 | One customer of 100,000 in a billion closed runs, nothing in memory *(simulated)* | | 220 GETs, 0.14 s | the same |
 
-Had closed runs stayed with their shards, the last row would be 8,000 GETs at 400 shards, and more with each day.
+*Simulated* in [open_runs_sim.py](../harness/bucket/open_runs_sim.py): random conditions while runs change and merges go on count the same as a look at every run, and five planted mistakes are found. Of 200,000 open runs in 21 files the masks take 44 KB in memory, and what finds a row by its run 1.4 MB *(calculated from it)*. A server searches a file once for all its shards, and leaves out rows of shards that have moved by a column with their hash.
+
+Had closed runs stayed with their shards, the last row of the table would be 8,000 GETs at 400 shards, and more with each day.
 
 **What it isn't:** texts are exact words without ranks, and a range over a number of your own reads a column of the whole namespace. Searches run beside the shards' threads and have limits for each namespace. An attribute gets an ID that is never used again, so there is no schema to change and no limit of ten keywords.
 
@@ -238,6 +248,17 @@ The *planner* is the living server with the lowest log number. It needs no elect
 | **One namespace's list** | The slowest server decides, see above | No list without all |
 | **One namespace's archive** | One core merges some 10,000 closed runs a second *(measured for the writing alone)* | One list. Cutting it by time of day would do, and isn't designed |
 
+### When something is short
+
+All namespaces of a server share its cores, its log, its memory and its reads. **Wherever something is short, they take turns by what they have used of it**: in the line of a shard, for a core, for room in the next log object, and for reads from the bucket. Each has a weight, 1 if nobody says otherwise. Who wants little waits for hardly anything, and what nobody else wants goes to who wants it.
+
+- **What waits has a limit for each namespace:** 200 ms of work. Above that it is refused with `ResourceExhausted`, and only it. In which order kinds of calls give way stays as [today](survey/object-storage-records.md#piece-by-piece).
+- **Memory** can't take turns. When it is short, new work is refused to the namespaces that have more than their share.
+- **A hard limit**, such as 500 actions a second, is counted in one place for each namespace, as a queue's rate is at its home. That place lends each door a part for a second at a time. So it holds over the whole cluster, but for a second.
+- **The answer to real noise is to move it.** The planner cuts at the namespace, and an operator can name the servers for it.
+
+*Simulated* in [share_sim.py](../harness/bucket/share_sim.py): one namespace wants three times what there is, and nine others 2% each. With one line for all, the nine wait 21 s. With one limit for all, 70% of their calls are refused. With turns they wait 2 ms, 4 at the 99th percentile, none is refused, and the loud one gets the other 83%.
+
 ## What it costs
 
 A month, S3's prices in us-east-1, workflows of 10 activities *(calculated, [designs.py](../harness/bucket/designs.py))*. In brackets with merges, traffic between zones and servers:
@@ -314,7 +335,7 @@ These can change the design, and are cheap to find out:
 3. **The time from killing a server to the last shard that answers**, at 100 workflows a second, and from one shard to 64 when a load jumps. *With steps 4 and 6.*
 4. **How real payloads shrink**, and what an index of 50 attributes takes.
 
-And some things are only described here and not worked out: fairness by key, the hiding of older versions in files of open runs, limits for each namespace within a server, and copying what people set for a queue to all shards.
+And some things are only described here and not worked out: a map in parts, more than one list for a namespace's archive, and copying what people set for a queue to all shards.
 
 ## Against the invariants
 
