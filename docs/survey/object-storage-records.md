@@ -308,6 +308,17 @@ Here the server now takes fewer. Before, the workers got next to nothing to do, 
 
 The same loop serves a server in memory, and it broke down there too. With 500 workflows a second for 20 seconds it did 18 a second, and then 3 at 200 a second. Now it is 118 and then 230, with the worker as the limit.
 
+**Waiting before a write, so that more goes into it.** *Measured* with ten activities one after the other, one group and S3 Standard's latency, two runs each, and not kept. The time is the median of a whole workflow:
+
+| A write waits | 1 workflow a second | 10 | 60 |
+|---|---|---|---|
+| not at all | 0.90 s, 25 PUTs a second | 1.44 s, 69 | 2.03 s, 71 |
+| 20 ms | 1.36 s, 17 | 1.38 s, 22 | 1.74 s, 40 |
+| 10 ms, only while another is on its way | 0.92 s, 24 | 1.24 s, 41 | 1.72 s, 58 |
+| 20 ms, only while another is on its way | 0.95 s, 24 | 1.40 s, 35 | 1.72 s, 44 |
+
+Fewer objects are faster here, since an answer also waits for all objects before its own. But with S3 Express' latency, the third row makes a workflow take 0.38 s instead of 0.26. And on a server that has all it can do, the 99th percentile of a start was 500 and 790 ms instead of 250 and 270, with no more workflows done. So the wait would have to follow how long a write takes, and stop when the server is busy.
+
 **When S3 is slow.** Passes that wait for a free write share the next object, so there are fewer and larger ones. *Proven* in the simulation with outages: after 30 seconds without an answer the server starts again.
 
 ## Many namespaces, many servers
@@ -376,7 +387,7 @@ That is the reason for groups of many namespaces, and for splitting one off only
 
 The simulations only find what we thought of. So `harness/bucket/drill.py` runs real servers while it does harm, and a checker in Rust, which shares no code with the server, writes down every answer that clients get. Afterwards it compares those with the histories and lists.
 
-*Measured* on one machine with MinIO, in 45 minutes with two servers: 1,692,559 answers and 711 faults, of 16 kinds and often two at once. No promise was broken. The faults were kills, stops, too little memory, clocks that are wrong by minutes or hours, servers that can't reach each other, groups that move, and a bucket that is cut off, silent, busy, full, late or slow, loses answers, or sends half of one or a wrong byte. Once nobody had an answer for 10.1 seconds. We don't know why yet.
+*Measured* on one machine with MinIO, in 45 minutes with two servers: 1,692,559 answers and 711 faults, of 16 kinds and often two at once. No promise was broken. The faults were kills, stops, too little memory, clocks that are wrong by minutes or hours, servers that can't reach each other, groups that move, and a bucket that is cut off, silent, busy, full, late or slow, loses answers, or sends half of one or a wrong byte. Once nobody had an answer for 10.1 seconds, and we don't know why. Another 45 minutes with 1,802,033 answers broke no promise either. There it was 4.7 seconds at most, while one of the two servers was stopped for 4.8 and every client of the checker waited for it.
 
 The checker finds servers that lie. Of six planted mistakes it found five, such as an answer before its write. The sixth only has a server do again what was done, which no client can see.
 
