@@ -122,7 +122,7 @@ No seal is ever deleted. An old server may still be on its way to any number, an
 
 **A server that loses a store** drops what it has in memory for that group. Calls in hand fail with `Unavailable`, and may have been done. If the directory still says that the group is its own, it takes it again after 0.5 s, and if that fails, after twice as long each time, up to 30 s.
 
-**Room.** A server has as many slots as there are groups and four more, but at most 20. If all are taken, the groups of a server that is gone stay without one, and nothing says so.
+**Room.** A server has as many slots as there are groups and four more, but at most 20. If all are taken, the groups of a server that is gone stay without one. Each server says so on stderr (`Station.left_over`).
 
 **Planned move.** The directory names the next server. That one reads the indexes ahead. The present one writes its memory out, ends the waits of polls with an empty answer, saves all, and says that it has left. Other waits end with `Unavailable`. The next takes the store and serves, and the directory follows. In between, the doors of both hold the group's calls. Other servers still send theirs to the first, which sends them on. If it can't leave within 5 s, it stops and opens the group again, and the move begins anew.
 
@@ -178,13 +178,13 @@ The simulated bucket (`persistence/objects/simulated.blood`) does what it may, b
 |---|---|---|
 | Nothing is told before it is saved | `pass` in `commits.blood` | `tests/bucket_sim.blood`, `tests/groups_sim.blood`, the drill |
 | What was told is there after any crash | the log's conditions, and seals | `persistence/records/store_sim.blood`, with planted mistakes such as `NoSeal`, `BlindLog`, `GapsIgnored` |
-| A server that was replaced changes nothing and answers nothing | the seal, and `mark` | `tests/groups_sim.blood`. For `mark` there is no planted mistake |
+| A server that was replaced changes nothing and answers nothing | the seal, and `mark` | `NoSeal`, `AnswersUnmarked` |
 | The newest record by a key counts | the order of sorted runs in the manifest | `OldRunWins`, `MergeKeepsOld`, `MergedIsNewest` |
 | What is deleted doesn't come back | marks and floors, until no older record can be there | `DeletedComesBack`, `MergeForgetsDeleted`, `FloorsForgotten`, `EndForgotten` |
 | Nothing goes that somebody still needs | manifest first, then deletes | `DeletesEarly`, `MergeDeletesEarly`, `SealSwept`, `LentDeleted`, `LentSwept` |
 | A namespace is in one group | the directory, replaced only if unchanged | `BlindDirectory`, `TwoHomes`, `PartsEarly` |
 | A request that is set aside has changed nothing | `Server.ahead` | `tests/reading_ahead.blood`, which the simulations of whole servers use |
-| A store is never begun anew over what is there | `take`, `begin_directory` | `harness/bucket/damage.py` |
+| A store is never begun anew over what is there | `take`, `begin_directory` | `harness/bucket/damage.py`, tests in `directory.blood` |
 | A group's troubles stay with it, but for a crash | a thread and a store for each | `harness/bucket/damage.py` |
 
 `damage.py`, the drill and the tests with the tag `s3` need a bucket, so CI doesn't run them.
