@@ -19,7 +19,7 @@ Nothing of the queue is stored apart from the tasks, which are in the shards.
     door    has the worker's connection, and the poll's ID. Asks the same home again if it hears
             nothing
 
-Shards move and homes die. Messages are lost, doubled and late. The checks:
+Shards move, homes die, and runs close with their tasks. Messages are lost, doubled and late. The checks:
 - a task is started once. One whose start reaches nobody times out and is tried again, as in
   Temporal, and that only happens if a home has died or a shard has moved
 - once all is quiet, no poll waits while there is a task, and every task has gone out
@@ -69,6 +69,7 @@ class World:
         self.home_number = 0  # of homes that died
         self.homes = [Home(self, i, 0) for i in range(a.homes)]
         self.passed = 0
+        self.closed = set()  # tasks whose run has closed before they were started
         self.shards = [Shard(self, i) for i in range(a.shards)]
         self.started, self.got = {}, {}  # task to poll, poll to task
         self.skipped = self.again = 0
@@ -159,6 +160,13 @@ class Shard(Teller):
     def add(self, task):
         self.tasks.append(task)
         self.changed()
+
+    def close(self):
+        """A run closes, and its task goes with it."""
+        if self.tasks:
+            task = self.tasks.pop(self.w.r.randrange(len(self.tasks)))
+            self.w.closed.add(task[2])
+            self.changed()
 
     def poll(self, home, poll, offer=0):
         """A poll from the home. Asked again, it gives the same task, or again none."""
@@ -366,6 +374,8 @@ def world(seed):
         w.at(r.random() * 60, new_task)
     for i in range(a.tasks + 10):
         w.at(r.random() * (90 if r.random() < 0.7 else 10), lambda i=i: door(i))
+    for _ in range(r.choice((0, a.tasks // 3))):
+        w.at(r.random() * 90, lambda: r.choice(w.shards[:spread]).close())
     if not w.calm:
         for _ in range(r.randrange(8)):
             w.at(r.random() * 90, lambda: w.shards[r.randrange(a.shards)].own())
@@ -384,7 +394,7 @@ def world(seed):
     left = sum(len(s.tasks) for s in w.shards)
     if left:
         raise Wrong(f"{left} tasks are left, and {a.tasks + 10 - len(w.got)} polls wait")
-    there = len({task[2] for task in w.got.values()})
+    there = len({task[2] for task in w.got.values()} | w.closed)
     if there != a.tasks:
         raise Wrong(f"{there} of {a.tasks} tasks have got to a worker")
     return {"worlds": 1, "messages": w.messages, "tasks": len(w.started), "tried again": w.again, "homes died": w.home_number, "passed to another home": w.passed, "out of order": w.skipped, "calm": w.calm}
