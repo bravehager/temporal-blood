@@ -991,7 +991,9 @@ It has the same two tests of the checks, with the planted bugs in `deployment_bu
 
 ### Waiting calls
 
-`tests/waiting_calls_tests.blood` has clients wait over gRPC for a run that ends in each possible way: also by a reset, by its deletion, and with its namespace, whose name somebody takes again at once. Each has to hear of it in time. Another test counts how often the server reads the runs that are waited for while it does other work, rather than how long that takes. With the planted bug `ChangeUnnoticed` a client hears nothing, and that has to be caught.
+`tests/waiting_calls_tests.blood` has clients wait over gRPC for a run that ends in each possible way: also by a reset, by its deletion, and with its namespace, whose name somebody takes again at once. Each has to hear of it in time. Another test counts how often the server reads the runs that are waited for while it does other work, rather than how long that takes. With the planted bug `ChangeUnnoticed` a client hears nothing until its time is up, and that has to be caught. All of this is done by clients that wait for the close event, and by clients that follow every event.
+
+`tests/follow_scenarios.blood` has what such a client sees, call by call: with each token before and after something happens, in small pages, as the run ends in each way, and as an SDK and as Temporal's CLI, which isn't shown events that aren't in history yet. A real server's answers are in `tests/fixtures/follow`, and ours has to give the same in memory and from a file. To record only these again, run `blood test tests --tag record -k "clients that follow"`.
 
 ### Namespaces
 

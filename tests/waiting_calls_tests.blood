@@ -82,6 +82,27 @@ priv fn wait_for_close(port: u16, name: str, id: str, run_id: str, ms: u64 = 10_
     std.text.join(["${e.event_type}".replace("EventType.WorkflowExecution", "") for e in (r.history ?? temporal.api.history.v1.History {}).events], " ")
 }
 
+/// The last event of the run, for a client that follows it from the start. `NotFound` if
+/// it is gone by then.
+priv fn follow_to_end(port: u16, name: str, id: str, run_id: str, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    with_client(port) { mut c => try {
+        let token: Vec<u8> = []
+        loop {
+            let r = c.get_workflow_execution_history_with(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest { r#namespace: name.clone(), execution: run_of(id, run_id), wait_new_event: true, next_page_token: token.clone() }, patience(ms))?
+            token = r.next_page_token.clone()
+            let events = (r.history ?? temporal.api.history.v1.History {}).events
+            if token.is_empty() { break "${events[events.len() - 1].event_type}".replace("EventType.WorkflowExecution", "") }
+        }
+    } } catch { e => if e.code is .NotFound { "NotFound" } else { fail e } }
+}
+
+/// What a client waits for: the event that closes the run, or each one as it comes.
+@derive(Copy, Eq, Show) priv enum Wait { ForClose, ForEach }
+
+priv fn Wait.hear(w: Wait, port: u16, name: str, id: str, run_id: str, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { grpc.Status } {
+    if w == .ForClose { wait_for_close(port, name, id, run_id, ms)? } else { follow_to_end(port, name, id, run_id, ms)? }
+}
+
 priv fn register(mut c: temporal.api.workflowservice.v1.WorkflowServiceClient, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { grpc.Status } {
     let _ = c.register_namespace(temporal.api.workflowservice.v1.RegisterNamespaceRequest { r#namespace: name.clone(), workflow_execution_retention_period: .Some(google.protobuf.Duration { seconds: 86_400 }) })?
 }
@@ -99,11 +120,11 @@ priv const ENDS: [End; 8] = [.Completed, .Terminated, .TimedOut, .ContinuedAsNew
 
 /// Runs "w" in a namespace of its own, and ends it while a client waits for that.
 /// What the client hears.
-priv fn told(port: u16, end: End, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
-    let name = "n-$end"
+priv fn told(port: u16, wait: Wait, end: End, ms: u64 = 10_000) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+    let name = "n-$wait-$end"
     let run_id = with_client(port) { mut c => try { register(mut c, name)?; let id = start(mut c, name, "w", if end == .TimedOut { HASTE } else { 0 })?; if end == .Reset { work(mut c, name, [])? }; id } }?
     scope {
-        let waiter = fork { wait_for_close(port, name, "w", run_id, ms)? }
+        let waiter = fork { wait.hear(port, name, "w", run_id, ms)? }
         rest(300)
         let went = try with_client(port) { mut c => try {
             match end {
@@ -143,9 +164,9 @@ priv fn on_stores<T>(f: (u16) -> Result<T, grpc.Status>) -> T needs { temporal.s
     }
 }
 
-priv fn hear_all(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+priv fn hear_all(port: u16, wait: Wait) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
     scope {
-        let all = [fork { told(port, ENDS[i])? } for i in 0..ENDS.len()]
+        let all = [fork { told(port, wait, ENDS[i])? } for i in 0..ENDS.len()]
         let heard: Vec<Result<str, grpc.Status>> = []
         for t in move all { heard.push(t.join()) }
         [h.clone()? for h in heard]
@@ -155,15 +176,29 @@ priv fn hear_all(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.s
 @timeout(ms: 30_000)
 test "who waits for a run hears of its end, however it ends" {
     provide { Connected, temporal.server.Bugs.None } {
-        let said = on_ours { port => try hear_all(port) }?
+        let said = on_ours { port => try hear_all(port, .ForClose) }?
         std.test.assert_eq("what they heard: $said", said, ["Completed", "Terminated", "TimedOut", "ContinuedAsNew", "Terminated", "Terminated", "Terminated", "Terminated"])
+    }
+}
+
+/// A run that is gone can't be read any more. On a real server it is a matter of timing
+/// whether the client still gets the termination.
+@timeout(ms: 30_000)
+test "who follows a run hears of its end, however it ends" {
+    provide { Connected, temporal.server.Bugs.None } {
+        let said = on_ours { port => try hear_all(port, .ForEach) }?
+        std.test.assert_eq("what they heard: $said", said, ["Completed", "Terminated", "TimedOut", "ContinuedAsNew", "Terminated", "NotFound", "NotFound", "NotFound"])
     }
 }
 
 test "a waiting client that isn't told of a change is found" {
     provide { Connected, temporal.server.Bugs.Planted(.ChangeUnnoticed) } {
-        let said = on_ours { port => .Ok(try told(port, .Terminated, 1_500)) }?
-        assert said is .Err(grpc.Status { code: .DeadlineExceeded, .. })
+        for wait in [Wait.ForClose, Wait.ForEach] {
+            // It hears in the end, as its time is up: later than it should.
+            let since = std.sys.Clock.now()
+            let said = on_ours { port => try told(port, wait, .Terminated, 3_000) }?
+            std.test.assert_eq("$wait, late", (said, std.sys.Clock.now() - since > 1_900_000_000), ("Terminated", true))
+        }
     }
 }
 
@@ -212,10 +247,10 @@ priv const WAITERS: u64 = 20
 priv const OTHERS: u64 = 300
 
 /// The most that the server read any of the runs that are waited for.
-priv fn most_reads(port: u16) -> u64 needs { Reads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
+priv fn most_reads(port: u16, wait: Wait) -> u64 needs { Reads, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.tasks.Tasks } fails { grpc.Status } {
     let runs = with_client(port) { mut c => try { [start(mut c, "default", "w-$i")? for i in 0..WAITERS] } }?
     scope {
-        let all = [fork { wait_for_close(port, "default", "w-$i", runs[i])? } for i in 0..WAITERS]
+        let all = [fork { wait.hear(port, "default", "w-$i", runs[i])? } for i in 0..WAITERS]
         rest(300)
         let went = try with_client(port) { mut c => try {
             for i in 0..OTHERS + WAITERS {
@@ -236,16 +271,18 @@ priv fn most_reads(port: u16) -> u64 needs { Reads, std.sys.Net, std.sys.Poll, s
 
 @timeout(ms: 30_000)
 test "the server looks at a run that is waited for only when it has changed" {
-    provide { Connected, temporal.server.Bugs.None, temporal.server.Persistence.Memory, Reads.Counted(0), Executions.Watched } {
-        let most = on_stores { port => try most_reads(port) }?
-        std.test.assert_eq("$most reads of one run while $OTHERS others changed", most < 20, true)
+    provide { Connected, temporal.server.Bugs.None } {
+        for wait in [Wait.ForClose, Wait.ForEach] {
+            let most = provide { temporal.server.Persistence.Memory, Reads.Counted(0), Executions.Watched } { on_stores { port => try most_reads(port, wait) }? }
+            std.test.assert_eq("$wait, $most reads of one run while $OTHERS others changed", most < 20, true)
+        }
     }
 }
 
 @timeout(ms: 30_000)
 test "a look that fails is made again" {
     provide { Connected, temporal.server.Bugs.None, temporal.server.Persistence.Memory, Reads.Counted(50), Executions.Watched } {
-        let said = on_stores { port => try told(port, .Terminated) }?
+        let said = on_stores { port => try told(port, .ForClose, .Terminated) }?
         std.test.assert_eq("the client heard", said, "Terminated")
     }
 }

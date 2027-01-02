@@ -2,7 +2,7 @@
 
 Bugs in Temporal's own server that we found while building ours, each confirmed on a real server. Our server copies them, because it does what Temporal does, unless noted. The last two are in the Rust SDK.
 
-We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change and the two about Nexus we looked on 2027-01-01, and for the last two in those of the Rust SDK.
+We looked for each in Temporal's issues and pull requests on 2026-12-30, and for the three about changing the options of a workflow and the three about activities without a workflow on 2026-12-31. For the one about a deployment's change and the two about Nexus we looked on 2027-01-01, for the one about small pages on 2027-01-02, and for the last two in those of the Rust SDK.
 
 | Bug | Known to Temporal |
 |---|---|
@@ -22,6 +22,7 @@ We looked for each in Temporal's issues and pull requests on 2026-12-30, and for
 | [A list of workers hides a mistake in its query](#a-list-of-workers-hides-a-mistake-in-its-query) | not looked for |
 | [A change to an endpoint loses what it should keep](#a-change-to-an-endpoint-loses-what-it-should-keep) | the first three in [#13584](https://github.com/temporalio/temporal/issues/13584), open; fix in [#13585](https://github.com/temporalio/temporal/pull/13585), open. The fourth: none found |
 | [A reset loses the links of a Nexus operation](#a-reset-loses-the-links-of-a-nexus-operation) | none found |
+| [A client that reads small pages may miss events](#a-client-that-reads-small-pages-may-miss-events) | none found |
 | [The Rust SDK hides the last worker of an activity](#the-rust-sdk-hides-the-last-worker-of-an-activity) | none found |
 | [The Rust SDK gives an activity an empty workflow](#the-rust-sdk-gives-an-activity-an-empty-workflow) | none found |
 
@@ -279,6 +280,28 @@ A workflow calls a Nexus operation that another workflow does. Its `NexusOperati
 To see it, play `reset_after_end` of `tests/nexus_async_scenarios.blood`. Ours leaves the links out too, so that both histories are the same.
 
 **How we found it.** Our first version kept the links, and its history differed from the recorded one.
+
+## A client that reads small pages may miss events
+
+Seen on v1.33.0. On 2027-01-02, Temporal's main branch had the same code. Ours doesn't copy it.
+
+If a run gets new events while a client reads its history page by page, the last page has them too. It has no more of them than `maximum_page_size` batches, and the next token is for what comes after all of them. So the client never sees the rest, and isn't told. That matters most to one that follows an open run (`wait_new_event`), but a client that doesn't wait misses them too. With the default page size it takes more than 256 writes between two pages.
+
+To see it, start a workflow without a worker, then:
+
+1. Call `GetWorkflowExecutionHistory` with `maximum_page_size: 1` and `wait_new_event`.
+2. Send three signals, one after the other. Each is a write of its own.
+3. Call it again with the token, then send a fourth signal and go on with each new token.
+
+```
+the first page:  1 Started, 2 TaskScheduled
+the next:        3 Signaled
+and then:        6 Signaled
+```
+
+**Cause.** `fetchGapEvents` (`service/history/api/getworkflowexecutionhistory/api.go`) reads the events that came meanwhile with the client's page size, and drops the token for the rest. The caller then sets `NextEventId` to the end of the history. Reading on until there is no such token should fix it. We haven't tried that.
+
+**How we found it.** By reading the code to follow histories in the same way.
 
 ## The Rust SDK hides the last worker of an activity
 

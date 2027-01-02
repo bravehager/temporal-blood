@@ -651,11 +651,16 @@ const MAX_PAGE: u64 = 256
 /// The store reads whole batches, so a page is read from `batch`, an event that
 /// begins one, at or before the page's first. As in Temporal's token, `branch`
 /// says where the history is. It is empty for a run that shares no history.
+///
+/// A client that follows the run (`wait_new_event`) reads it in parts, each up to where
+/// the history ended then. `first` is where the part starts. Once all of a part is read,
+/// the token is back at its start, and the next call that waits goes on after its end.
 @derive(Eq, Show, std.Json) priv struct PageToken {
     run_id: str
     from: u64
     end: u64
     unwritten: bool
+    first: u64 = 0
     batch: u64 = 1
     branch: Vec<u8> = []
 }
@@ -664,18 +669,18 @@ const MAX_PAGE: u64 = 256
 /// begin after `from`, as one does after a workflow task has started.
 fn first_page(state: temporal.server.persistence.executions.MutableState, from: u64, end: u64, unwritten: bool) -> PageToken {
     let branch: Vec<u8> = if state.branch is .Some(b) { temporal.server.api.persistence.v1.HistoryBranch.encode(b) } else { [] }
-    PageToken { run_id: state.run_id.clone(), from, end, unwritten, batch: from + 1, branch }
+    PageToken { run_id: state.run_id.clone(), from, end, unwritten, first: from, batch: from + 1, branch }
 }
 
 /// Where that history is.
 priv fn PageToken.history_branch(at: PageToken) -> temporal.server.api.persistence.v1.HistoryBranch fails { temporal.Error } {
     if at.branch.is_empty() { return temporal.server.persistence.executions.new_branch(at.run_id) }
-    temporal.server.api.persistence.v1.HistoryBranch.decode(at.branch.view_of(), proto.Options.standard()) catch { proto.Error { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
+    temporal.server.api.persistence.v1.HistoryBranch.decode(at.branch.view_of(), proto.Options.standard()) catch { proto.Error { .. } => fail error(.InvalidArgument, "Invalid NextPageToken.") }
 }
 
 fn PageToken.decode(b: [u8]) -> PageToken fails { temporal.Error } {
-    let at = std.json.decode<PageToken>(std.text.from_utf8_slice(b) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "malformed next_page_token") }
-    if at.batch == 0 || at.batch > at.from + 1 || at.from > at.end || at.end >= std.i64.MAX.to_u64() { fail error(.InvalidArgument, "malformed next_page_token") }
+    let at = std.json.decode<PageToken>(std.text.from_utf8_slice(b) ?? "") catch { std.json.Bad { .. } => fail error(.InvalidArgument, "Invalid NextPageToken.") }
+    if at.batch == 0 || at.batch > at.from + 1 || at.from > at.end || at.end >= std.i64.MAX.to_u64() { fail error(.InvalidArgument, "Invalid NextPageToken.") }
     at
 }
 
@@ -724,12 +729,13 @@ priv fn last_batch(events: [temporal.api.history.v1.HistoryEvent], to: u64) -> O
     .None
 }
 
-/// The page of history at `at`, of at most `limit` events.
-fn Queries.history_page(qs: Queries, at: PageToken, limit: u64) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
+/// The page of history at `at`, of at most `limit` events. The last one also has what was
+/// written since the first was read. If the client `follows` an open run, that has a token too.
+/// `run` is the run as it is now, if the caller has it.
+fn Queries.history_page(qs: Queries, at: PageToken, limit: u64, follows: bool = false, run: Option<temporal.server.persistence.executions.MutableState> = .None) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     let branch = at.history_branch()?
     let is_last = at.end <= at.from + limit
-    // Events may have been written since the first page was read.
-    let upto = if !is_last { at.from + limit + 1 } else if at.unwritten { std.i64.MAX.to_u64() } else { at.end + 1 }
+    let upto = if is_last { std.i64.MAX.to_u64() } else { at.from + limit + 1 }
     let read = temporal.server.persistence.executions.Executions.read_events(qs.space.id, branch, at.batch, upto) catch { e => fail error_from_executions(e) }
     // How many events come before those that were read, and with them.
     let before = at.batch - 1
@@ -739,10 +745,11 @@ fn Queries.history_page(qs: Queries, at: PageToken, limit: u64) -> temporal.api.
     let pending: Vec<temporal.api.history.v1.HistoryEvent> = []
     let next_page_token: Vec<u8> = []
     if !is_last && to == at.from + limit { next_page_token = std.bytes.of_str(std.json.encode(PageToken { from: to, batch: if known == to { to + 1 } else { last_batch(read, to) ?? at.batch }, ..at.clone() })) }
-    else if at.unwritten {
-        let state = temporal.server.persistence.executions.Executions.load(qs.space.id, at.run_id) catch { e => fail error_from_executions(e) }
+    else {
+        let state = if run is .Some(r) { r.clone() } else { temporal.server.persistence.executions.Executions.load(qs.space.id, at.run_id) catch { e => fail error_from_executions(e) } }
         to = std.num.max(to, std.num.min(state.next_event_id - 1, known))
-        if state.next_event_id == to + 1 { pending = qs.pending_events(state) }
+        if at.unwritten && state.next_event_id == to + 1 { pending = qs.pending_events(state) }
+        if follows && state.status == .Running { next_page_token = std.bytes.of_str(std.json.encode(PageToken { from: at.first, end: to, batch: at.first + 1, ..at.clone() })) }
     }
     let events = part_of(move read, at.from - before, to - before)
     show_search_attributes(qs.space.id, mut events)?
@@ -759,28 +766,37 @@ priv fn Queries.pending_events(qs: Queries, state: temporal.server.persistence.e
 }
 
 /// `shows_pending`: the last page ends with the events of a workflow task
-/// that aren't in history yet.
+/// that aren't in history yet. A client that waits gets no events and a token
+/// while there is nothing new, as from a real server once its time is up.
 pub fn Queries.get_workflow_execution_history(mut qs: Queries, req: temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest, now: std.time.Timestamp, shows_pending: bool = true) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse needs { temporal.server.persistence.executions.Executions } fails { temporal.Error } {
     let limit = if req.maximum_page_size > 0 { std.num.min(req.maximum_page_size.to_u64(), MAX_PAGE) } else { MAX_PAGE }
     let close_only = req.history_event_filter_type is .CloseEvent
-    if !req.next_page_token.is_empty() && !close_only { return qs.history_page(PageToken.decode(req.next_page_token.view_of())?, limit)? }
-    if !close_only {
-        let state = load_named(qs.space.id, req.execution)?
-        return qs.history_page(first_page(state, 0, state.next_event_id - 1, shows_pending), limit)?
+    let named = check_named(req.execution)?
+    let token: Option<PageToken> = if req.next_page_token.is_empty() { .None } else { .Some(PageToken.decode(req.next_page_token.view_of())?) }
+    if token is .Some(at) {
+        if !named.run_id.is_empty() && named.run_id != at.run_id { fail error(.InvalidArgument, "RunId in the request does not match the NextPageToken.") }
+        // Whoever waits goes on waiting for the same run, even if the workflow has
+        // another by now.
+        named.run_id = at.run_id.clone()
+        if close_only && qs.last_event(at.run_id) is .Some(e) { return temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events: [e] }) } }
     }
-    // Whoever waits for a run to close goes on waiting for the same one, even
-    // if the workflow has another by now.
-    let state = if req.next_page_token.is_empty() { load_named(qs.space.id, req.execution)? } else {
-        let token = PageToken.decode(req.next_page_token.view_of())?
-        if qs.last_event(token.run_id) is .Some(e) { return temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events: [e] }) } }
-        temporal.server.persistence.executions.Executions.load(qs.space.id, token.run_id) catch { e => fail error_from_executions(e) }
+    let state = load_named(qs.space.id, .Some(named))?
+    let last = state.next_event_id - 1
+    if close_only {
+        // Only the close event, or nothing while the run is open.
+        if state.status != .Running { return temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events: [close_event(qs.space.id, state)?] }) } }
+        if !req.wait_new_event { return nothing_new([]) }
+        qs.wait_for_close(state.run_id, now)
+        return nothing_new(std.bytes.of_str(std.json.encode(first_page(state, 0, last, shows_pending))))
     }
-    // With the close-event filter, only the close event, or nothing while
-    // the run is open (what a real server's long poll returns on timeout).
-    let events: Vec<temporal.api.history.v1.HistoryEvent> = if state.status == .Running { [] } else { [close_event(qs.space.id, state)?] }
-    if events.is_empty() && req.wait_new_event { qs.wait_for_close(state.run_id, now) }
-    let next_page_token: Vec<u8> = if events.is_empty() && req.wait_new_event { std.bytes.of_str(std.json.encode(PageToken { run_id: state.run_id.clone(), from: 0, end: 0, unwritten: false })) } else { [] }
-    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History { events }), next_page_token }
+    let at = token ?? first_page(state, 0, last, shows_pending)
+    if !req.next_page_token.is_empty() && req.wait_new_event && at.from == at.first { at = first_page(state, at.end, last, at.unwritten) }
+    if at.from >= at.end { return nothing_new(std.bytes.of_str(std.json.encode(at))) }
+    qs.history_page(at, limit, req.wait_new_event)?
+}
+
+priv fn nothing_new(move next_page_token: Vec<u8>) -> temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse {
+    temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse { history: .Some(temporal.api.history.v1.History {}), next_page_token }
 }
 
 /// Every event in the history of `workflow_id`'s current run, for tests.
