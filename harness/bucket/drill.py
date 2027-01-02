@@ -4,9 +4,12 @@
     harness/bucket/drill.py [--seconds N] [--servers N] [--groups N] [--clients N]
                             [--faults KIND,...] [--every SECONDS] [--seed N] [--mistake NAME] [--keep]
 
+AWS_ENDPOINT_URL has to be a local bucket such as MinIO. Without it the bucket is at
+Amazon, with the keys in the environment, and costs money. The bucket itself has no
+faults then, and --most-puts and --most-bytes end it all.
+
 It starts servers (harness/bucket/server.blood, built as build/temporal-bucket-server),
-workers and the checker of harness/perf/rust (`audit.rs`) against a bucket at
-AWS_ENDPOINT_URL, which has to be a local one such as MinIO. Every few seconds one fault
+workers and the checker of harness/perf/rust (`audit.rs`) against the bucket. Every few seconds one fault
 begins, at a random server, and ends again. While the bucket has one, the server sometimes dies as well, or a group
 moves. In front of the bucket and between the
 servers it has proxies, so each server can have troubles of its own:
@@ -47,6 +50,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SERVER = os.path.join(ROOT, "build/temporal-bucket-server")
 RUST = os.path.join(ROOT, "build/perf-rust/release/temporal-perf-rust")
 CGROUP = "/sys/fs/cgroup/memory/temporal-blood-drill"
+
+
+# What the bucket does wrong needs the proxy in front of it.
+OF_BUCKET = {"cut", "silent", "busy", "lost", "late", "partial", "trickle", "flip", "full"}
 
 
 class Bucket:
@@ -129,7 +136,7 @@ class Bucket:
                 else:
                     w.write(head + body)
                 await w.drain()
-        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.LimitOverrunError):
+        except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.LimitOverrunError, ValueError):
             pass
         finally:
             self.open.discard(w)
@@ -183,14 +190,27 @@ class Server:
     def __init__(self, i, a, env):
         self.i, self.port = i, a.port + i
         self.clock = f"{a.dir}/clock.{i}"
-        self.log = open(f"{a.dir}/server.{i}", "w")
-        self.env = dict(env, AWS_ENDPOINT_URL=f"http://127.0.0.1:{a.port + 100 + i}", TEMPORAL_BLOOD_ADDRESS=f"127.0.0.1:{a.port + 200 + i}", TEMPORAL_BLOOD_CLOCK=self.clock, TEMPORAL_BLOOD_MISTAKE=a.mistake)
+        self.log = open(f"{a.dir}/server.{i}", "a")
+        self.most, self.spent = (a.most_puts // a.servers, a.most_bytes // a.servers), (0, 0)
+        if a.is_local:
+            env = dict(env, AWS_ENDPOINT_URL=f"http://127.0.0.1:{a.port + 100 + i}")
+        self.env = dict(env, TEMPORAL_BLOOD_ADDRESS=f"127.0.0.1:{a.port + 200 + i}", TEMPORAL_BLOOD_CLOCK=self.clock, TEMPORAL_BLOOD_MISTAKE=a.mistake)
         self.args = [SERVER, str(self.port), a.bucket, a.latency, "64", "500", "1500", str(a.groups), str(a.namespaces)]
         self.core, self.starts, self.process = str(i % os.cpu_count()), 0, None
         self.start()
 
     def start(self):
         self.starts += 1
+        # What earlier lives have spent counts. Each says so every 200 writes.
+        puts = bytes_read = 0
+        for life in open(self.log.name).read().split("LIFE"):
+            said = re.findall(r"^spent (\d+) (\d+)$", life, re.M)
+            if said:
+                puts, bytes_read = puts + int(said[-1][0]) + 200, bytes_read + int(said[-1][1])
+        self.log.write("LIFE\n")
+        self.log.flush()
+        self.spent = (puts, bytes_read)
+        self.env.update(TEMPORAL_BLOOD_MOST_PUTS=str(max(self.most[0] - puts, 1)), TEMPORAL_BLOOD_MOST_BYTES=str(max(self.most[1] - bytes_read, 1)))
         self.process = subprocess.Popen(["taskset", "-c", self.core, *self.args], env=self.env, stdout=self.log, stderr=self.log)
 
     def kill(self):
@@ -227,21 +247,27 @@ def main():
     p.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     p.add_argument("--port", type=int, default=7500)
     p.add_argument("--mistake", default="", help="one that the servers make (harness/bucket/server.blood), which the checker has to find")
+    p.add_argument("--most-puts", type=int, default=1 << 50)
+    p.add_argument("--most-bytes", type=int, default=1 << 60)
     p.add_argument("--single", action="store_true", help="never two faults at once")
     p.add_argument("--keep", action="store_true", help="leave the servers' logs, and the bucket")
     a = p.parse_args()
     random.seed(a.seed)
     kinds = [k for k in a.faults.split(",") if k]
     assert all(k in KINDS for k in kinds), f"faults are {KINDS}"
-    at = re.fullmatch(r"http://([^:/]+):(\d+)/?", os.environ.get("AWS_ENDPOINT_URL", ""))
-    assert at and at[1] in ("127.0.0.1", "localhost"), "AWS_ENDPOINT_URL has to be a local bucket"
+    at = re.fullmatch(r"http://(127.0.0.1|localhost):(\d+)/?", os.environ.get("AWS_ENDPOINT_URL", ""))
+    a.is_local = at is not None
+    if not a.is_local:
+        assert "AWS_ENDPOINT_URL" not in os.environ, "AWS_ENDPOINT_URL has to be a local bucket"
+        assert a.most_puts < 1 << 50 and a.most_bytes < 1 << 60, "at Amazon it needs --most-puts and --most-bytes"
+        kinds = [k for k in kinds if k not in OF_BUCKET]
     a.bucket = os.environ.get("TEMPORAL_BLOOD_BUCKET", "drill") + f"/drill-{a.seed}-{os.getpid()}"
-    a.dir = os.path.join(ROOT, f"build/drill-{a.seed}")
+    a.dir = os.path.join(ROOT, f"build/drill-{a.seed}-{os.getpid()}")
     os.makedirs(a.dir, exist_ok=True)
     print(f"seed {a.seed}, logs in {a.dir}", flush=True)
 
     loop = asyncio.new_event_loop()
-    buckets = [Bucket(at[1], int(at[2])) for _ in range(a.servers)]
+    buckets = [Bucket(*(at.groups() if at else ("", 0))) for _ in range(a.servers)]
     doors = [Door(a.port + i) for i in range(a.servers)]
 
     async def listen():
@@ -261,6 +287,19 @@ def main():
             o.kill()
         for s in servers:
             s.kill()
+
+
+def all_run(servers):
+    """Starts those again that have ended. False if one has spent what it may."""
+    for s in servers:
+        code = s.process.poll()
+        if code == 3:
+            print("the writes or reads that a server may make are used up", flush=True)
+            return False
+        if code is not None:
+            print(f"    server {s.i} ended by itself: {code}", flush=True)
+            s.start()
+    return True
 
 
 def play(a, kinds, servers, others, buckets, doors, on_loop):
@@ -325,11 +364,21 @@ def play(a, kinds, servers, others, buckets, doors, on_loop):
             time.sleep(length / 2)
             on_loop(buckets[i].begin, "")
         time.sleep(a.every * random.uniform(0.2, 1))
-        for x in servers:
-            if x.process.poll() is not None:
-                print(f"    server {x.i} ended by itself: {x.process.returncode}", flush=True)
-                x.start()
-    code = audit.wait()
+        if not all_run(servers):
+            audit.kill()
+            return 3
+    # It still ends what it began, and then reads everything again.
+    while audit.poll() is None:
+        if not all_run(servers):
+            audit.kill()
+            return 3
+        time.sleep(0.2)
+    code = audit.returncode
+    if a.most_puts < 1 << 50:
+        for s in servers:
+            s.kill()
+            s.start()
+        print("writes and bytes read, by server:", [s.spent for s in servers])
     hit = sum((b.counts for b in buckets), collections.Counter())
     print(f"faults {dict(counts)}, requests that they hit {dict(hit)}, starts of servers {[s.starts for s in servers]}")
     print({0: "every promise was kept", 1: f"PROMISES WERE BROKEN, seed {a.seed}"}.get(code, f"the checker failed: {code}"), flush=True)
