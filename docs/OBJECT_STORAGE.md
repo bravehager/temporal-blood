@@ -276,24 +276,26 @@ All namespaces of a server share its cores, its log, its memory and its reads. *
 
 Today's server was run for 45 minutes with 711 faults of 16 kinds, and each of 1.7 million answers was checked: no promise was broken *(measured)*. What that drill and its authors found has shaped these rules.
 
-**A server is lost** if its log hasn't grown for 3 s. Each writes at least one object a second, $13 a month. Silence alone can't tell a dead server from a slow bucket. So **only who has saved something itself in each of these seconds may judge**. If S3 answers nobody, nobody is judged. And a connection that is *refused* is a hint to look sooner: a process that is gone refuses at once. Then half a second without a new object is enough.
+**A server is lost** if its log hasn't grown for 3 s. Each writes at least one object a second, $13 a month. Silence alone can't tell a dead server from a slow bucket. So **only who has saved something itself in each of these seconds may judge**. If S3 answers nobody, nobody is judged. And a connection that is *refused* is a hint to look sooner: a process that is gone refuses at once. Then half a second without a new object is enough, **if a second server that is asked is refused too**. Otherwise a break between just two servers would seal one that lives and has little to do *(modeled)*. With only two servers there is nobody to ask, and the 3 s count.
+
+Two servers that can't reach each other, while both save, both stay. A door that can't reach a shard's server passes the call on by way of a third.
 
 | | Until it is noticed *(modeled)* | Until its shards answer |
 |---|---|---|
-| The process is killed | 0.5 s | 1.3 to 1.7 s on today's server at 200 workflows a second *(measured)*. We expect the same, and some 1 s more at full load, as there are 256 MB of log to read *(modeled)* |
+| The process is killed, three servers or more | 0.5 s | 1.3 to 1.7 s on today's server at 200 workflows a second *(measured)*. We expect the same, and some 1 s more at full load, as there are 256 MB of log to read *(modeled)* |
 | The machine is silent | 3 s | 4 to 5 s *(modeled)* |
 | S3 answers nobody for 10 s | never. By silence alone 7 living servers of 12 would be sealed | once S3 answers |
 
 After that, runs that aren't in memory are read: up to 20 s of slower answers where workflows last minutes *(modeled)*.
 
-**A call that kills its server** comes again, as its client tries again, and kills the next. In ten minutes one such call kills a server 53 times, and one such task 300 times *(modeled, [trouble_sim.py](../harness/bucket/trouble_sim.py), 12 servers)*. So:
+**A call that kills its server** comes again, as its client tries again, and kills the next. A caller who doesn't wait between tries ended today's servers 78 times in 46 seconds with two of them, and 181 times with three *(measured)*. With Temporal's usual pauses, and 20 s until a server is back, it is 53 times in ten minutes, and 300 for a task *(modeled, [trouble_sim.py](../harness/bucket/trouble_sim.py))*. So:
 
-1. A server is two processes. A small one does no work and outlives the other. It sees in shared memory which execution and which kind of call each thread is at, and after a death it writes that to the bucket before it starts a new one.
-2. What was under way at two deaths is suspect. Each such execution is cut out into a shard of its own, and that shard runs in a process of its own.
-3. If that dies, this run is set aside: its calls are refused with a clear error and its tasks rest, until an operator lets it go on. The other suspects go back.
-4. A kind of call that belongs to no execution is refused for that namespace, for a minute, then longer.
+1. A server is two processes. A small one does no work and outlives the other. It sees in shared memory what each thread is at: the execution, and the call's method, namespace and caller. After a death it writes that to the bucket and tells the other servers, before it starts a new one.
+2. **Calls** of a method, namespace and caller that were there at two deaths are refused, by their headers alone, for a minute and then longer. If it goes on with other callers, then for all of that namespace. Going by the execution isn't enough: a start that is tried with a new ID each time is never there twice.
+3. **An execution** that was there at two deaths is suspect, since its tasks come back without any call. Each such execution is cut out into a shard of its own, and that shard runs in a process of its own.
+4. If that dies, this run is set aside: its calls are refused with a clear error and its tasks rest, until an operator lets it go on. The other suspects go back.
 
-That costs two deaths, and no innocent run is set aside. Setting suspects aside at once would take 3 innocent ones along *(modeled)*.
+That costs two deaths, or up to four while servers are still telling each other, and no innocent run is set aside *(modeled)*. But innocent calls of the same kind and caller are refused meanwhile. Setting suspects aside at once would take 3 innocent ones along *(modeled)*.
 
 **Time has three witnesses:** the machine's clock, a counter that can't jump, and the `Date` of each answer from the bucket. What two of them say is the time, and only that goes into the log. A new owner has no counter yet, and takes the log's last time in its place. If no two agree, it counts on and says so. Never going below the log is right only for such times. With the machine's clock alone, one jump of ten hours stays in the log for every later owner. With the bucket's alone, the bucket's mistake does. With two of three neither goes through *(modeled)*.
 
@@ -302,7 +304,8 @@ That costs two deaths, and no innocent run is set aside. Setting suspects aside 
 - **The takeover goes on for all others.** The shard that needs the part is marked in the map as *broken, from this entry on*, and refuses calls. It is never opened with less than it had. An operator can open it as of that entry.
 - **A bad copy isn't a free number.** Who finds one asks all three zones, also the slow one. And at the end of a log it looks as far ahead as objects can be on their way, so a missing object isn't taken for the end.
 - **The last two checkpoints stay, with the log since the older.** So one damaged checkpoint, or file of rows written since the older one, costs nothing.
-- **A bad block in an older file** fails the reads that need it, and the merge leaves that file as it is. Hourly checkpoints and the 7 days of grace are the backup against our own mistakes. They are in the same bucket. Against its loss only a copy elsewhere helps.
+- **Timers, tasks and the search record are made again from the states of the runs**, as each follows from its run's state. Today one damaged block of timers stops all later timers of its namespace. Here the shard reads the states of its runs, writes what was due in the block's range as a new file, and the other timers go on meanwhile.
+- **A bad block of state or history in an older file** fails the reads that need it, and the merge leaves that file as it is. Hourly checkpoints and the 7 days of grace are the backup against our own mistakes. They are in the same bucket. Against its loss only a copy elsewhere helps.
 - **A missing map is never made anew.** A bucket in use has a mark, and with the mark and without a map no server starts. A command builds the map from checkpoints: for each range, the highest term.
 
 *Modeled* in [damage_sim.py](../harness/bucket/damage_sim.py): 400,000 takeovers with parts, heads, copies and checkpoints damaged or gone. No shard is silently wrong, and none is broken that could have been read. Eight planted mistakes are found. One loss can't be seen: when copies of the very newest objects vanish and nothing later can be read. The log just looks shorter. 7% of these worlds had that, and are left out.
@@ -363,10 +366,10 @@ Each step is a server that runs, and that is tested by itself: by the drill with
 
 | | Step | What it brings |
 |---|---|---|
-| 1 | **What kills**: the small process beside each server, what was under way at a death, and setting it aside | One bad call no longer stops a cluster |
+| 1 | **What kills**: the small process beside each server, what was under way at a death, and refusing that call or setting that run aside | One bad call no longer stops a cluster. The drill's caller has to end after a few deaths, not 78 |
 | 2 | **Time**: two of three witnesses, and nothing else into the log | A wrong clock does no harm, also later |
-| 3 | **Silence**: only who saves may judge, and a refused connection is a hint | A stall of S3 moves nothing |
-| 4 | **Damage**: two checkpoints, a mark for a bucket in use, a command that builds the directory and manifests anew | One bad manifest or fresh run no longer closes a group. A part for each shard in the log comes with 8b |
+| 3 | **Silence**: only who saves may judge, and a refused connection is a hint if two are refused. Today each goes by its own view alone | A stall of S3 moves nothing, and a break between two servers neither |
+| 4 | **Damage**: two checkpoints, a mark for a bucket in use, a command that builds the directory and manifests anew, and timers made again from the states of runs | One bad manifest or fresh run no longer closes a group. A part for each shard in the log comes with 8b |
 | 5 | **The log's rules**: a window, a second try, a mark in each object, reads and refusals that wait for a fresh object. 256 MB of memory, several merges, the smallest first | At 10 workflows a second a fifth less time and half the PUTs *(modeled)*, and invariant 7 without a gap |
 | 6 | **The order of keys**: hash behind the namespace, kind, term, failover version, IDs for attributes | The steps after it don't change it again |
 | 7 | **Index and columns in the files of runs.** Schedules and open state machines leave memory | Search without all filters in memory. We aim at 50 million runs a namespace, to be tested |
