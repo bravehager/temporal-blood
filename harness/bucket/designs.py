@@ -3,10 +3,11 @@
 
     harness/bucket/designs.py
 
-Nothing here is measured. Each input has where it is from. The workflow is the study's:
+Only what is called measured is. Each input has where it is from. The workflow is the study's:
 10 activities in turn, 43 commits if each step is one, 53 KB in the log (measured,
 docs/survey/object-storage-records.md). A month is 30 days.
 """
+import heapq
 import math
 import random
 
@@ -93,15 +94,82 @@ for workflows, groups, servers in ((1, 1, 3), (10, 10, 3), (100, 20, 3), (10_000
 print("\nWhat is in the brackets besides the log: " + "; ".join("{:,}: merges and reads ${:,.0f}, zones ${:,.0f}, servers ${:,.0f}".format(w, *rest(w, s)) for w, s in ((1, 3), (10, 3), (100, 3), (10_000, 12))) + ".")
 print("C would pay next to nothing for its log. It has no row, as it takes too long (below).")
 
-print("\nUntil one write counts, and a workflow with 10 activities (workers take no time), ms: median / 99th\n")
-print("| | One write | 10 activities |\n|---|---|---|")
+
+def line(rate, waits, draw, window, most, eager=False, seconds=40, seed=1, server=6):
+    """Workflows that each wait for the log `waits` times in turn, and share one log. At
+    most `most` objects are on their way, and one counts once all before it are there.
+    With `eager`, an object goes at once if none is on its way. `server` is what server
+    and worker take for a step: with no latency added, a workflow with 22 took 144 ms. Gives the wait for one write, the time of a workflow
+    (both median and 99th percentile) and objects for each workflow."""
+    r, events, n, t = random.Random(seed), [], 0, 0.0
+
+    def push(at, what, x):
+        nonlocal n
+        n += 1
+        heapq.heappush(events, (at, n, what, x))
+
+    while t < seconds * 1000:
+        t += r.expovariate(rate / 1000)
+        push(t, "commit", (t, waits))
+    gathers, cut, flight, objects, head, one, all_ = [], 0.0, 0, [], 0, [], []
+    while events:
+        now, _, what, x = heapq.heappop(events)
+        if what == "commit":
+            if not gathers:
+                cut = now if eager and not flight else now + window
+                push(cut, "cut", None)
+            gathers.append((now, x))
+        elif what == "there":
+            x[0], flight = True, flight - 1
+            while head < len(objects) and objects[head][0]:
+                for since, (start, left) in objects[head][1]:
+                    one.append(now - since)
+                    if left > 1:
+                        push(now + server, "commit", (start, left - 1))
+                    else:
+                        all_.append(now - start)
+                head += 1
+            if eager and not flight:
+                cut = now
+        if gathers and flight < most and now >= cut - 1e-9:
+            o = [False, gathers]
+            objects.append(o)
+            gathers, flight = [], flight + 1
+            push(now + draw(r), "there", o)
+    one.sort(), all_.sort()
+    at = lambda v: (v[len(v) // 2], v[len(v) * 99 // 100])
+    return at(one), at(all_), len(objects) / len(all_)
+
+
+# Measured on a real server of today (the study's, at a66ec74) with MinIO and the latency of
+# latency.blood added to each request, a worker on Temporal's Rust SDK, 15 to 25 s each.
+MEASURED = ((0.2, "one alone", "901 / 1,072", "23.9"), (2, "2 a second", "1,083 / 1,372", "21.5"), (10, "10 a second", "1,677 / 2,162", "6.7"), (20, "20 a second", "1,926 / 2,611", "3.5"))
+TODAY = lambda r: takes(r, ((28, 137), (40, 149)))
+WAITS = ACTIVITIES * 2 + 2
+
+print("\nThe model of a log's line, against today's server: a workflow with 10 activities, ms, median / 99th\n")
+print("| | Measured | Modeled | PUTs for each, measured | Modeled |\n|---|---|---|---|---|")
+for rate, name, time, puts in MEASURED:
+    _, chain, objects = line(rate, WAITS, TODAY, 0, 4)
+    print(f"| {name} | {time} | {chain[0]:,.0f} / {chain[1]:,.0f} | {puts} | {objects:.1f} |")
+
+print("\nUntil one write counts, and a workflow with 10 activities (server and worker take 6 ms a step), ms: median / 99th\n")
+print("| | Alone: one write | 10 activities | 100 a second: one write | 10 activities |\n|---|---|---|---|---|")
+show = lambda v: f"{v[0]:,.0f} / {v[1]:,.0f}"
+for name, window, log, waits in (
+    ("D, Standard, 20 ms", 20, "standard", WAITS),
+    ("D, three zones, 5 ms", 5, "zones", WAITS),
+    ("D, three zones, if queues heard of tasks only once they are saved", 5, "zones", ACTIVITIES * 4 + 2),
+):
+    cells = []
+    for rate in (0.2, 100):
+        one, chain, _ = line(rate, waits, lambda r: save(r, log), window, 64, True)
+        cells += [show(one), show(chain)]
+    print(f"| {name} | " + " | ".join(cells) + " |")
 for name, window, log, waits, rounds in (
     ("Temporal, on a database that takes 5 / 25 (assumed)", None, None, 4, 1),
-    ("A and D, Standard, 20 ms", 20, "standard", 2, 1),
-    ("A and D, three zones, 5 ms", 5, "zones", 2, 1),
-    ("D, three zones, if queues heard of tasks only once they are saved", 5, "zones", 4, 1),
-    ("B, Standard, 20 ms", 20, "standard", 4, 2),
-    ("B, three zones, 5 ms", 5, "zones", 4, 2),
+    ("B, Standard, 20 ms, without a line", 20, "standard", 4, 2),
+    ("B, three zones, 5 ms, without a line", 5, "zones", 4, 2),
     ("C, a table commit each second", 1000, "standard", 4, 3),
 ):
     if window is None:
@@ -110,9 +178,9 @@ for name, window, log, waits, rounds in (
         one = lambda r: r.random() * window + sum(save(r, log) for _ in range(rounds))
     else:
         one = lambda r: sum(r.random() * window + save(r, log) for _ in range(rounds))
-    chain = quantiles(lambda r: sum(one(r) for _ in range(ACTIVITIES * waits + 2)), 2000)
-    print(f"| {name} | {' / '.join(f'{v:,.0f}' for v in quantiles(one))} | {' / '.join(f'{v:,.0f}' for v in chain)} |")
-full = lambda log, window: quantiles(lambda r: r.random() * window + save(r, log, 1.0))
+    chain = quantiles(lambda r: sum(6 + one(r) for _ in range(ACTIVITIES * waits + 2)), 2000)
+    print(f"| {name} | {show(quantiles(one))} | {show(chain)} | | |")
+full = lambda log, window: line(1000, 4, lambda r: save(r, log, 1.0), window, 64, True, 5)[0]
 print("\nWith objects of 1 MB, as at 35,000 commits a second on a server: Standard {:.0f} / {:.0f}, three zones {:.0f} / {:.0f}.".format(*full("standard", 20), *full("zones", 5)))
 
 print("\n1 billion closed runs, stored, a month\n")
