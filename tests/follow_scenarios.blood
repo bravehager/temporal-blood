@@ -1,0 +1,258 @@
+/// Clients that follow a run's events over gRPC, as `temporal workflow show --follow`
+/// does: each call has the token of the last answer, and waits for new events. What a
+/// real server answers is in `tests/fixtures/follow`.
+namespace temporal.tests
+
+/// One call. By default it waits, for two seconds.
+struct Look {
+    workflow_id: str
+    run_id: str = ""
+    token: Vec<u8> = []
+    waits: bool = true
+    size: i32 = 0
+    close_only: bool = false
+    /// As the client calls itself.
+    client: str = ""
+    /// The server answers a second before the client would give up.
+    patience_ms: u64 = 3_000
+}
+
+/// What the server answered.
+struct Seen {
+    events: Vec<str> = []
+    token: Vec<u8> = []
+    last: i64 = 0
+    refused: Option<grpc.Status> = .None
+    took_ms: u64 = 0
+}
+
+fn Seen.text(s: Seen) -> str {
+    // The words of this one differ (docs/DESIGN.md).
+    if s.refused is .Some(e) && e.code is .NotFound { return "NotFound" }
+    if s.refused is .Some(e) { return "${e.code}: ${e.message}".replace("Code.", "") }
+    let what = if !s.events.is_empty() { std.text.join(s.events, ", ") } else if s.took_ms < 1_000 { "nothing at once" } else { "nothing after ${(s.took_ms + 500) / 1_000} s" }
+    "$what; ${if s.token.is_empty() { "the end" } else { "a token" }}"
+}
+
+fn look(port: u16, l: Look) -> Seen needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let since = std.sys.Clock.now()
+    let got: Result<temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryResponse, grpc.Status> = try {
+        let options = grpc.CallOptions { deadline: .Timeout { ns: l.patience_ms * 1_000_000 } }
+        if !l.client.is_empty() { options.metadata.append("client-name", l.client)? }
+        let c = temporal.api.workflowservice.v1.WorkflowServiceClient.new(temporal.tests.namespace_scenarios.channel(port)?)
+        defer temporal.api.workflowservice.v1.WorkflowServiceClient.close(move c)
+        c.get_workflow_execution_history_with(temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest {
+            r#namespace: "default", execution: .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: l.workflow_id.clone(), run_id: l.run_id.clone() }),
+            next_page_token: l.token.clone(), wait_new_event: l.waits, maximum_page_size: l.size, history_event_filter_type: if l.close_only { .CloseEvent } else { .AllEvent },
+        }, options)?
+    }
+    let took_ms = (std.sys.Clock.now() - since) / 1_000_000
+    match got {
+        .Err(e) => Seen { refused: .Some(e.clone()), took_ms },
+        .Ok(r) => {
+            // Go's SDK crashes on an answer without one.
+            if r.history.is_none() { return Seen { events: ["no history at all"], token: r.next_page_token.clone(), took_ms } }
+            let events = (r.history ?? temporal.api.history.v1.History {}).events
+            Seen {
+                events: ["${e.event_id} ${e.event_type}".replace("EventType.", "").replace("WorkflowExecution", "").replace("WorkflowTask", "Task") for e in events],
+                last: if events.is_empty() { 0 } else { events[events.len() - 1].event_id }, token: r.next_page_token.clone(), took_ms,
+            }
+        },
+    }
+}
+
+/// Calls until event `last` has come. Temporal counts batches where ours counts events,
+/// so how the pages divide isn't compared.
+fn look_until(port: u16, l: Look, last: i64) -> Seen needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
+    let next = l.clone()
+    let all: Vec<str> = []
+    loop {
+        let seen = look(port, next)
+        for e in seen.events { all.push(e.clone()) }
+        if seen.last >= last || seen.token.is_empty() || seen.took_ms > 1_500 { return Seen { events: all, ..seen.clone() } }
+        next.token = seen.token.clone()
+    }
+}
+
+/// `asks`, while `act` happens a moment after the call, and what that returns.
+@inline
+fn while_waiting<T>(asks: () -> Seen, act: () -> Result<T, temporal.Error>) -> (Seen, T) needs { std.tasks.Tasks } fails { temporal.Error } {
+    scope {
+        let waiter = fork { asks() }
+        let _ = try std.tasks.sleep(std.time.millis(300))
+        let went = act()
+        let seen = match waiter.join() { .Ok(s) => s, .Err(_) => Seen {} }
+        (seen, went?)
+    }
+}
+
+pub fn follow_names() -> [str; 13] {
+    ["follows", "pages", "completed", "continued", "terminated", "timed_out", "reset", "deleted", "retried_sdk", "retried_cli", "updated_sdk", "updated_cli", "tokens"]
+}
+
+priv fn start_followed(id: str, timeout: i64 = 0) -> str needs { temporal.Frontend } fails { temporal.Error } {
+    temporal.Frontend.start_workflow_execution(temporal.api.workflowservice.v1.StartWorkflowExecutionRequest {
+        workflow_id: id.clone(), workflow_type: .Some(temporal.api.common.v1.WorkflowType { name: "t" }), task_queue: temporal.internal.task_queue(id), request_id: "start",
+        workflow_run_timeout: if timeout == 0 { .None } else { .Some(google.protobuf.Duration { seconds: timeout }) },
+    })?.run_id
+}
+
+priv fn follow_on() -> temporal.api.command.v1.Command {
+    temporal.api.command.v1.Command { command_type: .ContinueAsNewWorkflowExecution, attributes: .Some(.ContinueAsNewWorkflowExecutionCommandAttributes(temporal.api.command.v1.ContinueAsNewWorkflowExecutionCommandAttributes {})) }
+}
+
+priv fn step_of(id: str, commands: Vec<temporal.api.command.v1.Command>) needs { temporal.Frontend } fails { temporal.Error } {
+    let s = Script { id: id.clone(), queue: id.clone() }
+    s.step(commands.view_of())?
+}
+
+/// Ends run `run_id` in the way that `name` says. The worker has `task`, if it needs one.
+priv fn end_followed(name: str, id: str, run_id: str, task: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse>) needs { temporal.Frontend } fails { temporal.Error } {
+    let execution: Option<temporal.api.common.v1.WorkflowExecution> = .Some(temporal.api.common.v1.WorkflowExecution { workflow_id: id.clone(), run_id: run_id.clone() })
+    match name {
+        "completed" | "continued" => if task is .Some(t) { let s = Script { id: id.clone(), queue: id.clone() }; s.answer(t, [if name == "completed" { complete() } else { follow_on() }]) },
+        "terminated" => temporal.Frontend.terminate_workflow_execution(temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest { workflow_execution: execution })?,
+        "reset" => { let _ = temporal.Frontend.reset_workflow_execution(reset_request(Script { id: id.clone(), queue: id.clone() }, 4, "again"))? },
+        "deleted" => temporal.Frontend.delete_workflow_execution(temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest { workflow_execution: execution })?,
+        _ => {},
+    }
+}
+
+/// Plays scenario `name` with workflow `id` on the server at `port`, and writes down
+/// what each call says.
+pub fn play_follow(port: u16, name: str, id: str) -> Vec<str> needs { temporal.Metrics, std.sys.Process, temporal.Frontend, Idle, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { temporal.Error } {
+    let out: Vec<str> = []
+    let any = Look { workflow_id: id.clone() }
+    let run_id = start_followed(id, if name == "timed_out" { 2 } else { 0 })?
+    match name {
+        "follows" => {
+            let first = look(port, any)
+            out.push("the first call: ${first.text()}")
+            out.push("one that doesn't wait: ${look(port, Look { waits: false, ..any.clone() }).text()}")
+            let quiet = look(port, Look { token: first.token.clone(), ..any.clone() })
+            out.push("its time is up: ${quiet.text()}")
+            out.push("a client without patience: ${look(port, Look { token: first.token.clone(), patience_ms: 900, ..any.clone() }).text()}")
+            let (signaled, _) = while_waiting({ => look(port, Look { token: first.token.clone(), ..any.clone() }) }, { => try signal_live(id, "1") })?
+            out.push("a signal comes: ${signaled.text()}")
+            out.push("the first token again: ${look(port, Look { token: first.token.clone(), ..any.clone() }).text()}")
+            out.push("the one after the wait: ${look(port, Look { token: quiet.token.clone(), ..any.clone() }).text()}")
+            out.push("the first token, without waiting: ${look(port, Look { token: first.token.clone(), waits: false, ..any.clone() }).text()}")
+            out.push("the one after the wait, without waiting: ${look(port, Look { token: quiet.token.clone(), waits: false, ..any.clone() }).text()}")
+            let (started, _) = while_waiting({ => look(port, Look { token: signaled.token.clone(), ..any.clone() }) }, { => try { let _ = held_task(id)? } })?
+            out.push("a worker takes the task: ${started.text()}")
+            let (buffered, _) = while_waiting({ => look(port, Look { token: started.token.clone(), ..any.clone() }) }, { => try signal_live(id, "2") })?
+            out.push("a signal comes while it has it: ${buffered.text()}")
+        },
+        "pages" => {
+            let small = Look { size: 1, ..any.clone() }
+            let first = look_until(port, small, 2)
+            out.push("the first calls: ${first.text()}")
+            let (worked, _) = while_waiting({ => look_until(port, Look { token: first.token.clone(), ..small.clone() }, 7) }, { => try step_of(id, [start_timer("$i", std.time.seconds(900)) for i in 0..3]) })?
+            out.push("a worker answers: ${worked.text()}")
+            for client in ["", "temporal-cli"] { for waits in [true, false] {
+                let ask = Look { client: client.clone(), waits, ..small.clone() }
+                let page = look(port, ask)
+                signal_live(id, "$client $waits")?
+                let whole = look_until(port, Look { token: page.token.clone(), ..ask.clone() }, 1_000)
+                let all = page.events.clone()
+                for e in whole.events { all.push(e.clone()) }
+                out.push("a signal comes between two pages, ${if client.is_empty() { "an SDK" } else { client }}${if waits { "" } else { " doesn't wait" }}: ${Seen { events: all, ..whole.clone() }.text()}")
+            } }
+        },
+        "completed" | "continued" | "terminated" | "timed_out" | "reset" | "deleted" => {
+            if name == "reset" { step_of(id, [])? }
+            // The worker takes its task before, so that the end comes alone.
+            let task: Option<temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse> = if name is "completed" | "continued" { .Some(held_task(id)?) } else { .None }
+            let first = look(port, any)
+            out.push("the first call: ${first.text()}")
+            let next = Look { token: first.token.clone(), patience_ms: 8_000, ..any.clone() }
+            out.push("it ends: ${while_waiting({ => look(port, next) }, { => try end_followed(name, id, run_id, task) })?.0.text()}")
+            if name == "deleted" { while look(port, Look { run_id: run_id.clone(), waits: false, ..any.clone() }).refused.is_none() { let _ = try std.tasks.sleep(std.time.millis(50)) } }
+            out.push("the token again: ${look(port, next).text()}")
+            out.push("the token, without waiting: ${look(port, Look { waits: false, ..next.clone() }).text()}")
+            out.push("a first call: ${look(port, Look { run_id: run_id.clone(), ..any.clone() }).text().replace(run_id, "RUN")}")
+        },
+        "retried_sdk" | "retried_cli" => {
+            let it = Look { client: if name == "retried_cli" { "temporal-cli" } else { "" }, ..any.clone() }
+            fail_workflow_task(id)?
+            let first = look(port, it)
+            out.push("a task was given back: ${first.text()}")
+            let (started, task) = while_waiting({ => look(port, Look { token: first.token.clone(), ..it.clone() }) }, { => try held_task(id) })?
+            out.push("a worker takes its retry: ${started.text()}")
+            out.push("a first call: ${look(port, it).text()}")
+            let s = Script { id: id.clone(), queue: id.clone() }
+            out.push("the worker answers: ${while_waiting({ => look(port, Look { token: first.token.clone(), ..it.clone() }) }, { => s.answer(task, []); .Ok(()) })?.0.text()}")
+        },
+        "updated_sdk" | "updated_cli" => {
+            let it = Look { client: if name == "updated_cli" { "temporal-cli" } else { "" }, ..any.clone() }
+            step_of(id, [])?
+            let before = look(port, it)
+            out.push("before the update: ${before.text()}")
+            for update in ["no", "yes"] {
+                let says: Vec<Say> = if update == "no" { [.Reject] } else { [.Accept, .Complete] }
+                scope {
+                    let sending = fork { provide { temporal.Client.Live(target: "127.0.0.1:$port") } { let _ = try temporal.Frontend.update_workflow_execution(update_request(id, update, .Completed)) } }
+                    // The update's task shows once the server has it.
+                    while look(port, Look { waits: false, ..any.clone() }).events.len() < 5 { let _ = try std.tasks.sleep(std.time.millis(20)) }
+                    let first = look(port, it)
+                    out.push("$update, a first call: ${first.text()}")
+                    out.push("$update, a wait: ${look(port, Look { token: before.token.clone(), ..it.clone() }).text()}")
+                    let answered = try while_waiting({ => look(port, Look { token: first.token.clone(), ..it.clone() }) }, { => try { let s = Script { id: id.clone(), queue: id.clone() }; s.turn(Turn { says: says.clone() })? } })
+                    let _ = sending.join()
+                    out.push("$update, the worker answers: ${answered?.0.text()}")
+                }
+            }
+        },
+        _ => {
+            let first = look(port, any)
+            let closing = look(port, Look { close_only: true, patience_ms: 1_500, ..any.clone() })
+            out.push("a wait for the end: ${closing.text()}")
+            signal_live(id, "1")?
+            out.push("its token, for all events: ${look(port, Look { token: closing.token.clone(), ..any.clone() }).text()}")
+            out.push("the token of all events, for the end: ${look(port, Look { token: first.token.clone(), close_only: true, ..any.clone() }).text()}")
+            out.push("with its run ID: ${look(port, Look { token: first.token.clone(), run_id: run_id.clone(), ..any.clone() }).text()}")
+            out.push("with another run ID: ${look(port, Look { token: first.token.clone(), run_id: "00000000-0000-0000-0000-000000000005", ..any.clone() }).text()}")
+            out.push("with no run ID that could be: ${look(port, Look { token: first.token.clone(), run_id: "x", ..any.clone() }).text()}")
+            out.push("with another workflow: ${look(port, Look { token: first.token.clone(), workflow_id: "$id-none", ..any.clone() }).text()}")
+            out.push("with no workflow: ${look(port, Look { token: first.token.clone(), workflow_id: "", ..any.clone() }).text()}")
+            out.push("no token that could be: ${look(port, Look { token: std.bytes.of_str("x"), ..any.clone() }).text()}")
+        },
+    }
+    [line.replace(run_id, "RUN").replace(id, "ID") for line in out]
+}
+
+/// All scenarios at once, each with a workflow whose ID begins with `prefix`.
+pub fn follow_all(port: u16, prefix: str) -> Vec<str> needs { temporal.Metrics, std.sys.Process, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { temporal.Error } {
+    scope {
+        let all = [fork { provide { temporal.Client.Live(target: "127.0.0.1:$port"), Idle.Real } { play_follow(port, name, "$prefix-$name")? } } for name in follow_names()]
+        let out: Vec<str> = []
+        let went: Vec<Result<Vec<str>, temporal.Error>> = []
+        for t in move all { went.push(t.join()) }
+        for i in 0..went.len() {
+            out.push(follow_names()[i].clone())
+            for line in went[i].clone()? { out.push("  $line") }
+        }
+        out
+    }
+}
+
+/// How many seconds a call waits for a run where nothing happens, if the client has
+/// more patience than the server.
+pub fn longest_follow(port: u16, id: str) -> u64 needs { temporal.Metrics, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { temporal.Error } {
+    provide { temporal.Client.Live(target: "127.0.0.1:$port") } { let _ = start_followed(id)? }
+    let first = look(port, Look { workflow_id: id.clone() })
+    (look(port, Look { workflow_id: id.clone(), token: first.token, patience_ms: 40_000 }).took_ms + 500) / 1_000
+}
+
+/// Three signals come between two small pages. What the client sees until the next one
+/// has come. That is apart from the scenarios, as ours does it better.
+pub fn signals_between_pages(port: u16, id: str) -> str needs { temporal.Metrics, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { temporal.Error } {
+    provide { temporal.Client.Live(target: "127.0.0.1:$port") } { let _ = start_followed(id)? }
+    let small = Look { workflow_id: id.clone(), size: 1 }
+    let first = look(port, small)
+    provide { temporal.Client.Live(target: "127.0.0.1:$port") } { for i in 1..4 { signal_live(id, "$i")? } }
+    let more = look_until(port, Look { token: first.token.clone(), ..small.clone() }, 5)
+    provide { temporal.Client.Live(target: "127.0.0.1:$port") } { signal_live(id, "4")? }
+    let last = look_until(port, Look { token: more.token.clone(), ..small.clone() }, 6)
+    "${first.text()} | ${more.text()} | ${last.text()}"
+}
