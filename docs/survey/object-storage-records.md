@@ -380,7 +380,37 @@ That is the reason for groups of many namespaces, and for splitting one off only
 - Load decides nothing. Servers even out the number of groups, and someone has to say which namespace gets its own.
 - Joining two groups, and removing one that is empty.
 - A list of all namespaces: each group only knows its own. A deleted one keeps its name in the directory.
-- Limits for each namespace. Within a group, one can take all of the server's time.
+- A limit on how many polls of a namespace wait, which Temporal has.
+
+## When things go wrong
+
+The simulations only find what we thought of. So `harness/bucket/drill.py` runs real servers while it does harm, and a checker in Rust, which shares no code with the server, writes down every answer that clients get. Afterwards it compares those with the histories and lists.
+
+*Measured* on one machine with MinIO, in 45 minutes with two servers: 1,692,559 answers and 711 faults, of 16 kinds and often two at once. No promise was broken. The faults were kills, stops, too little memory, clocks that are wrong by minutes or hours, servers that can't reach each other, groups that move, and a bucket that is cut off, silent, busy, full, late or slow, loses answers, or sends half of one or a wrong byte. Once nobody had an answer for 10.1 seconds. We don't know why yet.
+
+The checker finds servers that lie. Of six planted mistakes it found five, such as an answer before its write. The sixth only has a server do again what was done, which no client can see.
+
+What the drills broke, and what we changed:
+
+- **One wrong byte on its way** made a server give up its store. Now it reads again.
+- **A clock that was wrong for a moment** made timers late by as much, since they were set by it. The bucket says the time with each answer. When the machine's clock jumps, that counts.
+- **A group without its manifest** began as an empty one, and its first cleaning would have deleted all that was left. Now it refuses. So does a server whose bucket has groups and no directory.
+- **Deleting one object after the other** kept the memory from being written out. It is a job beside the others now, for a thousand objects at once. We hadn't seen it, as our added latency had left deletes out.
+- **A server that starts while the bucket has troubles** ended at once. It tries for half a minute.
+
+**What is damaged in the bucket stays with those who need it.** `damage.py` gives each kind of object a wrong byte, cuts it short or removes it. *Measured*: no read gave anything wrong, each failure named its object, and the other group noticed nothing. A damaged block in a large run fails the reads that need it. Without its manifest, the part of the log that is still needed, or a run that a start reads, a group doesn't open. Nothing repairs that yet, and there is no backup.
+
+**One namespace can't keep another from working.** Calls wait in a line for each, and a pass takes as many from each. When there is too much to do, only those are refused that take more than their part. Temporal's limits are there too: 2,400 requests and 10 lists a second. *Measured* with 30 new workflows a second in one namespace, and the same core for everything:
+
+| What the other namespace does | New workflows let in | p99 of a start |
+|---|---|---|
+| Nothing | all | 193 ms |
+| 600 new workflows a second, before | 12 of 30 | 292 ms |
+| The same, now | all | 240 ms |
+| 17,000 signals a second, before | 1 of 30 | 1,464 ms |
+| The same, now | all | 469 ms, or 337 with a second core |
+
+**Many open runs cost little.** *Measured* with S3 Standard's latency: after 200,000 workflows that stay open, a server starts in 0.8 to 0.9 seconds and takes some 60 MB. Nobody worked on them, and they had no timers.
 
 ## What we take, and what we leave
 
