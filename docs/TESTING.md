@@ -591,6 +591,7 @@ Each look is a query, and each step takes time to simulate. In the `each_*` func
 - A query is answered as by Temporal's server: with the state after all that the workflow has been told, and also once it has closed. While the workflow's tasks keep failing, or no worker is there, Temporal refuses a query, and it drops an update if the task fails that has it. The simulated client then asks again.
 - A signal that comes after the workflow has closed fails with `NotFound`. A test in which that can happen has to expect it. If `each_termination` or `each_cancellation` stopped the workflow, a late signal does nothing instead, since your client can't know of that. An update or `result()` still says what happened.
 - `h.handle.send_update(..)` doesn't wait, so several updates can be open at once. Ask its handle for the `result()` later. If the server loses the update, it is sent again.
+- A client can follow the workflow's history, with `temporal.Frontend.get_workflow_execution_history` and `wait_new_event`. It gets the events that there are at once, and each call with the token of the last answer waits for more, as on Temporal's server. That ends a wait after 20 seconds without events, and the client asks again. Here the wait goes on.
 - `temporal.Client.execute_update_with_start_workflow` can start the workflow that you test, if it is the client's first call and has the same workflow ID. See [below](#when-an-update-starts-the-workflow).
 - The client can't start a workflow in another way, and can't terminate, reset, describe or list workflows.
 
@@ -951,7 +952,7 @@ It has the same two tests of the checks, with the planted bugs in `deployment_bu
 
 `tests/waiting_calls_tests.blood` has clients wait over gRPC for a run that ends in each possible way: also by a reset, by its deletion, and with its namespace, whose name somebody takes again at once. Each has to hear of it in time. Another test counts how often the server reads the runs that are waited for while it does other work, rather than how long that takes. With the planted bug `ChangeUnnoticed` a client hears nothing until its time is up, and that has to be caught. All of this is done by clients that wait for the close event, and by clients that follow every event.
 
-`tests/follow_scenarios.blood` has what such a client sees, call by call: with each token before and after something happens, in small pages, as the run ends in each way, and as an SDK and as Temporal's CLI, which isn't shown events that aren't in history yet. A real server's answers are in `tests/fixtures/follow`, and ours has to give the same in memory and from a file. To record only these again, run `blood test tests --tag record -k "clients that follow"`.
+`tests/follow_scenarios.blood` has what such a client sees, call by call: with each token before and after something happens, in small pages, as the run ends in each way, and as an SDK and as Temporal's CLI, which isn't shown events that aren't in history yet. It also reads histories from their end. A real server's answers are in `tests/fixtures/follow`, and ours has to give the same in memory and from a file. To record only these again, run `blood test tests --tag record -k "clients that follow"`.
 
 ### Namespaces
 
