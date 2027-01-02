@@ -32,6 +32,10 @@ pub layer Payments.Live: Payments needs { temporal.Nexus } {
     }
     fn charge(order: Order) -> str fails { PaymentError, temporal.WorkflowOperation } {
         if order.how == "closed" { fail PaymentError.Closed }
+        // The shop's own workflow has the ID.
+        let options = temporal.StartWorkflowOptions { id: order.id.clone(), task_queue: temporal.Nexus.info().task_queue }
+        if order.how == "taken" { return temporal.Nexus.start_workflow(take_money_workflow, order, options) catch { temporal.WorkflowOperation.NotStarted { error } if error.already_started.is_some() => "${order.id} has it", _ => ? } }
+        if order.how == "collides" { temporal.Nexus.start_workflow(take_money_workflow, order, options)? }
         temporal.Nexus.start_workflow(take_money_workflow, order, id: if order.how == "twice" { "same" } else { "charge-${order.id}" }, task_queue: temporal.Nexus.info().task_queue)?
     }
     fn close_books() {}
@@ -41,7 +45,7 @@ pub layer Payments.Live: Payments needs { temporal.Nexus } {
     }
 }
 
-priv fn why(message: str, kind: str, o: Option<temporal.NexusOperationFailure>) -> str { "$kind: $message, handler error ${if o is .Some(x) { x.handler_error ?? "none" } else { "-" }}" }
+priv fn why(message: str, kind: str, o: Option<temporal.NexusOperationFailure>) -> str { "$kind: ${message.split(". WorkflowId")[0]}, handler error ${if o is .Some(x) { x.handler_error ?? "none" } else { "-" }}" }
 
 @derive(temporal.WorkflowFunction)
 pub fn shop(how: str) -> str needs { temporal.Workflow } fails { temporal.Suspend, temporal.Canceled } {
@@ -83,6 +87,8 @@ test "operations come out as their handlers say" {
             ("charge", "charged charge"),
             ("charge declined", "declined: 51"),
             ("closed", "closed"),
+            ("taken", "taken has it"),
+            ("collides", "NexusHandlerFailure: Workflow execution is already running, handler error INTERNAL"),
             ("charge slow", "canceled, \"stopped\""),
         ] {
             let h = temporal.Client.start_workflow(shop_workflow, how, id: how.clone(), task_queue: "q")?
@@ -92,6 +98,29 @@ test "operations come out as their handlers say" {
             std.test.assert_eq(how, h.result()?, said)
             assert temporal.replay(shop_workflow, temporal.server.whole_history(how)?) == .None
         }
+    }
+}
+
+test "many handlers at once hear each of their own workflow" {
+    provide { temporal.Worker.Live, std.tasks.PoolTasks, Payments.Live, Payments.Worker } {
+        let heard = scope {
+            let calls: Vec<std.tasks.Task<str, std.tasks.NoError>> = [fork {
+                let order = temporal.api.common.v1.Payload { metadata: [temporal.api.common.v1.Payload_MetadataEntry { key: "encoding", value: std.bytes.of_str("json/plain") }], data: std.bytes.of_str("{\"id\":\"$i\",\"how\":\"\"}") }
+                let call = temporal.internal.NexusCall { start: temporal.api.nexus.v1.StartOperationRequest { payload: .Some(order) } }
+                let outcome = temporal.Activities.operate("Payments/charge", call, { r => let _ = try std.tasks.sleep(std.time.millis(50)); .Err(temporal.Error { kind: .Internal, message: r.workflow_id.clone() }) })
+                if outcome is .Err(e) { e.message.clone() } else { "it was started" }
+            } for i in 0..100u64]
+            [t.join_ok() for t in move calls]
+        }
+        std.test.assert_eq("heard", heard, ["charge-$i" for i in 0..100u64])
+    }
+}
+
+test "a handler that no worker calls starts nothing" {
+    provide { temporal.Worker.Live, Payments.Live } {
+        let why = Payments.charge(Order { id: "a" }) catch { temporal.WorkflowOperation.NotStarted { error } => error.message.clone(), temporal.WorkflowOperation.Started(_) => "started", _ => "failed" }
+        std.test.assert_eq("why", why, "Nexus.start_workflow only works in a handler that a worker has called")
+        assert temporal.Nexus.info() == temporal.NexusInfo {}
     }
 }
 
@@ -223,7 +252,7 @@ test "one workflow can do several operations, and a call that is made twice star
         if temporal.internal.handle_workflow_task(w.workflows, first, "w") is .Completed(r) { let _ = temporal.Frontend.respond_workflow_task_completed(r)? }
         temporal.server.tick(std.sys.Clock.wall())?
         let call = temporal.Frontend.poll_nexus_task_queue(temporal.api.workflowservice.v1.PollNexusTaskQueueRequest { task_queue: temporal.internal.task_queue("q") })? ?? temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {}
-        let _ = temporal.internal.handle_nexus_task(w.nexus_services, call, "q", "w", std.sys.Clock.wall())
+        let _ = temporal.internal.handle_nexus_task(w.nexus_services, call, temporal.Frontend.temporal_namespace(), "q", "w", std.sys.Clock.wall(), { r => r.send() })
         let b = temporal.Client.start_workflow(joins_workflow, "Bob", id: "b", task_queue: "q")?
         temporal.tests.handlers_tests.work_through_time(w)?
         std.test.assert_eq("Ann", a.result()?, "opened by Ann")
@@ -242,7 +271,7 @@ test "a service or an operation that the worker doesn't have isn't found" {
         temporal.tests.NexusCalls.create_endpoint("shared", "q")?
         for (service_name, operation, said) in [("Shared", "join", "Unknown Nexus service \"Shared\""), ("Echo", "join", "Unknown Nexus operation \"join\"")] {
             let request = temporal.api.nexus.v1.Request { variant: .Some(.StartOperation(temporal.api.nexus.v1.StartOperationRequest { r#service: service_name.clone(), operation: operation.clone() })) }
-            let .Failed(r) = temporal.internal.handle_nexus_task([Echo.nexus_service()], temporal.api.workflowservice.v1.PollNexusTaskQueueResponse { request: .Some(request) }, "q", "w", temporal.internal.epoch()) else { std.test.fail_msg("it was done"); return }
+            let .Failed(r) = temporal.internal.handle_nexus_task([Echo.nexus_service()], temporal.api.workflowservice.v1.PollNexusTaskQueueResponse { request: .Some(request) }, "default", "q", "w", temporal.internal.epoch(), { r => r.send() }) else { std.test.fail_msg("it was done"); return }
             let f = temporal.Failure.from_wire(r.failure)
             std.test.assert_eq("message", f.message, said)
             assert r.failure is .Some(x) && x.failure_info is .Some(.NexusHandlerFailureInfo(i)) && i.r#type == "NOT_FOUND"

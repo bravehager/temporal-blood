@@ -1488,12 +1488,28 @@ provide { temporal.Host, temporal.Client.Live(options), Payments.Live, Payments.
 }
 ```
 
-`temporal.Nexus.start_workflow` always raises `WorkflowOperation`, as the result comes
-later, and the worker then starts the workflow. So the handler has the type of the
-result, and a handler in a test can just return one. However the workflow ends, the
-operation ends the same way, and canceling the operation cancels the workflow. Choose
-the ID by what the operation is for, and never the same for two operations, unless
+`temporal.Nexus.start_workflow` starts the workflow, through the worker's own client.
+It then raises `WorkflowOperation.Started`, as the result comes later. So the handler has
+the type of the result, and a handler in a test can just return one. However the workflow
+ends, the operation ends the same way, and canceling the operation cancels the workflow.
+Choose the ID by what the operation is for, and never the same for two operations, unless
 one workflow is to do both: then pass `id_conflict_policy: .UseExisting`.
+
+If the server doesn't start the workflow, `start_workflow` raises
+`WorkflowOperation.NotStarted`. Without a `catch`, the caller's server makes the call
+again or not, by what went wrong. A handler can also answer something else:
+
+```blood
+fn charge(order: str) -> str fails { temporal.WorkflowOperation } {
+    temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: "payments") catch {
+        temporal.WorkflowOperation.NotStarted { error } if error.already_started.is_some() => "$order is being charged",
+        _ => ?,
+    }
+}
+```
+
+Call it in the handler itself, not in a task that the handler forks: the worker knows a
+call by the task that does it. That goes for `temporal.Nexus.info()` too.
 
 What a handler raises says what becomes of the operation:
 

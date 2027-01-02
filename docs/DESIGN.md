@@ -322,9 +322,9 @@ An activity without heartbeats hears of a cancellation by a [worker command](DEF
 
 [`nexus_worker.blood`](../pkg/temporal/nexus_worker.blood) polls for them, with the same desk as [polls that come and go](#polls-that-come-and-go), and [`nexus_handlers.blood`](../pkg/temporal/nexus_handlers.blood) does one without waiting or polling. The handlers are behind `temporal.Activities`, which has an operation for them with a default. So programs and tests without Nexus provide nothing new.
 
-- A call takes one thread. Nobody oversees it: the server gives up after ten seconds at most, and an answer that comes later is refused, which the worker only logs at debug level.
+- A call takes two threads, one of which only waits. Nobody oversees it: the server gives up after ten seconds at most, and an answer that comes later is refused, which the worker only logs at debug level.
 - The worker's tuner leaves their number alone.
-- A handler that wants a workflow only says so. `begin_nexus_task` gives the request to start it, and the worker sends that. So a handler needs no server, and `simulate` can lose the start alone.
+- A handler needs only `temporal.Nexus` to start a workflow, and no client. Its layer was made before the worker ran, so it can't hold the worker's `Frontend`. Instead each call runs in a task of its own, and the worker waits beside it and starts what the handler asks for (`internal.handle_apart`). The test functions do the same with the server that they simulate. So the workflow starts where the code says, the handler hears how that went, and `simulate` can lose the start alone. This is why `Payments.Worker` needs `std.tasks.Tasks`, which a worker has anyway.
 - An operation that a workflow does has a token with the namespace and the workflow's ID, as the other SDKs write it. A call to cancel has only that token, so any worker of the queue can cancel the workflow.
 - The workflow is started with the call's request ID, so that a second call finds it, and with the callback that the call has. The server uses that to report the end to the caller.
 
