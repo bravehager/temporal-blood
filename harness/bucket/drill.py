@@ -249,6 +249,7 @@ def main():
     p.add_argument("--mistake", default="", help="one that the servers make (harness/bucket/server.blood), which the checker has to find")
     p.add_argument("--most-puts", type=int, default=1 << 50)
     p.add_argument("--most-bytes", type=int, default=1 << 60)
+    p.add_argument("--poison", action="store_true", help="a client asks again and again for what crashes a server that makes the mistake `trap`")
     p.add_argument("--single", action="store_true", help="never two faults at once")
     p.add_argument("--keep", action="store_true", help="leave the servers' logs, and the bucket")
     a = p.parse_args()
@@ -320,6 +321,8 @@ def play(a, kinds, servers, others, buckets, doors, on_loop):
     # It has to have its connections first.
     time.sleep(3)
     begun, counts = time.time() - 3, collections.Counter()
+    if a.poison:
+        others.append(subprocess.Popen(["bash", "-c", f"while true; do for p in {' '.join(str(s.port) for s in servers)}; do timeout 2 {RUST} start 127.0.0.1:$p q poison-$RANDOM; sleep 0.2; done; done"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True))
     # Each kind once before any comes again.
     plan = []
     while kinds and time.time() < begun + a.seconds - a.every and audit.poll() is None:
