@@ -48,7 +48,18 @@ flowchart TB
 - **Advice may:** "shard 7 will have a task for queue `orders`".
 - **An answer that changes nothing waits for an object that was begun after the question.** A server that stood still for a minute would otherwise answer from a past that others have left behind. Under load it shares the next object. A server at rest writes an empty one. Temporal's query and describe have that gap. Here they don't.
 
-**Where it is** is a setting. *S3 Standard*: one PUT, a median of 28 ms *(reported)*. *Three zones*: the object goes to three S3 Express buckets, and two have to answer, in some 7 ms *(assumed from reported times of one zone)*. Up to 168 KB that is also cheaper. Each slow PUT is sent a second time, as about one in 8,000 takes seconds *(reported, for another store)*. Each object has its writer's mark, so that a writer knows its own. An object goes at once if none is on its way, and else gathers for 20 ms on Standard, 5 in three zones.
+**Where it is** is a setting. *S3 Standard*: one PUT, a median of 28 ms *(reported)*. *Three zones*: the object goes to three S3 Express buckets, and two have to answer, in some 7 ms *(assumed from reported times of one zone)*. Up to 168 KB that is also cheaper. Each slow PUT is sent a second time, as about one in 8,000 takes seconds *(reported, for another store)*. Each object has its writer's mark, so that a writer knows its own.
+
+**How long an object gathers.** It goes at once if none is on its way. Else it waits for about a third of what a write takes, 10 ms on Standard and 2 in three zones, and at most four are on their way at once. A server that has all it can do doesn't wait at all. Tried on today's server with S3 Standard's latency, ten activities in turn, two runs each *(measured)*:
+
+| A write waits | 1 workflow a second | 10 a second | PUTs a second at 10 |
+|---|---|---|---|
+| not at all, as today | 0.90 s | 1.44 s | 69 |
+| 20 ms, always | 1.36 s | 1.38 s | 22 |
+| **10 ms, while another is on its way** | **0.92 s** | **1.24 s** | **41** |
+| 20 ms, while another is on its way | 0.95 s | 1.40 s | 35 |
+
+With S3 Express's latency the same 10 ms made it 0.38 s instead of 0.26, hence a part of the write's time and no fixed number. On a server at its limit they doubled or tripled the 99th percentile of a start, from some 260 ms to 500 and 790. We can't explain that, and our model doesn't show it.
 
 **How it ends.** Who wants a server's shards *seals* its log: it creates a seal at the first free number, in two of three zones. An entry that it finds in only one zone counts. Then it writes what isn't in files yet as a file, for those shards that the map still gives to this log, and replaces the map: this log is over, and its shards belong to these servers. From then on the old server can save nothing, as it would need that number, whether it is dead or only slow. Two can do this at once, and the map takes one. Seals are kept for ever. Nobody can be given a shard for a log that is over. And a zone that lost its data and comes back empty has no vote on logs that began before.
 
@@ -111,11 +122,11 @@ sequenceDiagram
 
 | Ten activities in turn, median / 99th, s | Today, S3 Standard's latency, *measured* | The same, *modeled* | This design on Standard, *modeled* | In three zones, *modeled* |
 |---|---|---|---|---|
-| One workflow alone | 0.90 / 1.07 | 0.86 / 1.28 | 0.91 / 1.25 | 0.28 / 0.29 |
-| 10 a second | 1.68 / 2.16 | 1.56 / 1.91 | 1.2 / 1.4 | 0.35 / 0.38 |
+| One workflow alone | 0.90 / 1.07 | 0.86 / 1.28 | 0.91 / 1.12 | 0.28 / 0.29 |
+| 10 a second | 1.68 / 2.16 | 1.56 / 1.91 | 1.1 / 1.3 | 0.32 / 0.33 |
 | A server at its limit, objects of 1 MB | | | 2.1 | 0.5 |
 
-Temporal on a database of 5 ms takes some 0.4 *(modeled)*. All have 0.13 s for server and worker in them *(measured)*. Each measurement is one run of 15 to 25 s with a worker on the Rust SDK. The model is in [designs.py](../harness/bucket/designs.py). Today's server sends up to four objects with no window, so each often waits for three others. The window alone would bring it from 1.56 to 1.28 s, with half the PUTs *(modeled)*.
+Temporal on a database of 5 ms takes some 0.4 *(modeled)*. All have 0.13 s for server and worker in them *(measured)*. Each measurement is one run of 15 to 25 s with a worker on the Rust SDK. The model is in [designs.py](../harness/bucket/designs.py). Today's server sends up to four objects without waiting, so each often waits for three others.
 
 ## Task queues: the work stays, the polls move
 
@@ -167,7 +178,7 @@ A merge in a shard puts closed runs into files by day of closing. Then it passes
 | is on | 1 server | 2 to 12 | 16 to 100 |
 | A poll asks | 1 home, 1 shard | the same | the same, or 1 of several homes |
 | A list or a count asks | 1 server | each of them once | each of them once |
-| and takes, median, Standard / three zones *(modeled)* | 45 / 10 ms | | 132 / 15 ms at 100 servers, as the slowest decides |
+| and takes, median, Standard / three zones *(modeled)* | 41 / 9 ms | | 130 / 12 ms at 100 servers, as the slowest decides |
 | and of the archive | the newest files. For a count the footers of all, which are in memory | the same | the same |
 | One customer of 100,000 in a billion closed runs, nothing in memory *(modeled)* | | 220 GETs, 0.14 s | the same |
 
@@ -241,9 +252,9 @@ The *planner* is the living server with the lowest log number. It needs no elect
 | Workflows a second, 10 activities each, 16 cores a server, 60% busy *(modeled)* | 800 | 1,600, and one may fail | 80,000 |
 | Shards, 4 for each core | 64 | 192 | 6,400 |
 | The map, 150 bytes for each *(assumed)* | 10 KB | 30 KB | 1 MB |
-| Log, S3 Standard, 20 ms, at that load, a month | $650 | $2,000 | $65,000 |
+| Log, S3 Standard, at that load, a month | $830 | $2,500 | $83,000 |
 
-**With little to do, few write.** A log costs nearly the same whether it is full or not. So one server writes until it is 60% busy, and the others stand by. At 10 workflows a second that is $592 a month instead of $1,470 *(modeled)*. The price: if that one dies, all wait until it is replaced, 1.5 to 5 s. Who would rather lose a third sets a least number of writers.
+**With little to do, few write.** A log costs nearly the same whether it is full or not. So one server writes until it is 60% busy, and the others stand by. At 10 workflows a second that is $575 a month instead of $1,460 *(modeled)*. The price: if that one dies, all wait until it is replaced, 1.5 to 5 s. Who would rather lose a third sets a least number of writers.
 
 **A log for each process, not for each core.** At what 16 cores make, 35,000 commits a second, one log keeps up *(modeled)*. A log for each core would cost 16 times as much, and bring little on S3 Standard and nothing in three zones. Who wants a crash to take less along runs two processes on a machine.
 
@@ -314,17 +325,17 @@ That costs two deaths, or up to four while servers are still telling each other,
 
 A month, S3's prices in us-east-1, workflows of 10 activities *(all modeled, [designs.py](../harness/bucket/designs.py))*. In brackets with merges, traffic between zones and servers:
 
-| Workflows a second | Servers that write | S3 Standard, 20 ms | Three zones, 5 ms | Three zones, 20 ms |
+| Workflows a second | Servers that write | S3 Standard, 10 ms | Three zones, 2 ms | Three zones, 20 ms |
 |---|---|---|---|---|
-| 1 | 1 of 3 | $306 ($491) | $319 ($504) | $209 ($394) |
-| 10 | 1 of 3 | $592 ($790) | $1,237 ($1,434) | $415 ($612) |
-| 100 | 1 of 3 | $653 ($975) | $1,845 ($2,166) | $575 ($896) |
-| 100 | 3 | $1,916 ($2,237) | $4,851 ($5,172) | $1,431 ($1,752) |
-| 10,000 | 12 | $7,920 ($27,456) | $34,579 ($54,114) | $18,558 ($38,093) |
+| 1 | 1 of 3 | $248 ($433) | $197 ($383) | $193 ($378) |
+| 10 | 1 of 3 | $575 ($773) | $1,344 ($1,542) | $1,110 ($1,307) |
+| 100 | 1 of 3 | $890 ($1,212) | $2,229 ($2,551) | $1,355 ($1,677) |
+| 100 | 3 | $2,009 ($2,330) | $5,595 ($5,916) | $3,864 ($4,185) |
+| 10,000 | 12 | $9,944 ($29,479) | $43,238 ($62,773) | $22,057 ($41,592) |
 
-- **One write**, median / 99th percentile in ms. Today's server, with Standard's latency and 10 clients: 59 to 70 / 160 to 270 *(measured)*. This design *(modeled)*: Standard 31 / 130 alone, 45 / 127 under load, 91 / 158 at the limit. Three zones 7 / 11, 10 / 15 and 17 / 26.
+- **One write**, median / 99th percentile in ms. Today's server, with Standard's latency and 10 clients: 59 to 70 / 160 to 270 *(measured)*. This design *(modeled)*: Standard 31 / 130 alone, 41 / 119 under load, 90 / 171 at the limit. Three zones 7 / 10, 9 / 12 and 17 / 25.
 - **A billion closed runs** of 11 KB: $125 a month, $90 of it for histories and $34 for their states, whose 1.5 KB are assumed. Encrypted payloads hardly shrink, and then it is some $300.
-- zstd on the log takes a quarter off at the top in three zones.
+- zstd on the log takes a fifth off at the top in three zones.
 - At the top the log isn't the largest part. Traffic between zones is $12,000, and each GET that every workflow makes is $10,400. So a timer of a closed run must never read anything: its row goes with the close.
 - **A small Postgres is cheaper** below some 10 workflows a second. What we offer there is nothing to run.
 
@@ -340,7 +351,7 @@ A month, S3's prices in us-east-1, workflows of 10 activities *(all modeled, [de
 
 | Objection | Our answer |
 |---|---|
-| "One slow PUT holds up everyone on the server" | Yes, and it is in all numbers here. With a second try the 99th percentile is 15 ms in three zones and some 130 on Standard *(modeled)*. Waiting only for one's own shard would save some 7 ms of 45 on Standard, and 1 in three zones. Payloads above 256 KB go beside the log |
+| "One slow PUT holds up everyone on the server" | Yes, and it is in all numbers here. With a second try the 99th percentile is 12 ms in three zones and some 120 on Standard *(modeled)*. Waiting only for one's own shard would save some 7 ms of 41 on Standard, and 1 in three zones. Payloads above 256 KB go beside the log |
 | "A crash takes 64 shards along" | To all other servers at once, within seconds. Smaller processes cost a log each. A history host takes its shards along too. What kills twice [gets a process of its own](#when-things-go-wrong) |
 | "The home is a single point" | For seconds, as a partition is, until its server's log is sealed. It has nothing that the shards don't have |
 | "Your index isn't Elasticsearch" | No. It answers what the UI, the server and the SDKs ask, exactly and at once. For texts with ranks we'd offer a stream of records |
@@ -355,7 +366,7 @@ The first three were worked out beside this one, and all attacked by three revie
 
 | | What it is | Why not |
 |---|---|---|
-| **A log for each group** of namespaces, as today | Each group has a log, a manifest and a core | Sound, and the safest to build. But cost follows groups: 20 medium ones at 100 workflows a second are $10,700 against $1,900 or less, and 10,000 a second need 120 logs. What is good in it, we keep |
+| **A log for each group** of namespaces, as today | Each group has a log, a manifest and a core | Sound, and the safest to build. But cost follows groups: 20 medium ones at 100 workflows a second are $10,800 against $2,000 or less, and 10,000 a second need 120 logs. What is good in it, we keep |
 | **One log for all, servers without state**, as WarpStream and Aurora DSQL | Anyone writes, and a sequencer checks versions afterwards | Two durable steps for each commit, and nobody can go on from a step that may still be refused: 10 activities take 0.9 to 3.7 s. Timers and queues need owners again. We keep: anyone may read what is finished |
 | **An open table as the base**, as Iceberg | State, history and tasks are tables | A commit takes 0.6 s, and 10 activities 25. Every faster version has a log in front. We keep: closed runs as a table, cut by time |
 | **Queues and search with owners of their own**, as Temporal | Shards of their own for both | It brings back the queues in between, and with them lag, doubles and repairs |
@@ -370,7 +381,7 @@ Each step is a server that runs, and that is tested by itself: by the drill with
 | 2 | **Time**: two of three witnesses, and nothing else into the log | A wrong clock does no harm, also later |
 | 3 | **Silence**: only who saves may judge, and a refused connection is a hint if two are refused. Today each goes by its own view alone | A stall of S3 moves nothing, and a break between two servers neither |
 | 4 | **Damage**: two checkpoints, a mark for a bucket in use, a command that builds the directory and manifests anew, and timers made again from the states of runs | One bad manifest or fresh run no longer closes a group. A part for each shard in the log comes with 8b |
-| 5 | **The log's rules**: a window, a second try, a mark in each object, reads and refusals that wait for a fresh object. 256 MB of memory, several merges, the smallest first | At 10 workflows a second a fifth less time and half the PUTs *(modeled)*, and invariant 7 without a gap |
+| 5 | **The log's rules**: a short wait while another object is on its way, a second try, a mark in each object, reads and refusals that wait for a fresh object. 256 MB of memory, several merges, the smallest first | At 10 workflows a second 14% less time and 40% fewer PUTs *(measured for the wait alone)*, and invariant 7 without a gap |
 | 6 | **The order of keys**: hash behind the namespace, kind, term, failover version, IDs for attributes | The steps after it don't change it again |
 | 7 | **Index and columns in the files of runs.** Schedules and open state machines leave memory | Search without all filters in memory. We aim at 50 million runs a namespace, to be tested |
 | 8a | **Slices and the sweep** inside today's groups, in place of lending | Splitting off a namespace is a list. Looking into a bucket without a server, restoring, the check for runs that stand still |
@@ -379,7 +390,7 @@ Each step is a server that runs, and that is tested by itself: by the drill with
 | 9 | **Tasks stay with their runs**, and homes, one for each queue at first | Namespaces over several servers |
 | 10 | **Cut, join and move by load** | Scaling by itself |
 | 11 | **The archive**: closed runs by time, in Parquet. Then publishing it | A billion closed runs |
-| 12 | **Three zones** for the log | 10 ms instead of 45 |
+| 12 | **Three zones** for the log | 9 ms instead of 41 *(modeled)* |
 | 13 | **Formats are frozen** | The first user |
 
 Steps 1 to 4 are wanted whatever becomes of the rest. Step 12 can come any time after 5, and 7 after 6. Who needs neither large namespaces nor a billion runs can be served after 8b: then 9 to 11 come later, and only their keys must be right before 13. The first users should be teams with many small namespaces and a Postgres that they'd rather not run. Not a queue with 20,000 tasks a second, and nobody who needs two regions.
@@ -393,6 +404,7 @@ These can change the design, and are cheap to find out:
 3. **The time from killing a server to the last shard that answers**, at 100 workflows a second, and from one shard to 64 when a load jumps. *With steps 8 and 10.*
 4. **How real payloads shrink**, and what an index of 50 attributes takes.
 5. **Whether memory is written out and merged as fast as modeled.** One connection to S3 with 80 MB a second and a core that merges 300 are *assumed*. *With step 5, on today's server.*
+6. **Why waiting makes starts slower on a server at its limit.** *With step 5.*
 
 And some things are only described here and not worked out: a map in parts, more than one list for a namespace's archive, and copying what people set for a queue to all shards.
 
