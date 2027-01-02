@@ -66,7 +66,7 @@ def log_cost(workflows, logs, window, log, times=1):
 def rest(workflows, servers):
     """Merges, checkpoints and cold reads, then traffic between zones, then servers."""
     n = workflows * MONTH
-    checkpoints = servers * max(1 / 30, workflows * KB / servers / 65536) * 6 * MONTH
+    checkpoints = servers * max(1 / 30, workflows * KB / servers / 262144) * 6 * MONTH
     bucket = (n * BACKGROUND_KB / PART_KB + checkpoints) * PUT + n * (READ_KB / PART_KB + COLD_GETS) * GET
     return bucket, n * BETWEEN_KB / 1e6 * ZONES_GB, servers * (LARGE if workflows > 1000 else SMALL)
 
@@ -95,7 +95,7 @@ print("\nWhat is in the brackets besides the log: " + "; ".join("{:,}: merges an
 print("C would pay next to nothing for its log. It has no row, as it takes too long (below).")
 
 
-def line(rate, waits, draw, window, most, eager=False, seconds=40, seed=1, server=6):
+def line(rate, waits, draw, window, most, eager=False, seconds=40, seed=1, server=6, every=False):
     """Workflows that each wait for the log `waits` times in turn, and share one log. At
     most `most` objects are on their way, and one counts once all before it are there.
     With `eager`, an object goes at once if none is on its way. `server` is what server
@@ -137,6 +137,8 @@ def line(rate, waits, draw, window, most, eager=False, seconds=40, seed=1, serve
             gathers, flight = [], flight + 1
             push(now + draw(r), "there", o)
     one.sort(), all_.sort()
+    if every:
+        return one
     at = lambda v: (v[len(v) // 2], v[len(v) * 99 // 100])
     return at(one), at(all_), len(objects) / len(all_)
 
@@ -153,7 +155,7 @@ for rate, name, time, puts in MEASURED:
     _, chain, objects = line(rate, WAITS, TODAY, 0, 4)
     print(f"| {name} | {time} | {chain[0]:,.0f} / {chain[1]:,.0f} | {puts} | {objects:.1f} |")
 
-print("\nUntil one write counts, and a workflow with 10 activities (server and worker take 6 ms a step), ms: median / 99th\n")
+print("\nUntil one write counts, and a workflow with 10 activities (server and worker take 132 ms of it), ms: median / 99th\n")
 print("| | Alone: one write | 10 activities | 100 a second: one write | 10 activities |\n|---|---|---|---|---|")
 show = lambda v: f"{v[0]:,.0f} / {v[1]:,.0f}"
 for name, window, log, waits in (
@@ -163,7 +165,7 @@ for name, window, log, waits in (
 ):
     cells = []
     for rate in (0.2, 100):
-        one, chain, _ = line(rate, waits, lambda r: save(r, log), window, 64, True)
+        one, chain, _ = line(rate, waits, lambda r: save(r, log), window, 64, True, server=6 * WAITS / waits)
         cells += [show(one), show(chain)]
     print(f"| {name} | " + " | ".join(cells) + " |")
 for name, window, log, waits, rounds in (
@@ -178,8 +180,10 @@ for name, window, log, waits, rounds in (
         one = lambda r: r.random() * window + sum(save(r, log) for _ in range(rounds))
     else:
         one = lambda r: sum(r.random() * window + save(r, log) for _ in range(rounds))
-    chain = quantiles(lambda r: sum(6 + one(r) for _ in range(ACTIVITIES * waits + 2)), 2000)
+    chain = quantiles(lambda r: 6 * WAITS + sum(one(r) for _ in range(ACTIVITIES * waits + 2)), 2000)
     print(f"| {name} | {show(quantiles(one))} | {show(chain)} | | |")
+slow = lambda log, window: (lambda v: v[int(len(v) * 0.5 ** 0.01)])(line(100, WAITS, lambda r: save(r, log), window, 64, True, every=True))
+print("\nA list that asks 100 servers, median: Standard {:.0f}, three zones {:.0f}.".format(slow("standard", 20), slow("zones", 5)))
 full = lambda log, window: line(1000, 4, lambda r: save(r, log, 1.0), window, 64, True, 5)[0]
 print("\nWith objects of 1 MB, as at 35,000 commits a second on a server: Standard {:.0f} / {:.0f}, three zones {:.0f} / {:.0f}.".format(*full("standard", 20), *full("zones", 5)))
 

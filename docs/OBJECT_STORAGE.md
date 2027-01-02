@@ -1,8 +1,8 @@
 # A Temporal server on object storage
 
-A design for a Temporal server whose only storage is a bucket: state, history, queues, timers and search, with nothing beside it. For readers who know Temporal. It takes some twenty minutes, without the last two sections, which are for looking up.
+A design for a Temporal server whose only storage is a bucket: state, history, queues, timers and search, with nothing beside it. For readers who know Temporal. It takes half an hour. The last two sections are for looking up.
 
-It rests on [a model of Temporal's server](survey/temporal-model.md), whose 27 invariants are cited here by number, and on [what others do](survey/object-storage-systems.md). Part of it exists in [our server on a bucket](survey/object-storage-records.md), and [the way there](#from-todays-code) says what is new. [Words](#words) at the end has the few names that we use. Numbers are *measured*, *simulated* (a model without real bytes), *calculated*, *assumed*, or *reported* by others. Nothing has run on S3 itself.
+It rests on [a model of Temporal's server](survey/temporal-model.md), whose 27 invariants are cited here by number, and on [what others do](survey/object-storage-systems.md). Part of it exists in [our server on a bucket](survey/object-storage-records.md), and [the way there](#from-todays-code) says what is new. [Words](#words) at the end has the few names that we use. Numbers are *measured* on today's server or its parts, *modeled* (by a program or by arithmetic, for a server that doesn't exist yet), *assumed*, or *reported* by others. **Only what is called measured has been.** Nothing has run on S3 itself: S3's latency was added to each request of a local store.
 
 ## In short
 
@@ -48,15 +48,17 @@ flowchart TB
 - **Advice may:** "shard 7 will have a task for queue `orders`".
 - **An answer that changes nothing waits for an object that was begun after the question.** A server that stood still for a minute would otherwise answer from a past that others have left behind. Under load it shares the next object. A server at rest writes an empty one. Temporal's query and describe have that gap. Here they don't.
 
-**Where it is** is a setting. *S3 Standard*: one PUT, a median of 28 ms *(reported)*. *Three zones*: the object goes to three S3 Express buckets, and two have to answer, in some 7 ms *(assumed from reported times of one zone)*. Up to 168 KB that is also cheaper. Each slow PUT is sent a second time, as about one in 8,000 takes seconds *(reported, for another store)*. Each object has its writer's mark, so that a writer knows its own.
+**Where it is** is a setting. *S3 Standard*: one PUT, a median of 28 ms *(reported)*. *Three zones*: the object goes to three S3 Express buckets, and two have to answer, in some 7 ms *(assumed from reported times of one zone)*. Up to 168 KB that is also cheaper. Each slow PUT is sent a second time, as about one in 8,000 takes seconds *(reported, for another store)*. Each object has its writer's mark, so that a writer knows its own. An object goes at once if none is on its way, and else gathers for 20 ms on Standard, 5 in three zones.
 
 **How it ends.** Who wants a server's shards *seals* its log: it creates a seal at the first free number, in two of three zones. An entry that it finds in only one zone counts. Then it writes what isn't in files yet as a file, for those shards that the map still gives to this log, and replaces the map: this log is over, and its shards belong to these servers. From then on the old server can save nothing, as it would need that number, whether it is dead or only slow. Two can do this at once, and the map takes one. Seals are kept for ever. Nobody can be given a shard for a log that is over. And a zone that lost its data and comes back empty has no vote on logs that began before.
 
-**How it stays short.** Every 64 MB of log, 500 objects or 30 seconds the server writes out its memory, one file for each view and all shards, and then a *checkpoint*: the lists of its shards. Only then the log before that is deleted. If the next one is due before this one is done, new work waits.
+**How it stays short.** Every 256 MB of log, 2,000 objects or 30 seconds the server writes out its memory, one file for each view and all shards, and then a *checkpoint*: the lists of its shards. The log before the *last but one* is then deleted, a thousand objects in a request and beside all other work. If the next one is due before this one is done, new work waits.
+
+At 800 workflows a second that is every 6 s. Merges then write 28 MB/s, four at a time with the smallest first, and no view of the server has more than 13 files, or 18 at twice the load *(modeled, [bytes_sim.py](../harness/bucket/bytes_sim.py), with the sizes of real rows)*. A filter in memory for each file spares a read nearly all of them. With 64 MB and one merge at a time it is a checkpoint every 1.4 s, and up to 87 files. And if objects are deleted one by one, a million wait after half an hour, or the server stands still if memory waits for that.
 
 **Garbage is looked for, not counted.** A sweep lists the files, reads the map, the checkpoints, and the map again. What none of them names goes, unless its writer hasn't said that it is done with it. It goes to a list first, and really after 7 days. For as long, a map and the checkpoints of each hour are kept. So yesterday can come back, for all or for one namespace beside the live one, as lists.
 
-*Simulated*, in [fence_sim.py](../harness/bucket/fence_sim.py): shards that are cut, joined and moved, servers that die and stand still, sweepers that sleep, zones that go away and one that loses everything. 18,000 worlds pass, with some 11,000 cuts and 2,700 joins. It finds 25 planted mistakes. It also found one in our first sketch that we hadn't planted, and a reviewer who extended it found eight more gaps. These rules have the repairs for all of them.
+*Modeled*, in [fence_sim.py](../harness/bucket/fence_sim.py): shards that are cut, joined and moved, servers that die and stand still, sweepers that sleep, zones that go away and one that loses everything. 18,000 worlds pass, with some 11,000 cuts and 2,700 joins. It finds 25 planted mistakes. It and a reviewer who extended it found nine gaps in our first sketch. These rules have the repairs.
 
 ## Keys and views
 
@@ -105,7 +107,15 @@ sequenceDiagram
 | **Query** | nothing, or an empty object if the server is at rest | 1 |
 | **History of a run closed last month** | the record by ID, the file's index, one page of some 58 KB *(measured)* | 2 to 3 GETs in turn |
 
-Ten activities in turn take 0.2 s in three zones and 0.9 on S3 Standard. Temporal on a database of 5 ms takes some 0.27 *(calculated, [designs.py](../harness/bucket/designs.py), without workers and without the 1 to 2 ms between two servers)*.
+**Two objects for an activity is what today's server does**: a workflow alone with 10 activities makes 24 PUTs, and one with 20 makes 45 *(measured)*. What it waits for is more than its own PUT, since an object counts only once those before it are there:
+
+| Ten activities in turn, median / 99th, s | Today, S3 Standard's latency, *measured* | The same, *modeled* | This design on Standard, *modeled* | In three zones, *modeled* |
+|---|---|---|---|---|
+| One workflow alone | 0.90 / 1.07 | 0.86 / 1.28 | 0.91 / 1.25 | 0.28 / 0.29 |
+| 10 a second | 1.68 / 2.16 | 1.56 / 1.91 | 1.2 / 1.4 | 0.35 / 0.38 |
+| A server at its limit, objects of 1 MB | | | 2.1 | 0.5 |
+
+Temporal on a database of 5 ms takes some 0.4 *(modeled)*. All have 0.13 s for server and worker in them *(measured)*. Each measurement is one run of 15 to 25 s with a worker on the Rust SDK. The model is in [designs.py](../harness/bucket/designs.py). Today's server sends up to four objects with no window, so each often waits for three others. The window alone would bring it from 1.56 to 1.28 s, with half the PUTs *(modeled)*.
 
 ## Task queues: the work stays, the polls move
 
@@ -117,7 +127,7 @@ In Temporal a task goes from history to matching, and into a second table if nob
 - The home offers a poll to the shard with the best task, and to no second one until that has answered. The shard takes the task, saves the start, and says with its answer what it has left. Asked again for the same poll, it gives the same start (19).
 - **However many shards a namespace has, a poll asks the home and one shard**, and one more if the task was just gone.
 
-**A queue that is too much for one home gets several.** One home costs some 7 messages for each task *(calculated)*. We assume that it does 10,000 to 20,000 tasks a second, and haven't measured it. Above that the queue's record says how many homes there are. Each shard tells one of them, and each poll waits at one. **To another home, a home looks like a shard:** it says what its shards have beyond its own polls, and takes an offered poll or sends it back. So a poll never waits at one home while another has work, and there is no second mechanism.
+**A queue that is too much for one home gets several.** One home costs some 7 messages for each task *(modeled)*. That it does 10,000 to 20,000 tasks a second is *assumed*. Above that the queue's record says how many homes there are. Each shard tells one of them, and each poll waits at one. **To another home, a home looks like a shard:** it says what its shards have beyond its own polls, and takes an offered poll or sends it back. So a poll never waits at one home while another has work, and there is no second mechanism.
 
 | | How it holds across shards | With several homes |
 |---|---|---|
@@ -128,15 +138,15 @@ In Temporal a task goes from history to matching, and into a second table if nob
 | Versions | A shard tells how many tasks are pinned to a version. The others are routed when they go out | The same |
 | Speculative tasks, queries, Nexus tasks | Messages to the home, in memory, and lost with it. As today | The same |
 
-*Simulated* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. 24,000 worlds pass. It finds 13 planted mistakes, the rarest only after 3,000 worlds with four homes. It also found five in our own first versions of these rules. Rates, versions and sticky queues aren't in it.
+*Modeled* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. 24,000 worlds pass. It finds 13 planted mistakes, the rarest only after 3,000 worlds with four homes. Rates, versions and sticky queues aren't in it.
 
 ### Fairness
 
 Temporal gives each task a *pass* when it is stored, so each partition counts for itself. Here the home counts when a poll comes: of the keys that have tasks, the one goes next that has had the least for its weight. A key that comes back starts where the others are, and a new home starts all at the same. Nothing of it is stored, and a weight that is changed counts at once for tasks that already wait.
 
-For that a shard tells how many tasks it has *of each key*. To send all keys each time would be too much. So it sends those that have changed since what the home has confirmed, and for each the number that there is now, which may be 0, and not the difference. A lost or late message still does no harm. Above 1,000 keys those that no weight is set for share 4,096 places by their hash, as in Temporal keys can share a counter.
+For that a shard tells how many tasks it has *of each key*. It sends only those that have changed since what the home has confirmed, and for each the number that there is now, and not the difference. A lost or late message still does no harm. Above 1,000 keys those that no weight is set for share 4,096 places by their hash, as in Temporal keys can share a counter.
 
-*Simulated* in [fair_sim.py](../harness/bucket/fair_sim.py): one tenant has 10,000 tasks over 400 shards, then 100 tenants come with 5 each. All of theirs have gone out after 504 tasks. With 4 partitions as in Temporal it is 519, if each shard counted 1,299, and with the oldest first 10,499. Three planted mistakes in the messages are found.
+*Modeled* in [fair_sim.py](../harness/bucket/fair_sim.py): one tenant has 10,000 tasks over 400 shards, then 100 tenants come with 5 each. All of theirs have gone out after 504 tasks. With 4 partitions as in Temporal it is 519, if each shard counted 1,299, and with the oldest first 10,499. Three planted mistakes in the messages are found.
 
 ## Search
 
@@ -157,11 +167,11 @@ A merge in a shard puts closed runs into files by day of closing. Then it passes
 | is on | 1 server | 2 to 12 | 16 to 100 |
 | A poll asks | 1 home, 1 shard | the same | the same, or 1 of several homes |
 | A list or a count asks | 1 server | each of them once | each of them once |
-| and takes, median, Standard / three zones *(simulated)* | 38 / 9 ms | | 118 / 14 ms at 100 servers, as the slowest decides |
+| and takes, median, Standard / three zones *(modeled)* | 45 / 10 ms | | 132 / 15 ms at 100 servers, as the slowest decides |
 | and of the archive | the newest files. For a count the footers of all, which are in memory | the same | the same |
-| One customer of 100,000 in a billion closed runs, nothing in memory *(simulated)* | | 220 GETs, 0.14 s | the same |
+| One customer of 100,000 in a billion closed runs, nothing in memory *(modeled)* | | 220 GETs, 0.14 s | the same |
 
-*Simulated* in [open_runs_sim.py](../harness/bucket/open_runs_sim.py): random conditions while runs change and merges go on count the same as a look at every run, and five planted mistakes are found. Of 200,000 open runs in 21 files the masks take 44 KB in memory, and what finds a row by its run 1.4 MB *(calculated from it)*. A server searches a file once for all its shards, and leaves out rows of shards that have moved by a column with their hash.
+*Modeled* in [open_runs_sim.py](../harness/bucket/open_runs_sim.py): random conditions while runs change and merges go on count the same as a look at every run, and five planted mistakes are found. Of 200,000 open runs in 21 files the masks take 44 KB in memory, and what finds a row by its run 1.4 MB *(modeled)*. Open runs that nobody works on are cheap already: with 200,000 of them today's server starts in 0.8 to 0.9 s and takes 60 MB *(measured)*. A server searches a file once for all its shards, and leaves out rows of shards that have moved by a column with their hash.
 
 Had closed runs stayed with their shards, the last row of the table would be 8,000 GETs at 400 shards, and more with each day.
 
@@ -173,7 +183,7 @@ By ID a closed run keeps its state until retention ends. It may still owe callba
 
 ## How it scales
 
-**What happens when a tenant grows.** It has one shard and needs 0.2 cores, and from one second to the next it wants more *(simulated, [scale_sim.py](../harness/bucket/scale_sim.py), with 0.3 s for which a shard stands still when it is cut or moved)*:
+**What happens when a tenant grows.** It has one shard and needs 0.2 cores, and from one second to the next it wants more *(modeled, [scale_sim.py](../harness/bucket/scale_sim.py), with 0.3 s for which a shard stands still when it is cut or moved)*:
 
 | It wants | All of it is done after | Then it has |
 |---|---|---|
@@ -216,7 +226,7 @@ flowchart LR
 | **Move** | The busiest and the least busy server differ by more than a fifth of the average, and the move brings them nearer | the planner proposes, the owner does it | It ends when they are close. A shard then rests 5 minutes, unless its server is over 80% |
 | **One more server writes** | the average is over 60% | the planner | Below 30%, one fewer |
 
-The *planner* is the living server with the lowest log number. It needs no election: servers tell each other their loads, it only proposes, and if two think that they are it, the map takes one change after the other. *Simulated:* 40 cores for three hours settle after some 140 moves, and a load that swings between 2 and 20 cores each hour costs some 100 moves each time, of 0.3 s for one shard.
+The *planner* is the living server with the lowest log number. It needs no election: servers tell each other their loads, it only proposes, and if two think that they are it, the map takes one change after the other. *Modeled:* 40 cores settle after some 140 moves, and a load that swings between 2 and 20 cores costs some 100 each time, of 0.3 s for one shard.
 
 **Cut, join and move are one operation**: write memory out while work goes on, stop the shard, wait until all that the server has begun is saved, write out the rest, replace the map. We assume 0.1 to 0.5 s in which calls wait. Today's unit, a *group* of namespaces with a log of its own, takes 0.5 to 0.8 *(measured)*. A slice only ever shrinks, also in a join, so nothing counts twice.
 
@@ -224,26 +234,26 @@ The *planner* is the living server with the lowest log number. It needs no elect
 |---|---|
 | **A server is added** | It writes itself into the map, and the planner gives it shards, 4 a second from each server |
 | **Drained** | The planner gives its shards away, and it ends its log when it has none |
-| **Lost** | Its log hasn't grown for 3 s. That is what counts, and not that somebody can't reach it, or one server with a broken network would seal all others. So one that has shards writes at least once a second, $13 a month. Another seals it, writes its rest as a file, and all others get its shards at once. Some 4 to 5 s in all at full load *(simulated in part; the silence is 3 of them)*, and then up to 20 s of cold reads where workflows last minutes |
+| **Lost** | Another server seals its log, writes its rest as a file, and all others get its shards at once. [When a server counts as lost](#when-things-go-wrong) |
 
 | | 1 server | 3 | 100 |
 |---|---|---|---|
-| Workflows a second, 10 activities each, 16 cores a server, 60% busy *(calculated)* | 800 | 1,600, and one may fail | 80,000 |
+| Workflows a second, 10 activities each, 16 cores a server, 60% busy *(modeled)* | 800 | 1,600, and one may fail | 80,000 |
 | Shards, 4 for each core | 64 | 192 | 6,400 |
 | The map, 150 bytes for each *(assumed)* | 10 KB | 30 KB | 1 MB |
 | Log, S3 Standard, 20 ms, at that load, a month | $650 | $2,000 | $65,000 |
 
-**With little to do, few write.** A log costs nearly the same whether it is full or not. So one server writes until it is 60% busy, and the others stand by. At 10 workflows a second that is $592 a month instead of $1,470 *(calculated)*. The price: if that one dies, all wait for 4 to 5 s. Who would rather lose a third sets a least number of writers.
+**With little to do, few write.** A log costs nearly the same whether it is full or not. So one server writes until it is 60% busy, and the others stand by. At 10 workflows a second that is $592 a month instead of $1,470 *(modeled)*. The price: if that one dies, all wait until it is replaced, 1.5 to 5 s. Who would rather lose a third sets a least number of writers.
 
-**A log for each process, not for each core.** At what 16 cores make, 35,000 commits a second, one log keeps up *(simulated)*. A log for each core would cost 16 times as much, and bring little on S3 Standard and nothing in three zones. Who wants a crash to take less along runs two processes on a machine.
+**A log for each process, not for each core.** At what 16 cores make, 35,000 commits a second, one log keeps up *(modeled)*. A log for each core would cost 16 times as much, and bring little on S3 Standard and nothing in three zones. Who wants a crash to take less along runs two processes on a machine.
 
-**Where the map ends.** It changes when shards do, not when work is done. On S3 each owner replaces it itself, some 10 times a second at most *(calculated)*. Google's and Cloudflare's buckets allow one a second for an object. There the planner gathers the changes, and each takes up to a second longer. At a thousand servers the map is some 10 MB, and then it has to be cut itself. We leave that.
+**Where the map ends.** It changes when shards do, not when work is done. On S3 it can be replaced some 10 times a second *(modeled)*. Google's and Cloudflare's buckets allow one a second for an object, so there the planner gathers the changes. At a thousand servers the map is some 10 MB, and then it has to be cut itself. We leave that.
 
 **What can't be cut:**
 
 | | How fast | Why, and what then |
 |---|---|---|
-| **One workflow** | A chain of steps that each wait for the outside: 25 to 110 a second *(calculated)*. Signals that don't wait for each other share an object: as many as a core does, not measured. Temporal: some 200 at 5 ms, one after the other | It is one state machine. If one ID makes most of a shard's load, it gets a shard of its own, which isn't cut again |
+| **One workflow** | A chain of steps that each wait for the outside: 25 to 110 a second *(modeled)*. Signals that don't wait for each other share an object: as many as a core does, not measured. Temporal: some 200 at 5 ms, one after the other | It is one state machine. If one ID makes most of a shard's load, it gets a shard of its own, which isn't cut again |
 | **One home of a queue** | 10,000 to 20,000 tasks a second *(assumed)* | One thread chooses. The queue gets more homes |
 | **One namespace's list** | The slowest server decides, see above | No list without all |
 | **One namespace's archive** | One core merges some 10,000 closed runs a second *(measured for the writing alone)* | One list. Cutting it by time of day would do, and isn't designed |
@@ -255,13 +265,51 @@ All namespaces of a server share its cores, its log, its memory and its reads. *
 - **What waits has a limit for each namespace:** 200 ms of work. Above that it is refused with `ResourceExhausted`, and only it. In which order kinds of calls give way stays as [today](survey/object-storage-records.md#piece-by-piece).
 - **Memory** can't take turns. When it is short, new work is refused to the namespaces that have more than their share.
 - **A hard limit**, such as 500 actions a second, is counted in one place for each namespace, as a queue's rate is at its home. That place lends each door a part for a second at a time. So it holds over the whole cluster, but for a second.
+- **Refusing costs too.** The header of a refused call must still be read. So the door does that on threads of its own, never on those that work.
 - **The answer to real noise is to move it.** The planner cuts at the namespace, and an operator can name the servers for it.
 
-*Simulated* in [share_sim.py](../harness/bucket/share_sim.py): one namespace wants three times what there is, and nine others 2% each. With one line for all, the nine wait 21 s. With one limit for all, 70% of their calls are refused. With turns they wait 2 ms, 4 at the 99th percentile, none is refused, and the loud one gets the other 83%.
+*Modeled* in [share_sim.py](../harness/bucket/share_sim.py): one namespace wants three times what there is, and nine others 2% each. With one line for all, the nine wait 21 s. With one limit for all, 70% of their calls are refused. With turns they wait 2 ms, none is refused, and the loud one gets the other 83%. But if a refusal takes a 25th of a call's work, and the same thread does it, turns fail at 20 times what there is: the nine wait 61 ms, 329 at the 99th percentile.
+
+*Measured* on today's server, which has turns and refuses on its one core: beside 17,000 signals a second the 99th percentile of a quiet namespace's start goes from 193 to 469 ms, and to 337 with a second core. Before it had turns, 29 of 30 starts were refused.
+
+## When things go wrong
+
+Today's server was run for 45 minutes with 711 faults of 16 kinds, and each of 1.7 million answers was checked: no promise was broken *(measured)*. What that drill and its authors found has shaped these rules.
+
+**A server is lost** if its log hasn't grown for 3 s. Each writes at least one object a second, $13 a month. Silence alone can't tell a dead server from a slow bucket. So **only who has saved something itself in each of these seconds may judge**. If S3 answers nobody, nobody is judged. And a connection that is *refused* is a hint to look sooner: a process that is gone refuses at once. Then half a second without a new object is enough.
+
+| | Until it is noticed *(modeled)* | Until its shards answer |
+|---|---|---|
+| The process is killed | 0.5 s | 1.3 to 1.7 s on today's server at 200 workflows a second *(measured)*. We expect the same, and some 1 s more at full load, as there are 256 MB of log to read *(modeled)* |
+| The machine is silent | 3 s | 4 to 5 s *(modeled)* |
+| S3 answers nobody for 10 s | never. By silence alone 7 living servers of 12 would be sealed | once S3 answers |
+
+After that, runs that aren't in memory are read: up to 20 s of slower answers where workflows last minutes *(modeled)*.
+
+**A call that kills its server** comes again, as its client tries again, and kills the next. In ten minutes one such call kills a server 53 times, and one such task 300 times *(modeled, [trouble_sim.py](../harness/bucket/trouble_sim.py), 12 servers)*. So:
+
+1. A server is two processes. A small one does no work and outlives the other. It sees in shared memory which execution and which kind of call each thread is at, and after a death it writes that to the bucket before it starts a new one.
+2. What was under way at two deaths is suspect. Each such execution is cut out into a shard of its own, and that shard runs in a process of its own.
+3. If that dies, this run is set aside: its calls are refused with a clear error and its tasks rest, until an operator lets it go on. The other suspects go back.
+4. A kind of call that belongs to no execution is refused for that namespace, for a minute, then longer.
+
+That costs two deaths, and no innocent run is set aside. Setting suspects aside at once would take 3 innocent ones along *(modeled)*.
+
+**Time has three witnesses:** the machine's clock, a counter that can't jump, and the `Date` of each answer from the bucket. What two of them say is the time, and only that goes into the log. A new owner has no counter yet, and takes the log's last time in its place. If no two agree, it counts on and says so. Never going below the log is right only for such times. With the machine's clock alone, one jump of ten hours stays in the log for every later owner. With the bucket's alone, the bucket's mistake does. With two of three neither goes through *(modeled)*.
+
+**Damage stays small.** In a log object each shard has a part of its own with a checksum, and the head names the shards of this object and of the one before. A wrong byte is read again first, then from another zone. If no copy is good:
+
+- **The takeover goes on for all others.** The shard that needs the part is marked in the map as *broken, from this entry on*, and refuses calls. It is never opened with less than it had. An operator can open it as of that entry.
+- **A bad copy isn't a free number.** Who finds one asks all three zones, also the slow one. And at the end of a log it looks as far ahead as objects can be on their way, so a missing object isn't taken for the end.
+- **The last two checkpoints stay, with the log since the older.** So one damaged checkpoint, or file of rows written since the older one, costs nothing.
+- **A bad block in an older file** fails the reads that need it, and the merge leaves that file as it is. Hourly checkpoints and the 7 days of grace are the backup against our own mistakes. They are in the same bucket. Against its loss only a copy elsewhere helps.
+- **A missing map is never made anew.** A bucket in use has a mark, and with the mark and without a map no server starts. A command builds the map from checkpoints: for each range, the highest term.
+
+*Modeled* in [damage_sim.py](../harness/bucket/damage_sim.py): 400,000 takeovers with parts, heads, copies and checkpoints damaged or gone. No shard is silently wrong, and none is broken that could have been read. Eight planted mistakes are found. One loss can't be seen: when copies of the very newest objects vanish and nothing later can be read. The log just looks shorter. 7% of these worlds had that, and are left out.
 
 ## What it costs
 
-A month, S3's prices in us-east-1, workflows of 10 activities *(calculated, [designs.py](../harness/bucket/designs.py))*. In brackets with merges, traffic between zones and servers:
+A month, S3's prices in us-east-1, workflows of 10 activities *(all modeled, [designs.py](../harness/bucket/designs.py))*. In brackets with merges, traffic between zones and servers:
 
 | Workflows a second | Servers that write | S3 Standard, 20 ms | Three zones, 5 ms | Three zones, 20 ms |
 |---|---|---|---|---|
@@ -269,9 +317,9 @@ A month, S3's prices in us-east-1, workflows of 10 activities *(calculated, [des
 | 10 | 1 of 3 | $592 ($790) | $1,237 ($1,434) | $415 ($612) |
 | 100 | 1 of 3 | $653 ($975) | $1,845 ($2,166) | $575 ($896) |
 | 100 | 3 | $1,916 ($2,237) | $4,851 ($5,172) | $1,431 ($1,752) |
-| 10,000 | 12 | $7,920 ($27,927) | $34,579 ($54,586) | $18,558 ($38,565) |
+| 10,000 | 12 | $7,920 ($27,456) | $34,579 ($54,114) | $18,558 ($38,093) |
 
-- One write takes 38 / 111 ms on Standard, and 9 / 14 in three zones at 5 ms, median and 99th percentile. At full load 83 / 165 and 11 / 16, and ten activities on Standard then take 2 s *(simulated)*.
+- **One write**, median / 99th percentile in ms. Today's server, with Standard's latency and 10 clients: 59 to 70 / 160 to 270 *(measured)*. This design *(modeled)*: Standard 31 / 130 alone, 45 / 127 under load, 91 / 158 at the limit. Three zones 7 / 11, 10 / 15 and 17 / 26.
 - **A billion closed runs** of 11 KB: $125 a month, $90 of it for histories and $34 for their states, whose 1.5 KB are assumed. Encrypted payloads hardly shrink, and then it is some $300.
 - zstd on the log takes a quarter off at the top in three zones.
 - At the top the log isn't the largest part. Traffic between zones is $12,000, and each GET that every workflow makes is $10,400. So a timer of a closed run must never read anything: its row goes with the close.
@@ -282,21 +330,21 @@ A month, S3's prices in us-east-1, workflows of 10 activities *(calculated, [des
 1. **Matching has no storage.** A task is never written twice and never stale.
 2. **The number of shards is a matter of the moment**, and a tenant can grow from one to 800 in a minute or two.
 3. **The failures that lose tasks silently have one place to live in**, and a check looks there all the time. In v1.33.0 a former owner can still delete a new owner's timers.
-4. **In three zones, ten activities are as fast as on a database**, though each write takes twice as long, because there are half as many to wait for.
+4. **In three zones, ten activities should be as fast as on a database**, though each write takes twice as long, because there are half as many to wait for *(modeled)*.
 5. **Search isn't behind**, a namespace can be restored beside the live one, and closed runs open in DuckDB.
 
 ## What they would object to
 
 | Objection | Our answer |
 |---|---|
-| "One slow PUT holds up everyone on the server" | Yes. With a second try the 99th percentile is 14 ms in three zones and some 120 on Standard *(simulated)*. Waiting only for one's own shard would save 3 ms at the median. Payloads above 256 KB go beside the log |
-| "A crash takes 64 shards along" | To all other servers at once, within seconds. Smaller processes cost a log each. A history host takes its shards along too |
+| "One slow PUT holds up everyone on the server" | Yes, and it is in all numbers here. With a second try the 99th percentile is 15 ms in three zones and some 130 on Standard *(modeled)*. Waiting only for one's own shard would save some 7 ms of 45 on Standard, and 1 in three zones. Payloads above 256 KB go beside the log |
+| "A crash takes 64 shards along" | To all other servers at once, within seconds. Smaller processes cost a log each. A history host takes its shards along too. What kills twice [gets a process of its own](#when-things-go-wrong) |
 | "The home is a single point" | For seconds, as a partition is, until its server's log is sealed. It has nothing that the shards don't have |
 | "Your index isn't Elasticsearch" | No. It answers what the UI, the server and the SDKs ask, exactly and at once. For texts with ranks we'd offer a stream of records |
 | "You haven't run this" | Right. The log, the files, and that nothing leaves unsaved are running today. One log for many shards, homes and the index are models |
 | "S3 can be down" | Then everything stands, and nothing is lost. So does a database |
 | "And a second region?" | **One region.** Each event has room for a failover version and a cluster from the first day. A follower that reads the logs in order is the next step, and isn't designed |
-| "How do I go back a version?" | The map says which format may be written. That is raised by hand once all servers can read it |
+| "How do I go back a version?" | Formats are fixed before the first user, and then stay. The map has one number for them, and a server that doesn't know it doesn't start. There is nothing to convert |
 
 ## Designs that we rejected
 
@@ -305,35 +353,43 @@ The first three were worked out beside this one, and all attacked by three revie
 | | What it is | Why not |
 |---|---|---|
 | **A log for each group** of namespaces, as today | Each group has a log, a manifest and a core | Sound, and the safest to build. But cost follows groups: 20 medium ones at 100 workflows a second are $10,700 against $1,900 or less, and 10,000 a second need 120 logs. What is good in it, we keep |
-| **One log for all, servers without state**, as WarpStream and Aurora DSQL | Anyone writes, and a sequencer checks versions afterwards | Two durable steps for each commit, and nobody can go on from a step that may still be refused: 10 activities take 0.8 to 3.6 s. Timers and queues need owners again. We keep: anyone may read what is finished |
+| **One log for all, servers without state**, as WarpStream and Aurora DSQL | Anyone writes, and a sequencer checks versions afterwards | Two durable steps for each commit, and nobody can go on from a step that may still be refused: 10 activities take 0.9 to 3.7 s. Timers and queues need owners again. We keep: anyone may read what is finished |
 | **An open table as the base**, as Iceberg | State, history and tasks are tables | A commit takes 0.6 s, and 10 activities 25. Every faster version has a log in front. We keep: closed runs as a table, cut by time |
 | **Queues and search with owners of their own**, as Temporal | Shards of their own for both | It brings back the queues in between, and with them lag, doubles and repairs |
 
 ## From today's code
 
-Each step works by itself, and passes the simulations and conformance tests that we have. Nobody has data in the old format yet, so formats can still change freely. After step 2 they can't. *Groups*, *directory* and *lending* are those of [today's server](survey/object-storage-records.md#many-namespaces-many-servers).
+Each step is a server that runs, and that is tested by itself: by the drill with real processes, and by the simulation of its store with planted mistakes, which must be found. Nobody has data yet. So the order of keys is chosen early, since all else depends on it, and **formats are frozen last, before the first user**. We write no code to convert or to read older ones. *Groups*, *directory* and *lending* are those of [today's server](survey/object-storage-records.md#many-namespaces-many-servers).
 
 | | Step | What it brings |
 |---|---|---|
-| 1 | **The log's rules**: a window, a second try, a mark in each object, reads that wait for a fresh object, and refusals too | Cheaper by a third at 10 a second, and invariant 7 without a gap |
-| 2 | **Keys and formats for good**: hash behind the namespace, kind, term, failover version, IDs for attributes, and which format may be written | Everything after it needs no rewriting |
-| 3 | **Index and columns in the files of runs.** Schedules and open state machines leave memory | Search without all filters in memory. We aim at 50 million runs a namespace, to be tested. It fits today's groups as they are |
-| 4 | **Shards as lists of slices, several for each log.** The map takes the place of directory and manifests, and the sweep that of lending. With it: looking into a bucket without a server, restoring, the check for runs that stand still | The log of each medium group, $500 and more |
-| 5 | **Tasks stay with their runs**, and homes, one for each queue at first | Namespaces over several servers |
-| 6 | **Cut, join and move by load** | Scaling by itself |
-| 7 | **The archive**: closed runs by time, in Parquet. Then publishing it | A billion closed runs |
-| 8 | **Three zones** for the log | 9 ms instead of 38 |
+| 1 | **What kills**: the small process beside each server, what was under way at a death, and setting it aside | One bad call no longer stops a cluster |
+| 2 | **Time**: two of three witnesses, and nothing else into the log | A wrong clock does no harm, also later |
+| 3 | **Silence**: only who saves may judge, and a refused connection is a hint | A stall of S3 moves nothing |
+| 4 | **Damage**: two checkpoints, a mark for a bucket in use, a command that builds the directory and manifests anew | One bad manifest or fresh run no longer closes a group. A part for each shard in the log comes with 8b |
+| 5 | **The log's rules**: a window, a second try, a mark in each object, reads and refusals that wait for a fresh object. 256 MB of memory, several merges, the smallest first | At 10 workflows a second a fifth less time and half the PUTs *(modeled)*, and invariant 7 without a gap |
+| 6 | **The order of keys**: hash behind the namespace, kind, term, failover version, IDs for attributes | The steps after it don't change it again |
+| 7 | **Index and columns in the files of runs.** Schedules and open state machines leave memory | Search without all filters in memory. We aim at 50 million runs a namespace, to be tested |
+| 8a | **Slices and the sweep** inside today's groups, in place of lending | Splitting off a namespace is a list. Looking into a bucket without a server, restoring, the check for runs that stand still |
+| 8b | **One log for several groups of a process**, a part and a checksum for each. They still move whole | The log of each medium group, $500 and more |
+| 8c | **The map** in place of the directory and manifests | One object decides who has what |
+| 9 | **Tasks stay with their runs**, and homes, one for each queue at first | Namespaces over several servers |
+| 10 | **Cut, join and move by load** | Scaling by itself |
+| 11 | **The archive**: closed runs by time, in Parquet. Then publishing it | A billion closed runs |
+| 12 | **Three zones** for the log | 10 ms instead of 45 |
+| 13 | **Formats are frozen** | The first user |
 
-Steps 3 and 8 can come at any time after 2. The first users should be teams with many small namespaces and a Postgres that they'd rather not run. Not a queue with 20,000 tasks a second, and nobody who needs two regions.
+Steps 1 to 4 are wanted whatever becomes of the rest. Step 12 can come any time after 5, and 7 after 6. Who needs neither large namespaces nor a billion runs can be served after 8b: then 9 to 11 come later, and only their keys must be right before 13. The first users should be teams with many small namespaces and a Postgres that they'd rather not run. Not a queue with 20,000 tasks a second, and nobody who needs two regions.
 
 ## What we don't know
 
 These can change the design, and are cheap to find out:
 
 1. **How long a PUT takes in another zone of S3 Express**, and how often S3 stalls. Nobody publishes either. It decides whether three zones are the default. *An afternoon with an AWS account.*
-2. **What one home can do**, in messages a second. It decides when queues need several. *Before step 5.*
-3. **The time from killing a server to the last shard that answers**, at 100 workflows a second, and from one shard to 64 when a load jumps. *With steps 4 and 6.*
+2. **What one home can do**, in messages a second. It decides when queues need several. *Before step 9.*
+3. **The time from killing a server to the last shard that answers**, at 100 workflows a second, and from one shard to 64 when a load jumps. *With steps 8 and 10.*
 4. **How real payloads shrink**, and what an index of 50 attributes takes.
+5. **Whether memory is written out and merged as fast as modeled.** One connection to S3 with 80 MB a second and a core that merges 300 are *assumed*. *With step 5, on today's server.*
 
 And some things are only described here and not worked out: a map in parts, more than one list for a namespace's archive, and copying what people set for a queue to all shards.
 
@@ -347,7 +403,7 @@ And some things are only described here and not worked out: a map in parts, more
 | 8 to 12, 16, 18, 19 | As in Temporal, in the state of the execution. An execution is always in one shard |
 | 13 | No shared history |
 | 14, 15 | A task goes with its state. In a log nobody reads behind a gap. Advice is repeated. Timers are in the same shard as the reader that looks for them |
-| 17 | The shard's clock, which never goes below what its log has seen |
+| 17 | The shard's clock, which never goes below what its log has seen. Only a time that two of three witnesses agree on gets there |
 | 20, 27 | State is kept until retention, and a run that owes something isn't archived |
 | 22 to 24 | The record goes with the step. All ranges or an error. A page's token is a place in the order |
 | 25, 26 | The namespace is first in each key and each dictionary. What people set has a version, in the home's shard |
