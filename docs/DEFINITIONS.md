@@ -1459,18 +1459,18 @@ change while workflows are open, as in the Rust SDK.
 
 The handlers of a service are a layer, as activities are. An operation that is done
 in a few seconds returns its result. One that takes longer is done by a workflow, and
-lists `temporal.WorkflowOperation` in its `fails` row:
+returns a `temporal.NexusResult`:
 
 ```blood
 @derive(temporal.NexusService)
 pub service Payments {
     fn quote(order: str) -> u64 fails { PaymentError };
-    fn charge(order: str) -> str fails { PaymentError, temporal.WorkflowOperation };
+    fn charge(order: str) -> temporal.NexusResult<str> fails { PaymentError, temporal.Error };
 }
 
 pub layer Payments.Live: Payments needs { temporal.Nexus } {
     fn quote(order: str) -> u64 { 500 }
-    fn charge(order: str) -> str fails { temporal.WorkflowOperation } {
+    fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
         temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: temporal.Nexus.info().task_queue)?
     }
 }
@@ -1488,21 +1488,25 @@ provide { temporal.Host, temporal.Client.Live(options), Payments.Live, Payments.
 }
 ```
 
-`temporal.Nexus.start_workflow` starts the workflow, through the worker's own client.
-It then raises `WorkflowOperation.Started`, as the result comes later. So the handler has
-the type of the result, and a handler in a test can just return one. However the workflow
-ends, the operation ends the same way, and canceling the operation cancels the workflow.
-Choose the ID by what the operation is for, and never the same for two operations, unless
-one workflow is to do both: then pass `id_conflict_policy: .UseExisting`.
+`temporal.Nexus.start_workflow` starts the workflow, through the worker's own client,
+and returns `.Started`. However the workflow ends, the operation ends the same way, and
+canceling the operation cancels the workflow. Choose the ID by what the operation is for,
+and never the same for two operations, unless one workflow is to do both: then pass
+`id_conflict_policy: .UseExisting`.
 
-If the server doesn't start the workflow, `start_workflow` raises
-`WorkflowOperation.NotStarted`. Without a `catch`, the caller's server makes the call
-again or not, by what went wrong. A handler can also answer something else:
+A handler that has the result already returns `.Done("receipt-7")`, and so can one in a
+test. Callers see no difference: `Payments.execute_charge` gives them a `str` either way.
+If the workflow returns nothing, write `temporal.NexusResult<temporal.NoValue>`. Callers
+then get nothing.
+
+If the server doesn't start the workflow, `start_workflow` fails with a
+`temporal.Error`. Without a `catch`, the caller's server makes the call again or not, by
+what went wrong. A handler can also answer something else:
 
 ```blood
-fn charge(order: str) -> str fails { temporal.WorkflowOperation } {
+fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
     temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: "payments") catch {
-        temporal.WorkflowOperation.NotStarted { error } if error.already_started.is_some() => "$order is being charged",
+        temporal.Error { already_started: .Some(_), .. } => .Done("$order is being charged"),
         _ => ?,
     }
 }
@@ -1519,6 +1523,7 @@ What a handler raises says what becomes of the operation:
 | `temporal.Canceled` | ends as canceled |
 | `temporal.Failure` | goes on: the server calls the handler again, unless the failure is `non_retryable` |
 | `temporal.HandlerError` | goes on or fails, by its type |
+| `temporal.Error` | goes on or fails, by its kind |
 
 **The first row differs from activities**, where a declared failure is tried again
 like any other. Nexus separates an operation that failed from a call that did, and a
@@ -1527,13 +1532,16 @@ declared failure means the first. To have the server try again, raise a
 
 A `temporal.HandlerError` says why the call couldn't be done, in Nexus's words, such
 as `.BadRequest` or `.Unavailable`. Its `is_retryable` overrides what the type says.
-A handler that calls Temporal itself turns an error of that into one:
+
+A handler that calls Temporal itself can let a `temporal.Error` pass. It then counts as
+`temporal.HandlerError.from_error(e)`:
 
 ```blood
-fn hold(order: str) fails { temporal.HandlerError } {
-    stock.signal(hold, order) catch { e => fail temporal.HandlerError.from_error(e) }
-}
+fn hold(order: str) fails { temporal.Error } { stock.signal(hold, order)? }
 ```
+
+Callers see neither of the two. They get a `temporal.Failure` whose
+`nexus_operation.handler_error` says which kind it was.
 
 - A handler has ten seconds at most, and less if a timeout of the operation is
   sooner. `temporal.Nexus.info().deadline` says when the server gives up. It then
