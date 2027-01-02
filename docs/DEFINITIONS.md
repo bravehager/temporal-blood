@@ -1469,7 +1469,7 @@ pub service Payments {
     fn charge(order: str) -> str fails { PaymentError, temporal.WorkflowOperation };
 }
 
-pub layer Payments.Live: Payments needs { temporal.Nexus, temporal.Frontend, std.sys.Random } {
+pub layer Payments.Live: Payments needs { temporal.Nexus } {
     fn quote(order: str) -> u64 { 500 }
     fn charge(order: str) -> str fails { temporal.WorkflowOperation } {
         temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: temporal.Nexus.info().task_queue)?
@@ -1489,8 +1489,8 @@ provide { temporal.Host, temporal.Client.Live(options), Payments.Live, Payments.
 }
 ```
 
-`temporal.Nexus.start_workflow` starts the workflow and always raises
-`WorkflowOperation`, as the result comes later. So the handler has the type of the
+`temporal.Nexus.start_workflow` always raises `WorkflowOperation`, as the result comes
+later, and the worker then starts the workflow. So the handler has the type of the
 result, and a handler in a test can just return one. However the workflow ends, the
 operation ends the same way, and canceling the operation cancels the workflow. Choose
 the ID by what the operation is for, and never the same for two operations, unless
