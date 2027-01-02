@@ -1426,6 +1426,8 @@ let receipt = Payments.wait_charge(charge)?
 `start_charge` returns once the handler has started the operation, or has done it.
 An operation that goes on has an `operation_token` then, which is what the handler
 calls it. If the operation fails before that, `start_charge` raises the failure.
+`charge.result()` waits as well, like a child's handle. A declared failure then arrives as
+a `temporal.Failure`.
 
 An operation takes one argument or none, as Nexus carries one value. On the wire,
 the service and its operations have the names that they have in the code.
@@ -1442,7 +1444,7 @@ The options are the Rust SDK's:
   it or done it.
 - `start_to_close_timeout`: how long it may go on after that.
 - `cancellation`: see [Cancellation](#cancellation).
-- `nexus_header`: names and values for the handler to read. No
+- `headers`: names and values for the handler to read. No
   [payload codec](#payload-codecs) encodes them, and they stay in the workflow's
   history, so they are no place for secrets.
 
@@ -1450,7 +1452,7 @@ A failure that the operation declares arrives as itself. Any other bad end is a
 `temporal.Failure`, whose `nexus_operation` says which operation it was. That goes
 for one that somebody else canceled, too. If the handler couldn't do the call,
 `nexus_operation.handler_error` is the kind of error that it gave, such as
-`NOT_FOUND`. `temporal.Canceled` means that this workflow canceled it.
+`.NotFound`, or `.Other(word)` for a word that Nexus doesn't have. `temporal.Canceled` means that this workflow canceled it.
 
 A call is compared with history by its service and operation. The endpoint can
 change while workflows are open, as in the Rust SDK.
@@ -1522,7 +1524,7 @@ What a handler raises says what becomes of the operation:
 | a failure that it declares | **fails at once**, and the caller gets that failure |
 | `temporal.Canceled` | ends as canceled |
 | `temporal.Failure` | goes on: the server calls the handler again, unless the failure is `non_retryable` |
-| `temporal.HandlerError` | goes on or fails, by its type |
+| `temporal.HandlerError` | goes on or fails, by its kind |
 | `temporal.Error` | goes on or fails, by its kind |
 
 **The first row differs from activities**, where a declared failure is tried again
@@ -1531,7 +1533,7 @@ declared failure means the first. To have the server try again, raise a
 `temporal.Failure` or a `temporal.HandlerError` instead.
 
 A `temporal.HandlerError` says why the call couldn't be done, in Nexus's words, such
-as `.BadRequest` or `.Unavailable`. Its `is_retryable` overrides what the type says.
+as `.BadRequest` or `.Unavailable`. Its `is_retryable` overrides what the kind says.
 
 A handler that calls Temporal itself can let a `temporal.Error` pass. It then counts as
 `temporal.HandlerError.from_error(e)`:
@@ -1548,7 +1550,7 @@ Callers see neither of the two. They get a `temporal.Failure` whose
   makes the call again, and the late answer is dropped.
 - So each call can come twice. `temporal.Nexus.info().request_id` is the same each
   time. A workflow is started only once for it.
-- `temporal.Nexus.info()` also has the caller's `nexus_header`, the endpoint, and the
+- `temporal.Nexus.info()` also has the caller's `headers`, the endpoint, and the
   names of the service and the operation. `info.header("trace")` finds a header
   however it is capitalized.
 - Five polls for Nexus tasks wait at the server, and up to 100 calls are done at once.
