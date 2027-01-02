@@ -23,10 +23,10 @@ When something is built, go through the rows that name it, then run `tools/count
 
 | Source | Entries | works | untested | blocked | not planned |
 |---|---|---|---|---|---|
-| Features | 141 | 121 | 0 | 12 | 8 |
+| Features | 141 | 126 | 0 | 7 | 8 |
 | Python hello samples | 22 | 20 | 0 | 1 | 1 |
-| Rust tests, in groups | 129 | 108 | 1 | 17 | 3 |
-| Rust tests, one by one | 285 | 251 | 1 | 30 | 3 |
+| Rust tests, in groups | 129 | 109 | 1 | 16 | 3 |
+| Rust tests, one by one | 285 | 253 | 1 | 28 | 3 |
 
 ## Blockers
 
@@ -34,8 +34,8 @@ What is missing, by how many features and samples need it. "Only" counts those t
 
 | Blocker | Missing from | What is missing | Features and samples: blocks | only | Rust tests: blocks | only |
 |---|---|---|---|---|---|---|
-| Nexus | both | Operations that a client starts without a workflow, and the system's own operation that signals a workflow and starts it | 6 | 6 | 2 | 2 |
 | worker versioning | both | Routing tasks by a build ID alone, and telling a pinned workflow that it could move to another version, which is experimental in Temporal's API and in the Rust SDK | 6 | 6 | 1 | 1 |
+| Nexus | both | The system's own operation, which signals a workflow and starts it | 1 | 1 | 0 | 0 |
 | TLS | both | Both ends speak cleartext only | 1 | 1 | 0 | 0 |
 | event group markers | SDK | Groups that a workflow puts its commands in, and the one of each signal or update handler. The server copies them to the events. Experimental in the Rust SDK | 0 | 0 | 19 | 19 |
 | worker execution and options | SDK | Catching an activity's panic without losing the worker, and a hook for when a worker stops | 0 | 0 | 5 | 5 |
@@ -126,11 +126,11 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | nexus/schedule_to_close_timeout | works | "a workflow hears how an operation failed"; server: `tests/fixtures/nexus`, `close_timeout` |
 | nexus/schedule_to_start_timeout | works | "an operation that isn't started or done in time fails" |
 | nexus/service_not_found | works | "a service or an operation that the worker doesn't have isn't found" |
-| nexus/standalone/async_failure | blocked | Nexus |
-| nexus/standalone/async_success | blocked | Nexus |
-| nexus/standalone/sync_failure | blocked | Nexus |
-| nexus/standalone/sync_handler_error_non_retryable | blocked | Nexus |
-| nexus/standalone/sync_success | blocked | Nexus |
+| nexus/standalone/async_failure | works | "a client starts operations on a real server"; "our server runs Nexus operations without a workflow as the recorded real one did" |
+| nexus/standalone/async_success | works | "a client starts operations on a real server"; "our server runs Nexus operations without a workflow as the recorded real one did" |
+| nexus/standalone/sync_failure | works | "a client starts operations on a real server"; "our server runs Nexus operations without a workflow as the recorded real one did" |
+| nexus/standalone/sync_handler_error_non_retryable | works | "a client starts operations on a real server"; "our server runs Nexus operations without a workflow as the recorded real one did" |
+| nexus/standalone/sync_success | works | "a client starts operations on a real server"; "our server runs Nexus operations without a workflow as the recorded real one did" |
 | nexus/sync_handler_error_non_retryable | works | "operations come out as their handlers say" |
 | nexus/sync_operation_canceled | works | "operations come out as their handlers say" |
 | nexus/sync_operation_error | works | "our workers do and call Nexus operations on a real server", `sync_fails` |
@@ -315,7 +315,7 @@ What is missing, by how many features and samples need it. "Only" counts those t
 | nexus.rs: Nexus operation cancellation | works | "our SDK replays the Nexus operations of the Rust SDK"; "a workflow cancels an operation that takes too long" | `nexus_cancel_before_start`, `workflow_cancellation_propagates_to_started_nexus_operation`, `nexus_cancellation_types` |
 | nexus.rs: Nexus tasks at shutdown | blocked | worker execution and options | `nexus_must_complete_task_to_shutdown` |
 | nexus.rs: Nexus operations | works | "a workflow calls an operation that is done at once, and one that goes on"; "a workflow hears how an operation failed"; "what becomes of an abandoned operation doesn't matter to the workflow" | `nexus_basic`, `nexus_async`, `nexus_abandoned_operation_outcome_is_ignored` |
-| nexus_standalone.rs: Standalone Nexus operations | blocked | Nexus | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
+| nexus_standalone.rs: Standalone Nexus operations | works | "a client starts operations on a real server"; "a client describes, finds and ends an operation" | `nexus_standalone`, `nexus_standalone_management_and_visibility` |
 | nexus_typed.rs: Typed Nexus operations | works | "operations come out as their handlers say" | `nexus_typed`, `nexus_typed_async` |
 | nexus_workers.rs: Nexus worker | works | "our workers do and call Nexus operations on a real server" | `nexus_worker` |
 | patches.rs: Patch markers together with search attributes | works | `tests/patches_tests.blood`, in tests of the same names | `many_patches_combine_in_search_attrib_update`, `patch_marker_size_overflow_replay_is_deterministic` |

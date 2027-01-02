@@ -44,8 +44,7 @@ The model is ahead of the code.
 | Signal-with-start and update-with-start from a client | built |
 | Listing and counting workflows from a client | built |
 | Child workflows | built |
-| Nexus operations, in workflows, on a worker and [in tests](TESTING.md#with-nexus-operations) | built |
-| Nexus operations that a client starts | not built yet |
+| Nexus operations, in workflows, from a client, on a worker and [in tests](TESTING.md#with-nexus-operations) | built |
 | Signals and cancels from one workflow to another | built |
 | Dynamic workflows | built |
 | Dynamic handlers | not part of the model yet |
@@ -1536,6 +1535,47 @@ fn hold(order: str) fails { temporal.HandlerError } {
 
 [Tests](TESTING.md#with-nexus-operations) run a workflow with its handlers, find a
 handler that does its work twice, and need no endpoint.
+
+### Operations that a client starts
+
+A client can start an operation too, without a workflow that waits for it. The handlers
+are the same:
+
+```blood
+let h = temporal.Client.start_nexus_operation(Payments.operation_charge(), "order-1", id: "charge-order-1", endpoint: "payments")?
+let receipt = h.result()?
+```
+
+`@derive(temporal.NexusService)` writes `Payments.operation_charge()`. For a service of
+another program, write `temporal.NexusOperationDef<str, str> { service_name: "Payments",
+operation: "charge" }`.
+
+The server keeps the operation by its ID until the namespace's retention is over. It
+calls the handler again as it does for a workflow, so a program that stops loses
+nothing: `temporal.Client.get_nexus_operation_handle(Payments.operation_charge(),
+"charge-order-1")` finds the operation again.
+
+| Call | What it does |
+|---|---|
+| `h.result()` | waits until it is over. Fails with `Canceled`, or with the `Failure` that ended it |
+| `h.operation_token()` | waits until its handler has started it |
+| `h.cancel(reason)` | asks its handler to cancel it, once that has started it |
+| `h.terminate(reason)` | ends it at once. The handler isn't told |
+| `h.describe()` | its status, calls, last failure and links, and on request its input and outcome |
+| `temporal.Client.list_nexus_operations(query)`, `scan_nexus_operations`, `count_nexus_operations` | find operations, such as by `Endpoint = 'payments' AND ExecutionStatus = 'Running'`. They also know `Service`, `Operation`, `OperationId` and search attributes |
+
+- The ID works as for [activities](#without-a-workflow): only one open
+  operation has it, and `id_conflict_policy` and `id_reuse_policy` say what a second
+  start does.
+- The three timeouts are those of a workflow's operation, and none is set by default. An
+  operation whose handler never answers is then tried until somebody ends it.
+- A failure arrives as the handler raised it: `PaymentError.from_failure(f)` tells
+  which. One of kind `NexusHandlerFailure` says that the handler couldn't be called.
+- Terminating an operation leaves the workflow that does it running. To stop both,
+  `cancel` it.
+
+Temporal's command line, which has the same calls in `temporal nexus operation`, names
+them experimental.
 
 ## Other workflows
 
