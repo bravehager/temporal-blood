@@ -1473,7 +1473,7 @@ pub service Payments {
 pub layer Payments.Live: Payments needs { temporal.Nexus } {
     fn quote(order: str) -> u64 { 500 }
     fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
-        temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: temporal.Nexus.info().task_queue)?
+        temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order")?
     }
 }
 ```
@@ -1494,7 +1494,8 @@ provide { temporal.Host, temporal.Client.Live(options), Payments.Live, Payments.
 and returns `.Started`. However the workflow ends, the operation ends the same way, and
 canceling the operation cancels the workflow. Choose the ID by what the operation is for,
 and never the same for two operations, unless one workflow is to do both: then pass
-`id_conflict_policy: .UseExisting`.
+`id_conflict_policy: .UseExisting`. The other options are those of a
+client's start, in `temporal.NexusWorkflowOptions`. Without a `task_queue`, the workflow runs on the handler's own.
 
 A handler that has the result already returns `.Done("receipt-7")`, and so can one in a
 test. Callers see no difference: `Payments.execute_charge` gives them a `str` either way.
@@ -1507,7 +1508,7 @@ what went wrong. A handler can also answer something else:
 
 ```blood
 fn charge(order: str) -> temporal.NexusResult<str> fails { temporal.Error } {
-    temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order", task_queue: "payments") catch {
+    temporal.Nexus.start_workflow(charge_workflow, order, id: "charge-$order") catch {
         temporal.Error { already_started: .Some(_), .. } => .Done("$order is being charged"),
         _ => ?,
     }
