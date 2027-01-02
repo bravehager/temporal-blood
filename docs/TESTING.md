@@ -980,6 +980,20 @@ The simulation doesn't cover a worker that dies in the middle of a task, which t
 
 The stores in memory and those in SQLite run the same simulation from the same tape and must end byte for byte alike. A separate test runs both SQLite stores, in one file, on a simulated disk that loses power: acknowledged writes must survive, and a failed write must land whole or not at all.
 
+### A bucket
+
+The tests with the tag `s3`, and the programs in `harness/bucket`, need something that speaks S3. Any such server on this machine will do, such as [MinIO](https://github.com/minio/minio):
+
+```sh
+MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin minio server build/bucket --address 127.0.0.1:9100 &
+export AWS_ENDPOINT_URL=http://127.0.0.1:9100 AWS_REGION=us-east-1
+export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin TEMPORAL_BLOOD_BUCKET=conf
+blood test pkg/temporal/server/persistence/objects/objects_tests.blood
+harness/bucket/drill.py --seconds 60
+```
+
+`TEMPORAL_BLOOD_BUCKET` is the bucket's name. The test makes the bucket if it isn't there. [harness/bucket/s3.md](../harness/bucket/s3.md) says how to run this on S3.
+
 ### Conformance
 
 The conformance tests check that our server writes the same histories as Temporal v1.33.0. Each scenario runs a workflow on both servers, one task at a time, and compares every field of every event. IDs, times and sizes are normalized first.
@@ -1038,6 +1052,7 @@ The tests that need nothing run in four parts (`tools/test-part.sh`), since comp
 | none | Nothing. Time is simulated |
 | `live` | A Temporal server on port 7233, as `tools/dev-server.sh` starts it, and for two tests another on port 7234 that has [other settings](#the-second-server); skipped without them |
 | `docker` | Docker, and a Temporal server; skipped without them |
+| `s3` | [A bucket](#a-bucket); skipped without `TEMPORAL_BLOOD_BUCKET` |
 | `slow` | Nothing, but uses the real clock: it waits, or measures how much longer something takes (`tests/speed_tests.blood`) |
 | `record` | A Temporal server; rewrites the fixtures |
 

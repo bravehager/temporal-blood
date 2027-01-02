@@ -148,7 +148,7 @@ Also:
 
 ## A read that isn't in memory
 
-One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read. `Records` (`pkg/temporal/server/persistence/records`) never waits: a read that needs a block it doesn't have fails, and the block is asked for. `serve_grpc` sets such a request aside, serves the others, and does it again once the block is there.
+One task serves everything, so a read that waits for the bucket stops everyone. With SQLite's file this is measured above. With records our own code does the read, and [sets the request aside](../OBJECT_STORAGE_TODAY.md#the-life-of-a-write) until the block is there.
 
 **It works.** The first request that could be set aside was `GetWorkflowExecutionHistory`. Measured with 6,000 closed workflows of 10 activities, 8 MB of memory for blocks, S3 Standard's latency, and 10 clients that start, signal and update workflows. Their times are the median and the 99th percentile in ms, over 25 seconds, two rounds:
 
@@ -166,22 +166,20 @@ One task serves everything, so a read that waits for the bucket stops everyone. 
 
 The history of closed runs came from the bucket here, and everything else was in memory.
 
-**Requests that write read first.** Doing a request again from the start is only right if it has changed nothing before it misses. So every request has two parts. The first asks for all that it may need and may miss. The second works on what is there: its calls to the store can't fail with a miss, and the compiler refuses code that lets one through. If the first part forgot something, the call fails with `Unavailable`, which SDKs try again, and the server notes it. In tests that is a failure. It never happened in the loads above, but the tests for a real server found two such calls: a workflow task that goes to another worker than the one that keeps the workflow, and a look at a schedule whose workflows aren't in memory. Both are fixed, and what the tests tell of real servers runs on records in every test run now.
+**Requests that write read first.** If the first part of a request forgot something that the second needs, the call fails. That never happened in the loads above, but the tests for a real server found two such calls: a workflow task that goes to another worker than the one that keeps the workflow, and a look at a schedule whose workflows aren't in memory. Both are fixed, and what the tests tell of real servers runs on records in every test run now.
 
 - What a request saw before it was set aside is old when it is done again, so it checks everything again. A planted mistake that keeps the first look is found.
-- A poll looks for a task and reads its run before it takes the task. So queries to closed workflows and workers that don't keep the run miss before anything has changed.
-- Timers and the tasks between a workflow's parts do the same. One that misses waits, and the others go on.
-- The state of runs leaves memory, open ones too. In the simulation it leaves at random moments.
+- In the simulation the state of runs leaves memory, open ones too, at random moments.
 
 **What is simulated.** Whole servers on a simulated bucket that is slow, loses answers and stops, with servers that crash and take over: 3,000 worlds, each compared with the store in memory. The simulations of child workflows, state machines, worker versions, deletions, activities without a workflow and batch operations run on records too, at least 60 worlds each. All 47 scenarios of the conformance tests end the same as in memory.
 
-**Limits.** When memory can't be written out as fast as it fills, at four times its normal size, requests that write get `ResourceExhausted`, which SDKs try again. The same goes for more than 1,000 requests that wait for a read.
-
 ## Piece by piece
 
-**The log.** Numbered objects, each created only if there is none by its number, several on their way at once. As in SlateDB. *Proven* by simulation of the disk that we removed, whose log doesn't care what is in an object, with ten planted mistakes. The same simulation now runs with records, with twelve planted mistakes: 40,000 worlds pass. An earlier sweep found a read that never ended: what it had missed first was let go before it was done, so with little memory its blocks pushed each other out. Now a request keeps what it has missed until it is answered.
+What each piece does now is in [The server on a bucket](../OBJECT_STORAGE_TODAY.md#the-parts). Here is what was measured and tried.
 
-**Tickets.** The server goes on from what isn't saved, and every answer waits for its commit. *Proven* in `serve_grpc` and in a simulation of whole servers. Measured over 40 seconds, two runs each, one activity, S3 Standard's latency, 4 objects of the log on their way at once:
+**The log** is like SlateDB's. *Proven* by simulation of the disk that we removed, whose log doesn't care what is in an object, with ten planted mistakes. The same simulation now runs with records, with twelve planted mistakes: 40,000 worlds pass. An earlier sweep found a read that never ended: what it had missed first was let go before it was done, so with little memory its blocks pushed each other out. Now a request keeps what it has missed until it is answered.
+
+**Answers that wait for their write**, while the server goes on. *Proven* in `serve_grpc` and in a simulation of whole servers. Measured over 40 seconds, two runs each, one activity, S3 Standard's latency, 4 objects of the log on their way at once:
 
 | Workflows at once | Polls | Workflows a second | Median | PUTs a workflow | PUTs a second |
 |---|---|---|---|---|---|
@@ -194,17 +192,17 @@ The history of closed runs came from the bucket here, and everything else was in
 
 The log writes as fast as it may, some 66 objects a second, whatever the polls do. More polls bring more work into each object, so answers to several polls do share a write. Beyond as many polls as workflows at once nothing is gained. 16 objects at once instead of 4 brought 10% more workflows in the last row and a third more PUTs for each. The worker has to send enough answers at once too: with at most 10, ours got no further than about 145 tasks a second.
 
-**Fencing and takeover.** Seals at the end of the old log, then a manifest replaced by compare-and-set. As in SlateDB, except for the row of seals and for seals that are kept. *Proven* by simulation and by takeovers on MinIO.
+**Fencing and takeover** are as in SlateDB, except for the row of seals and for seals that are kept. *Proven* by simulation and by takeovers on MinIO.
 
 **Reads need no write of their own** (read). Temporal answers `DescribeWorkflowExecution`, histories and queries from the host's cache. It checks that it still has the shard only when a task token's clock is ahead ([consistency_checker.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/history/api/consistency_checker.go)). So a host that has lost its shard without knowing can give an old answer. An answer still waits until what it shows is saved. Tasks for workers always need the write.
 
-**Memory not yet in runs.** The newest rows, by key. Written out at 16 MB, *and* it should be after some hundred objects of the log: after a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
+**Memory not yet in runs.** It is written out after many objects of the log too, and not only when it is full. After a takeover, 16 MB of log take 0.1 s in 50 objects and 3.4 s in 2,000 (modeled). Overwrites and deletes meet here: state is 25 KB in the log and 1.4 KB when it is written out.
 
-**The cache.** State of open runs, indexes, filters and recently read blocks. Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms. A miss doesn't stop the server: see above.
+**The cache.** Indexes and filters are 21 MB for 1 million closed workflows and 2.1 GB for 100 million (modeled), so at that size they have to be cached in parts. With them in memory a run is one round of 2 GETs, 35 ms at the median on Standard. Without, two rounds and about 115 ms.
 
-**Compaction.** Four runs of a size become one, as in SlateDB's and Husky's size tiers. For queues it is sixteen, see below. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. A run can be larger than the memory. A merge writes it in parts of 64 MB and has only one of them in memory, and the next manifest names all of them at once. A merge of more than 64 MB can take long, so it goes on beside the smaller ones. Only runs of a quarter of that or more wait for it. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
+**Compaction.** By size, as in SlateDB and Husky. Modeled: 1.8 times the log's bytes in all, 0.01 PUTs a workflow. Blood merges runs at 3 to 4 GB/s in memory on one core, 1.1 GB/s with a checksum (measured), so the network is the limit. At an assumed 100 MB/s one compactor keeps up with some 1,600 such workflows a second. It runs in the same process. For history, merging once makes the background write a quarter less and leaves less garbage, but it leaves up to 11 runs instead of 9. With filters in memory that costs a read nothing, so merging once is the better choice.
 
-**Tasks and tombstones.** The known weak spot of sorted runs, and not one here. How far a queue is done is one small record that goes with the commit that has the work, and everything before it is gone. So no task leaves a tombstone, and a server that starts does nothing again that is saved. *Simulated*: at the end of each world of whole servers another one looks, and finds nothing left to do. By itself such a record never causes a commit. At first it did, and a new server that went through 200 timeouts of workflows long closed made as many PUTs.
+**Tasks and tombstones.** The known weak spot of sorted runs, and not one here, since a queue has one record for how far it is done. *Simulated*: at the end of each world of whole servers another one looks, and finds nothing left to do. At first such a record caused a commit by itself, and a new server that went through 200 timeouts of workflows long closed made as many PUTs.
 
 A new server takes a queue's position from that same record. If it took an older one, and its clock were behind, it could write a timer where nobody looks any more. *Simulated*, with that mistake planted.
 
@@ -219,7 +217,7 @@ Pieces by due time, each merged once just before it is due, would take 6.9 KB (m
 
 What isn't solved: a timeout of a workflow that has closed still needs the workflow's state, only to see that. If that isn't in memory, it is a read of the bucket. Measured: a server took over from one that had just done 145 workflows a second. In its first 10 seconds it read 208 MB in 1,742 GETs, most of it probably for that. The others don't wait for these reads.
 
-**Tasks that wait for a worker.** A partition of a task queue has up to 1,000 tasks of each priority in memory, and of each version that tasks must have. It reads the next ones once half of them are gone, and the rest stay in the bucket. Temporal does the same with its database ([pri_task_reader.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/pri_task_reader.go)). A new server reads nothing of them when it starts. *Simulated*: with one, two or five in memory, each poll gets the oldest task of the lowest level that it may have, over restarts too. Four planted mistakes are found.
+**Tasks that wait for a worker.** Only the next ones are in memory, as Temporal does it with its database ([pri_task_reader.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/matching/pri_task_reader.go)). A new server reads nothing of them when it starts. *Simulated*: with one, two or five in memory, each poll gets the oldest task of the lowest level that it may have, over restarts too. Four planted mistakes are found.
 
 Before that, all of them were in memory. Measured with workflows that are started and that no worker takes, and a server that may take 500 MB, on a bucket close by:
 
@@ -236,13 +234,13 @@ Before that, all of them were in memory. Measured with workflows that are starte
 - Starts stay at 4,000 to 5,500 a second all the way.
 - A count of all 1.7 million open workflows takes 2.5 s. Blocks of open runs have no counts.
 
-**What queues leave behind.** How far each queue is done is in the manifest, some 40 bytes for each. A worker has a queue of its own for as long as it runs, so a million workers that start one after the other would leave 40 MB (calculated), written again with every new manifest. So it goes from there once no run can have a task of that queue, which the filters in memory say. *Simulated*: of 3,000 queues with one task each, fewer than 1,000 are left at the end. Before, it was all of them.
+**What queues leave behind.** A queue leaves some 40 bytes in the manifest. A worker has a queue of its own for as long as it runs, so a million workers that start one after the other would leave 40 MB (calculated), written again with every new manifest. So it goes from there once no run can have a task of that queue, which the filters in memory say. *Simulated*: of 3,000 queues with one task each, fewer than 1,000 are left at the end. Before, it was all of them.
 
-**Garbage.** Objects go once no manifest names them and the new manifest is known to be there. *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
+**Garbage.** *Proven* for the disk that we removed. Between 0 and 2% before retention sets in, then 20 to 49%, or 12 to 20% with history merged once (modeled).
 
-**Deleting a run.** Each of its records gets a mark that hides the older one until merging drops both. That takes a read of its history first, for the keys. A reset leaves a record of its branch, so that a deletion knows which other runs read the same history, and leaves them their part. *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Once half of a table's records are such marks, all of it is merged into one run, and nothing of what was deleted is left. *Simulated*: 1,500 records written again and again, and then nearly all deleted. Before that rule, 327 KB stayed for 5 KB that were still there. Retention could delete a run with one mark for its whole history.
+**Deleting a run.** *Simulated*, with the same tests as the other stores, and no record is left in the end. What it costs isn't measured. Once half of a table's records are marks, all of it is merged. *Simulated*: 1,500 records written again and again, and then nearly all deleted. Before that rule, 327 KB stayed for 5 KB that were still there. Retention could delete a run with one mark for its whole history.
 
-**Visibility.** Its records come with history's commit, so it costs no write of its own. Open runs are one table and closed ones another, the last closed first. Each block of closed runs says which types, statuses, IDs and attributes are in it, as a filter, and how many runs of each status it has. A search leaves out blocks that can't have what it wants, reads up to 512 others at once, and doesn't read those that it only has to count. Two tasks beside the server's make searches, so one that takes long stops nobody.
+**Visibility.** Its records come with history's commit, so it costs no write of its own.
 
 Measured on 1 million closed runs, 179 MB, after a start with nothing in memory. Three tries each, in ms:
 
@@ -286,10 +284,10 @@ Most of this was no lack of limits but mistakes that only show with a backlog:
 
 With the first of these alone it did up to 140 workflows a second instead of 90. With 250 offered it still fell to 34, and then to 9 with 100.
 
-What lets requests in is in one place (`admission.blood`). Each resource has a limit: memory, changes on their way, reads, runs that aren't merged, bytes of calls, how late the server is, and its CPU. Each class of requests is let in up to a share of each.
+Why requests are [let in](../OBJECT_STORAGE_TODAY.md#load) as they are:
 
-- **The order:** searches, then reads, then new workflows and activities, then signals and updates, then answers of workers. Temporal's order is another ([quotas.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/frontend/configs/quotas.go), read): there starts, signals and answers are equal, and polls give way first.
-- **Polls are never refused.** The Rust and the Go SDK then halve the number of their polls (read). They wait, and get no tasks while bytes are short. When the CPU is, they do get them, since that is how the work that was let in ends.
+- **The order** isn't Temporal's ([quotas.go](https://github.com/temporalio/temporal/blob/v1.33.0/service/frontend/configs/quotas.go), read): there starts, signals and answers are equal, and polls give way first.
+- **Polls are never refused.** The Rust and the Go SDK then halve the number of their polls (read). When the CPU is short they do get tasks, since that is how the work that was let in ends.
 - **By the headers alone.** The body isn't read, and a refusal doesn't wait for a commit. At first it did, and each pass with only refusals wrote an object.
 - **Not by TCP.** WarpStream has clients wait by not reading from them (reported). SDKs have all calls of a worker on one connection, so that would stop its answers too.
 - **Starts have a rate.** What a start costs comes later. With a limit that is either on or off, 2,500 workflows too many came in before it took effect, and it did 50 a second for the next 20 seconds. The rate falls by a tenth every quarter of a second while the server has too much to do, and rises by a 25th while it hasn't. Temporal's limit on its database does the same every 10 seconds (read).
@@ -314,7 +312,7 @@ The same loop serves a server in memory, and it broke down there too. With 500 w
 
 ## Many namespaces, many servers
 
-A namespace belongs to a group. A group has a log, a manifest, memory and runs of its own, at its own place in the bucket (`g3/`), and one server at a time has it. A server has several, each on a thread, behind one door for all connections. Nothing but the bucket keeps any of this.
+How groups work is in [The server on a bucket](../OBJECT_STORAGE_TODAY.md#who-owns-what). Here is what was measured.
 
 *Simulated*: three servers with everything but the sockets, `tests/groups_sim.blood`. Groups move, as planned and because servers die; servers are paused until others take them for gone, and then go on; namespaces get groups of their own; the bucket loses answers. Nothing that anyone was told was undone in 350 such worlds, and every workflow ended as on one server in memory. Eleven planted mistakes are found, such as an old owner that still writes, an object deleted too early and a namespace in two groups.
 
@@ -322,11 +320,9 @@ Two real mistakes came out of that. A server that was late could find the number
 
 The times below are of two server processes on one machine, MinIO with S3 Standard's latency added, one or two runs each, and our own load generator, not Temporal's.
 
-**Who has which group.** One object, `all/directory`, replaced by compare-and-set: servers, groups with their owner and the next one, and the group of each namespace's name. So no two groups have a namespace of the same name. Every server takes its part by the same rule, and no one leads. It decides nothing about safety: that is the epoch in the group's manifest. A server with an old directory only loses time.
+**Any server takes any call.** At 100 workflows a second for each of two groups, the clients used the wrong server for all calls, and then the right one: 46% of a core for each server instead of 39%, and no difference in a start's median time. At 300 it was 75 to 78% instead of 67%, and 94 ms instead of 75.
 
-**Any server takes any call.** One that isn't for its own groups goes on to the owner, over one connection between each two servers. The owner sends it on once more if it has just let go of the group, and then it is refused, so nothing goes in circles. At 100 workflows a second for each of two groups, the clients used the wrong server for all calls, and then the right one: 46% of a core for each server instead of 39%, and no difference in a start's median time. At 300 it was 75 to 78% instead of 67%, and 94 ms instead of 75.
-
-**A group moves.** While it does, the doors hold its calls: 2,000 at most, 32 MB, 8 seconds. What workers say about finished work is the last to be refused.
+**A group moves.**
 
 | At 200 workflows a second in two groups | No start was answered for | Calls that failed |
 |---|---|---|
@@ -334,9 +330,9 @@ The times below are of two server processes on one machine, MinIO with S3 Standa
 | The owner is killed, four runs | 1.3 to 1.7 s | 3 to 15, in the first 0.15 s |
 | The same without any move, as a measure | 0.2 s | none |
 
-A planned move is short because the next owner has read the indexes ahead and the last one has written its memory out. What is left is a few requests one after the other. After a kill, half a second goes by until a server to which nobody can connect counts as gone. One that is silent but not closed, such as a machine without power, counts as gone after 2 seconds. That wasn't measured.
+A planned move is short because the next owner has read the indexes ahead and the last one has written its memory out. What is left is a few requests one after the other. After a kill, half a second goes by until the others are sure. A machine without power takes 2 seconds, which wasn't measured.
 
-**A namespace gets a group of its own** without a copy. The old store writes its memory out, and its next manifest says that it lends the namespace, with the runs that have any of it. The new store begins with a manifest that names the same objects and a range of keys that it sees of each. Its first merges write what it needs into runs of its own. Only the store that wrote an object deletes it, once neither manifest names it, and it finds that out by reading the other one. So there is no count to keep, and nothing that two servers would have to agree on. If the namespace is deleted meanwhile, its store lets go of the runs at once.
+**A namespace gets a group of its own** without a copy. Only the store that wrote an object deletes it, and it reads the other's manifest to find out when it may. So there is no count to keep, and nothing that two servers would have to agree on.
 
 *Simulated* in 4,200 worlds, half of them with a namespace that is lent: servers of both stores die at any request, and eight planted mistakes are found. *Measured* with four namespaces in two groups, two runs: no call failed, the namespace paused for 2.0 s and its neighbor for 1.5 and 1.7.
 
@@ -374,13 +370,7 @@ That is the reason for groups of many namespaces, and for splitting one off only
 
 **Deleting what is over costs little.** With a retention of 20 seconds, 100 workflows were deleted in each second while 100 others ran: 1% more PUTs, as they share objects, 5% more bytes, and a third more reads for merging. After 9,000 workflows the bucket had 12 MB instead of 46. On an idle server 2,000 deletions took some 500 PUTs.
 
-**What isn't built.**
-
-- A namespace that is too large for one core. Keys would need a hash of the workflow ID before the rest, and a lent run already has a range of keys, so a half of a namespace could be lent as a whole one is. Queues and the list of workflows would then be in several places.
-- Load decides nothing. Servers even out the number of groups, and someone has to say which namespace gets its own.
-- Joining two groups, and removing one that is empty.
-- A list of all namespaces: each group only knows its own. A deleted one keeps its name in the directory.
-- A limit on how many polls of a namespace wait, which Temporal has.
+**A namespace that is too large for one core** would need a hash of the workflow ID in its keys, before the rest. A lent run already has a range of keys, so a half of a namespace could be lent as a whole one is. Queues and the list of workflows would then be in several places.
 
 ## When things go wrong
 
@@ -400,7 +390,7 @@ What the drills broke, and what we changed:
 
 **What is damaged in the bucket stays with those who need it.** `damage.py` gives each kind of object a wrong byte, cuts it short or removes it. *Measured*: no read gave anything wrong, each failure named its object, and the other group noticed nothing. A damaged block in a large run fails the reads that need it. Without its manifest, the part of the log that is still needed, or a run that a start reads, a group doesn't open. Nothing repairs that yet, and there is no backup.
 
-**One namespace can't keep another from working.** Calls wait in a line for each, and a pass takes as many from each. When there is too much to do, only those are refused that take more than their part. Temporal's limits are there too: 2,400 requests and 10 lists a second. *Measured* with 30 new workflows a second in one namespace, and the same core for everything:
+**One namespace can't keep another from working.** *Measured* with 30 new workflows a second in one namespace, and the same core for everything:
 
 | What the other namespace does | New workflows let in | p99 of a start |
 |---|---|---|
@@ -430,9 +420,7 @@ Two of WarpStream's ideas would lower our latency and are untried: sending a slo
 
 ## What is missing
 
-- Nothing here ran against S3 itself. All times come from MinIO on the same machine, most of them with S3's latency added.
-- Only the server in `harness/bucket` has its state in a bucket. The command line has no option for it.
-- All schedules, and all state machines that are open, are in memory all the time.
+Nothing here ran against S3 itself. All times come from MinIO on the same machine, most of them with S3's latency added. What the server can't do yet is in [The server on a bucket](../OBJECT_STORAGE_TODAY.md#what-isnt-there).
 
 ## Verdict so far
 

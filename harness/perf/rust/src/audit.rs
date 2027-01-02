@@ -294,6 +294,10 @@ impl Audit {
         self.answers.fetch_add(1, Relaxed);
         let mut last = self.last_answer.lock().unwrap();
         let gap = last.0.elapsed();
+        if gap > Duration::from_secs(2) {
+            let now = self.from.elapsed().as_secs_f64();
+            println!("{now:6.1} s: the first answer in {:.1} s", gap.as_secs_f64());
+        }
         *last = (Instant::now(), gap.max(last.1));
     }
 
