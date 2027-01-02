@@ -187,6 +187,88 @@ fn with_deadline<T>(message: T, seconds: u64) -> tonic::Request<T> {
     r
 }
 
+/// What is wrong, if what was told of a workflow is compared with the events that are there.
+/// `confirmed` are the activity results that were taken.
+fn compare(t: &Told, events: &[HistoryEvent], confirmed: &[String]) -> Vec<String> {
+    let mut wrong = vec![];
+        for (i, e) in events.iter().enumerate() {
+            if e.event_id != i as i64 + 1 {
+                wrong.push(format!("{}: event {} is at place {}", t.id, e.event_id, i + 1));
+                return wrong;
+            }
+        }
+        for (n, h) in &t.reads {
+            if *n > events.len() || hash_of(&events[..*n]) != *h {
+                wrong.push(format!("{}: {n} events that someone has read aren't the same any more", t.id));
+            }
+        }
+        let (mut signals, mut updates, mut results): (Vec<String>, HashMap<String, u64>, Vec<String>) = Default::default();
+        let mut answers: HashMap<i64, String> = HashMap::new();
+        for e in events {
+            match &e.attributes {
+                Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) if a.original_execution_run_id != t.run_id => {
+                    wrong.push(format!("{}: run {} was told, and {} is there", t.id, t.run_id, a.original_execution_run_id));
+                }
+                Some(Attributes::WorkflowExecutionSignaledEventAttributes(a)) if a.signal_name == "note" => signals.push(said(&a.input)),
+                Some(Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
+                    let id = a.accepted_request.as_ref().and_then(|r| r.meta.as_ref()).map(|m| m.update_id.clone()).unwrap_or_default();
+                    *updates.entry(id.clone()).or_default() += 1;
+                    answers.insert(e.event_id, id);
+                }
+                Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(a)) => {
+                    let id = answers.get(&a.accepted_event_id).cloned().unwrap_or_default();
+                    let gave = match a.outcome.as_ref().and_then(|o| o.value.clone()) {
+                        Some(outcome::Value::Success(p)) => said(&Some(p)),
+                        other => format!("{other:?}"),
+                    };
+                    if let Some((_, told)) = t.updates.iter().find(|u| u.0 == id)
+                        && told.to_string() != gave
+                    {
+                        wrong.push(format!("{}: update {id} was told to give {told}, and {gave} is there", t.id));
+                    }
+                }
+                Some(Attributes::ActivityTaskCompletedEventAttributes(a)) => results.push(said(&a.result)),
+                _ => {}
+            }
+        }
+        for id in &t.signals {
+            let n = signals.iter().filter(|s| *s == id).count();
+            if n != 1 {
+                wrong.push(format!("{}: signal {id} was taken, and is there {n} times", t.id));
+            }
+        }
+        for (id, _) in &t.updates {
+            let n = updates.get(id).copied().unwrap_or(0);
+            if n != 1 {
+                wrong.push(format!("{}: update {id} was done, and is there {n} times", t.id));
+            }
+        }
+        if signals.len() != t.signals.len() || updates.len() != t.updates.len() {
+            wrong.push(format!("{}: {} signals and {} updates are there, and {} and {} were sent", t.id, signals.len(), updates.len(), t.signals.len(), t.updates.len()));
+        }
+        for r in confirmed {
+            let n = results.iter().filter(|s| *s == r).count();
+            if n != 1 {
+                wrong.push(format!("{}: result {r} was taken, and is there {n} times", t.id));
+            }
+        }
+        let Some(Attributes::WorkflowExecutionCompletedEventAttributes(a)) = events.last().and_then(|e| e.attributes.clone()) else {
+            wrong.push(format!("{}: it hasn't ended: {:?}", t.id, events.last().map(|e| e.event_type())));
+            return wrong;
+        };
+        let result = strings(&said(&a.result));
+        if t.result.as_ref().is_some_and(|told| *told != result) {
+            wrong.push(format!("{}: it was told to have ended with {:?}, and {result:?} is there", t.id, t.result));
+        }
+        let (mut want, mut got) = ([signals, updates.into_keys().collect(), results].concat(), result);
+        want.sort();
+        got.sort();
+        if want != got {
+            wrong.push(format!("{}: its history has {want:?}, and it ended with {got:?}", t.id));
+        }
+    wrong
+}
+
 impl Audit {
     fn blame(&self, what: String) {
         eprintln!("WRONG at {:.1} s: {what}", self.from.elapsed().as_secs_f64());
@@ -451,81 +533,11 @@ impl Audit {
         }
     }
 
-    /// Compares what was told of one workflow with what is there.
     async fn check(&self, t: &Told, service: usize) {
         let Some(events) = self.history(t, false, Some(service)).await else { return };
-        for (i, e) in events.iter().enumerate() {
-            if e.event_id != i as i64 + 1 {
-                return self.blame(format!("{}: event {} is at place {}", t.id, e.event_id, i + 1));
-            }
-        }
-        for (n, h) in &t.reads {
-            if *n > events.len() || hash_of(&events[..*n]) != *h {
-                self.blame(format!("{}: {n} events that someone has read aren't the same any more", t.id));
-            }
-        }
-        let (mut signals, mut updates, mut results): (Vec<String>, HashMap<String, u64>, Vec<String>) = Default::default();
-        let mut answers: HashMap<i64, String> = HashMap::new();
-        for e in &events {
-            match &e.attributes {
-                Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) if a.original_execution_run_id != t.run_id => {
-                    self.blame(format!("{}: run {} was told, and {} is there", t.id, t.run_id, a.original_execution_run_id));
-                }
-                Some(Attributes::WorkflowExecutionSignaledEventAttributes(a)) if a.signal_name == "note" => signals.push(said(&a.input)),
-                Some(Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(a)) => {
-                    let id = a.accepted_request.as_ref().and_then(|r| r.meta.as_ref()).map(|m| m.update_id.clone()).unwrap_or_default();
-                    *updates.entry(id.clone()).or_default() += 1;
-                    answers.insert(e.event_id, id);
-                }
-                Some(Attributes::WorkflowExecutionUpdateCompletedEventAttributes(a)) => {
-                    let id = answers.get(&a.accepted_event_id).cloned().unwrap_or_default();
-                    let gave = match a.outcome.as_ref().and_then(|o| o.value.clone()) {
-                        Some(outcome::Value::Success(p)) => said(&Some(p)),
-                        other => format!("{other:?}"),
-                    };
-                    if let Some((_, told)) = t.updates.iter().find(|u| u.0 == id)
-                        && told.to_string() != gave
-                    {
-                        self.blame(format!("{}: update {id} was told to give {told}, and {gave} is there", t.id));
-                    }
-                }
-                Some(Attributes::ActivityTaskCompletedEventAttributes(a)) => results.push(said(&a.result)),
-                _ => {}
-            }
-        }
-        for id in &t.signals {
-            let n = signals.iter().filter(|s| *s == id).count();
-            if n != 1 {
-                self.blame(format!("{}: signal {id} was taken, and is there {n} times", t.id));
-            }
-        }
-        for (id, _) in &t.updates {
-            let n = updates.get(id).copied().unwrap_or(0);
-            if n != 1 {
-                self.blame(format!("{}: update {id} was done, and is there {n} times", t.id));
-            }
-        }
-        if signals.len() != t.signals.len() || updates.len() != t.updates.len() {
-            self.blame(format!("{}: {} signals and {} updates are there, and {} and {} were sent", t.id, signals.len(), updates.len(), t.signals.len(), t.updates.len()));
-        }
-        for r in self.confirmed.lock().unwrap().get(&t.id).into_iter().flatten() {
-            let n = results.iter().filter(|s| *s == r).count();
-            if n != 1 {
-                self.blame(format!("{}: result {r} was taken, and is there {n} times", t.id));
-            }
-        }
-        let Some(Attributes::WorkflowExecutionCompletedEventAttributes(a)) = events.last().and_then(|e| e.attributes.clone()) else {
-            return self.blame(format!("{}: it hasn't ended: {:?}", t.id, events.last().map(|e| e.event_type())));
-        };
-        let result = strings(&said(&a.result));
-        if t.result.as_ref().is_some_and(|told| *told != result) {
-            self.blame(format!("{}: it was told to have ended with {:?}, and {result:?} is there", t.id, t.result));
-        }
-        let (mut want, mut got) = ([signals, updates.into_keys().collect(), results].concat(), result);
-        want.sort();
-        got.sort();
-        if want != got {
-            self.blame(format!("{}: its history has {want:?}, and it ended with {got:?}", t.id));
+        let confirmed = self.confirmed.lock().unwrap().get(&t.id).cloned().unwrap_or_default();
+        for what in compare(t, &events, &confirmed) {
+            self.blame(what);
         }
     }
 
@@ -711,4 +723,103 @@ pub async fn read(address: &str, namespace: &str, file: &str) -> anyhow::Result<
     }
     println!("{same} same, {different} different, refused {refused:?}");
     Ok(different == 0)
+}
+
+/// The checker is worth nothing if it doesn't see what it is for.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporalio_common::protos::temporal::api::{
+        history::v1::*,
+        update::v1::Outcome,
+    };
+
+    fn history() -> Vec<HistoryEvent> {
+        let list = Payloads {
+            payloads: vec![Payload { data: br#"["w-0","w-1","confirmed-7"]"#.to_vec(), ..Default::default() }],
+        };
+        let all = [
+            (EventType::WorkflowExecutionStarted, Attributes::WorkflowExecutionStartedEventAttributes(WorkflowExecutionStartedEventAttributes { original_execution_run_id: "run".into(), ..Default::default() })),
+            (EventType::WorkflowExecutionSignaled, Attributes::WorkflowExecutionSignaledEventAttributes(WorkflowExecutionSignaledEventAttributes { signal_name: "note".into(), input: texts("w-0"), ..Default::default() })),
+            (EventType::WorkflowExecutionUpdateAccepted, Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(WorkflowExecutionUpdateAcceptedEventAttributes { accepted_request: Some(Request { meta: Some(Meta { update_id: "w-1".into(), ..Default::default() }), ..Default::default() }), ..Default::default() })),
+            (EventType::WorkflowExecutionUpdateCompleted, Attributes::WorkflowExecutionUpdateCompletedEventAttributes(WorkflowExecutionUpdateCompletedEventAttributes { accepted_event_id: 3, outcome: Some(Outcome { value: Some(outcome::Value::Success(Payloads { payloads: vec![Payload { data: b"2".to_vec(), ..Default::default() }] })) }), ..Default::default() })),
+            (EventType::ActivityTaskCompleted, Attributes::ActivityTaskCompletedEventAttributes(ActivityTaskCompletedEventAttributes { result: texts("confirmed-7"), ..Default::default() })),
+            (EventType::WorkflowExecutionCompleted, Attributes::WorkflowExecutionCompletedEventAttributes(WorkflowExecutionCompletedEventAttributes { result: Some(list), ..Default::default() })),
+        ];
+        numbered(all.into_iter().map(|(kind, a)| HistoryEvent { event_type: kind as i32, attributes: Some(a), ..Default::default() }).collect())
+    }
+
+    fn numbered(mut events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
+        for (i, e) in events.iter_mut().enumerate() {
+            e.event_id = i as i64 + 1;
+        }
+        events
+    }
+
+    fn told() -> Told {
+        Told {
+            id: "w".into(),
+            run_id: "run".into(),
+            signals: vec!["w-0".into()],
+            updates: vec![("w-1".into(), 2)],
+            reads: vec![(2, hash_of(&history()[..2])), (5, hash_of(&history()[..5]))],
+            result: Some(vec!["w-0".into(), "w-1".into(), "confirmed-7".into()]),
+            ..Default::default()
+        }
+    }
+
+    fn finds(what: &str, events: Vec<HistoryEvent>) {
+        let wrong = compare(&told(), &events, &["confirmed-7".into()]);
+        assert!(wrong.iter().any(|w| w.contains(what)), "looked for {what:?} in {wrong:?}");
+    }
+
+    fn without(i: usize) -> Vec<HistoryEvent> {
+        let mut h = history();
+        h.remove(i);
+        numbered(h)
+    }
+
+    #[test]
+    fn nothing_is_wrong_with_what_was_told() {
+        assert_eq!(compare(&told(), &history(), &["confirmed-7".into()]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn finds_what_was_lost_or_doubled() {
+        finds("signal w-0 was taken, and is there 0 times", without(1));
+        finds("update w-1 was done, and is there 0 times", without(2));
+        finds("result confirmed-7 was taken, and is there 0 times", without(4));
+        for i in [1, 4] {
+            let mut h = history();
+            h.insert(i, h[i].clone());
+            finds("is there 2 times", numbered(h));
+        }
+    }
+
+    #[test]
+    fn finds_a_history_that_went_back_or_changed() {
+        finds("aren't the same any more", history()[..4].to_vec());
+        finds("it hasn't ended", history()[..5].to_vec());
+        let mut h = history();
+        h[4].version = 1;
+        finds("aren't the same any more", h);
+        let mut h = history();
+        h.swap(1, 2);
+        finds("event 3 is at place 2", h);
+    }
+
+    #[test]
+    fn finds_another_run_or_answer() {
+        let mut h = history();
+        if let Some(Attributes::WorkflowExecutionStartedEventAttributes(a)) = &mut h[0].attributes {
+            a.original_execution_run_id = "other".into();
+        }
+        finds("run run was told, and other is there", h);
+        let mut t = told();
+        t.updates[0].1 = 3;
+        assert!(compare(&t, &history(), &[])[0].contains("was told to give 3, and 2 is there"));
+        t = told();
+        t.result = Some(vec![]);
+        assert!(compare(&t, &history(), &[])[0].contains("it was told to have ended with"));
+    }
 }
