@@ -1,0 +1,104 @@
+/// Time that jumps, for tests (docs/TEST_SERVER.md). Each namespace has a clock of its
+/// own, which is ahead of the real one by what was skipped there. So a test with a
+/// namespace to itself leaves the time of the others alone.
+///
+/// The rules are those of Temporal's test server (`SelfAdvancingTimerImpl` in
+/// sdk-java's temporal-test-server): time jumps to the next thing that is due, once
+/// nobody has locked it and no worker has anything to do. We can't see a worker, but it
+/// only ever does what it was given, and it answers when it is done. So as long as a
+/// workflow task or an attempt of an activity is open, whether a worker has it or not,
+/// time passes as it does on the wall. While an activity waits to be tried again,
+/// nobody works on it.
+namespace temporal.server
+
+/// Who is to lock the time again once a sleep is over.
+@derive(Copy, Eq, Show) enum TimeLock { Nobody, Namespace, Everywhere }
+
+/// A call that waits until it is `until` in the namespace.
+@derive(Copy, Eq, Show) priv struct Sleep { until: std.time.Timestamp, locks: TimeLock }
+
+/// The clock of a namespace.
+struct TestClock {
+    /// How far it is ahead.
+    skipped: std.time.Duration = std.time.seconds(0)
+    /// How often it was locked here, less how often it was unlocked. It comes on top of
+    /// `Server.time_locks`.
+    locks: i64 = 0
+    priv sleeps: Vec<Sleep> = []
+    /// The runs that a worker has something to do for, and since when.
+    priv busy: Map<str, i64> = Map.new()
+}
+
+/// Since when a worker has something to do for the run, or could have. `.None`: it waits
+/// for a time, or for a client.
+priv fn busy_since(state: temporal.server.persistence.executions.MutableState) -> Option<i64> {
+    if state.status != .Running { return .None }
+    if !(state.workflow_task is .Idle) || !state.requests.is_empty() || state.children.any({ c => c.run_id.is_empty() }) { return .Some(0) }
+    let since: Option<i64> = .None
+    for a in state.activities { let at = if a.phase is .Scheduled { ready_at } { ready_at.ns } else { 0 }; since = .Some(std.num.min(since ?? at, at)) }
+    for o in state.operations { if o.phase is .BackingOff { until } { since = .Some(std.num.min(since ?? until.ns, until.ns)) } else if o.phase is .Scheduled { .. } { return .Some(0) } }
+    since
+}
+
+/// Notes what `state`, which is about to be written, says of who has to work.
+fn Queries.note_work(mut qs: Queries, state: temporal.server.persistence.executions.MutableState) {
+    if !qs.settings.skips_time { return }
+    if busy_since(state) is .Some(since) { let _ = qs.clock.busy.insert(state.run_id.clone(), since) } else { let _ = qs.clock.busy.remove(state.run_id) }
+}
+
+/// Whether nobody has anything to do here at `now`.
+priv fn Queries.is_at_rest(qs: Queries, now: std.time.Timestamp) -> bool {
+    if qs.is_waiting_for_worker() || qs.shards.any({ s => s.transfers.unread || !s.transfers.unfinished.is_empty() || !s.timers.unfinished.is_empty() || s.runs.any({ m => m.speculative.is_some() }) }) { return false }
+    let rests = true
+    qs.clock.busy.for_each { _, since => if since <= now.ns { rests = false } }
+    rests
+}
+
+/// What time it is in the namespace at place `i` when it is `now` on the wall.
+fn Server.time(s: Server, i: u64, now: std.time.Timestamp) -> std.time.Timestamp { temporal.internal.later(now, s.spaces[i].clock.skipped) }
+
+/// Locks or unlocks the time, of one namespace or of all. Nobody can unlock it more
+/// often than it is locked.
+fn Server.lock_time(mut s: Server, place: Option<u64>, by: i64) fails { temporal.Error } {
+    let locks = s.time_locks + if place is .Some(i) { s.spaces[i].clock.locks } else { 0 }
+    if locks + by < 0 { fail error(.FailedPrecondition, "time skipping is unlocked already") }
+    if place is .Some(i) { s.spaces[i].clock.locks += by } else { s.time_locks += by }
+}
+
+/// A client waits at place `i` until it is `until` there.
+fn Server.sleep_until(mut s: Server, i: u64, until: std.time.Timestamp, locks: TimeLock) { s.spaces[i].clock.sleeps.push(Sleep { until, locks }) }
+
+/// Ends the sleeps that are over at place `i`.
+priv fn Server.end_sleeps(mut s: Server, i: u64, now: std.time.Timestamp) {
+    for x in s.spaces[i].clock.sleeps.clone() {
+        if x.until > now { continue }
+        match x.locks { .Nobody => {}, .Namespace => { s.spaces[i].clock.locks += 1 }, .Everywhere => { s.time_locks += 1 } }
+    }
+    s.spaces[i].clock.sleeps.retain { x => x.until > now }
+}
+
+/// Has time jump to the next thing that is due, in each namespace where it may. That is
+/// where it isn't locked, and where `waits` has the place because a client there
+/// waits for a result. It comes right after a `tick`, when all that is due is done. True
+/// if it jumped anywhere.
+fn Server.skip_time(mut s: Server, wall: std.time.Timestamp, waits: Set<u64>) -> bool needs { temporal.server.persistence.executions.Executions, Bugs } fails { temporal.Error } {
+    let jumped = false
+    for i in 0..s.spaces.len() {
+        if s.is_vacant(i) { continue }
+        let now = s.time(i, wall)
+        s.end_sleeps(i, now)
+        if s.time_locks + s.spaces[i].clock.locks > 0 && !waits.contains(i) || !s.spaces[i].is_at_rest(now) { continue }
+        let next = s.spaces[i].next_wakeup(false)?
+        for x in s.spaces[i].clock.sleeps { next = .Some(std.num.min(next ?? x.until, x.until)) }
+        let .Some(at) = next else { continue }
+        if at <= now { continue }
+        let by = std.time.between(now, at)
+        s.spaces[i].clock.skipped = std.time.Duration { ns: s.spaces[i].clock.skipped.ns + by.ns }
+        // Workers that wait for a task have been there all along.
+        s.spaces[i].matching.skip_time(by)
+        s.wake(i)
+        s.end_sleeps(i, at)
+        jumped = true
+    }
+    jumped
+}

@@ -11,6 +11,8 @@ namespace temporal.server
 
 priv const SERVICE: str = "/temporal.api.workflowservice.v1.WorkflowService/"
 priv const OPERATOR_SERVICE: str = "/temporal.api.operatorservice.v1.OperatorService/"
+/// What Temporal's test server has beside them, to skip time (time_skipping.blood).
+priv const TEST_SERVICE: str = "/temporal.api.testservice.v1.TestService/"
 
 /// How long a parked poll waits before an empty answer, as a real server does.
 priv const LONG_POLL_NS: u64 = 60_000_000_000
@@ -107,6 +109,8 @@ priv enum Parked {
     Query { stream: u32, query_id: str }
     /// A call that waits for an update, which the server ends in time too.
     Update { stream: u32, wait_id: str, call: UpdateCall }
+    /// Waits until it is `until` in the namespace.
+    Sleep { stream: u32, until: std.time.Timestamp }
 }
 
 /// The calls that wait for an update: their answers differ.
@@ -137,14 +141,14 @@ priv fn Parked.run_id(p: Parked) -> Option<str> {
         .ActivityEnd { req, .. } => req.run_id.clone(),
         .OperationChange { req, .. } => req.run_id.clone(),
         .OperationStage { req, .. } => req.run_id.clone(),
-        .Workflow { .. } | .Activity { .. } | .Nexus { .. } | .Query { .. } | .Update { .. } => "",
+        .Workflow { .. } | .Activity { .. } | .Nexus { .. } | .Query { .. } | .Update { .. } | .Sleep { .. } => "",
     }
     if run_id.is_empty() { .None } else { .Some(run_id) }
 }
 
 /// When its time is up. Queries and updates end in another way.
 priv fn Parked.until(p: Parked) -> u64 {
-    match p { .Workflow { until, .. } => until, .Activity { until, .. } => until, .Nexus { until, .. } => until, .History { until, .. } => until, .ActivityChange { until, .. } => until, .ActivityEnd { until, .. } => until, .OperationChange { until, .. } => until, .OperationStage { until, .. } => until, .Query { .. } | .Update { .. } => std.u64.MAX }
+    match p { .Workflow { until, .. } => until, .Activity { until, .. } => until, .Nexus { until, .. } => until, .History { until, .. } => until, .ActivityChange { until, .. } => until, .ActivityEnd { until, .. } => until, .OperationChange { until, .. } => until, .OperationStage { until, .. } => until, .Query { .. } | .Update { .. } | .Sleep { .. } => std.u64.MAX }
 }
 
 /// Whether `w` may have an answer by now. Who waits in a namespace that is gone has one.
@@ -162,7 +166,7 @@ priv fn Parked.nothing_yet(p: Parked) -> Vec<u8> {
         .OperationChange { .. } => temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.encode(temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse {}),
         .ActivityEnd { .. } => temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(temporal.api.workflowservice.v1.PollActivityExecutionResponse {}),
         .OperationStage { .. } => temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse.encode(temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse {}),
-        .Query { .. } | .Update { .. } => [],
+        .Query { .. } | .Update { .. } | .Sleep { .. } => [],
     }
 }
 
@@ -172,7 +176,7 @@ priv fn Parked.poller(p: Parked) -> Option<(str, str)> {
 }
 
 priv fn Parked.stream(p: Parked) -> u32 {
-    match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .Nexus { stream, .. } => stream, .History { stream, .. } => stream, .ActivityChange { stream, .. } => stream, .ActivityEnd { stream, .. } => stream, .OperationChange { stream, .. } => stream, .OperationStage { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream }
+    match p { .Workflow { stream, .. } => stream, .Activity { stream, .. } => stream, .Nexus { stream, .. } => stream, .History { stream, .. } => stream, .ActivityChange { stream, .. } => stream, .ActivityEnd { stream, .. } => stream, .OperationChange { stream, .. } => stream, .OperationStage { stream, .. } => stream, .Query { stream, .. } => stream, .Update { stream, .. } => stream, .Sleep { stream, .. } => stream }
 }
 
 /// A request that hasn't come in full.
@@ -236,11 +240,19 @@ priv fn respond(mut socket: http.H2Socket, stream: u32, status: grpc.Status, pay
     socket.send_trailers(stream, grpc.response_trailers(sent, grpc.Metadata.new()))?
 }
 
-/// Answers one request. Fails with the status to send back.
-priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream: u32, payload: [u8], timeout_ns: Option<u64>, client: str, mono_now: u64) -> Answer
+/// The place of the namespace that a call of the test service is about. `.None`: all.
+priv fn Server.meant_by(mut s: Server, asked: str) -> Option<u64> needs { temporal.server.persistence.executions.Executions } fails { grpc.Status } {
+    if asked.is_empty() { return .None }
+    .Some(s.named(asked) catch { e => fail temporal.internal.Error.to_status(e) })
+}
+
+/// Answers one request. Fails with the status to send back. `asked` is the namespace that
+/// the headers name, for the calls of the test service, whose requests have none.
+priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream: u32, payload: [u8], timeout_ns: Option<u64>, client: str, asked: str, mono_now: u64) -> Answer
     needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.persistence.endpoints.Endpoints, temporal.server.scheduler.TimeZones } fails { grpc.Status } {
     let o = proto.Options.standard()
-    let now = std.sys.Clock.wall()
+    let wall = std.sys.Clock.wall()
+    let now = wall
     let out: Vec<u8> = match method {
         "GetSystemInfo" => {
             let _ = temporal.api.workflowservice.v1.GetSystemInfoRequest.decode(payload, o) catch { e => fail decode_failed(e) }
@@ -314,54 +326,63 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "StartWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.StartWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace, .Start) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].start_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.StartWorkflowExecutionResponse.encode(resp)
         },
         "SignalWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.SignalWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].signal_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.SignalWorkflowExecutionResponse {})
         },
         "SignalWithStartWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace, .Start) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].signal_with_start_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionResponse.encode(resp)
         },
         "RequestCancelWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].request_cancel_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.RequestCancelWorkflowExecutionResponse {})
         },
         "TerminateWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.TerminateWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].terminate_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.TerminateWorkflowExecutionResponse {})
         },
         "DeleteWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.DeleteWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].delete_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse.encode(temporal.api.workflowservice.v1.DeleteWorkflowExecutionResponse {})
         },
         "ResetWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.ResetWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].reset_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ResetWorkflowExecutionResponse.encode(resp)
         },
         "UpdateWorkflowExecutionOptions" => {
             let req = temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].update_workflow_execution_options(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.UpdateWorkflowExecutionOptionsResponse.encode(resp)
         },
         "CreateSchedule" => {
             let req = temporal.api.workflowservice.v1.CreateScheduleRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].create_schedule(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.CreateScheduleResponse.encode(resp)
         },
@@ -374,18 +395,21 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "UpdateSchedule" => {
             let req = temporal.api.workflowservice.v1.UpdateScheduleRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].update_schedule(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.UpdateScheduleResponse.encode(temporal.api.workflowservice.v1.UpdateScheduleResponse {})
         },
         "PatchSchedule" => {
             let req = temporal.api.workflowservice.v1.PatchScheduleRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].patch_schedule(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.PatchScheduleResponse.encode(temporal.api.workflowservice.v1.PatchScheduleResponse {})
         },
         "DeleteSchedule" => {
             let req = temporal.api.workflowservice.v1.DeleteScheduleRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].delete_schedule(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.DeleteScheduleResponse.encode(temporal.api.workflowservice.v1.DeleteScheduleResponse {})
         },
@@ -398,24 +422,28 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "ListSchedules" => {
             let req = temporal.api.workflowservice.v1.ListSchedulesRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].list_schedules(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ListSchedulesResponse.encode(resp)
         },
         "CountSchedules" => {
             let req = temporal.api.workflowservice.v1.CountSchedulesRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].count_schedules(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.CountSchedulesResponse.encode(resp)
         },
         "StartBatchOperation" => {
             let req = temporal.api.workflowservice.v1.StartBatchOperationRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].start_batch_operation(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.StartBatchOperationResponse.encode(temporal.api.workflowservice.v1.StartBatchOperationResponse {})
         },
         "StopBatchOperation" => {
             let req = temporal.api.workflowservice.v1.StopBatchOperationRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].stop_batch_operation(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.StopBatchOperationResponse.encode(temporal.api.workflowservice.v1.StopBatchOperationResponse {})
         },
@@ -428,6 +456,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "ListBatchOperations" => {
             let req = temporal.api.workflowservice.v1.ListBatchOperationsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].list_batch_operations(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ListBatchOperationsResponse.encode(resp)
         },
@@ -440,42 +469,49 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "SetWorkerDeploymentCurrentVersion" => {
             let req = temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].set_worker_deployment_current_version(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.SetWorkerDeploymentCurrentVersionResponse.encode(resp)
         },
         "SetWorkerDeploymentRampingVersion" => {
             let req = temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].set_worker_deployment_ramping_version(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.SetWorkerDeploymentRampingVersionResponse.encode(resp)
         },
         "DescribeWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.DescribeWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].describe_workflow_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.DescribeWorkflowExecutionResponse.encode(resp)
         },
         "ListWorkflowExecutions" => {
             let req = temporal.api.workflowservice.v1.ListWorkflowExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].list_workflow_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ListWorkflowExecutionsResponse.encode(resp)
         },
         "CountWorkflowExecutions" => {
             let req = temporal.api.workflowservice.v1.CountWorkflowExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].count_workflow_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.CountWorkflowExecutionsResponse.encode(resp)
         },
         "StartActivityExecution" => {
             let req = temporal.api.workflowservice.v1.StartActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].start_activity_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.StartActivityExecutionResponse.encode(resp)
         },
         "DescribeActivityExecution" => {
             let req = temporal.api.workflowservice.v1.DescribeActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match server.spaces[i].describe_activity_execution(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.DescribeActivityExecutionResponse.encode(resp),
                 .None => return .Park(i, .ActivityChange { stream, req, until: mono_now + wait_ns(timeout_ns) }),
@@ -484,6 +520,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "PollActivityExecution" => {
             let req = temporal.api.workflowservice.v1.PollActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match server.spaces[i].wait_for_activity(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp),
                 .None => return .Park(i, .ActivityEnd { stream, req, until: mono_now + wait_ns(timeout_ns) }),
@@ -492,30 +529,35 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "ListActivityExecutions" => {
             let req = temporal.api.workflowservice.v1.ListActivityExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].list_activity_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ListActivityExecutionsResponse.encode(resp)
         },
         "CountActivityExecutions" => {
             let req = temporal.api.workflowservice.v1.CountActivityExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].count_activity_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.CountActivityExecutionsResponse.encode(resp)
         },
         "RequestCancelActivityExecution" => {
             let req = temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].request_cancel_activity_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RequestCancelActivityExecutionResponse.encode(temporal.api.workflowservice.v1.RequestCancelActivityExecutionResponse {})
         },
         "TerminateActivityExecution" => {
             let req = temporal.api.workflowservice.v1.TerminateActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].terminate_activity_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.TerminateActivityExecutionResponse.encode(temporal.api.workflowservice.v1.TerminateActivityExecutionResponse {})
         },
         "DeleteActivityExecution" => {
             let req = temporal.api.workflowservice.v1.DeleteActivityExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].delete_activity_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.DeleteActivityExecutionResponse.encode(temporal.api.workflowservice.v1.DeleteActivityExecutionResponse {})
         },
@@ -527,6 +569,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "DescribeNexusOperationExecution" => {
             let req = temporal.api.workflowservice.v1.DescribeNexusOperationExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match server.spaces[i].describe_nexus_operation_execution(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.encode(resp),
                 .None => return .Park(i, .OperationChange { stream, req, until: mono_now + wait_ns(timeout_ns) }),
@@ -535,6 +578,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "PollNexusOperationExecution" => {
             let req = temporal.api.workflowservice.v1.PollNexusOperationExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match server.spaces[i].poll_nexus_operation_execution(req, false, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(resp) => temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse.encode(resp),
                 .None => return .Park(i, .OperationStage { stream, req, until: mono_now + wait_ns(timeout_ns) }),
@@ -543,30 +587,35 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "ListNexusOperationExecutions" => {
             let req = temporal.api.workflowservice.v1.ListNexusOperationExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].list_nexus_operation_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ListNexusOperationExecutionsResponse.encode(resp)
         },
         "CountNexusOperationExecutions" => {
             let req = temporal.api.workflowservice.v1.CountNexusOperationExecutionsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].count_nexus_operation_executions(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.CountNexusOperationExecutionsResponse.encode(resp)
         },
         "RequestCancelNexusOperationExecution" => {
             let req = temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].request_cancel_nexus_operation_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionResponse.encode(temporal.api.workflowservice.v1.RequestCancelNexusOperationExecutionResponse {})
         },
         "TerminateNexusOperationExecution" => {
             let req = temporal.api.workflowservice.v1.TerminateNexusOperationExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].terminate_nexus_operation_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.TerminateNexusOperationExecutionResponse.encode(temporal.api.workflowservice.v1.TerminateNexusOperationExecutionResponse {})
         },
         "DeleteNexusOperationExecution" => {
             let req = temporal.api.workflowservice.v1.DeleteNexusOperationExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].delete_nexus_operation_execution(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.DeleteNexusOperationExecutionResponse.encode(temporal.api.workflowservice.v1.DeleteNexusOperationExecutionResponse {})
         },
@@ -574,6 +623,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "GetWorkflowExecutionHistory" => {
             let req = temporal.api.workflowservice.v1.GetWorkflowExecutionHistoryRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             // Temporal's CLI and UI don't expect events that aren't in history yet.
             let resp = server.spaces[i].get_workflow_execution_history(req, now, client != "temporal-cli" && client != "temporal-ui") catch { e => fail temporal.internal.Error.to_status(e) }
             if req.wait_new_event && (resp.history ?? temporal.api.history.v1.History {}).events.is_empty() {
@@ -591,10 +641,11 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "PollWorkflowTaskQueue" => {
             let req = temporal.api.workflowservice.v1.PollWorkflowTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse {})) }
             match poll_workflow_or_query(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollWorkflowTaskQueueResponse.encode(task),
-                .None => return .Park(i, .Workflow { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
+                .None => return .Park(i, .Workflow { stream, req, until: mono_now + longest_poll(timeout_ns), since: wall }),
             }
         },
         "RespondWorkflowTaskCompleted" => {
@@ -605,12 +656,14 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "RespondWorkflowTaskFailed" => {
             let req = temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_workflow_task_failed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondWorkflowTaskFailedResponse {})
         },
         "QueryWorkflow" => {
             let req = temporal.api.workflowservice.v1.QueryWorkflowRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             // Held for as long as the client says it will wait.
             let limit = std.num.min(timeout_ns ?? LONG_POLL_NS, LONG_POLL_NS)
             match query_workflow(mut server.spaces[i], req, std.time.nanos(limit), now) catch { e => fail temporal.internal.Error.to_status(e) } {
@@ -621,6 +674,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "UpdateWorkflowExecution" => {
             let req = temporal.api.workflowservice.v1.UpdateWorkflowExecutionRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match update_workflow_execution(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Done(resp) => update_reply(.Update, .None, resp),
                 .Waiting { wait_id } => return .Park(i, .Update { stream, wait_id: wait_id.clone(), call: .Update }),
@@ -629,6 +683,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "ExecuteMultiOperation" => {
             let req = temporal.api.workflowservice.v1.ExecuteMultiOperationRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let went = server.spaces[i].execute_multi_operation(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             match went.update {
                 .Done(resp) => update_reply(.WithStart, went.start, resp),
@@ -638,6 +693,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "PollWorkflowExecutionUpdate" => {
             let req = temporal.api.workflowservice.v1.PollWorkflowExecutionUpdateRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             match poll_workflow_execution_update(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Done(resp) => update_reply(.Poll, .None, resp),
                 .Waiting { wait_id } => return .Park(i, .Update { stream, wait_id: wait_id.clone(), call: .Poll }),
@@ -646,21 +702,24 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "RespondQueryTaskCompleted" => {
             let req = temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             respond_query_task_completed(mut server.spaces[i], req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse.encode(temporal.api.workflowservice.v1.RespondQueryTaskCompletedResponse {})
         },
         "PollActivityTaskQueue" => {
             let req = temporal.api.workflowservice.v1.PollActivityTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollActivityTaskQueueResponse {})) }
             match server.spaces[i].poll_activity_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) } {
                 .Some(task) => temporal.api.workflowservice.v1.PollActivityTaskQueueResponse.encode(task),
-                .None => return .Park(i, .Activity { stream, req, until: mono_now + longest_poll(timeout_ns), since: now }),
+                .None => return .Park(i, .Activity { stream, req, until: mono_now + longest_poll(timeout_ns), since: wall }),
             }
         },
         "PollNexusTaskQueue" => {
             let req = temporal.api.workflowservice.v1.PollNexusTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             // Taken out, so that a poll that waits doesn't bring them again.
             server.spaces[i].hear_workers(std.mem.take(mut req.worker_heartbeat), now)
             if shutdowns.has(req.r#namespace, req.worker_instance_key, mono_now) { return .Reply(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse.encode(temporal.api.workflowservice.v1.PollNexusTaskQueueResponse {})) }
@@ -672,6 +731,7 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "RecordWorkerHeartbeat" => {
             let req = temporal.api.workflowservice.v1.RecordWorkerHeartbeatRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].record_worker_heartbeat(req, now)
             temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse.encode(temporal.api.workflowservice.v1.RecordWorkerHeartbeatResponse {})
         },
@@ -679,26 +739,31 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "DescribeTaskQueue" => {
             let req = temporal.api.workflowservice.v1.DescribeTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             temporal.api.workflowservice.v1.DescribeTaskQueueResponse.encode(server.spaces[i].describe_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) })
         },
         "ListWorkerDeployments" => {
             let req = temporal.api.workflowservice.v1.ListWorkerDeploymentsRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             temporal.api.workflowservice.v1.ListWorkerDeploymentsResponse.encode(server.spaces[i].list_worker_deployments(req, now) catch { e => fail temporal.internal.Error.to_status(e) })
         },
         "ListWorkers" => {
             let req = temporal.api.workflowservice.v1.ListWorkersRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             temporal.api.workflowservice.v1.ListWorkersResponse.encode(server.spaces[i].list_workers(req, now) catch { e => fail temporal.internal.Error.to_status(e) })
         },
         "CountWorkers" => {
             let req = temporal.api.workflowservice.v1.CountWorkersRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             temporal.api.workflowservice.v1.CountWorkersResponse.encode(server.spaces[i].count_workers(req, now) catch { e => fail temporal.internal.Error.to_status(e) })
         },
         "DescribeWorker" => {
             let req = temporal.api.workflowservice.v1.DescribeWorkerRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             temporal.api.workflowservice.v1.DescribeWorkerResponse.encode(server.spaces[i].describe_worker(req, now) catch { e => fail temporal.internal.Error.to_status(e) })
         },
         "FetchWorkerConfig" | "UpdateWorkerConfig" => fail grpc.Status.unimplemented("$method command is not enabled."),
@@ -715,60 +780,70 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
         "RecordActivityTaskHeartbeat" => {
             let req = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].record_activity_task_heartbeat(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatResponse.encode(resp)
         },
         "RespondActivityTaskCompleted" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCompletedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_completed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCompletedResponse {})
         },
         "RespondActivityTaskCanceled" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCanceledRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_canceled(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCanceledResponse {})
         },
         "RespondActivityTaskFailed" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskFailedRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.for_token(req.r#namespace, req.task_token.view_of()) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_failed(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskFailedResponse {})
         },
         "RecordActivityTaskHeartbeatById" => {
             let req = temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             let resp = server.spaces[i].record_activity_task_heartbeat_by_id(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RecordActivityTaskHeartbeatByIdResponse.encode(resp)
         },
         "RespondActivityTaskCompletedById" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_completed_by_id(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCompletedByIdResponse {})
         },
         "RespondActivityTaskCanceledById" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_canceled_by_id(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskCanceledByIdResponse {})
         },
         "RespondActivityTaskFailedById" => {
             let req = temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].respond_activity_task_failed_by_id(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdResponse.encode(temporal.api.workflowservice.v1.RespondActivityTaskFailedByIdResponse {})
         },
         "ResetStickyTaskQueue" => {
             let req = temporal.api.workflowservice.v1.ResetStickyTaskQueueRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].reset_sticky_task_queue(req, now) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse.encode(temporal.api.workflowservice.v1.ResetStickyTaskQueueResponse {})
         },
         "ShutdownWorker" => {
             let req = temporal.api.workflowservice.v1.ShutdownWorkerRequest.decode(payload, o) catch { e => fail decode_failed(e) }
             let i = server.named(req.r#namespace) catch { e => fail temporal.internal.Error.to_status(e) }
+            now = server.time(i, now)
             server.spaces[i].shutdown_worker(req, now)
             if !req.worker_instance_key.is_empty() { shutdowns.until.insert("${req.r#namespace}/${req.worker_instance_key}", mono_now + SHUTDOWN_NS) }
             temporal.api.workflowservice.v1.ShutdownWorkerResponse.encode(temporal.api.workflowservice.v1.ShutdownWorkerResponse {})
@@ -791,6 +866,31 @@ priv fn answer(mut server: Server, mut shutdowns: Shutdowns, method: str, stream
             let resp = list_search_attributes(server.spaces[i].space.id) catch { e => fail temporal.internal.Error.to_status(e) }
             temporal.api.operatorservice.v1.ListSearchAttributesResponse.encode(resp)
         },
+        "LockTimeSkipping" | "UnlockTimeSkipping" => {
+            let place = server.meant_by(asked)?
+            server.lock_time(place, if method == "LockTimeSkipping" { 1 } else { -1 }) catch { e => fail temporal.internal.Error.to_status(e) }
+            // Both answers are empty.
+            temporal.api.testservice.v1.LockTimeSkippingResponse.encode(temporal.api.testservice.v1.LockTimeSkippingResponse {})
+        },
+        "Sleep" | "UnlockTimeSkippingWithSleep" | "SleepUntil" => {
+            let place = server.meant_by(asked)?
+            let i = place ?? server.named(DEFAULT_NAMESPACE) catch { e => fail temporal.internal.Error.to_status(e) }
+            let until = if method == "SleepUntil" {
+                let req = temporal.api.testservice.v1.SleepUntilRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+                temporal.internal.from_wire_timestamp(req.timestamp) ?? now
+            } else {
+                let req = temporal.api.testservice.v1.SleepRequest.decode(payload, o) catch { e => fail decode_failed(e) }
+                temporal.internal.later(server.time(i, now), temporal.internal.from_wire_duration(req.duration) ?? std.time.seconds(0))
+            }
+            let unlocks = method == "UnlockTimeSkippingWithSleep"
+            if unlocks { server.lock_time(place, -1) catch { e => fail temporal.internal.Error.to_status(e) } }
+            server.sleep_until(i, until, if !unlocks { .Nobody } else if place.is_some() { .Namespace } else { .Everywhere })
+            return .Park(i, .Sleep { stream, until })
+        },
+        "GetCurrentTime" => {
+            let i = server.meant_by(asked)? ?? server.named(DEFAULT_NAMESPACE) catch { e => fail temporal.internal.Error.to_status(e) }
+            temporal.api.testservice.v1.GetCurrentTimeResponse.encode(temporal.api.testservice.v1.GetCurrentTimeResponse { time: .Some(temporal.internal.to_wire_timestamp(server.time(i, now))) })
+        },
         _ => fail grpc.Status.unimplemented("$method is not implemented by the temporal-blood server"),
     }
     .Reply(out)
@@ -808,10 +908,11 @@ priv fn update_reply(call: UpdateCall, start: Option<temporal.api.workflowservic
     }
 }
 
-/// The method name of a path of the workflow service or the operator service,
-/// which share none, or fails `Unimplemented`.
+/// The method name of a path of the workflow service, the operator service or the
+/// test service, which share none, or fails `Unimplemented`.
 priv fn method_of(path: str) -> str fails { grpc.Status } {
     if path.starts_with(OPERATOR_SERVICE) { return path[OPERATOR_SERVICE.len()..path.len()].clone() }
+    if path.starts_with(TEST_SERVICE) { return path[TEST_SERVICE.len()..path.len()].clone() }
     path.strip_prefix(SERVICE) catch { _ => fail grpc.Status.unimplemented("unknown service: $path") }
 }
 
@@ -826,7 +927,7 @@ priv fn handle(mut c: Conn, mut server: Server, mut shutdowns: Shutdowns, reques
         d.feed(request.body.view_of(), mut payloads)?
         d.finish()?
         if payloads.len() != 1 { fail grpc.Status.invalid_argument("expected one request message, got ${payloads.len()}") }
-        answer(mut server, mut shutdowns, method_of(head.path)?, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", mono_now)?
+        answer(mut server, mut shutdowns, method_of(head.path)?, stream, payloads[0].view_of(), head.timeout_ns, head.metadata.get("client-name") ?? "", head.metadata.get("temporal-namespace") ?? "", mono_now)?
     }
     match outcome {
         .Ok(.Reply(out)) => c.reply(stream, out),
@@ -851,6 +952,7 @@ priv fn look(p: Parked, mut server: Server, place: u64, now: std.time.Timestamp)
         .OperationChange { req, .. } => if server.spaces[place].describe_nexus_operation_execution(req, true, now)? is .Some(resp) { .Some(temporal.api.workflowservice.v1.DescribeNexusOperationExecutionResponse.encode(resp)) } else { .None },
         .ActivityEnd { req, .. } => if server.spaces[place].wait_for_activity(req, true, now)? is .Some(resp) { .Some(temporal.api.workflowservice.v1.PollActivityExecutionResponse.encode(resp)) } else { .None },
         .OperationStage { req, .. } => if server.spaces[place].poll_nexus_operation_execution(req, true, now)? is .Some(resp) { .Some(temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse.encode(resp)) } else { .None },
+        .Sleep { until, .. } => if now >= until { .Some(temporal.api.testservice.v1.SleepResponse.encode(temporal.api.testservice.v1.SleepResponse {})) } else { .None },
         .Query { query_id, .. } => match query_outcome(mut server.spaces[place], query_id, now)? { .Done(resp) => .Some(temporal.api.workflowservice.v1.QueryWorkflowResponse.encode(resp)), .Waiting { .. } => .None },
         .Update { wait_id, call, .. } => {
             let went = outcome_of(mut server.spaces[place], wait_id, now)?
@@ -871,13 +973,13 @@ priv fn retry_parked(mut c: Conn, mut server: Server, shutdowns: Shutdowns, mono
         let is_late = mono_now >= w.call.until()
         // A worker that has shut down or can't use the namespace any more gets no task.
         let is_over = match w.call {
-            .Query { .. } | .Update { .. } => false,
+            .Query { .. } | .Update { .. } | .Sleep { .. } => false,
             .History { .. } | .ActivityChange { .. } | .ActivityEnd { .. } | .OperationChange { .. } | .OperationStage { .. } => server.is_vacant(w.place),
             .Workflow { .. } | .Activity { .. } | .Nexus { .. } => !server.is_usable(w.place) || w.call.poller() is .Some((temporal_namespace, key)) && shutdowns.has(temporal_namespace, key, mono_now),
         }
         if is_over { c.reply(stream, w.call.nothing_yet()); continue }
         w.is_due = false
-        match try look(w.call, mut server, w.place, now) {
+        match try look(w.call, mut server, w.place, server.time(w.place, now)) {
             .Ok(.Some(out)) => c.reply(stream, out),
             // The run that is waited for may be gone.
             .Err(e) if e.kind == .NotFound && w.call is .History { .. } || w.call is .Query { .. } | .Update { .. } | .ActivityChange { .. } | .ActivityEnd { .. } | .OperationChange { .. } | .OperationStage { .. } => c.refuse(stream, temporal.internal.Error.to_status(e)),
@@ -952,6 +1054,7 @@ priv struct Serving {
     gone: Vec<u64> = []
     server: Server
     shutdowns: Shutdowns = Shutdowns { until: Map.new() }
+    skips_time: bool = false
     /// Whether this pass answered anything: a poll on another connection may
     /// have been waiting for that.
     busy: bool = false
@@ -968,11 +1071,27 @@ priv fn Serving.tell_waiting(mut s: Serving) -> bool {
     true
 }
 
+/// Where a client waits for a workflow to end or for an update. Time may jump there, if
+/// `ServeOptions.skips_time` is set.
+priv fn Serving.waits_for_results(s: Serving) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if !s.skips_time { return out }
+    for i in 0..s.conns.len() { for j in 0..s.conns[i].parked.len() {
+        let place = s.conns[i].parked[j].place
+        if s.conns[i].parked[j].call is .Update { .. } || s.conns[i].parked[j].call is .History { req, .. } && req.history_event_filter_type is .CloseEvent { let _ = out.insert(place) }
+    } }
+    out
+}
+
 /// Does what is due and what the clients ask for. A connection gets a share of
 /// the pass (`PER_PASS`), so that a busy one doesn't hold up the others' answers.
 priv fn Serving.work(mut s: Serving) needs { temporal.server.persistence.executions.Executions, temporal.server.persistence.tasks.Tasks, Bugs, Dispatch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, temporal.server.persistence.visibility.Visibility, temporal.server.persistence.endpoints.Endpoints, temporal.server.scheduler.TimeZones, tls.Tls } {
     // A timer that can't fire now (the store is down) fires on a later pass.
     let _ = try s.server.tick(std.sys.Clock.wall())
+    if (try s.server.skip_time(std.sys.Clock.wall(), s.waits_for_results())) is .Ok(true) {
+        let _ = try s.server.tick(std.sys.Clock.wall())
+        s.busy = true
+    }
     let mono_now = std.sys.Clock.now()
     s.shutdowns.until.retain { _, until => until > mono_now }
     let has_changes = s.tell_waiting()
@@ -1009,6 +1128,9 @@ priv fn Serving.answer(mut s: Serving) needs { std.sys.Net, std.sys.Poll, std.sy
     /// Namespaces to make if they aren't there, beside `default`, as
     /// `temporal server start-dev --namespace` does.
     pub namespaces: Vec<str> = []
+    /// Time jumps to what is due next while a client waits for a result, as it does in
+    /// the SDKs' environments for Temporal's test server.
+    pub skips_time: bool = false
 }
 
 /// Serves the WorkflowService on `listener` until `stop` is cancelled, over
@@ -1029,11 +1151,11 @@ priv fn serve_in_the_clear(listener: std.os.Fd, stop: std.tasks.CancelToken, opt
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let last_id: u64 = 0
-    let server = Server.start(Settings { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, deletes_old_runs: true, notes_changes: true, describes_queues: true })
+    let server = Server.start(Settings { worker_commands: options.worker_commands, worker_heartbeats: options.worker_heartbeats, deletes_old_runs: true, notes_changes: true, describes_queues: true, skips_time: true })
     Commits.begin()?
     server.begin_with(options.namespaces) catch { e => fail Unsaved { message: e.message.clone() } }
     Commits.commit()?
-    let s = Serving { server }
+    let s = Serving { server, skips_time: options.skips_time }
     defer {
         let Serving { conns, .. } = move s
         for c in move conns { c.close() }
