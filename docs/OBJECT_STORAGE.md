@@ -56,7 +56,7 @@ flowchart TB
 
 **Garbage is looked for, not counted.** A sweep lists the files, reads the map, the checkpoints, and the map again. What none of them names goes, unless its writer hasn't said that it is done with it. It goes to a list first, and really after 7 days. For as long, a map and the checkpoints of each hour are kept. So yesterday can come back, for all or for one namespace beside the live one, as lists.
 
-*Simulated*, in [fence_sim.py](../harness/bucket/fence_sim.py): shards that are cut, joined and moved, servers that die and stand still, sweepers that sleep, zones that go away and one that loses everything. It finds 25 planted mistakes. It also found one in our first sketch that we hadn't planted, and a reviewer who extended it found eight more gaps. These rules have the repairs for all of them.
+*Simulated*, in [fence_sim.py](../harness/bucket/fence_sim.py): shards that are cut, joined and moved, servers that die and stand still, sweepers that sleep, zones that go away and one that loses everything. 18,000 worlds pass, with some 11,000 cuts and 2,700 joins. It finds 25 planted mistakes. It also found one in our first sketch that we hadn't planted, and a reviewer who extended it found eight more gaps. These rules have the repairs for all of them.
 
 ## Keys and views
 
@@ -128,7 +128,7 @@ In Temporal a task goes from history to matching, and into a second table if nob
 | Versions | A shard tells how many tasks are pinned to a version. The others are routed when they go out | The same |
 | Speculative tasks, queries, Nexus tasks | Messages to the home, in memory, and lost with it. As today | The same |
 
-*Simulated* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. It finds 13 planted mistakes. It also found five in our own first versions of these rules. Fairness, rates, versions and sticky queues aren't in it.
+*Simulated* in [queue_sim.py](../harness/bucket/queue_sim.py), with one home and with four, lost, late and doubled messages, shards that move and homes that die: every task goes out, no poll waits beside a task, and a start is wasted only if a home died or a shard moved. 24,000 worlds pass. It finds 13 planted mistakes, the rarest only after 3,000 worlds with four homes. It also found five in our own first versions of these rules. Fairness, rates, versions and sticky queues aren't in it.
 
 ## Search
 

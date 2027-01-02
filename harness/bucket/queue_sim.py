@@ -37,7 +37,7 @@ BUGS = {
     "no-term": "the home doesn't tell a shard's new owner from the old one",
     "wipe": "a shard that had nothing for a poll is believed, however late that comes",
     "late-offer": "a shard that had nothing for a poll takes a late copy of the same",
-    "old-answer": "the home takes an answer to an earlier offer for one to the last",
+    "old-answer": "the home takes an answer to an earlier offer for one to the last (rare: --homes 4 --shards 6)",
     "no-repeat": "a shard tells once, and doesn't repeat it until the home has answered",
     "two-shards": "a home that hears nothing sends the poll to another shard",
     "new-id": "a poll that is sent again has another ID",
